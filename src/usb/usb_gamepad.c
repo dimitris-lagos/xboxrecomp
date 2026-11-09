@@ -507,18 +507,25 @@ static void pad_live_poll(unsigned long t)
     fclose(f);
 }
 
-static void pad_script_apply(int pad, uint8_t *out)
+/* Milliseconds since the title first polled a pad: the clock pad scripts,
+ * live input and the input recorder share. */
+static unsigned long pad_clock_ms(void)
 {
     static unsigned long t0;
-    unsigned long now, t;
+    unsigned long now = (unsigned long)GetTickCount();
+    if (!t0)
+        t0 = now;
+    return now - t0;
+}
+
+static void pad_script_apply(int pad, uint8_t *out)
+{
+    unsigned long t;
     int i, j;
 
     if (s_script_len < 0)
         pad_script_load();
-    now = (unsigned long)GetTickCount();
-    if (!t0)
-        t0 = now;
-    t = now - t0;
+    t = pad_clock_ms();
     pad_live_poll(t);
     if (s_script_len == 0)
         return;
@@ -803,6 +810,104 @@ static void pad_movie_apply(int pad, uint8_t *out)
     }
 }
 
+/* RECOMP_INPUT_DIAG, the other half: the report as it goes out, printed when
+ * it changes. The once-a-second sample below catches a 300 ms press about
+ * one time in three, so a press it did not show proves nothing; an edge
+ * print shows every one, and shows that it left as the right bytes. The
+ * first 200 changes, so a held stick cannot fill a log. */
+/* RECOMP_INPUT_RECORD=<file>: every press of a button (a rising edge in the
+ * report, whatever drove it: host pad, keyboard, script) is appended as a
+ * pad-script step, "<ms>:<button>[+<button>]", on the pad clock -- so the
+ * file replays as RECOMP_PAD_SCRIPT=@<file>. Each press also asks the GPU
+ * back end for a dump of its targets (RECOMP_NV2A_D3D11_DUMP\now), so the
+ * screen the press answered is on disk beside it. */
+static void input_record(int pad, const uint8_t *out)
+{
+    static const char *dig[8] = { "up", "down", "left", "right", "start", "back",
+                                  "lthumb", "rthumb" };
+    static const char *ana[8] = { "a", "b", "x", "y", "black", "white", "lt", "rt" };
+    static const char *path = (const char *)-1;
+    static uint8_t prev_dig[USB_GAMEPAD_MAX], prev_ana[USB_GAMEPAD_MAX];
+    uint8_t d = out[2], a = 0, nd, na;
+    char line[160];
+    size_t n = 0;
+    int i;
+
+    if (path == (const char *)-1)
+        path = getenv("RECOMP_INPUT_RECORD");
+    if (!path || !*path || pad < 0 || pad >= USB_GAMEPAD_MAX)
+        return;
+    for (i = 0; i < 8; i++)
+        if (out[4 + i] >= 0x80)
+            a |= (uint8_t)(1u << i);
+    nd = (uint8_t)(d & ~prev_dig[pad]);
+    na = (uint8_t)(a & ~prev_ana[pad]);
+    prev_dig[pad] = d;
+    prev_ana[pad] = a;
+    if (!nd && !na)
+        return;
+    n = (size_t)snprintf(line, sizeof line, "%lu:", pad_clock_ms());
+    if (pad)
+        n += (size_t)snprintf(line + n, sizeof line - n, "p%d-", pad + 1);
+    for (i = 0; i < 8; i++) {
+        if (nd & (1u << i))
+            n += (size_t)snprintf(line + n, sizeof line - n, "%s%s",
+                                  line[n - 1] == ':' || line[n - 1] == '-' ? "" : "+", dig[i]);
+        if (n >= sizeof line - 16)
+            break;
+    }
+    for (i = 0; i < 8; i++) {
+        if (na & (1u << i))
+            n += (size_t)snprintf(line + n, sizeof line - n, "%s%s",
+                                  line[n - 1] == ':' || line[n - 1] == '-' ? "" : "+", ana[i]);
+        if (n >= sizeof line - 16)
+            break;
+    }
+    {
+        FILE *f = fopen(path, "ab");
+        if (f) {
+            fprintf(f, "%s\n", line);
+            fclose(f);
+        }
+    }
+    fprintf(stderr, "  [INPUT-REC] %s\n", line);
+    fflush(stderr);
+    {
+        const char *dump = getenv("RECOMP_NV2A_D3D11_DUMP");
+        if (dump && *dump) {
+            char now[600];
+            FILE *f;
+            snprintf(now, sizeof now, "%s\\now", dump);
+            f = fopen(now, "wb");
+            if (f)
+                fclose(f);
+        }
+    }
+}
+
+static void report_trace(int pad, const uint8_t *out)
+{
+    static int diag = -1;
+    static uint8_t last[USB_GAMEPAD_MAX][20];
+    static unsigned shown;
+
+    if (diag < 0)
+        diag = getenv("RECOMP_INPUT_DIAG") != NULL;
+    if (!diag || shown >= 200 || memcmp(last[pad & 3], out, 20) == 0)
+        return;
+    memcpy(last[pad & 3], out, 20);
+    shown++;
+    fprintf(stderr, "  [INPUT] pad%d report: digital=0x%02X analog=%02X %02X %02X "
+            "%02X %02X %02X %02X %02X lx=%d ly=%d rx=%d ry=%d\n",
+            pad, out[2], out[4], out[5], out[6], out[7], out[8], out[9],
+            out[10], out[11],
+            (int)(int16_t)(out[12] | (out[13] << 8)),
+            (int)(int16_t)(out[14] | (out[15] << 8)),
+            (int)(int16_t)(out[16] | (out[17] << 8)),
+            (int)(int16_t)(out[18] | (out[19] << 8)));
+    fflush(stderr);
+}
+
 int usb_gamepad_report(int pad, uint8_t *out, int max)
 {
     XBOX_INPUT_STATE state;
@@ -859,6 +964,8 @@ int usb_gamepad_report(int pad, uint8_t *out, int max)
         out[2] = synth;
         pad_script_apply(pad, out);
         pad_movie_apply(pad, out);
+        report_trace(pad, out);
+        input_record(pad, out);
         return 20;
     }
 
@@ -877,5 +984,7 @@ int usb_gamepad_report(int pad, uint8_t *out, int max)
     out[19] = (uint8_t)((g->sThumbRY >> 8) & 0xFF);
     pad_script_apply(pad, out);
     pad_movie_apply(pad, out);
+    report_trace(pad, out);
+    input_record(pad, out);
     return 20;
 }
