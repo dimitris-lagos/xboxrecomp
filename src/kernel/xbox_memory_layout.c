@@ -5119,7 +5119,10 @@ static int heap_block_at(uint32_t va)
     for (; at >= 0; at--) {
         if (!g_heap_blocks[at].size)
             continue;
-        return (uint64_t)va < (uint64_t)g_heap_blocks[at].addr + g_heap_blocks[at].size ? at : -1;
+        /* Both ends: an empty slot left by a merge keeps its old address,
+         * so the search can land past the block that holds va. */
+        return va >= g_heap_blocks[at].addr &&
+               (uint64_t)va < (uint64_t)g_heap_blocks[at].addr + g_heap_blocks[at].size ? at : -1;
     }
     return -1;
 }
