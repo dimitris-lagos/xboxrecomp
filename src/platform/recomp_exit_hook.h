@@ -19,7 +19,12 @@ typedef void (*recomp_exit_hook_fn)(const char *why);
 /* One hook; a second call replaces the first. Any thread. */
 void recomp_exit_hook_set(recomp_exit_hook_fn fn);
 
-/* Calls the hook, if one is set, with why ("window"). */
+/* An extra hook, run after the one set above, for work that is not the
+ * kernel's report (the timing profile's last dump). Up to four; adding one
+ * twice is a no-op. Returns 0 when there is no room. Any thread. */
+int recomp_exit_hook_add(recomp_exit_hook_fn fn);
+
+/* Calls the hook, if one is set, and then the extra ones, with why ("window"). */
 void recomp_exit_hook_run(const char *why);
 
 #ifdef __cplusplus
