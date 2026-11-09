@@ -44,6 +44,17 @@ int guest_vmem_allocate(uint32_t *base, uint32_t *size, uint32_t alloc_type,
                         uint32_t protect, uint32_t *status);
 int guest_vmem_free(uint32_t *base, uint32_t *size, uint32_t free_type,
                     uint32_t *status);
+/* A reservation with base 0 ("anywhere"): placed on 64 KiB granules that are
+ * wholly free, so it owns every granule it touches and nothing else is ever
+ * placed beside it, as the console's kernel does. MEM_TOP_DOWN takes the
+ * highest such range. Only the pages asked for are committed on the host.
+ * Returns 0 when the tracker is not live, the request is not a reservation
+ * with base 0, or there is no room; the caller then carries on. */
+int guest_vmem_allocate_anywhere(uint32_t *base, uint32_t *size, uint32_t alloc_type,
+                                 uint32_t protect, uint32_t *status);
+/* 1 when every page of [va, va + bytes) is committed in the tracker, so a
+ * bridge may touch it as guest memory. */
+int guest_vmem_committed(uint32_t va, uint32_t bytes);
 /* info[7] = { BaseAddress, AllocationBase, AllocationProtect, RegionSize,
  *             State, Protect, Type } -- the 28-byte guest
  *             MEMORY_BASIC_INFORMATION layout. */

@@ -223,6 +223,62 @@ static int allocate_locked(uint32_t *base, uint32_t *size, uint32_t alloc_type,
     return 1;
 }
 
+#define MEM_TOP_DOWN_FLAG   0x100000u
+#define VMEM_GRANULE        0x10000u
+
+int guest_vmem_allocate_anywhere(uint32_t *base, uint32_t *size, uint32_t alloc_type,
+                                 uint32_t protect, uint32_t *status)
+{
+    uint64_t need64;
+    uint32_t need, lo, hi, g;
+    int found = 0, handled = 0;
+
+    if (!s_pages || *base != 0 || !(alloc_type & MEM_RESERVE_FLAG) || !*size)
+        return 0;
+    need64 = ((uint64_t)*size + VMEM_GRANULE - 1) & ~(uint64_t)(VMEM_GRANULE - 1);
+    lo = (s_lo + VMEM_GRANULE - 1) & ~(VMEM_GRANULE - 1);
+    hi = s_top & ~(VMEM_GRANULE - 1);
+    if (hi <= lo || need64 > hi - lo)
+        return 0;
+    need = (uint32_t)need64;
+
+    AcquireSRWLockExclusive(&s_lock);
+    if (alloc_type & MEM_TOP_DOWN_FLAG) {
+        for (g = hi - need; ; g -= VMEM_GRANULE) {
+            if (range_is_free(g, g + need)) { found = 1; break; }
+            if (g < lo + VMEM_GRANULE) break;
+        }
+    } else {
+        for (g = lo; g + need <= hi; g += VMEM_GRANULE)
+            if (range_is_free(g, g + need)) { found = 1; break; }
+    }
+    if (found) {
+        *base = g;
+        handled = allocate_locked(base, size, alloc_type & ~MEM_TOP_DOWN_FLAG, protect, status);
+        if (handled && *status != 0)
+            handled = 0;                /* leave it to the caller's own path */
+    }
+    ReleaseSRWLockExclusive(&s_lock);
+    if (!handled)
+        *base = 0;
+    return handled;
+}
+
+int guest_vmem_committed(uint32_t va, uint32_t bytes)
+{
+    uint64_t end = (uint64_t)va + (bytes ? bytes : 1);
+    uint32_t p;
+    int ok = 1;
+
+    if (!s_pages || va < s_lo || end > s_top)
+        return 0;
+    AcquireSRWLockShared(&s_lock);
+    for (p = page_index(va); p <= page_index((uint32_t)(end - 1)); ++p)
+        if (s_pages[p].state != MEM_COMMIT_FLAG) { ok = 0; break; }
+    ReleaseSRWLockShared(&s_lock);
+    return ok;
+}
+
 int guest_vmem_allocate(uint32_t *base, uint32_t *size, uint32_t alloc_type,
                         uint32_t protect, uint32_t *status)
 {

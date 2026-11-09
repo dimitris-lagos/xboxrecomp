@@ -1310,11 +1310,59 @@ static void bridge_NtAllocateVirtualMemory(void)
      * two. This clamp is enough for a title that reserves generously and
      * commits little, and it fails loudly and later rather than silently and
      * at startup if one does not. */
-    /* A kernel-chosen address is 64 KB-aligned, as on the console. Unreal
-     * Engine 2's FMallocXbox indexes its pools by address bits 16-23; a pool
-     * on a 4 KB boundary straddles two slots and frees hit the wrong pool. */
-    uint32_t va_align = base_hint ? 4096u : 0x10000u;
-    uint32_t xbox_va = xbox_HeapAlloc(size, va_align);
+    /* A reservation of a granule or more owns whole 64 KB granules.
+     *
+     * The kernel reserves address space in 64 KB granules, like NT, and
+     * titles build on that. Forza Motorsport's small-block allocator takes a
+     * page per VirtualAlloc, keeps a bit per 64 KB granule saying "pool pages
+     * live here", and its free() trusts the bit: a pointer in a flagged
+     * granule is a pool page, so it reads the pool index out of the page's
+     * last 8 bytes. Packed at 4 KB, the heap put the last page of a 1 MB heap
+     * segment in the same granule as a pool page; freeing a heap block from
+     * that page read garbage as a pool index -- a crash in the free, or a heap
+     * block pushed onto a pool's free list and a corrupted heap later.
+     *
+     * Giving every reservation its own granules would be NT's rule, but here
+     * it costs RAM where the console spends only address space (the heap
+     * commits what it hands out): at 64 KB per pool page the title ran the
+     * 48 MB heap out. So the rule is the part the allocator relies on: a
+     * reservation of 64 KB or more starts on a granule and is rounded up to
+     * whole granules, so nothing else ever shares one of its granules, the
+     * part-used last one included; a smaller one is packed at page alignment,
+     * where it can share a granule only with other small blocks. The size
+     * written back stays page-rounded, as the kernel reports it. */
+    const uint32_t granule = 0x10000u;
+    uint32_t xbox_va;
+    size = (size + 0xFFFu) & ~0xFFFu;
+
+    /* With the address tracker above RAM live (RECOMP_EXT_VMA), a small
+     * reservation gets NT's rule outright: whole 64 KB granules of address
+     * space of its own, costing only the pages committed. That covers what
+     * the rule above cannot -- small reservations that are not pool pages
+     * (a private heap's first segment, say) sharing a granule with one. */
+    /* MEM_COMMIT with no base reserves too, as NT's does: the pool asks for
+     * its pages with MEM_COMMIT | MEM_TOP_DOWN alone. */
+    if (size < granule && base_hint == 0 && (alloc_type & 0x3000) && base_ptr && size_ptr) {
+        uint32_t vm_base = 0, vm_size = size, vm_status;
+
+        if (guest_vmem_allocate_anywhere(&vm_base, &vm_size, alloc_type | 0x2000, protect,
+                                         &vm_status)) {
+            static int announced;
+            if (!announced) {
+                announced = 1;
+                fprintf(stderr, "  [KERNEL] NtAllocateVirtualMemory: small reservations get "
+                                "granules of their own above RAM (first at 0x%08X)\n", vm_base);
+                fflush(stderr);
+            }
+            BRIDGE_MEM32(base_ptr) = vm_base;
+            BRIDGE_MEM32(size_ptr) = vm_size;
+            g_eax = 0;
+            return;
+        }
+    }
+    xbox_va = size >= granule
+            ? xbox_HeapAlloc((size + granule - 1) & ~(granule - 1), granule)
+            : xbox_HeapAlloc(size, 4096);
     if (!xbox_va && (alloc_type & 0x2000) && !(alloc_type & 0x1000)) {
         /* A pure reservation too big for the heap. Take it from the mapped
          * space above RAM, where it costs no heap and the pages are distinct.
@@ -1337,8 +1385,8 @@ static void bridge_NtAllocateVirtualMemory(void)
     if (!xbox_va && (alloc_type & 0x2000) && !(alloc_type & 0x1000)) {
         uint32_t want = size;
         while (want > 0x10000 && !xbox_va) {
-            want /= 2;
-            xbox_va = xbox_HeapAlloc(want, va_align);
+            want = (want / 2 + granule - 1) & ~(granule - 1);
+            xbox_va = xbox_HeapAlloc(want, granule);
         }
         if (xbox_va) {
             fprintf(stderr, "  [KERNEL] NtAllocateVirtualMemory: reserve of %u "
@@ -7731,8 +7779,9 @@ static HANDLE ke_guest_event(uint32_t guest_va, int *type)
         return NULL;
     if (guest_va < 0x10000u || (guest_va & 3u))
         return NULL;
-    if (guest_va >= 0x04000000u && (guest_va < 0x80000000u || guest_va >= 0x84000000u))
-        return NULL;                               /* RAM or the contiguous window */
+    if (guest_va >= 0x04000000u && (guest_va < 0x80000000u || guest_va >= 0x84000000u)
+            && !guest_vmem_committed(guest_va, 16))
+        return NULL;     /* RAM, the contiguous window, or committed pages above RAM */
     hdr = BRIDGE_MEM32(guest_va);
     if (((hdr & 0xFFu) != 0 && (hdr & 0xFFu) != 1) || ((hdr >> 16) & 0xFFu) != 4)
         return NULL;
