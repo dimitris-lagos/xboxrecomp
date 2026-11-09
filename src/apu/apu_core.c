@@ -359,6 +359,19 @@ static void apu_deliver_irq(MCPXAPUState *d)
             qemu_mutex_lock(&d->lock);
             return;
         }
+        if (held_off > 50) {
+            /* Delivered beside a guest thread at raised IRQL: the routine
+             * and that thread's DirectSound code (which raised IRQL to keep
+             * it out) now run at once. Counted, as it is the window in which
+             * a voice's state can be lost (RECOMP_DISPATCH_GATE closes it). */
+            static unsigned beside;
+            beside++;
+            if (beside <= 3 || (beside & (beside - 1)) == 0) {
+                fprintf(stderr, "[APU] interrupt delivered beside raised IRQL (%u times; "
+                                "RECOMP_DISPATCH_GATE=1 serialises it)\n", beside);
+                fflush(stderr);
+            }
+        }
         held_off = 0;
         how = XBOX_IRQ_GATED;   /* an absent gate's leave takes nothing */
     } else {
