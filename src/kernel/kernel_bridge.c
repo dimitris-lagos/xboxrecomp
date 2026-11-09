@@ -4982,27 +4982,29 @@ static void bridge_NtReadFile(void)
                     got > 2 ? p[2] : 0, got > 3 ? p[3] : 0);
         fflush(stderr);
     }
+
+    /* A read that fails without being queued completes nothing: the status
+     * block keeps what the caller put there, the event stays as it was, and
+     * no APC runs. Only the returned status reports the failure.
+     *
+     * XAPI's overlapped ReadFile stores STATUS_PENDING in the OVERLAPPED
+     * before the call, and GetOverlappedResult fails only on an error status
+     * found there. A streamer that reads ahead past the end of a file sees
+     * ReadFile fail with ERROR_HANDLE_EOF, signals the event itself, and
+     * later collects that request with GetOverlappedResult like any other:
+     * on hardware it finds STATUS_PENDING and goes on. Writing
+     * STATUS_END_OF_FILE into the block turned that into a failed read, which
+     * Forza Motorsport reports as a dirty disc while unpacking its fonts.
+     *
+     * Synchronous on every handle, the asynchronous ones included: the check
+     * that fails such a read runs before anything is queued. Errors only
+     * (severity 3); a warning still completes and fills the block. */
+    if ((g_eax >> 30) == 3u)
+        return;
+
     bridge_write_iostatus(iostatus, ios.Status, (uint32_t)ios.Information);
     bridge_complete_file_io(STACK_ARG(1), STACK_ARG(2), STACK_ARG(3),
                             iostatus);
-
-    /* An asynchronous request returns STATUS_PENDING, even when the data was
-     * already there.
-     *
-     * A caller that asked to be told later is told later on Windows: the read
-     * returns 0x00000103 and the status block carries the result once the
-     * handle signals. Returning STATUS_SUCCESS instead is not a harmless
-     * shortcut, it is a different contract, and code written against the real
-     * one takes the branch that says nothing is in flight.
-     *
-     * The read itself stays synchronous here: the status block is already
-     * written and the event already signalled, so a caller that waits is
-     * satisfied immediately. Only the answer changes.
-     *
-     * An event or APC alone does not make a read asynchronous: on a
-     * synchronous handle the kernel waits and returns the final status. */
-    if (bridge_async_io_enabled() && bridge_handle_is_async(STACK_ARG(0)))
-        g_eax = STATUS_PENDING;
 }
 
 /* ── NtWriteFile (ordinal 236, 8 args = 32 bytes) ─────── */
