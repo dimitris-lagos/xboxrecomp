@@ -1,5 +1,5 @@
-/* mcpx_apu_dsp_frame must mix down every bin the guest routed to, not the
- * first two. See README.md for the measurement that found this.
+/* mcpx_apu_dsp_frame must mix down every speaker bin the guest routed to,
+ * not the first two. See README.md for the measurement that found this.
  *
  * Run with: ctest --test-dir <build>   (two arms; see CMakeLists.txt) */
 #include "apu_state.h"
@@ -17,6 +17,54 @@ void *recomp_lookup_manual(unsigned long address) { (void)address; abort(); }
  * that preserves the guest's stereo pairing puts signal on both channels. */
 #define EFFECT_BIN_LO 6
 #define EFFECT_BIN_HI 10
+
+/* One frame with `value` on bins lo..hi and nothing elsewhere; returns the
+ * first output sample of each channel. */
+static void run_frame(MCPXAPUState *d, int lo, int hi, float value,
+                      int *left, int *right)
+{
+    static float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
+    int i, b;
+
+    memset(mixbins, 0, sizeof mixbins);
+    for (b = lo; b <= hi; ++b)
+        for (i = 0; i < NUM_SAMPLES_PER_FRAME; ++i)
+            mixbins[b][i] = value;
+    mcpx_apu_dsp_frame(d, mixbins);
+    *left = d->monitor.frame_buf[0][0];
+    *right = d->monitor.frame_buf[0][1];
+}
+
+/* The default: speaker feeds only. The 3D bins reach both channels equally,
+ * the centre is shared, and the I3DL2 reverb input (bin 10) and the effect
+ * sends, heard dry before, add nothing. */
+static int test_speakers(MCPXAPUState *d)
+{
+    int l, r;
+
+    run_frame(d, 6, 7, 0.25f, &l, &r);
+    if (!l || l != r) {
+        fprintf(stderr, "FAIL: XTLK front bins 6/7 gave left=%d right=%d\n", l, r);
+        return 1;
+    }
+    run_frame(d, 2, 2, 0.25f, &l, &r);
+    if (!l || l != r) {
+        fprintf(stderr, "FAIL: centre bin 2 gave left=%d right=%d\n", l, r);
+        return 1;
+    }
+    run_frame(d, 10, NUM_MIXBINS - 1, 0.25f, &l, &r);
+    if (l || r) {
+        fprintf(stderr, "FAIL: effect sends 10..31 heard dry (left=%d right=%d)\n", l, r);
+        return 1;
+    }
+    run_frame(d, 6, 10, 0.25f, &l, &r);
+    if (l != r) {
+        fprintf(stderr, "FAIL: 3D voice plus reverb send unbalanced (left=%d right=%d)\n", l, r);
+        return 1;
+    }
+    puts("PASS: speaker and 3D bins heard balanced, effect sends not heard dry.");
+    return 0;
+}
 
 int main(void)
 {

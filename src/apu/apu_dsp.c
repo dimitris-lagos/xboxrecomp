@@ -99,19 +99,55 @@ static void dsp_ack_init(void)
                 s_dsp_ack_count, s_dsp_ack[0]);
 }
 
-/* SUM EVERY MIXBIN THE GUEST ROUTED TO, NOT JUST THE FIRST TWO.
+/* How the 32 mixbins become two channels while the GP and EP are stubs.
  *
- * Default ON. RECOMP_APU_MIXDOWN_ALL=0 restores the previous two-bin read,
- * because this changes audible output for every title and an escape hatch
- * costs one branch. */
-static int mcpx_apu_mixdown_all(void)
+ * MIXDOWN_SPEAKERS (default): fold the bins DirectSound defines as speaker
+ * feeds -- 0..5 front L/R, centre, LFE, back L/R, and 6..9 the same speakers
+ * for 3D voices (the XTLK bins) -- to stereo, centre and back at -3 dB, LFE
+ * left out, as a stereo downmix does. Bin 10 (the I3DL2 reverb's input) and
+ * 11..31 (effect sends) feed GP effects, which only put their output back on
+ * the speakers; heard dry they add a second copy of the voice.
+ *
+ * RECOMP_APU_MIXDOWN_ALL=1: the previous wide fold, even bins left and odd
+ * bins right, all 32 of them. RECOMP_APU_MIXDOWN_ALL=0: bins 0 and 1 only. */
+enum { MIXDOWN_TWO_BINS, MIXDOWN_EVEN_ODD, MIXDOWN_SPEAKERS };
+
+static int mcpx_apu_mixdown_mode(void)
 {
-    static int on = -1;
-    if (on < 0) {
+    static int mode = -1;
+    if (mode < 0) {
         const char *e = getenv("RECOMP_APU_MIXDOWN_ALL");
-        on = (e && *e) ? (atoi(e) != 0) : 1;
+        if (!e || !*e)
+            mode = MIXDOWN_SPEAKERS;
+        else
+            mode = atoi(e) ? MIXDOWN_EVEN_ODD : MIXDOWN_TWO_BINS;
     }
-    return on;
+    return mode;
+}
+
+/* A voice routed only to effect sends is silent in the speaker mixdown,
+ * where on hardware a GP effect would have played it. Say so once. */
+static void mcpx_apu_note_send_only(float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
+{
+    static int shown;
+    int b, i;
+
+    if (shown)
+        return;
+    for (b = 0; b < 10; ++b)
+        for (i = 0; i < NUM_SAMPLES_PER_FRAME; i += 8)
+            if (mixbins[b][i] != 0.0f)
+                return;
+    for (b = 10; b < NUM_MIXBINS; ++b)
+        for (i = 0; i < NUM_SAMPLES_PER_FRAME; i += 8)
+            if (mixbins[b][i] != 0.0f) {
+                shown = 1;
+                fprintf(stderr, "[APU] signal on effect-send bin %d with every"
+                                " speaker bin silent: GP effects are not"
+                                " emulated, so it is not heard"
+                                " (RECOMP_APU_MIXDOWN_ALL=1 folds every bin)\n", b);
+                return;
+            }
 }
 
 /* GPRST (GP region + 0xFFFC): the GP runs only with both reset bits set, as
@@ -245,10 +281,11 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
      *
      * For stereo output, bins 0 and 1 are what we want.
      */
-
-    int off = (d->ep_frame_div % 8) * NUM_SAMPLES_PER_FRAME;
+    int mode = mcpx_apu_mixdown_mode();
 
     if (d->monitor.point != MCPX_APU_DEBUG_MON_VP) {
+        if (mode == MIXDOWN_SPEAKERS)
+            mcpx_apu_note_send_only(mixbins);
         for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
             /* Bins 2..31 used to be computed and then dropped on the floor.
              * On hardware the GP and EP mix the submixes down; here they are
@@ -276,9 +313,22 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
              * Even bins left, odd bins right, which preserves the stereo
              * pairing the guest set up -- bins 6/7 and 8/9 arrive with matched
              * counts. This is not what a real EP does; it is the cheapest
-             * mixdown that stops discarding audio. */
+             * mixdown that stops discarding audio.
+             *
+             * It also sent the centre bin left only, LFE right only, and
+             * the I3DL2 reverb input (bin 10) dry to the left: a title that
+             * routes its 3D voices to bins 6/7 plus an equal reverb send
+             * came out twice as loud on the left. MIXDOWN_SPEAKERS, the
+             * default now, keeps the 3D bins and folds only speaker feeds. */
             float left, right;
-            if (mcpx_apu_mixdown_all()) {
+            if (mode == MIXDOWN_SPEAKERS) {
+                const float m3db = 0.70710678f;
+                float c = m3db * mixbins[2][i];
+                left  = mixbins[0][i] + mixbins[6][i] + c
+                      + m3db * (mixbins[4][i] + mixbins[8][i]);
+                right = mixbins[1][i] + mixbins[7][i] + c
+                      + m3db * (mixbins[5][i] + mixbins[9][i]);
+            } else if (mode == MIXDOWN_EVEN_ODD) {
                 left = 0.0f;
                 right = 0.0f;
                 for (int b = 0; b < NUM_MIXBINS; ++b) {
