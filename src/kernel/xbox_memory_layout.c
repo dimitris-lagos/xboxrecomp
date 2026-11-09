@@ -2531,6 +2531,45 @@ static void    *g_watch_page;
 static uint32_t g_watch_last;
 static void    *g_watch_veh;
 static RECOMP_TLS int s_watch_stepping;
+static RECOMP_TLS void *s_watch_pc;   /* host instruction that wrote */
+
+#if defined(_WIN32)
+/* The lifted function that wrote, by name. The guest return addresses on the
+ * guest stack are a lead; the host instruction pointer at the fault is a fact,
+ * and the build's PDB names it (sub_XXXXXXXX is the guest address). dbghelp is
+ * loaded on first use, so only a watched run pays for it. */
+typedef struct { ULONG SizeOfStruct, TypeIndex; ULONG64 Reserved[2]; ULONG Index, Size;
+                 ULONG64 ModBase; ULONG Flags; ULONG64 Value, Address;
+                 ULONG Register, Scope, Tag, NameLen, MaxNameLen; CHAR Name[1]; } WatchSym;
+static void watch_name_pc(void *pc)
+{
+    static BOOL (WINAPI *from_addr)(HANDLE, ULONG64, ULONG64 *, WatchSym *);
+    static int tried;
+    union { WatchSym s; char raw[sizeof(WatchSym) + 256]; } u;
+    ULONG64 disp = 0;
+
+    if (!tried) {
+        HMODULE h = LoadLibraryA("dbghelp.dll");
+        BOOL (WINAPI *init)(HANDLE, PCSTR, BOOL) = NULL;
+        tried = 1;
+        if (h) {
+            init = (BOOL (WINAPI *)(HANDLE, PCSTR, BOOL))GetProcAddress(h, "SymInitialize");
+            from_addr = (BOOL (WINAPI *)(HANDLE, ULONG64, ULONG64 *, WatchSym *))
+                        GetProcAddress(h, "SymFromAddr");
+        }
+        if (!init || !init(GetCurrentProcess(), NULL, TRUE))
+            from_addr = NULL;
+    }
+    memset(&u, 0, sizeof u);
+    u.s.SizeOfStruct = sizeof(WatchSym);
+    u.s.MaxNameLen = 255;
+    if (from_addr && from_addr(GetCurrentProcess(), (ULONG64)(uintptr_t)pc, &disp, &u.s))
+        fprintf(stderr, "         by %s+0x%llX\n", u.s.Name, (unsigned long long)disp);
+    else    /* no PDB: the image offset, for the linker map */
+        fprintf(stderr, "         by host %p (image+0x%llX)\n", pc,
+                (unsigned long long)((uintptr_t)pc - (uintptr_t)GetModuleHandleA(NULL)));
+}
+#endif
 
 /* A plausible guest code address: inside the image's executable sections,
  * as recorded from the section headers at load. */
@@ -2550,6 +2589,9 @@ static void watch_report(void)
     fprintf(stderr, "[WATCH] [%08X] %08X -> %08X  (esp=%08X)\n",
             g_watch_va, g_watch_last, now, esp);
     g_watch_last = now;
+#if defined(_WIN32)
+    watch_name_pc(s_watch_pc);
+#endif
 
     /* Return addresses the recompiled code pushed, innermost first. Values
      * that merely look like code get printed too -- the chain is a lead, not
@@ -2609,6 +2651,7 @@ static LONG CALLBACK watch_veh(PEXCEPTION_POINTERS ep)
             if (!VirtualProtect(g_watch_page, 4096, PAGE_READWRITE, &old))
                 return EXCEPTION_CONTINUE_SEARCH;
             s_watch_stepping = 1;
+            s_watch_pc = ep->ExceptionRecord->ExceptionAddress;
             ep->ContextRecord->EFlags |= 0x100u;
             return EXCEPTION_CONTINUE_EXECUTION;
         }
