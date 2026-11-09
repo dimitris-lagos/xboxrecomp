@@ -114,14 +114,61 @@ int  xbox_FramebufferKeyDown(int vk);
  * still seen. One reader per key. */
 int  xbox_FramebufferKeyPresses(int vk);
 
-/* The pad the held keys make, through the one map, resolved by the mapping
- * rules (input_map.h). Moves the packet number on every call, as the title
- * looks for edges. */
+/* The pad the held keys make, through the bindings in force, resolved by the
+ * mapping rules (input_map.h). Moves the packet number on every call, as the
+ * title looks for edges. */
 void xbox_InputKeyboardState(XBOX_INPUT_STATE *out);
 /* The map below as bindings (input_map.h): what xbox_InputKeyboardState
- * resolves, and what xbox_InputMap_BindingsFormat writes as text. */
+ * resolves unless a port installs its own, and what
+ * xbox_InputMap_BindingsFormat writes as text. */
 struct InputBindings;
 void xbox_InputKeyboardBindings(struct InputBindings *b);
+
+/* The bindings in force are the map above unless a port installs its own,
+ * with the lines of the file RECOMP_KEYBOARD_MAP names on top of either.
+ *
+ * A port installs its map before the guest runs, from the thread that will
+ * run it: NULL goes back to the map above. Either way the file is read again
+ * at the next poll, so it still sits on top. GetBindings is what the next
+ * poll resolves, file included. */
+void xbox_InputKeyboardSetBindings(const struct InputBindings *b);
+void xbox_InputKeyboardGetBindings(struct InputBindings *out);
+
+/* Map text, one control per line, in the control and key names of
+ * input_map.h:
+ *
+ *     # a comment; so is a line starting with ;
+ *     a = Enter, Space
+ *     right_trigger = W
+ *     left_stick_left = A, Numpad4
+ *     diagonal = round          (or full)
+ *
+ * A line replaces that control's keys ("none" clears them); controls the text
+ * does not name keep theirs. Unknown controls and keys are reported on
+ * stderr with the line number under `what` and counted in the return value.
+ * MapLoad reads the same text from a file, returning -1 if it cannot be
+ * opened. */
+int  xbox_InputKeyboardMapParse(struct InputBindings *b, const char *text,
+                                const char *what);
+int  xbox_InputKeyboardMapLoad(struct InputBindings *b, const char *path);
+
+/* RECOMP_KEY_SCRIPT: keys pressed on a timeline, for driving a title with
+ * nobody at the keyboard and for checking that a key reaches it. The syntax
+ * is RECOMP_PAD_SCRIPT's with key names instead of buttons:
+ *
+ *     RECOMP_KEY_SCRIPT=40000:enter,44000:z,46000:down+z:400
+ *
+ * Each entry is <ms>:<key>[+<key>...][:<hold ms>], times from the first
+ * keyboard poll, default hold 150 ms; @file reads the same syntax from a
+ * file. Scripted keys join the held keys at the poll, after the window's
+ * table is read, so they need no window and no focus. Parse returns the
+ * number of steps (at most XBOX_KEY_SCRIPT_MAX) and counts unknown keys in
+ * *rejected when it is non-NULL; Apply marks the keys of the steps live at
+ * t_ms as held in `down` (INPUT_KEY_COUNT entries). Both are what the poll
+ * uses, exposed so a test can run them without a clock. */
+#define XBOX_KEY_SCRIPT_MAX 256
+int  xbox_InputKeyScriptParse(const char *text, int *rejected);
+void xbox_InputKeyScriptApply(uint8_t *down, unsigned long t_ms);
 /* 0 when RECOMP_KEYBOARD is off, else 1 with *out filled by
  * xbox_InputKeyboardState(). */
 int  xbox_InputKeyboardPoll(XBOX_INPUT_STATE *out);

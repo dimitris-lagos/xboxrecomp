@@ -205,6 +205,64 @@ As binding text (`xbox_InputMap_BindingsFormat`), the same map is
 `left_stick_up = W, Numpad8` and so on: a port that lets the player rebind
 starts from that.
 
+### Your own map: `RECOMP_KEYBOARD_MAP`, and a port's default
+
+The map above is what the poll resolves unless something replaces it. Two
+things can, in this order:
+
+- **A port's own map.** Before the guest runs, a port installs the keys that
+  suit its title with `xbox_InputKeyboardSetBindings(&b)` (NULL goes back to
+  the map above). The usual way to build `b` is to start from the map
+  (`xbox_InputKeyboardBindings`) and parse the port's changes over it with
+  `xbox_InputKeyboardMapParse(&b, text, "port")`, so every control still has
+  a key. `xbox_InputKeyboardGetBindings` says what the next poll resolves.
+- **The player's file.** `RECOMP_KEYBOARD_MAP=<file>` reads the same text at
+  the first poll (and again after a port installs a map) and puts its lines
+  on top of whatever is in force. A file that cannot be opened changes
+  nothing and says so.
+
+The text is one control per line, in the control and key names of the
+bindings below; a line replaces that control's keys, controls the text does
+not name keep theirs, and `#` or `;` starts a comment:
+
+```ini
+# driving on WASD, menus on the arrows
+a = Enter, E
+right_trigger = W
+left_trigger = S
+left_stick_left = A, Numpad4
+left_stick_right = D, Numpad6
+left_stick_up = none
+diagonal = round
+```
+
+`diagonal` is `full` (the default) or `round`, as `InputBindings.diagonal`.
+Unknown controls and keys are reported on stderr with the line number
+(`[KEY] <file> line 3: no key "no_such_key"`) and counted in the return
+value; the rest of the text is still read. `xbox_InputKeyboardMapLoad`
+reads a file, returning -1 when it cannot be opened.
+
+### `RECOMP_KEY_SCRIPT`: keys on a timeline
+
+For driving a title with nobody at the keyboard, and for checking that a key
+reaches it at all: `RECOMP_PAD_SCRIPT`'s syntax with key names instead of
+buttons.
+
+```
+RECOMP_KEY_SCRIPT=40000:escape:300,44000:enter,46000:down+enter:400
+```
+
+Each entry is `<ms>:<key>[+<key>...][:<hold ms>]`, comma or whitespace
+separated, times from the first keyboard poll (so from the moment the title
+asks for a pad, not from process start), default hold 150 ms; `@file` reads
+the same syntax from a file. Scripted keys join the held keys at the poll,
+after the window's table is read, so they need no window and no focus, and
+go through the same bindings as a real key: the script says what the keys
+would have done. Each step is printed as it fires (`[KEY] t=40012 ms script
+step 0: escape (300 ms)`), and unknown keys are reported and skipped. Off
+unless set, like the pad script. `tests/input_keyboard_bindings` checks the
+map text, the port's map, the file and the script.
+
 ## Bindings, remapping and deadzones
 
 `input_map.h` (target `xbox_input_map`) holds the rules a port needs to let a

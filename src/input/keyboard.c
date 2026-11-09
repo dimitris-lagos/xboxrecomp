@@ -18,8 +18,10 @@
  */
 #include "keyboard.h"
 #include "input_map.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* Reading this needs no lock. Each entry is written only by the window's
  * thread and read only by the game's poll, one byte at a time, and a press
@@ -175,22 +177,322 @@ void xbox_InputKeyboardBindings(InputBindings *b)
     }
 }
 
+/* ---- map text ------------------------------------------------------------ */
+
+/* The bindings in force (keyboard.h). Set by the port before the guest
+ * runs and read by its polls; the file is put on top at the first poll
+ * after either, on the polling thread. */
+static InputBindings s_active;
+static int s_active_set;
+static int s_file_done;
+
+static const char *skip_blank(const char *p)
+{
+    while (*p == ' ' || *p == '\t')
+        p++;
+    return p;
+}
+
+int xbox_InputKeyboardMapParse(InputBindings *b, const char *text,
+                               const char *what)
+{
+    const char *p = text;
+    int line = 0, rejected = 0;
+
+    if (!b || !text)
+        return -1;
+    if (!what)
+        what = "keyboard map";
+    while (*p) {
+        const char *end = p + strcspn(p, "\r\n");
+        const char *eq, *k, *v;
+        char name[32], value[256];
+        size_t n;
+        int control;
+
+        line++;
+        k = skip_blank(p);
+        /* Next line: one of \r\n, \n or \r ends this one. */
+        p = end;
+        if (*p == '\r') p++;
+        if (*p == '\n') p++;
+
+        if (k >= end || *k == '#' || *k == ';')
+            continue;
+        eq = memchr(k, '=', (size_t)(end - k));
+        if (!eq) {
+            fprintf(stderr, "  [KEY] %s line %d: no '='\n", what, line);
+            rejected++;
+            continue;
+        }
+        n = (size_t)(eq - k);
+        while (n && (k[n - 1] == ' ' || k[n - 1] == '\t'))
+            n--;
+        if (n == 0 || n >= sizeof name) {
+            fprintf(stderr, "  [KEY] %s line %d: no control name\n", what, line);
+            rejected++;
+            continue;
+        }
+        memcpy(name, k, n);
+        name[n] = 0;
+
+        v = skip_blank(eq + 1);
+        n = (size_t)(end - v);
+        while (n && (v[n - 1] == ' ' || v[n - 1] == '\t'))
+            n--;
+        if (n >= sizeof value)
+            n = sizeof value - 1;
+        memcpy(value, v, n);
+        value[n] = 0;
+
+        if (strcmp(name, "diagonal") == 0) {
+            /* Letters are ASCII here, as the control names are. */
+            if (strcmp(value, "round") == 0 || strcmp(value, "ROUND") == 0)
+                b->diagonal = INPUT_DIAGONAL_ROUND;
+            else if (strcmp(value, "full") == 0 || strcmp(value, "FULL") == 0)
+                b->diagonal = INPUT_DIAGONAL_FULL;
+            else {
+                fprintf(stderr, "  [KEY] %s line %d: diagonal is full or "
+                        "round, not \"%s\"\n", what, line, value);
+                rejected++;
+            }
+            continue;
+        }
+        control = xbox_InputMap_ControlFromName(name);
+        if (control < 0) {
+            fprintf(stderr, "  [KEY] %s line %d: no control \"%s\"\n",
+                    what, line, name);
+            rejected++;
+            continue;
+        }
+        {
+            int bad = xbox_InputMap_BindingsParse(b, control, value);
+            if (bad > 0) {
+                fprintf(stderr, "  [KEY] %s line %d: %d name(s) in \"%s\" "
+                        "are not keys\n", what, line, bad, value);
+                rejected += bad;
+            }
+        }
+    }
+    return rejected;
+}
+
+int xbox_InputKeyboardMapLoad(InputBindings *b, const char *path)
+{
+    static char buf[16384];
+    FILE *f;
+    size_t n;
+    int rc;
+
+    if (!b || !path)
+        return -1;
+    f = fopen(path, "rb");
+    if (!f)
+        return -1;
+    n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    rc = xbox_InputKeyboardMapParse(b, buf, path);
+    return rc;
+}
+
+void xbox_InputKeyboardSetBindings(const InputBindings *b)
+{
+    if (b)
+        s_active = *b;
+    else
+        xbox_InputKeyboardBindings(&s_active);
+    s_active_set = 1;
+    s_file_done = 0;
+}
+
+/* The bindings a poll resolves: the port's or the map, then the file. */
+static const InputBindings *active_bindings(void)
+{
+    if (!s_active_set)
+        xbox_InputKeyboardSetBindings(NULL);
+    if (!s_file_done) {
+        const char *path = getenv("RECOMP_KEYBOARD_MAP");
+        s_file_done = 1;
+        if (path && *path) {
+            int rc = xbox_InputKeyboardMapLoad(&s_active, path);
+            if (rc < 0)
+                fprintf(stderr, "  [KEY] cannot open map %s\n", path);
+            else
+                fprintf(stderr, "  [KEY] map %s read, %d name(s) rejected\n",
+                        path, rc);
+            fflush(stderr);
+        }
+    }
+    return &s_active;
+}
+
+void xbox_InputKeyboardGetBindings(InputBindings *out)
+{
+    *out = *active_bindings();
+}
+
+/* ---- the key script ------------------------------------------------------ */
+
+typedef struct {
+    unsigned long at_ms, hold_ms;
+    uint8_t vk[8];
+    uint8_t n;
+    int announced;
+} KeyStep;
+
+static KeyStep s_steps[XBOX_KEY_SCRIPT_MAX];
+static int     s_steps_len = -1;
+
+int xbox_InputKeyScriptParse(const char *text, int *rejected)
+{
+    const char *p = text ? text : "";
+    int bad = 0;
+
+    s_steps_len = 0;
+    while (*p && s_steps_len < XBOX_KEY_SCRIPT_MAX) {
+        KeyStep st;
+        char *end;
+        const char *b;
+
+        while (*p == ',' || *p == ' ' || *p == '\r' || *p == '\n' || *p == '\t')
+            p++;
+        if (!*p)
+            break;
+        memset(&st, 0, sizeof st);
+        st.hold_ms = 150;
+        st.at_ms = strtoul(p, &end, 0);
+        if (end == p || *end != ':') {
+            fprintf(stderr, "  [KEY] script entry without <ms>: at \"%.20s\"\n", p);
+            bad++;
+            break;
+        }
+        b = end + 1;
+        for (;;) {
+            char name[32];
+            size_t n = strcspn(b, "+:,\r\n\t ");
+            int vk = -1;
+            if (n && n < sizeof name) {
+                memcpy(name, b, n);
+                name[n] = 0;
+                vk = xbox_InputMap_KeyFromName(name);
+            }
+            if (vk < 0) {
+                fprintf(stderr, "  [KEY] script: no key \"%.*s\"\n", (int)n, b);
+                bad++;
+            } else if (st.n < sizeof st.vk) {
+                st.vk[st.n++] = (uint8_t)vk;
+            }
+            b += n;
+            if (*b != '+')
+                break;
+            b++;
+        }
+        if (*b == ':')
+            st.hold_ms = strtoul(b + 1, (char **)&b, 0);
+        s_steps[s_steps_len++] = st;
+        p = b;
+    }
+    if (rejected)
+        *rejected = bad;
+    return s_steps_len;
+}
+
+void xbox_InputKeyScriptApply(uint8_t *down, unsigned long t_ms)
+{
+    int i, j;
+
+    for (i = 0; i < s_steps_len; i++) {
+        KeyStep *st = &s_steps[i];
+        if (t_ms < st->at_ms || t_ms >= st->at_ms + st->hold_ms)
+            continue;
+        if (!st->announced) {
+            st->announced = 1;
+            fprintf(stderr, "  [KEY] t=%lu ms script step %d:", t_ms, i);
+            for (j = 0; j < st->n; j++) {
+                const char *name = xbox_InputMap_KeyName(st->vk[j]);
+                fprintf(stderr, " %s", name ? name : "?");
+            }
+            fprintf(stderr, " (%lu ms)\n", st->hold_ms);
+            fflush(stderr);
+        }
+        for (j = 0; j < st->n; j++)
+            down[st->vk[j]] = 1;
+    }
+}
+
+static void key_script_load(void)
+{
+    const char *spec = getenv("RECOMP_KEY_SCRIPT");
+    int bad = 0;
+
+    s_steps_len = 0;
+    if (!spec || !*spec)
+        return;
+    if (spec[0] == '@') {
+        static char buf[16384];
+        FILE *f = fopen(spec + 1, "rb");
+        size_t n;
+        if (!f) {
+            fprintf(stderr, "  [KEY] cannot open script %s\n", spec + 1);
+            return;
+        }
+        n = fread(buf, 1, sizeof buf - 1, f);
+        fclose(f);
+        buf[n] = 0;
+        xbox_InputKeyScriptParse(buf, &bad);
+    } else {
+        xbox_InputKeyScriptParse(spec, &bad);
+    }
+    fprintf(stderr, "  [KEY] script of %d step(s), %d name(s) rejected\n",
+            s_steps_len, bad);
+    fflush(stderr);
+}
+
+/* Milliseconds from some fixed point: C11, so no window header here. */
+static unsigned long clock_ms(void)
+{
+    struct timespec ts;
+    if (timespec_get(&ts, TIME_UTC) != TIME_UTC)
+        return 0;
+    return (unsigned long)ts.tv_sec * 1000ul + (unsigned long)(ts.tv_nsec / 1000000L);
+}
+
+/* The script's keys at this poll, timed from the first poll. */
+static void key_script_poll(uint8_t *down)
+{
+    static unsigned long t0;
+    unsigned long now;
+
+    if (s_steps_len < 0)
+        key_script_load();
+    if (s_steps_len == 0)
+        return;
+    now = clock_ms();
+    if (!t0)
+        t0 = now ? now : 1;
+    xbox_InputKeyScriptApply(down, now - t0);
+}
+
+/* ---- the poll ------------------------------------------------------------ */
+
 void xbox_InputKeyboardState(XBOX_INPUT_STATE *out)
 {
     static DWORD packet;
-    InputBindings b;
+    const InputBindings *b;
     uint8_t down[INPUT_KEY_COUNT];
 
     /* One snapshot of the table, so a poll sees one set of keys. */
     for (int vk = 0; vk < INPUT_KEY_COUNT; vk++)
         down[vk] = s_key_down[vk];
-    xbox_InputKeyboardBindings(&b);
+    key_script_poll(down);
+    b = active_bindings();
 
     memset(out, 0, sizeof *out);
     /* Buttons set their bit, analog keys read 255 (a title that reads
      * these as a pressure never sees a press if they are 1), stick keys
      * are full deflection and opposite keys cancel. */
-    xbox_InputMap_KeysResolve(&b, down, &out->Gamepad);
+    xbox_InputMap_KeysResolve(b, down, &out->Gamepad);
 
     /* The title's input layer looks for button edges, so the packet number
      * has to move whenever the state does or a press is never noticed. */
