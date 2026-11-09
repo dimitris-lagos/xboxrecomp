@@ -141,6 +141,37 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va);  // Hand-written overrides
 
 The recompiler output (`tools/recomp`) generates these automatically. The xboxrecomp libraries handle everything else — memory layout, kernel calls, graphics, audio, and input.
 
+### Console keys for save signatures
+
+XAPI signs save games with HMAC-SHA1 keyed from two kernel data exports:
+`XboxSignatureKey`, which the kernel derives per title from the XBE
+certificate and a constant inside the retail kernel, and `XboxHDKey`, the
+console's own HDD key, which makes a "NoCopy" signature console-bound. The
+runtime exports zeros for both unless you supply the values, so by default a
+title computes signatures no console would accept: it rejects the saves it
+wrote on hardware, and the hardware would reject the ones it writes here.
+
+To sign like your console, give the runtime a key file. The keys come from
+**your own console** (the HDD key from its EEPROM, the certificate key from
+its kernel); the toolkit does not contain them and cannot obtain them. Point
+`RECOMP_XBOX_KEYS` at the file. There is no default location, so a copy of
+your saves never carries the keys with it:
+
+```
+# one "name = 32 hex digits" per line; '#' starts a comment
+XboxCertificateKey = <32 hex digits>   # derives XboxSignatureKey and the alternates
+XboxHDKey          = <32 hex digits>   # NoCopy (non-roamable) signatures
+# XboxSignatureKey = <32 hex digits>   # optional: a known per-title key, used as is
+```
+
+Nothing from the file is ever logged: a loaded key is named only by the first
+8 hex digits of its SHA-256, a rejected line only by its number and the
+reason, and the path is not printed. The exports are filled during kernel
+bridge init, before the title's entry point, so its first
+`XCalculateSignatureBegin` already sees them. Without a key file the runtime
+prints one notice and behaves exactly as before. Keep the file out of your
+game project, out of version control and out of anything you share.
+
 ### Architecture
 
 ```

@@ -1087,6 +1087,52 @@ VOID    __stdcall xbox_XcRC4Crypt(PXBOX_RC4_CONTEXT Rc4Context, ULONG Length, UC
 
 VOID    __stdcall xbox_XcHMAC(const UCHAR* Key, ULONG KeyLength, const UCHAR* Data1, ULONG Data1Length, const UCHAR* Data2, ULONG Data2Length, UCHAR* Digest);
 
+/* ============================================================================
+ * Console keys (kernel_keys.c)
+ *
+ * The values behind the XboxHDKey, XboxSignatureKey and
+ * XboxAlternateSignatureKeys data exports, which XAPI keys its save-game
+ * signatures from. They are the user's own console's and are read from the
+ * local key file RECOMP_XBOX_KEYS names (there is no default location); the
+ * runtime never prints more than a fingerprint of one.
+ * ============================================================================ */
+
+#define XBOX_KEY_SIZE               16
+#define XBOX_KEY_FINGERPRINT_CHARS  9       /* 8 hex digits of SHA-256 and a NUL */
+
+typedef struct _XBOX_CONSOLE_KEYS {
+    UCHAR    CertificateKey[XBOX_KEY_SIZE];  /* the kernel's constant; derives the next two */
+    UCHAR    HDKey[XBOX_KEY_SIZE];           /* the console's HDD key, from its EEPROM */
+    UCHAR    SignatureKey[XBOX_KEY_SIZE];    /* explicit per-title key, overrides the derivation */
+    unsigned Present;                        /* XBOX_KEY_HAVE_* bits */
+} XBOX_CONSOLE_KEYS;
+
+#define XBOX_KEY_HAVE_CERTIFICATE   1u
+#define XBOX_KEY_HAVE_HD            2u
+#define XBOX_KEY_HAVE_SIGNATURE     4u
+
+/* Parse key-file text ("name = 32 hex digits" lines, '#' comments) into
+ * keys. Returns the number of lines rejected; each is reported to stderr by
+ * line number and reason only. */
+int  xbox_KeysParse(const char *text, XBOX_CONSOLE_KEYS *keys);
+/* 1 when the file could be read (its lines then went through
+ * xbox_KeysParse), 0 when it could not be opened. */
+int  xbox_KeysLoadFile(const char *path, XBOX_CONSOLE_KEYS *keys);
+/* out = HMAC-SHA1(certificate_key, certificate_field)[0..15], the kernel's
+ * derivation of XboxSignatureKey and of each alternate signature key. */
+void xbox_KeysDeriveSignatureKey(const UCHAR *certificate_key,
+                                 const UCHAR *certificate_field, UCHAR *out);
+/* The first 8 hex digits of SHA-256 over data: what a log line may say
+ * about a key. */
+void xbox_KeysFingerprint(const void *data, size_t len, char out[XBOX_KEY_FINGERPRINT_CHARS]);
+/* Fill the key data exports from keys and the loaded XBE's certificate. */
+void xbox_KeysInstall(const XBOX_CONSOLE_KEYS *keys);
+/* Find the key file, install it, wipe it. Called by the bridge's data-export
+ * init, before the title runs; without a file the exports stay zero. */
+void xbox_KeysInit(void);
+/* Zero a buffer in a way the optimiser keeps. */
+void xbox_KeysWipe(void *p, size_t n);
+
 ULONG   __stdcall xbox_XcPKGetKeyLen(PVOID PublicKey);
 ULONG   __stdcall xbox_XcPKDecPrivate(PVOID PrivateKey, PVOID Input, PVOID Output);
 ULONG   __stdcall xbox_XcPKEncPublic(PVOID PublicKey, PVOID Input, PVOID Output);

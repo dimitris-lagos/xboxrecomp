@@ -19,6 +19,7 @@ All 371 ordinals are routed: every export now has either a per-ordinal `bridge_*
 | `kernel_rtl.c` | 334 | Runtime library — string ops, memory copy, ANSI/Unicode conversion |
 | `kernel_hal.c` | 453 | Hardware abstraction — PCI, timers, DPC, IRQLs |
 | `kernel_crypto.c` | 409 | Cryptography — SHA1, RC4, HMAC |
+| `kernel_keys.c` | 460 | Console keys - key file behind XboxHDKey, XboxSignatureKey and the alternate keys |
 | `kernel_thunks.c` | 414 | Thunk layer for recompiled code → kernel dispatch |
 | `kernel_ob.c` | 126 | Object manager — handle table, reference counting |
 | `kernel_io.c` | 242 | Device I/O control |
@@ -147,6 +148,37 @@ Some kernel ordinals are data exports (not functions). We allocate a kernel data
 #define KDATA_EEPROM_KEY        0x050  // XboxEEPROMKey (16 bytes)
 // ... more at documented offsets
 ```
+
+### Console Keys
+
+XAPI signs save games with HMAC-SHA1 keyed from the `XboxSignatureKey`,
+`XboxAlternateSignatureKeys` and `XboxHDKey` data exports. They are zeros
+unless the runtime is given the keys of a console, so a title's signatures
+match no console's. `kernel_keys.c` fills them from a local text file during
+`xbox_kernel_bridge_init()`, before the title's entry point:
+
+- `RECOMP_XBOX_KEYS=<file>` names the file, and only the variable does: there
+  is no default location, so the keys never sit inside a save tree a player
+  might copy and share.
+- One `name = 32 hex digits` per line, `#` starts a comment, names are not
+  case sensitive:
+
+  ```
+  XboxCertificateKey = <32 hex digits>
+  XboxHDKey          = <32 hex digits>
+  # XboxSignatureKey = <32 hex digits>   (optional, used instead of the derivation)
+  ```
+
+- `XboxHDKey` is copied as given. `XboxSignatureKey` and each of the 16
+  `XboxAlternateSignatureKeys` are `HMAC-SHA1(XboxCertificateKey, field)`
+  truncated to 16 bytes, where `field` is the matching key field of the loaded
+  XBE's certificate.
+- The values are yours: the toolkit contains none and cannot obtain them. Keep
+  the file out of your project and out of anything you share.
+- Nothing from the file is logged. A loaded key is named only by the first 8 hex
+  digits of its SHA-256, a rejected line only by its number and the reason, and
+  the file's path not at all. A missing, empty or unreadable file leaves the
+  exports zero, as before, and prints one notice.
 
 ## File I/O
 

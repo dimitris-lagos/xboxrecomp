@@ -316,17 +316,26 @@ static void kernel_data_init(void)
     /* IoDeviceObjectType (ordinal 71) - type object (stub: 0) */
     BRIDGE_MEM32(XBOX_KERNEL_DATA_BASE + KDATA_IO_DEVICE_TYPE) = 0;
 
-    /* XboxHDKey (ordinal 323) - 16 bytes of zeros (no key) */
+    /* XboxHDKey (ordinal 323) - 16 bytes of zeros until a key file fills it */
     memset((void*)((uintptr_t)(XBOX_KERNEL_DATA_BASE + KDATA_HD_KEY) + g_xbox_mem_offset), 0, 16);
 
-    /* XboxSignatureKey (ordinal 325) - 16 bytes of zeros */
+    /* XboxSignatureKey (ordinal 325) - 16 bytes of zeros until derived below */
     memset((void*)((uintptr_t)(XBOX_KERNEL_DATA_BASE + KDATA_SIGNATURE_KEY) + g_xbox_mem_offset), 0, 16);
 
-    /* XboxLANKey (ordinals 326, 355) - 16 bytes of zeros */
+    /* XboxLANKey (ordinal 353) - 16 bytes of zeros */
     memset((void*)((uintptr_t)(XBOX_KERNEL_DATA_BASE + KDATA_LAN_KEY) + g_xbox_mem_offset), 0, 16);
 
-    /* XboxAlternateSignatureKeys (ordinals 327, 356) - 256 bytes of zeros */
+    /* XboxAlternateSignatureKeys (ordinal 354) - 256 bytes of zeros until derived below */
     memset((void*)((uintptr_t)(XBOX_KERNEL_DATA_BASE + KDATA_ALT_SIGNATURE_KEYS) + g_xbox_mem_offset), 0, 256);
+
+    /* The signing keys XAPI reads for XCalculateSignature*. Zeros make every
+     * save signature differ from the console's, so a title rejects the saves
+     * it wrote on hardware and writes ones the hardware would reject. The
+     * user's key file fills XboxHDKey and derives XboxSignatureKey and the
+     * alternates from the certificate in the header copied above; without a
+     * file the exports stay as they were (kernel_keys.c). Here and not later
+     * because the title signs during its first profile loads. */
+    xbox_KeysInit();
 
     /* XePublicKeyData (ordinal 357) - 284 bytes of zeros */
     memset((void*)((uintptr_t)(XBOX_KERNEL_DATA_BASE + KDATA_XE_PUBLIC_KEY) + g_xbox_mem_offset), 0, 284);
