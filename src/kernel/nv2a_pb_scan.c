@@ -400,7 +400,7 @@ void nv2a_pb_scan(uint32_t put_phys)
         at = s_get;
 
         /* Keep answering kickoffs while executing; see xbox_Nv2aAckBusyBits. */
-        if (s_exec_enabled && (++s_ack_tick & 0xFFu) == 0)
+        if (s_exec_enabled && (++s_ack_tick & 0x0Fu) == 0)
             xbox_Nv2aAckBusyBits();
 
         if (s_get >= PB_RAM_BYTES) {

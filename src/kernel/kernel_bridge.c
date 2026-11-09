@@ -1423,7 +1423,7 @@ static void bridge_NtAllocateVirtualMemory(void)
          * live heap. Granting the full range is both more honest and less
          * damaging. Returns 0 unless the title asked for a mapping larger than
          * RAM, so nothing changes for titles that did not. */
-        xbox_va = xbox_ReserveAlloc(size, va_align);
+        xbox_va = xbox_ReserveAlloc(size, granule);
         if (xbox_va) {
             fprintf(stderr, "  [KERNEL] NtAllocateVirtualMemory: reserve of %u"
                             " granted at 0x%08X above RAM\n", size, xbox_va);
@@ -3208,6 +3208,7 @@ static void kernel_vblank_count(long long now)
     LARGE_INTEGER q;
 
     InterlockedIncrement(&g_vblank_total);
+    xbox_Nv2aExecWake();     /* a held flip ends at a vblank */
     if (!qf.QuadPart)
         QueryPerformanceFrequency(&qf);
     QueryPerformanceCounter(&q);
@@ -3493,6 +3494,7 @@ static void kernel_vblank_tick(void)
 {
     static long long next_ms, last_ms;
     long long now;
+    LONG total_now;
 
     if (kernel_vblank_mode() != XBOX_VBLANK_TICK)
         return;
@@ -3505,7 +3507,9 @@ static void kernel_vblank_tick(void)
      * in the same words as the 60 Hz schedule's line. Only a log line. */
     if (!last_ms)
         last_ms = now;              /* so the first line spans 599 vblanks */
-    if (InterlockedIncrement(&g_vblank_total) % 600 == 0) {
+    total_now = InterlockedIncrement(&g_vblank_total);
+    xbox_Nv2aExecWake();     /* a held flip ends at a vblank */
+    if (total_now % 600 == 0) {
         fprintf(stderr, "  [NV2A] vblank %ld (tick): last 600 in %lld ms\n",
                 (long)g_vblank_total, now - last_ms);
         fflush(stderr);

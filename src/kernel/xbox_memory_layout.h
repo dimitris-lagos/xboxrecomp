@@ -192,6 +192,10 @@ volatile uint32_t *xbox_Nv2aRegPtr(uint32_t offset);
 int xbox_Nv2aPgraphTrapOn(void);
 int xbox_Nv2aPgraphRaise(uint32_t trapped_addr, uint32_t data);
 int xbox_Nv2aPgraphWaitAck(uint32_t timeout_ms);
+/* Wake the executor thread from its idle wait (a vblank: a held flip may end). */
+void xbox_Nv2aExecWake(void);
+/* Faults taken by the PFB register trap so far; -1 when it is not armed. */
+long xbox_Nv2aPfbTrapFaults(void);
 /* Registered counters the title turned out to move itself (its vblank DPC),
  * which the toolkit has stopped bumping; for the [GPU] report. */
 uint32_t xbox_Nv2aFrameCountersOwned(void);

@@ -43,6 +43,17 @@
  *      asked for by physical range. Zeroing them faulted.
  *  10. (default too) NtAllocateVirtualMemory with no base returns a 64 KB-
  *      aligned address, as on the console. It returned page-aligned ones.
+ *  11. (every mode) A file read into the tiled aperture (0xF0000000) gets
+ *      past the bridge's buffer check, and one just past its end does not.
+ *      Titles read textures straight into it -- Forza Motorsport loads its
+ *      first splash image to 0xF0518000 -- and the check knew only RAM and
+ *      the contiguous window, so the read failed as an access violation and
+ *      the title reported a dirty disc.
+ *  12. (every mode, Windows) The PFB flush every XDK D3D kickoff sets (bit 16
+ *      of 0x100410) reads back clear at once, and the page's other registers
+ *      keep what is written. A host thread used to clear the bit, spinning a
+ *      core for as long as the title ran; the page is now trapped and the
+ *      write completes the flush.
  *
  *   ext-vma       RECOMP_EXT_VMA=1. A title that reserves a specific address
  *                 above the RAM mirrors gets it, can commit inside it and use
@@ -600,6 +611,58 @@ int main(int argc, char **argv)
             st = nt_alloc_at(&base, &size, 0x3000);
             check(st == 0 && base == hi && *G(hi) == 0,
                   "reserving it again works, and the memory is zero", NULL);
+        }
+    }
+
+    /* 8. A read into the tiled aperture passes the buffer check. The handle
+     * is not a file, so the read itself fails -- with anything but the
+     * access violation the buffer check answers. */
+    {
+        uint32_t tiled = (uint32_t)xbox_GetTiledApertureSize();
+        uint32_t args[8] = { 0x4800FFF0u, 0, 0, 0, OUT_VA + 0x200, 0, 16,
+                             OUT_VA + 0x210 };
+        uint32_t st;
+
+        if (!tiled) {
+            puts("  (the tiled aperture is not mapped on this host; check 8 skipped)");
+        } else {
+            *G(OUT_VA + 0x210) = 0;
+            *G(OUT_VA + 0x214) = 0;
+            args[5] = XBOX_TILED_BASE + 0x518000u;
+            st = call(S_READ, 8, args);
+            snprintf(d, sizeof d, "status 0x%08X", st);
+            check(st != 0xC0000005u,
+                  "a read into the tiled aperture passes the buffer check", d);
+            args[5] = XBOX_TILED_BASE + tiled - 8;
+            st = call(S_READ, 8, args);
+            snprintf(d, sizeof d, "status 0x%08X", st);
+            check(st == 0xC0000005u,
+                  "one that runs past the aperture is still refused", d);
+        }
+    }
+
+    /* 9. The PFB flush completes on the write. */
+    {
+        long faults0 = xbox_Nv2aPfbTrapFaults();
+
+        if (faults0 < 0) {
+            puts("  (the PFB page is not trapped on this host; check 9 skipped)");
+        } else {
+            volatile uint32_t *flush = G(0xFD100410u);
+            volatile uint32_t *cfg = G(0xFD100200u);
+            uint32_t was = *flush, now, back;
+
+            *flush = was | 0x10000u;
+            now = *flush;
+            snprintf(d, sizeof d, "0x%08X", now);
+            check(!(now & 0x10000u), "a kickoff's PFB flush reads back done at once", d);
+            *cfg = 0x12345678u;
+            back = *cfg;
+            snprintf(d, sizeof d, "0x%08X", back);
+            check(back == 0x12345678u, "another PFB register keeps what is written", d);
+            snprintf(d, sizeof d, "%ld faults", xbox_Nv2aPfbTrapFaults() - faults0);
+            check(xbox_Nv2aPfbTrapFaults() - faults0 == 5,
+                  "each of those accesses went through the trap", d);
         }
     }
 

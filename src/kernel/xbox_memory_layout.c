@@ -428,6 +428,12 @@ static size_t xbox_TiledApertureSize(void)
 
 static HANDLE g_nv2a_ack_thread = NULL;
 static volatile LONG g_nv2a_ack_stop = 0;
+/* A flip held for its vblank (the ack thread sets it), and the kickoff
+ * flush thread (nv2a_kick_ack_thread). */
+static volatile LONG g_nv2a_flip_held;
+static HANDLE g_nv2a_kick_thread;
+/* The PFB page while it is trapped (pfb_trap_arm), NULL otherwise. */
+static void *volatile s_pfb_page;
 
 /*
  * NV2A busy-bit acknowledgement.
@@ -1437,7 +1443,7 @@ static void nv2a_ack_busy_bits(int flip_held)
         volatile uint32_t *r =
             (volatile uint32_t *)((char *)regs + NV2A_ACK[i].offset);
         uint32_t mask = NV2A_ACK[i].busy_mask, vbl = 0, v;
-        if (flip_held && NV2A_ACK[i].offset == NV2A_ACK_PFB_FLUSH)
+        if ((flip_held || s_pfb_page) && NV2A_ACK[i].offset == NV2A_ACK_PFB_FLUSH)
             continue;
         /* Once the vblank is delivered its two bits belong to the
          * vblank-ack thread (kernel_bridge.c), which clears them on the
@@ -1742,11 +1748,250 @@ int xbox_Nv2aPgraphRaise(uint32_t trapped_addr, uint32_t data)
 int xbox_Nv2aPgraphWaitAck(uint32_t timeout_ms) { (void)timeout_ms; return 1; }
 #endif
 
+/* The PFB flush as a trapped register (RECOMP_NV2A_PFB_TRAP, on by default
+ * on Windows).
+ *
+ * Every XDK D3D kickoff sets 0x100410 bit 16 and spins until it clears; the
+ * console's flush completes at once. Against plain memory a thread has to
+ * clear it, and to answer at once that thread spins a host core for as long
+ * as the title runs (nv2a_kick_ack_thread, below). While a flip is held for
+ * its vblank the title's KickOff spins on another core besides: at 30 frames
+ * a second, two cores busy doing nothing.
+ *
+ * So the PFB register page (0x100000-0x100FFF) is PAGE_NOACCESS and the
+ * title's accesses are emulated against a copy (mmio_decode.h). A write that
+ * sets the flush bit completes the flush within the same access, unless a
+ * flip is held, which leaves the bit set until the hold ends (how the title
+ * feels FLIP_STALL, as before). A read that would find the bit still held
+ * waits for the release, bounded, instead of answering at once: the read
+ * would answer "busy" all that time, and KickOff does nothing but read again,
+ * so it sleeps instead of spinning. A kickoff costs two faults (its write and
+ * its first read); the other PFB registers (tiling, configuration) are rarely
+ * touched, and nothing on the host writes the page meanwhile
+ * (nv2a_ack_busy_bits leaves the flush to the trap). An access the decoder
+ * does not cover puts the page back to plain memory and the kick-ack thread
+ * takes over. The handler is a vectored one of its own, so the trap does not
+ * depend on the game target's handler. */
+#define PFB_PAGE            0x100000u
+#define PFB_FLUSH_WORD      ((NV2A_ACK_PFB_FLUSH - PFB_PAGE) / 4u)
+#define PFB_FLUSH_BIT       0x10000u
+enum { PFB_HELD_READ_WAIT_MS = 20 };
+
+static void nv2a_kick_thread_start(void);
+static void nv2a_exec_kicked(void);
+
+#if defined(_WIN32)
+#include "../platform/mmio_decode.h"
+
+static uint32_t s_pfb_copy[1024];
+static void *s_pfb_veh;
+static SRWLOCK s_pfb_lock = SRWLOCK_INIT;
+static HANDLE s_pfb_released;       /* manual reset: set while no flush is held */
+static int s_pfb_flip_held;         /* under s_pfb_lock */
+static volatile LONG s_pfb_faults;
+
+static uint64_t pfb_read(void *dev, uint32_t off, int size)
+{
+    uint64_t v = 0;
+
+    (void)dev;
+    if (off < sizeof s_pfb_copy && size > 0 && size <= 8)
+        memcpy(&v, (const char *)s_pfb_copy + off,
+               (size_t)(off + (uint32_t)size <= sizeof s_pfb_copy
+                        ? size : (int)(sizeof s_pfb_copy - off)));
+    return v;
+}
+
+static void pfb_write(void *dev, uint32_t off, uint64_t val, int size)
+{
+    (void)dev;
+    if (off < sizeof s_pfb_copy && size > 0 && size <= 8)
+        memcpy((char *)s_pfb_copy + off, &val,
+               (size_t)(off + (uint32_t)size <= sizeof s_pfb_copy
+                        ? size : (int)(sizeof s_pfb_copy - off)));
+    if (s_pfb_copy[PFB_FLUSH_WORD] & PFB_FLUSH_BIT) {
+        nv2a_exec_kicked();
+        if (!s_pfb_flip_held)
+            s_pfb_copy[PFB_FLUSH_WORD] &= ~PFB_FLUSH_BIT;  /* flushed */
+        else
+            ResetEvent(s_pfb_released);
+    }
+}
+
+/* Back to plain memory, holding s_pfb_lock. */
+static void pfb_trap_disarm_locked(void)
+{
+    DWORD old;
+    void *page = s_pfb_page;
+
+    if (!page)
+        return;
+    VirtualProtect(page, 0x1000, PAGE_READWRITE, &old);
+    memcpy(page, s_pfb_copy, sizeof s_pfb_copy);
+    s_pfb_page = NULL;
+    SetEvent(s_pfb_released);
+}
+
+static LONG CALLBACK pfb_veh(PEXCEPTION_POINTERS ep)
+{
+    char *page = (char *)s_pfb_page;
+    uintptr_t fault;
+    uint32_t off;
+    int ok;
+
+    if (!page || ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION)
+        return EXCEPTION_CONTINUE_SEARCH;
+    fault = (uintptr_t)ep->ExceptionRecord->ExceptionInformation[1];
+    if (fault < (uintptr_t)page || fault >= (uintptr_t)page + 0x1000)
+        return EXCEPTION_CONTINUE_SEARCH;
+    off = (uint32_t)(fault - (uintptr_t)page);
+    InterlockedIncrement(&s_pfb_faults);
+    if (ep->ExceptionRecord->ExceptionInformation[0] == 0
+            && off / 4u == PFB_FLUSH_WORD
+            && (((volatile uint32_t *)s_pfb_copy)[PFB_FLUSH_WORD] & PFB_FLUSH_BIT))
+        WaitForSingleObject(s_pfb_released, PFB_HELD_READ_WAIT_MS);
+    AcquireSRWLockExclusive(&s_pfb_lock);
+    if (!s_pfb_page) {
+        /* Disarmed while this access was on its way: run it again against
+         * the memory. */
+        ReleaseSRWLockExclusive(&s_pfb_lock);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    ok = mmio_emulate(ep->ContextRecord, off, NULL, pfb_read, pfb_write);
+    if (!ok)
+        pfb_trap_disarm_locked();
+    ReleaseSRWLockExclusive(&s_pfb_lock);
+    if (!ok) {
+        fprintf(stderr, "  [NV2A] PFB trap: an access at +0x%03X the decoder does"
+                        " not cover; the kick-ack thread takes over\n", off);
+        fflush(stderr);
+        nv2a_kick_thread_start();
+    }
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+/* The executor's hold state, every pass: the end of a hold completes the
+ * flush it kept. */
+static void pfb_trap_hold(int held)
+{
+    if (!s_pfb_page || held == s_pfb_flip_held)
+        return;
+    AcquireSRWLockExclusive(&s_pfb_lock);
+    s_pfb_flip_held = held;
+    if (!held) {
+        s_pfb_copy[PFB_FLUSH_WORD] &= ~PFB_FLUSH_BIT;
+        SetEvent(s_pfb_released);
+    }
+    ReleaseSRWLockExclusive(&s_pfb_lock);
+}
+
+static int pfb_trap_arm(void)
+{
+    const char *e = getenv("RECOMP_NV2A_PFB_TRAP");
+    char *page;
+    DWORD old;
+
+    if ((e && e[0] == '0') || !g_nv2a_memory)
+        return 0;
+    page = (char *)g_nv2a_memory + PFB_PAGE;
+    if (!s_pfb_released
+            && !(s_pfb_released = CreateEventW(NULL, TRUE, TRUE, NULL)))
+        return 0;
+    memcpy(s_pfb_copy, page, sizeof s_pfb_copy);
+    s_pfb_copy[PFB_FLUSH_WORD] &= ~PFB_FLUSH_BIT;
+    s_pfb_flip_held = 0;
+    if (!s_pfb_veh && !(s_pfb_veh = AddVectoredExceptionHandler(1, pfb_veh)))
+        return 0;
+    s_pfb_page = page;
+    if (!VirtualProtect(page, 0x1000, PAGE_NOACCESS, &old)) {
+        s_pfb_page = NULL;
+        return 0;
+    }
+    return 1;
+}
+
+static void pfb_trap_disarm(void)
+{
+    AcquireSRWLockExclusive(&s_pfb_lock);
+    pfb_trap_disarm_locked();
+    ReleaseSRWLockExclusive(&s_pfb_lock);
+    if (s_pfb_veh) {
+        RemoveVectoredExceptionHandler(s_pfb_veh);
+        s_pfb_veh = NULL;
+    }
+}
+
+long xbox_Nv2aPfbTrapFaults(void)
+{
+    return s_pfb_page ? InterlockedCompareExchange(&s_pfb_faults, 0, 0) : -1;
+}
+#else
+static void pfb_trap_hold(int held) { (void)held; }
+static int pfb_trap_arm(void) { return 0; }
+static void pfb_trap_disarm(void) {}
+long xbox_Nv2aPfbTrapFaults(void) { return -1; }
+#endif
+
+/* Between passes of the executor thread.
+ *
+ * It used to Sleep(0), which gives the core to nobody unless another thread
+ * is ready on it: a whole host core polled DMA_PUT for as long as the title
+ * ran. With the PFB page trapped every submission announces itself -- XDK
+ * D3D's KickOff flushes before it writes DMA_PUT -- so an idle pass waits on
+ * an event instead, set by that flush and by every vblank (a held flip ends
+ * at one). The wait is bounded at 1 ms, the period the kernel timer sets,
+ * because the pass also keeps plain-memory registers and KeTickCount moving
+ * and covers a title that writes DMA_PUT without the flush. A woken pass
+ * after a flush gives the DMA_PUT write that follows within a few
+ * instructions a moment to land. A pass that executed something goes round
+ * again at once, as before; without the trap nothing announces anything and
+ * the old poll stays. */
+static HANDLE s_exec_wake;          /* auto reset */
+static volatile LONG s_exec_kicked;
+static uint32_t s_exec_last_put;    /* DMA_PUT as the last pass executed it */
+enum { EXEC_IDLE_WAIT_MS = 1, EXEC_KICK_PUT_WAIT_NS = 200000 };
+
+void xbox_Nv2aExecWake(void)
+{
+    if (s_exec_wake)
+        SetEvent(s_exec_wake);
+}
+
+static void nv2a_exec_kicked(void)
+{
+    if (s_exec_wake) {
+        InterlockedExchange(&s_exec_kicked, 1);
+        SetEvent(s_exec_wake);
+    }
+}
+
+static void nv2a_exec_idle(volatile uint32_t *regs, int worked, int held)
+{
+    volatile uint32_t *put = (volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT);
+    uint64_t t0;
+
+    if (worked || !s_pfb_page || (!held && *put != s_exec_last_put)) {
+        Sleep(0);
+        return;
+    }
+    if (!s_exec_wake && !(s_exec_wake = CreateEventW(NULL, FALSE, FALSE, NULL))) {
+        Sleep(0);
+        return;
+    }
+    if (WaitForSingleObject(s_exec_wake, EXEC_IDLE_WAIT_MS) != WAIT_OBJECT_0
+            || !InterlockedExchange(&s_exec_kicked, 0) || held)
+        return;
+    t0 = xbox_HostNowNs();
+    while (*put == s_exec_last_put && xbox_HostNowNs() - t0 < EXEC_KICK_PUT_WAIT_NS)
+        YieldProcessor();
+}
+
 static DWORD WINAPI nv2a_ack_thread(LPVOID param)
 {
     host_thread_name(GetCurrentThread(), L"nv2a-exec");
     volatile uint32_t *regs = (volatile uint32_t *)param;
     while (!InterlockedCompareExchange(&g_nv2a_ack_stop, 0, 0)) {
+        int worked = 0;
         /* A flip held for its vblank (nv2a_flip_hold.h): this pass walks
          * nothing, leaves DMA_GET where it is and acknowledges no PFB flush,
          * which is how the title feels the console's FLIP_STALL. Nothing is
@@ -1760,6 +2005,8 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
          * flips paces only the last. */
         extern int nv2a_pb_exec_flip_poll(void);
         int flip_held = nv2a_pb_exec_flip_poll();
+        InterlockedExchange(&g_nv2a_flip_held, flip_held);
+        pfb_trap_hold(flip_held);
         nv2a_ack_busy_bits(flip_held);
         for (size_t i = 0; i < sizeof(NV2A_IDLE) / sizeof(NV2A_IDLE[0]); i++) {
             volatile uint32_t *r =
@@ -1897,6 +2144,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                     get_written = put;
                 }
                 last_put = put; last_put_ms = now_ms;
+                s_exec_last_put = put;
                 /* GET as well as PUT. A title that stops submitting has either
                  * finished or is spinning on the GPU catching up, and only GET
                  * tells those apart -- D3D waits for GET to reach PUT before it
@@ -1943,9 +2191,54 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
         *(volatile uint32_t *)((uintptr_t)(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT)
                                + g_memory_offset) = GetTickCount();
 
-        Sleep(0);  /* yield; the waiter is spinning on another core */
+        nv2a_exec_idle(regs, worked, flip_held);
     }
     return 0;
+}
+
+/* The PFB write-buffer flush (0x100410 bit 16) every XDK D3D kickoff sets
+ * and spins on. On the console it completes in a moment, whatever the GPU is
+ * executing; answered from the ack thread (and every 16 commands of the walk)
+ * a kickoff still waited for the executor, and the title and the executor ran
+ * one after the other instead of side by side. This thread answers it as soon
+ * as it is set, except while a flip is held for its vblank (the hold is how
+ * the title feels FLIP_STALL). It spins on its own core with a pause, so it
+ * runs only where the PFB page is not trapped (pfb_trap_arm above: off with
+ * RECOMP_NV2A_PFB_TRAP=0, or not on this host). RECOMP_NV2A_KICK_ACK=0
+ * leaves it to the ack thread as before. */
+
+static DWORD WINAPI nv2a_kick_ack_thread(LPVOID param)
+{
+    host_thread_name(GetCurrentThread(), L"nv2a-kick-ack");
+    volatile LONG *pfb = (volatile LONG *)((char *)param + NV2A_ACK_PFB_FLUSH);
+    unsigned idle = 0;
+
+    while (!InterlockedCompareExchange(&g_nv2a_ack_stop, 0, 0)) {
+        if ((*pfb & 0x10000) && !g_nv2a_flip_held) {
+            InterlockedAnd(pfb, ~0x10000L);
+            idle = 0;
+            continue;
+        }
+        YieldProcessor();
+        /* Long quiet (a menu, a load): give the core back now and then. */
+        if (++idle > 200000u) {
+            idle = 0;
+            Sleep(0);
+        }
+    }
+    return 0;
+}
+
+static void nv2a_kick_thread_start(void)
+{
+    const char *e = getenv("RECOMP_NV2A_KICK_ACK");
+
+    if (!(e && e[0] == '0') && g_nv2a_memory && !g_nv2a_kick_thread) {
+        g_nv2a_kick_thread = CreateThread(NULL, 0, nv2a_kick_ack_thread,
+                                          g_nv2a_memory, 0, NULL);
+        if (g_nv2a_kick_thread)
+            fprintf(stderr, "  NV2A kickoff flush answered at once (own thread)\n");
+    }
 }
 
 static void xbox_Nv2aAckStart(void)
@@ -1953,6 +2246,10 @@ static void xbox_Nv2aAckStart(void)
     dsp_ack_init();
     poke_init();
     g_nv2a_ack_stop = 0;
+    if (pfb_trap_arm())
+        fprintf(stderr, "  NV2A kickoff flush answered at once (PFB page trapped)\n");
+    else
+        nv2a_kick_thread_start();
     g_nv2a_ack_thread = CreateThread(NULL, 0, nv2a_ack_thread,
                                      g_nv2a_memory, 0, NULL);
     if (g_nv2a_ack_thread) {
@@ -3964,6 +4261,12 @@ void xbox_MemoryLayoutShutdown(void)
         CloseHandle(g_nv2a_ack_thread);
         g_nv2a_ack_thread = NULL;
     }
+    if (g_nv2a_kick_thread) {
+        WaitForSingleObject(g_nv2a_kick_thread, 1000);
+        CloseHandle(g_nv2a_kick_thread);
+        g_nv2a_kick_thread = NULL;
+    }
+    pfb_trap_disarm();
     if (g_nv2a_memory) {
         VirtualFree(g_nv2a_memory, 0, MEM_RELEASE);
         g_nv2a_memory = NULL;
