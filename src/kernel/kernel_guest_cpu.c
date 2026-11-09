@@ -84,6 +84,7 @@ static uint64_t s_quantum_ns;               /* RECOMP_GUEST_QUANTUM */
 static int s_free = 1;
 static int s_granted;
 static unsigned s_next_ticket, s_head, s_waiting;
+static unsigned s_acquires;                 /* every take of the CPU, for the turn record */
 static volatile LONG s_owner_tid;
 
 static XBOX_THREAD_LOCAL int t_guest;       /* this host thread runs a guest thread */
@@ -97,6 +98,7 @@ static XBOX_THREAD_LOCAL int t_turn_open;
 static XBOX_THREAD_LOCAL uint64_t t_turn_ns, t_soft_ns;
 static XBOX_THREAD_LOCAL int t_soft_kind;
 static XBOX_THREAD_LOCAL uint32_t t_soft_where;
+static XBOX_THREAD_LOCAL unsigned t_soft_acquires;
 
 /* The window's counters (xbox_GuestCpuReport resets them). */
 static volatile LONG s_turns, s_releases, s_switches, s_waits, s_preempts;
@@ -220,6 +222,7 @@ static void guest_cpu_acquire(int barge)
 {
     unsigned my;
     uint64_t t0 = 0;
+    int away;
 
     EnterCriticalSection(&s_lock);
     if (s_free && !s_granted && (barge || !s_waiting)) {
@@ -246,6 +249,12 @@ static void guest_cpu_acquire(int barge)
         s_head++;
         s_waiting--;
     }
+    /* Taken back without a wait, the turn still ended at the soft release
+     * if another thread had the CPU meanwhile (this one blocked in the
+     * call): otherwise the record counts the time away as one turn -- a
+     * thread back from a 96 s critical-section wait read as a 96 s turn. */
+    away = t_turn_open && s_acquires != t_soft_acquires;
+    s_acquires++;
     InterlockedExchange(&s_owner_tid, (LONG)GetCurrentThreadId());
     LeaveCriticalSection(&s_lock);
     t_held = 1;
@@ -261,7 +270,9 @@ static void guest_cpu_acquire(int barge)
         }
         t_turn_ns = now;
         t_turn_open = 1;
-    } else if (!t_turn_open) {
+    } else if (!t_turn_open || away) {
+        if (away)
+            turn_ended(t_soft_ns, t_soft_kind, t_soft_where);
         t_turn_ns = xbox_HostNowNs();
         t_turn_open = 1;
     }
@@ -297,6 +308,7 @@ static void guest_cpu_soft_release(int kind, uint32_t where, int wake)
     t_soft_where = where;
     EnterCriticalSection(&s_lock);
     s_free = 1;
+    t_soft_acquires = s_acquires;
     InterlockedExchange(&s_owner_tid, 0);
     if (wake && s_waiting)
         WakeAllConditionVariable(&s_cv);
