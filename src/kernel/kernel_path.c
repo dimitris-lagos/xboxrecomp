@@ -768,6 +768,7 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
     size_t len = wcslen(s_game_dir);
     if (len > 0 && s_game_dir[len - 1] == L'\\')
         s_game_dir[len - 1] = L'\0';
+    prefetch_game_metadata(s_game_dir);
 
     len = wcslen(s_save_dir);
     if (len > 0 && s_save_dir[len - 1] == L'\\')
