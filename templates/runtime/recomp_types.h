@@ -1555,12 +1555,31 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va);
  * 2's static init, where the clobber demonstrably exists. It is the right tool
  * for vtable-dispatch-heavy code and the wrong one for early boot.
  */
+/* RECOMP_PROFILE: time every call (src/kernel/recomp_profile.c). This macro
+ * is the one place every call between lifted functions passes -- direct
+ * calls, guarded indirect arms, and the dispatch of RECOMP_ICALL* and
+ * RECOMP_ITAIL -- so timing it here covers them all. The timing is the
+ * innermost layer and the ABI check and the call counter below wrap it, so
+ * all three compose: the check still sees the callee's registers, and the
+ * profile does not time the check. Without the flag it is the plain call. */
+#ifdef RECOMP_PROFILE
+uint32_t recomp_profile_enter(uint32_t va);
+void recomp_profile_leave(uint32_t token);
+#define RECOMP_PROFILED_CALL(va, fn) do { \
+    uint32_t _pt = recomp_profile_enter((uint32_t)(va)); \
+    (fn)(); \
+    recomp_profile_leave(_pt); \
+} while(0)
+#else
+#define RECOMP_PROFILED_CALL(va, fn) (fn)()
+#endif
+
 #ifdef RECOMP_ABI_CHECK
 void recomp_abi_violation_log(uint32_t va, uint32_t ebx0, uint32_t esi0,
                               uint32_t edi0, uint32_t esp0);
 #define RECOMP_ABI_CALL(va, fn) do { \
     uint32_t _ab = g_ebx, _as = g_esi, _ad = g_edi, _ap = g_esp; \
-    (fn)(); \
+    RECOMP_PROFILED_CALL(va, fn); \
     if (g_ebx != _ab || g_esi != _as || g_edi != _ad || g_esp < _ap + 4) \
         recomp_abi_violation_log((va), _ab, _as, _ad, _ap); \
 } while(0)
@@ -1569,9 +1588,10 @@ void recomp_abi_violation_log(uint32_t va, uint32_t ebx0, uint32_t esi0,
  * keeps the counts (a project defines recomp_call_profile_hit). Diffing the counts
  * of two situations shows which functions one of them runs and the other does not. */
 void recomp_call_profile_hit(uint32_t va);
-#define RECOMP_ABI_CALL(va, fn) do { recomp_call_profile_hit(va); (fn)(); } while(0)
+#define RECOMP_ABI_CALL(va, fn) do { \
+    recomp_call_profile_hit(va); RECOMP_PROFILED_CALL(va, fn); } while(0)
 #else
-#define RECOMP_ABI_CALL(va, fn) (fn)()
+#define RECOMP_ABI_CALL(va, fn) RECOMP_PROFILED_CALL(va, fn)
 #endif
 
 /* A guarded arm of an indirect call. When a recorded run saw a call site

@@ -24,6 +24,17 @@ add_compile_definitions(
 
 # Option to build examples
 
+# Per-function timing profile of lifted code (src/kernel/recomp_profile.c).
+# Off by default: on, every call between lifted functions is timed, which
+# costs a few tens of nanoseconds per call. The define reaches the runtime
+# through the directory below and the game's generated code through the
+# xboxrecomp target, so a game only builds a second tree with
+# -DRECOMP_PROFILE=ON (templates/new-game/CMakeLists.txt).
+option(RECOMP_PROFILE "Time every call between lifted functions" OFF)
+if(RECOMP_PROFILE)
+    add_compile_definitions(RECOMP_PROFILE=1)
+endif()
+
 # ── Runtime Libraries ─────────────────────────────────────────
 
 # Platform: Win32/NT type vocabulary + POSIX implementation of generic
@@ -82,6 +93,9 @@ list(APPEND XBOXRECOMP_LIBS
     xbox_video
 )
 add_library(xboxrecomp INTERFACE)
+if(RECOMP_PROFILE)
+    target_compile_definitions(xboxrecomp INTERFACE RECOMP_PROFILE=1)
+endif()
 if(UNIX AND NOT APPLE)
     # The archives call each other both ways (the APU reaches the kernel's
     # memory map, the kernel raises the APU's interrupt). GNU ld scans each

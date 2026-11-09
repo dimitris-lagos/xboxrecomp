@@ -14,6 +14,7 @@
 #include "kernel.h"
 #include "kernel_missing.h"
 #include "xbox_memory_layout.h"   /* RECOMP_TLS, g_fs_base */
+#include "recomp_profile.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1199,6 +1200,7 @@ VOID __stdcall xbox_KeBugCheck(ULONG BugCheckCode)
     /* ExitProcess skips atexit. Guest code calls this, never from inside
      * the report's lock, so the summary's list write may take it. */
     xbox_missing_summary("bugcheck");
+    RECOMP_PROFILE_DUMP("bugcheck");
     ExitProcess(BugCheckCode);
 }
 
@@ -1221,6 +1223,7 @@ VOID __stdcall xbox_KeBugCheckEx(
     /* ExitProcess skips atexit. Guest code calls this, never from inside
      * the report's lock, so the summary's list write may take it. */
     xbox_missing_summary("bugcheck");
+    RECOMP_PROFILE_DUMP("bugcheck");
     ExitProcess(BugCheckCode);
 }
 

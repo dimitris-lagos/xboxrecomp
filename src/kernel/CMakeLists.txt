@@ -32,6 +32,7 @@ set(KERNEL_SOURCES
     guest_dirty.c
     icall_feedback.c
     recomp_trace.c
+    recomp_profile.c
     recomp_diff.c
     nv2a_pb_scan.c
     nv2a_pb_exec.c

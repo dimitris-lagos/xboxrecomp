@@ -21,6 +21,10 @@ All 371 ordinals are routed: every export now has either a per-ordinal `bridge_*
 | `kernel_crypto.c` | 409 | Cryptography — SHA1, RC4, HMAC |
 | `kernel_keys.c` | 460 | Console keys - key file behind XboxHDKey, XboxSignatureKey and the alternate keys |
 | `kernel_thunks.c` | 414 | Thunk layer for recompiled code → kernel dispatch |
+| `recomp_fiber.c` | 360 | Guest stack switches (XAPI fibers) on host fibers |
+| `recomp_profile.c` | 870 | Per-function timing profile (`-DRECOMP_PROFILE`) |
+| `recomp_debug_view.c` | 739 | Debug window text — linker-map symbols, guest names, kernel export names, the formatter |
+| `recomp_debug_window.c` | 367 | Live debug window (`RECOMP_DEBUG_WINDOW=1`, Windows) |
 | `kernel_ob.c` | 126 | Object manager — handle table, reference counting |
 | `kernel_io.c` | 242 | Device I/O control |
 | `kernel_path.c` | 199 | Xbox path parsing (`\Device\CdRom0\` → Windows path) |
@@ -265,6 +269,262 @@ NTSTATUS xbox_PsCreateSystemThreadEx(
     PVOID   StartRoutine        // Xbox VA → resolved via recomp_lookup()
 );
 ```
+
+### Fibers (guest stack switches)
+
+XAPI's fibers are statically linked into a title, so they are guest code,
+and `SwitchToFiber` is a stack switch: it pushes ebp, esi, edi, ebx and the
+SEH head, stores esp in the fiber it leaves, loads esp from the one it
+enters, pops the same five and returns into whatever that stack holds. A
+lifted `ret` cannot do that -- it returns to the C function that called the
+switch, on the other fiber's guest stack -- so a new fiber's start routine
+never runs and the title waits for it forever.
+
+`recomp_fiber.c` switches the host stack with the guest one. Each guest stack
+that is switched to runs on a host fiber (Windows fibers, `ucontext`
+elsewhere), and a title replaces its `SwitchToFiber` in `recomp_manual.c`
+with the original body, calling `recomp_fiber_switch()` where the original
+loads esp:
+
+```c
+void sub_XXXXXXXX(void)                 /* the title's SwitchToFiber(lpFiber) */
+{
+    uint32_t to = MEM32(g_esp + 4), v;
+    uint32_t td = /* XAPI's per-thread data, as the original computes it */;
+    uint32_t cur = MEM32(td + 0xC);     /* the current fiber */
+
+    PUSH32(g_esp, g_seh_ebp); PUSH32(g_esp, g_esi); PUSH32(g_esp, g_edi);
+    PUSH32(g_esp, g_ebx);     PUSH32(g_esp, MEM32(XBOX_FS_BASE));
+    MEM32(cur + 0xC) = g_esp;
+    MEM32(td + 0xC) = to;
+    if (!recomp_fiber_switch(MEM32(to + 0xC), first_run))
+        MEM32(td + 0xC) = cur;          /* not made: the caller stays current */
+    POP32(g_esp, v); MEM32(XBOX_FS_BASE) = v;
+    POP32(g_esp, g_ebx); POP32(g_esp, g_edi); POP32(g_esp, g_esi);
+    g_esp += 4 + 8;                     /* ebp (a lifted caller keeps its own), ret 4 */
+}
+```
+
+- The calling context is suspended at its current guest esp, and the one
+  suspended at `resume_esp` returns from its own `recomp_fiber_switch()`.
+  Contexts are found by esp because that is what the guest keeps in a fiber.
+- A stack nothing has run on yet (one `CreateFiber` only laid out) starts on
+  a new host fiber with esp = `resume_esp` by calling `first_run`, which pops
+  the five laid-out values and dispatches the return address below them:
+  XAPI's fiber startup routine, which calls `start(GetFiberData())`.
+- The integer registers and `g_ebp`/`g_seh_ebp` are saved per context; the
+  x87 and SSE state is shared, as the console's switch leaves it.
+- A context resumes only on the host thread it last ran on: compilers keep a
+  thread-local's address (every guest register is one) in a register across
+  a call, so code resumed on another thread would use the old thread's
+  registers. Such a switch returns 0 and is reported; MSVC's `/GT` would
+  lift the restriction at a cost to every register access.
+- `recomp_fiber_release(lo, hi)` drops the contexts suspended inside a guest
+  stack that is being freed; call it from the title's `DeleteFiber` (a
+  `sub_X_gen` wrapper around the generated body) with the fiber's
+  StackLimit and StackBase.
+
+`CreateFiber`, `ConvertThreadToFiber` and `DeleteFiber` themselves stay
+generated: they only fill in guest data. `tests/recomp_fiber` drives a
+miniature XAPI written the way the lifter writes code.
+
+## Live debug window
+
+`RECOMP_DEBUG_WINDOW=1` opens a second, separate window (Windows only; other
+hosts build it as a no-op) that shows, about once a second, what every
+guest thread is doing while the title runs:
+
+- frames presented, fps over the last refresh, and how long since the last
+  frame; which host thread holds the guest CPU;
+- for each registered guest thread: its tid and role, whether it is alive,
+  what it is in (the innermost kernel call by name and ordinal, and for
+  how long, or guest code), the nesting that led there
+  (`PsCreateSystemThreadEx (255) > [guest] > KeWaitForSingleObject (159)`),
+  and its host call stack: lifted functions as `sub_XXXXXXXX` (plus a name
+  when one is known) on their own lines, the runtime frames between them
+  folded onto one line;
+- the fibers suspended in `recomp_fiber.c`, with the host stack each
+  stopped on.
+
+It reads the same thread registry as the state snapshots, which therefore
+comes on when either `RECOMP_SNAPSHOT` or `RECOMP_DEBUG_WINDOW` is set; with
+the window alone there is no watcher and no file. **Snapshot (F12)** in the
+window asks for a snapshot file (`xbox_StateSnapshot("window")`, so only
+with `RECOMP_SNAPSHOT` set), **Copy all** puts the text on the clipboard,
+and **Pause** stops the refresh so a selection can be copied.
+
+| Variable | Meaning |
+|---|---|
+| `RECOMP_DEBUG_WINDOW=1` | open the window |
+| `RECOMP_DEBUG_WINDOW_MS=<ms>` | refresh period, at least 100 (default 1000) |
+| `RECOMP_DEBUG_MAP=<file>` | the linker map; default `<exe>.map` beside the executable (link with `/MAP`) |
+| `RECOMP_DEBUG_NAMES=<file>` | guest names, one flat JSON object: `{"0x00012345": "Name", ...}` |
+
+Kernel export names come from the comments of the argument-size table in
+`kernel_bridge.c` (`case 159: return 20;  /* KeWaitForSingleObject (5) */`),
+which `CMakeLists.txt` turns into a table at configure time. The window has
+its own thread, never registered, so the capture never suspends it; each
+thread is suspended only while its state is copied into buffers allocated
+when the window starts, and the text is built after it runs again. Unset,
+it costs one `getenv`. `tests/debug_window` checks the map and names
+parsing, the symbolization and the text of a live capture.
+
+## Timing profile
+
+`recomp_profile.c` times every call between lifted functions. It is a
+build option, not a variable: with it, every call costs about 15 ns more,
+and without it the code is not there at all (`RECOMP_ABI_CALL` is the plain
+call, `recomp_profile.c` compiles to nothing). A game builds a separate
+tree:
+
+```
+cmake -B build-profile -DRECOMP_PROFILE=ON
+```
+
+The option lives in the toolkit's `CMakeLists.txt` (and is declared in
+`templates/new-game/CMakeLists.txt` so it shows up in the game's cache); it
+defines `RECOMP_PROFILE` for the runtime and, through the `xboxrecomp`
+target, for the game's generated code. A project that does not use the
+template adds `RECOMP_PROFILE=1` to both itself.
+
+What is hooked: `RECOMP_ABI_CALL`, which every direct call, every guarded
+indirect arm and the dispatch of `RECOMP_ICALL*` and `RECOMP_ITAIL` go
+through. A direct tail jump the lifter emits as a plain `sub_X(); return;`
+is not a call there, so its time stays with the function that jumped.
+`RECOMP_ABI_CHECK` and `RECOMP_CALL_PROFILE` wrap the timed call, so they
+compose with it.
+
+Per guest function: calls (entries), completed calls, inclusive min / max /
+total and self (exclusive) total. The inclusive total counts the outermost
+activation of a recursive function only, so it never exceeds the time the
+function was on the stack. Per caller->callee pair: calls (caller 0 is code
+that is not profiled: a thread's start, a fiber's first run). Times are TSC
+ticks on x86 hosts (a monotonic clock elsewhere), converted at dump time
+against the monotonic clock over the same interval.
+
+- **Threads**: tables and shadow stack per host thread, through a
+  thread-local, so the hot path takes no lock. A dump merges them without
+  stopping anyone; a thread's numbers outlive it. Up to 256 threads; tables
+  of 32768 functions and 65536 edges per thread, which drop and count
+  newcomers when full (`RECOMP_PROFILE_FUNC_BITS`, `RECOMP_PROFILE_EDGE_BITS`,
+  `RECOMP_PROFILE_DEPTH`, `RECOMP_PROFILE_THREADS` override at build time).
+- **Fibers**: `recomp_fiber.c` gives each guest context its own shadow
+  stack, swapped at the switch; the time a context spends suspended is taken
+  out of its open calls. A return seen on another shadow stack, or with no
+  open frame, is discarded and counted (`mismatched`).
+- **Calls that never return** (a longjmp, a thread ending inside a call):
+  the next return below them pops them (`unwound`); their time stays with
+  the frame that resumed. Calls deeper than 1024 are counted (`too_deep`)
+  but not timed.
+
+| Variable | Meaning |
+|---|---|
+| `RECOMP_PROFILE_OUT=<dir>` | where `profile.json` goes (default `profile` in the working directory) |
+| `RECOMP_PROFILE_EVERY_S=<s>` | periodic dump interval in seconds (default 30, 0 = off) |
+
+Dumps: periodically, at exit (atexit; the windows' close via
+`recomp_exit_hook_add`; `HalReturnToFirmware`; `KeBugCheck`) and on F12
+(`recomp_snapshot_hook_add`: the key that asks for a state snapshot also
+asks for a profile; F11 stays fullscreen). Each dump is written to
+`profile.json.tmp` and renamed over `profile.json`, so a reader never sees a
+partial file. The JSON holds the run (timestamp, elapsed time, pid, clock,
+`tick_hz`, host module base, a build id from the PE header, the guest image
+range), the drop counters, `functions` and `edges`; times are nanoseconds.
+
+`tools/xprofile.py` keeps dumps in SQLite and queries them:
+
+```
+py -3 tools/xprofile.py import profile/profile.json --db prof.sqlite --label "menu"     [--names names.json] [--modules modules.json]
+py -3 tools/xprofile.py top  --db prof.sqlite --by self -n 30 [--unnamed] [--module X]
+py -3 tools/xprofile.py diff --db prof.sqlite --run 1 --run 2
+py -3 tools/xprofile.py todo --db prof.sqlite -n 50 --json
+py -3 tools/xprofile.py names --db prof.sqlite --names names.json
+```
+
+`tests/recomp_profile` checks counts and edges, nesting (inclusive minus
+self is the callees' inclusive), recursion, a longjmp resync, the depth
+bound, fiber shadow stacks, a second thread, the dump and the F12 path, and
+prints the overhead.
+
+## GPU back end
+
+The pushbuffer executor (`nv2a_pb_exec.c`, `RECOMP_PB_EXEC`) decodes what a
+title asks the NV2A to do and, by default, carries it out on the CPU into
+guest memory. `nv2a_gpu_backend.h` lets a back end take that work over at
+the level the GPU sees it, so the transform, rasterisation and shading can
+run on a real GPU. (`nv2a_backend.h`, the older interface, still hands over
+triangles the CPU has already transformed; a GPU-level back end takes
+precedence when both are registered.)
+
+Per draw batch the executor passes an `Nv2aGpuDraw`:
+
+| Part | What |
+|------|------|
+| vertices | per attribute the NV097 type, size and stride, a host pointer to vertex `first` and the readable span (validated against guest memory), its guest address, and the current value for attributes without an array; `nv2a_gpu_attr_decode()` is the CPU path's own decoder |
+| indices | vertex numbers in draw order, the SET_BEGIN_END primitive, `first` and `vertex_count` |
+| transform | `PROGRAM` (program memory, start slot, the 192 constants, CXT_WRITE), `FIXED` (composite matrix, c[59], which attributes hold colour and stage-0 coordinates, lighting through the register mirror) or `SCREEN` (pre-transformed) -- decided by the same tests the CPU path applies |
+| textures | stages 0-3: address, size, pitch, format, normalised or texel coordinates, levels, cube, the bytes the image occupies, wrap modes, filter, border, palette and the raw FORMAT/CONTROL registers |
+| combiners | the raw `Nv2aCombiner` registers and whether the title has programmed them |
+| state | `Nv2aRenderState` (blend, depth, stencil, cull, alpha test, colour mask) and the whole Kelvin register mirror for anything not decoded yet |
+
+plus an `Nv2aGpuSurface` (colour address, pitch, format, clip, anti-aliasing
+factor, swizzled size, zeta address and format), `clear()` with the CPU
+path's rectangle, and `flip()` with the surface just finished. Registered,
+the back end owns drawing, clears and presentation: the CPU rasteriser does
+not touch colour or depth in guest memory and the window is not fed from
+guest memory at the flip.
+
+Threading and ownership: every call comes from the executor's thread (the
+NV2A poll thread), one at a time; every pointer in a descriptor is borrowed
+for that call only.
+
+**The D3D11 back end** (`src/video/nv2a_d3d11.c`, Windows), phase A:
+
+- vertex programs become HLSL through `nv2a_vsh_hlsl.c`, which restates the
+  interpreter (`nv2a_vsh_interp.c`) instruction by instruction -- its field
+  table, the R1 rule for paired ILU writes, a0 rounding, default outputs --
+  and are compiled once per distinct program. (The D3D8 layer's
+  `d3d8_vsh.c` decodes the words with a different field layout and is left
+  to that layer.) Fixed-function transform and lighting run in a built-in
+  shader with the CPU path's `lit_color()` formulas;
+- every shader ends with the position in logical surface pixels times w,
+  scaled by the anti-aliasing factor: an affine image of clip space, so the
+  GPU clips (near plane included) and interpolates perspective-correctly;
+- textures are decoded through the executor's own sampler (every format it
+  can sample), cached by address and format and re-hashed once per frame;
+- colour targets (B8G8R8A8) and depth targets (D24S8) stand for the guest
+  surfaces; clears go through a quad so a clip rectangle, per-channel flags
+  and depth or stencil alone all work; blend, depth, stencil and alpha test
+  follow the title;
+- pixels: stage 0 texel times diffuse, the CPU path's stand-in for the
+  combiners;
+- the flip reads the finished target back and hands the framebuffer window
+  the frame (`xbox_FramebufferWindowPresentPixels`).
+
+| Variable | Effect |
+|----------|--------|
+| `RECOMP_NV2A_BACKEND=d3d11` | use the D3D11 back end (read by `nv2a_d3d11_install_from_env()`, which `templates/new-game/src/main.c` calls after `xbox_kernel_bridge_init()`) |
+| `RECOMP_NV2A_D3D11_WARP=1` | render on WARP, the software device |
+| `RECOMP_NV2A_D3D11_CULL=1` | honour the title's cull state (off by default: the CPU path draws both faces) |
+
+If the device cannot be created the back end unregisters itself and the
+CPU path carries on. `tests/nv2a_gpu_d3d11` drives the same pushbuffer
+scenes -- clears, a vertex-program triangle, fixed-function unlit and lit,
+a swizzled textured quad, perspective texturing, depth ordering, blending --
+through both paths on WARP and compares the images.
+
+What comes next, and where it plugs in:
+
+- **B, combiners**: generate the pixel shader from `Nv2aGpuDraw.combiner`
+  (`src/d3d/d3d8_combiners.c` and `nv2a_combiner.c` as references), bind
+  stages 1-3 (already described), fog and specular from the register mirror.
+- **C, render targets**: sample a target that a stage's address names
+  instead of guest memory, swizzled surfaces as textures, and write frames
+  (and surfaces the CPU reads) back into guest memory.
+- **D, performance**: native input formats instead of float4 conversion,
+  vertex/index caching by guest address, dirty tracking for textures,
+  format-native texture upload, a shared texture with the presenter in place
+  of the readback, an anti-aliased resolve.
 
 ## Synchronization
 
