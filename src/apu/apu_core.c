@@ -1251,8 +1251,17 @@ int mcpx_apu_frame_kind(MCPXAPUState *d, int64_t now_us)
                             NV_PAPU_SECTL_XCNTMODE);
     uint32_t fectl = qatomic_read(&d->regs[NV_PAPU_FECTL]);
 
+    /* RECOMP_APU_SEQ_HOLD=0: a stopped sequencer gets lightweight frames at
+     * once, as before the hold. With the GP running on its own thread one
+     * frame behind (RECOMP_APU_GP), a held frame left the period it was
+     * filling with noise bursts in the output. Read once. */
+    static int hold_on = -1;
+    if (hold_on < 0) {
+        const char *e = getenv("RECOMP_APU_SEQ_HOLD");
+        hold_on = !(e && e[0] == '0');
+    }
     if (xcntmode == NV_PAPU_SECTL_XCNTMODE_OFF) {
-        if (!d->seq_ran || g_test_tone.active)
+        if (!d->seq_ran || g_test_tone.active || !hold_on)
             return APU_FRAME_LIGHT;
         if (!d->seq_off) {
             d->seq_off = true;
