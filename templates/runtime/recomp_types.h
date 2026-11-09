@@ -281,6 +281,27 @@ extern RECOMP_TLS uint32_t g_seh_ebp;
 #include <setjmp.h>
 jmp_buf *recomp_setjmp_slot(uint32_t buf_va);
 int recomp_guest_longjmp(uint32_t buf_va, uint32_t value);
+
+/* ---- stack switches (fibers) -------------------------------------------
+ *
+ * The same problem as longjmp, the other way round: a routine that loads esp
+ * from somewhere and returns (XAPI's SwitchToFiber) means to resume another
+ * call chain, but the lifted `ret` returns to the C caller on the host stack.
+ * recomp_fiber_switch() moves the host stack with the guest one
+ * (src/kernel/recomp_fiber.c). A hand-written replacement of the switch
+ * routine calls it in place of the esp load: the caller's context is
+ * suspended at its current esp, and the context suspended at resume_esp
+ * resumes, returning from its own call. A stack nothing has run on yet
+ * starts on a new host fiber with esp = resume_esp by calling first_run,
+ * which does what the original's tail would do there (pop the laid-out
+ * frame, then dispatch the return address it holds). It returns 0 when the
+ * switch could not be made (a context resumes only on the host thread it
+ * last ran on), and the caller should then undo what it recorded for the
+ * switch. recomp_fiber_release() drops the contexts suspended inside a guest
+ * stack that is being freed.
+ */
+int recomp_fiber_switch(uint32_t resume_esp, void (*first_run)(void));
+void recomp_fiber_release(uint32_t stack_lo, uint32_t stack_hi);
 extern RECOMP_TLS uint32_t g_ebp;
 
 /* EFLAGS.DF, and the signed step the string instructions take because of it.

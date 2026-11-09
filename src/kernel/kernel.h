@@ -1416,6 +1416,90 @@ void xbox_VblankArmBits(volatile uint32_t *pcrtc_intr, volatile LONG *tick_busy,
  * has come (or a vblank is being raised) within the last second. */
 int xbox_VblankAckHeld(void);
 
+/* ============================================================================
+ * State snapshots (recomp_snapshot.c)
+ *
+ * A JSON file with every guest thread's host call stack (a lifted function is
+ * a C function named after its guest address, so the host stack is the
+ * title's call chain), guest registers, the kernel call it is inside, the
+ * top of its guest stack, the suspended fibers and the guest CPU's owner.
+ * Off unless RECOMP_SNAPSHOT names a directory. Taken when frames stop for
+ * much longer than the title's own frame time, when every guest thread has
+ * sat in a kernel call for a second with no frame, on F12 in the window, and
+ * on xbox_StateSnapshot(). tools/xstate.py reads it.
+ * ============================================================================ */
+
+/* Reads the environment and starts the watcher; idempotent. */
+void xbox_SnapshotInit(void);
+/* 1 when snapshots are on. Cheap. */
+int  xbox_SnapshotOn(void);
+/* The calling host thread runs guest code. role names it ("guest-main");
+ * a second call only renames it. */
+void xbox_SnapshotRegisterThread(const char *role);
+/* The calling guest thread enters (and leaves) a kernel call; g_esp still
+ * points at the call's return slot. Nested calls nest. */
+void xbox_SnapshotKernelEnter(uint32_t ordinal);
+void xbox_SnapshotKernelLeave(void);
+/* The calling thread runs guest code a kernel call called back into (an
+ * APC, the title's main thread inside PsCreateSystemThreadEx), and returns.
+ * xbox_GuestCpuEnterCallback/LeaveCallback call these. */
+void xbox_SnapshotGuestEnter(void);
+void xbox_SnapshotGuestLeave(void);
+/* Asks for a snapshot from any thread; taken by the watcher thread. */
+void xbox_StateSnapshot(const char *reason);
+
+/* A suspended fiber context, as recomp_fiber.c reports it to a snapshot. */
+#define XBOX_SNAPSHOT_FRAMES 48
+typedef struct {
+    uint32_t esp;
+    uint32_t regs[9];               /* eax ecx edx ebx esp ebp esi edi seh_ebp */
+    unsigned long owner_tid;        /* host thread it last ran on */
+    int      is_thread;             /* a thread's own context */
+    int      frames;
+    uint64_t frame[XBOX_SNAPSHOT_FRAMES];   /* host return addresses at suspension */
+} XBOX_FIBER_VIEW;
+
+/* Copies up to max suspended contexts; returns how many there are. */
+int recomp_fiber_snapshot(XBOX_FIBER_VIEW *out, int max);
+
+/* One registered guest thread as the live debug window shows it: the same
+ * capture a snapshot file holds, minus the guest stack. */
+#define XBOX_SNAPSHOT_NEST 16
+typedef struct {
+    unsigned long tid;
+    char     role[24];
+    int      alive, suspended;
+    uint32_t regs[9];               /* as XBOX_FIBER_VIEW */
+    long     kernel_calls;
+    int      depth;                 /* levels entered; may exceed nest */
+    int      nest;                  /* levels kept, outermost first */
+    uint32_t nest_ordinal[XBOX_SNAPSHOT_NEST];  /* 0: guest code called back into */
+    uint64_t nest_ms[XBOX_SNAPSHOT_NEST];
+    int      in_kernel;             /* the innermost level is a kernel call: */
+    uint32_t ordinal, caller;       /*   its ordinal and guest return address */
+    uint64_t ms;                    /*   and how long it has run */
+    int      frames;
+    uint64_t frame[XBOX_SNAPSHOT_FRAMES];   /* host call stack, innermost first */
+} XBOX_THREAD_VIEW;
+
+/* Captures up to max registered threads (suspending each in turn, as a
+ * snapshot does); returns how many were written. Never call it from a
+ * registered thread. */
+int xbox_SnapshotThreads(XBOX_THREAD_VIEW *out, int max);
+
+/* ============================================================================
+ * Live debug window (recomp_debug_window.c)
+ *
+ * RECOMP_DEBUG_WINDOW=1 opens a second window that shows, about once a
+ * second, what xbox_SnapshotThreads() and recomp_fiber_snapshot() see, with
+ * host frames named from the linker map. Windows only.
+ * ============================================================================ */
+
+/* 1 when RECOMP_DEBUG_WINDOW asks for the window (always 0 off Windows). */
+int  xbox_DebugWindowWanted(void);
+/* Starts the window's thread; idempotent. xbox_SnapshotInit calls it. */
+void xbox_DebugWindowStart(void);
+
 #ifdef __cplusplus
 }
 #endif

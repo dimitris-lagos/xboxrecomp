@@ -1,0 +1,15 @@
+cmake_minimum_required(VERSION 3.20)
+project(recomp_fiber_test C)
+# Cross-platform: Windows fibers on one host, ucontext on the other, behind
+# the same switch.
+set(CMAKE_C_STANDARD 11)
+add_subdirectory(../.. runtime)
+add_executable(recomp_fiber_test test_main.c)
+target_include_directories(recomp_fiber_test PRIVATE ../../src/kernel ../../src)
+target_link_libraries(recomp_fiber_test PRIVATE xboxrecomp)
+if(NOT WIN32)
+    find_package(Threads REQUIRED)
+    target_link_libraries(recomp_fiber_test PRIVATE Threads::Threads)
+endif()
+enable_testing()
+add_test(NAME recomp_fiber_test COMMAND recomp_fiber_test)
