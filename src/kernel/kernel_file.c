@@ -16,6 +16,7 @@
 
 #define _GNU_SOURCE   /* FNM_CASEFOLD */
 #include "kernel.h"
+#include "guest_dirty.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -562,6 +563,48 @@ NTSTATUS __stdcall xbox_NtCreateFile(
     return STATUS_SUCCESS;
 }
 
+/* ReadFile through a host buffer, copied into `Buffer` a chunk at a time:
+ * the copy is an ordinary CPU write, so a page the GPU back end watches
+ * faults into its handler and is counted as written, where ReadFile itself
+ * fails on such a page. At `ByteOffset` when given, else at the file
+ * pointer. A short or ending read stops early, as ReadFile would. */
+static BOOL read_bounced(HANDLE h, uint8_t *Buffer, ULONG Length,
+                         const LARGE_INTEGER *ByteOffset, DWORD *bytes_read)
+{
+    enum { CHUNK = 256 * 1024 };
+    uint8_t *tmp = (uint8_t *)malloc(Length < CHUNK ? (Length ? Length : 1) : CHUNK);
+    ULONG done = 0;
+    BOOL ok = TRUE;
+
+    *bytes_read = 0;
+    if (!tmp) {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    while (done < Length) {
+        DWORD want = Length - done < CHUNK ? Length - done : CHUNK, got = 0;
+        OVERLAPPED ov;
+        if (ByteOffset) {
+            ULONGLONG at = (ULONGLONG)ByteOffset->QuadPart + done;
+            memset(&ov, 0, sizeof(ov));
+            ov.Offset = (DWORD)at;
+            ov.OffsetHigh = (DWORD)(at >> 32);
+        }
+        if (!ReadFile(h, tmp, want, &got, ByteOffset ? &ov : NULL)) {
+            /* The end of the file after some bytes is a short read. */
+            ok = done > 0 && GetLastError() == ERROR_HANDLE_EOF;
+            break;
+        }
+        memcpy(Buffer + done, tmp, got);
+        done += got;
+        if (got < want)
+            break;
+    }
+    free(tmp);
+    *bytes_read = done;
+    return ok;
+}
+
 NTSTATUS __stdcall xbox_NtReadFile(
     HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext,
     PXBOX_IO_STATUS_BLOCK IoStatusBlock, PVOID Buffer, ULONG Length,
@@ -576,13 +619,46 @@ NTSTATUS __stdcall xbox_NtReadFile(
         return STATUS_INVALID_PARAMETER;
 
     overwrite_settle(FileHandle);
-    if (ByteOffset && ByteOffset->QuadPart >= 0) {
-        memset(&ov, 0, sizeof(ov));
-        ov.Offset = ByteOffset->LowPart;
-        ov.OffsetHigh = ByteOffset->HighPart;
-        result = ReadFile(FileHandle, Buffer, Length, &bytes_read, &ov);
-    } else {
-        result = ReadFile(FileHandle, Buffer, Length, &bytes_read, NULL);
+    /* ReadFile fails on a page the GPU back end watches (read-only until
+     * written) instead of faulting, so the pages are handed back first. The
+     * back end can watch them anew before the read gets there (at a high
+     * frame rate it re-watches every frame): such a read goes through a host
+     * buffer instead. Retrying the direct read lost that race four times in
+     * a row now and then; the read failed, an asynchronous one never ran its
+     * completion, and Forza waited for it in its task loop for ever. */
+    {
+        LARGE_INTEGER here, zero;
+        int offset = ByteOffset && ByteOffset->QuadPart >= 0;
+        zero.QuadPart = 0;
+        here.QuadPart = -1;
+        guest_dirty_touch(Buffer, Length);
+        if (offset) {
+            memset(&ov, 0, sizeof(ov));
+            ov.Offset = ByteOffset->LowPart;
+            ov.OffsetHigh = ByteOffset->HighPart;
+            result = ReadFile(FileHandle, Buffer, Length, &bytes_read, &ov);
+        } else {
+            if (!SetFilePointerEx(FileHandle, zero, &here, FILE_CURRENT))
+                here.QuadPart = -1;
+            result = ReadFile(FileHandle, Buffer, Length, &bytes_read, NULL);
+        }
+        /* Either error says the destination was not writable. */
+        if (!result && (GetLastError() == ERROR_NOACCESS || GetLastError() == ERROR_INVALID_USER_BUFFER)
+            && (offset || here.QuadPart >= 0)) {
+            if (!offset)
+                SetFilePointerEx(FileHandle, here, NULL, FILE_BEGIN);
+            result = read_bounced(FileHandle, (uint8_t *)Buffer, Length,
+                                  offset ? ByteOffset : NULL, &bytes_read);
+        }
+        /* And counted as written once more, now that the bytes are there.
+         * The kernel may lock the buffer at the start of the read and fill
+         * it later through its own mapping, past any page protection: a
+         * back end that watched a page anew while the read was waiting on
+         * the disk took the old contents, and no fault ever told it the
+         * page had changed. A GPU back end then drew track geometry the
+         * title had just streamed in from stale vertices -- triangles
+         * stretched across the sky. */
+        guest_dirty_touch(Buffer, Length);
     }
 
     if (result || GetLastError() == ERROR_HANDLE_EOF) {
@@ -596,8 +672,9 @@ NTSTATUS __stdcall xbox_NtReadFile(
         return STATUS_SUCCESS;
     }
 
-    XBOX_TRACE(XBOX_LOG_FILE, "NtReadFile(handle=%p, len=%u) failed err=%u",
-               FileHandle, Length, GetLastError());
+    g_xbox_last_file_error = (uint32_t)GetLastError();
+    xbox_log(XBOX_LOG_WARN, XBOX_LOG_FILE, "NtReadFile(handle=%p, len=%u) FAILED (err=%u)",
+             FileHandle, Length, g_xbox_last_file_error);
     IoStatusBlock->Status = STATUS_UNSUCCESSFUL;
     IoStatusBlock->Information = 0;
     return STATUS_UNSUCCESSFUL;
