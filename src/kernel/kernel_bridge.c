@@ -473,13 +473,35 @@ static RECOMP_TLS uint32_t g_thread_stack_top = 0;
  * between batches of reads, and an overflowing request is delivered inline
  * (the old behaviour) rather than dropped. */
 static int g_defer_io_apc = 0;
-#define IO_APC_QUEUE 16
+/* Deep enough for a title that streams: Forza Motorsport issues over a
+ * hundred completion reads during its boot before a thread waits alertably. */
+#define IO_APC_QUEUE 256
 static RECOMP_TLS uint32_t g_io_apc[IO_APC_QUEUE][3];   /* routine, ctx, iosb */
 static RECOMP_TLS int g_io_apc_count = 0;
 
 void xbox_SetDeferredIoApc(int on) { g_defer_io_apc = on; }
 
 static int bridge_run_io_apcs(uint32_t alertable, uint32_t wait_mode);
+
+/* RECOMP_IO_APC_TRACE=1: each deferred I/O completion queued, and each wait
+ * that finds some queued -- whether it ran them, and if not, why (not
+ * alertable, or not a user-mode wait). The first 200 lines. */
+static void io_apc_trace(const char *what, uint32_t a, uint32_t b, int n)
+{
+    static int on = -1;
+    static volatile LONG lines;
+
+    if (on < 0) {
+        const char *e = getenv("RECOMP_IO_APC_TRACE");
+        on = e && *e && *e != '0';
+    }
+    if (!on || InterlockedIncrement(&lines) > 200)
+        return;
+    fprintf(stderr, "  [IOAPC] tid %lu %s %08X %08X pending %d caller 0x%08X\n",
+            (unsigned long)GetCurrentThreadId(), what, a, b, n,
+            g_esp ? BRIDGE_MEM32(g_esp) : 0);
+    fflush(stderr);
+}
 
 struct bridge_thread_start {
     recomp_func_t fn;
@@ -2137,6 +2159,12 @@ static void bridge_KeWaitForSingleObject(void)
     uint32_t alertable = STACK_ARG(3);
     uint32_t timeout_ptr = STACK_ARG(4);
     HANDLE h;
+
+    /* An alertable user-mode wait delivers queued I/O completions first, as
+     * the Nt waits do: XAPI's alertable waits reach the kernel through here
+     * too, and with only the Nt waits draining the queue it filled. */
+    if (bridge_run_io_apcs(alertable, wait_mode))
+        return;
 
     {   /* An event the title built itself (see ke_guest_event). Its
          * SignalState in guest memory is the truth -- XDK code resets it by
@@ -4699,9 +4727,27 @@ static void bridge_complete_file_io(uint32_t event_token, uint32_t apc_routine,
         if (ev) SetEvent(ev);
     }
     if (apc_routine) {
-        if (g_defer_io_apc && g_io_apc_count < IO_APC_QUEUE) {
+        if (g_defer_io_apc && g_io_apc_count >= IO_APC_QUEUE) {
+            /* Full: the queued ones first, in order, then this one. Running
+             * the newest alone put a completion ahead of older ones. */
+            static int warned;
+            int n = g_io_apc_count, i;
+            uint32_t q[IO_APC_QUEUE][3];
+            if (!warned) {
+                warned = 1;
+                fprintf(stderr, "  [KERNEL] %d file I/O completions queued without an "
+                                "alertable wait; delivering them now, in order\n", n);
+                fflush(stderr);
+            }
+            memcpy(q, g_io_apc, sizeof(q[0]) * n);
+            g_io_apc_count = 0;
+            for (i = 0; i < n; i++)
+                deliver_one_apc(q[i][0], q[i][1], q[i][2]);
+        }
+        if (g_defer_io_apc) {
             uint32_t *q = g_io_apc[g_io_apc_count++];
             q[0] = apc_routine; q[1] = apc_context; q[2] = iostatus;
+            io_apc_trace("queued", apc_routine, apc_context, g_io_apc_count);
         } else {
             deliver_one_apc(apc_routine, apc_context, iostatus);
         }
@@ -4721,6 +4767,9 @@ static int bridge_run_io_apcs(uint32_t alertable, uint32_t wait_mode)
     uint32_t q[IO_APC_QUEUE][3];
     int n = g_io_apc_count, i;
 
+    if (n)
+        io_apc_trace(alertable && wait_mode == 1 ? "wait runs them" : "wait skips them",
+                     alertable, wait_mode, n);
     if (!alertable || wait_mode != 1 /* UserMode */ || n == 0)
         return 0;
     memcpy(q, g_io_apc, sizeof(q[0]) * n);
@@ -6163,6 +6212,11 @@ static void bridge_KeWaitForMultipleObjects(void)
     uint32_t guest_events[BRIDGE_MAXIMUM_WAIT_OBJECTS] = {0};
     int event_types[BRIDGE_MAXIMUM_WAIT_OBJECTS];
     uint32_t i;
+
+    /* As KeWaitForSingleObject: an alertable user-mode wait runs the queued
+     * I/O completions instead of waiting. */
+    if (bridge_run_io_apcs(alertable, STACK_ARG(4)))
+        return;
 
     if (count == 0) {
         g_eax = (uint32_t)STATUS_INVALID_PARAMETER;
