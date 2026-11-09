@@ -3930,9 +3930,7 @@ static void draw_primitive(void)
     /* A progress line, under RECOMP_PB_EXEC_VERBOSE only: at the default it
      * was five lines a frame, and the unbuffered stderr writes took a fifth
      * of the executor thread at 150 frames a second. */
-    if (s_draw_verbose < 0)
-        s_draw_verbose = getenv("RECOMP_PB_EXEC_VERBOSE") != NULL;
-    if (s_draw_verbose && (s_gpu.draws % 200) == 0)
+    if (exec_verbose() && (s_gpu.draws % 200) == 0)
         fprintf(stderr, "  [GPU] draw #%u\n", s_gpu.draws);
     s_gpu.verts += s_gpu.idx_count;
 
