@@ -21,6 +21,7 @@
 #include "guest_dirty.h"
 #include "kernel_missing.h"
 #include "nv2a_flip_hold.h"
+#include "../platform/host_thread_name.h"
 #include "platform/host_time.h"   /* xbox_HostNowNs */
 #include <stdio.h>
 #include <stdlib.h>
@@ -1743,6 +1744,7 @@ int xbox_Nv2aPgraphWaitAck(uint32_t timeout_ms) { (void)timeout_ms; return 1; }
 
 static DWORD WINAPI nv2a_ack_thread(LPVOID param)
 {
+    host_thread_name(GetCurrentThread(), L"nv2a-exec");
     volatile uint32_t *regs = (volatile uint32_t *)param;
     while (!InterlockedCompareExchange(&g_nv2a_ack_stop, 0, 0)) {
         /* A flip held for its vblank (nv2a_flip_hold.h): this pass walks
@@ -2671,6 +2673,7 @@ void xbox_PeekSample(const char *label)
 
 static DWORD WINAPI xbox_watchdog_thread(LPVOID unused)
 {
+    host_thread_name(GetCurrentThread(), L"watchdog");
     const uint8_t *mem;
     uint32_t esp, i;
 

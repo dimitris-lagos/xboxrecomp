@@ -48,6 +48,7 @@
 #include <string.h>
 #include <ctype.h>
 #include <wctype.h>
+#include "../platform/host_thread_name.h"
 
 /* Access to recompiled code registers. Per-thread: RECOMP_TLS comes from
  * xbox_memory_layout.h and must match the definitions there -- a plain extern
@@ -770,6 +771,7 @@ void guest_cpu_part(void);
 
 static DWORD WINAPI bridge_thread_main(LPVOID param)
 {
+    host_thread_name(GetCurrentThread(), L"guest");
     struct bridge_thread_start *s = (struct bridge_thread_start *)param;
     recomp_func_t fn = s->fn;
     uint32_t ctx1 = s->ctx1, ctx2 = s->ctx2;
@@ -3054,6 +3056,7 @@ static volatile LONG g_vbl_ack_seen_ms;
 
 static DWORD WINAPI kernel_vblank_ack_thread(LPVOID unused)
 {
+    host_thread_name(GetCurrentThread(), L"vblank-ack");
     int r = XBOX_VBL_ACK_ON_TIME;
 
     (void)unused;
@@ -3967,6 +3970,7 @@ static void kernel_timer_loop_ns(void)
 
 static DWORD WINAPI kernel_timer_thread(LPVOID unused)
 {
+    host_thread_name(GetCurrentThread(), L"kernel-timer");
     int slot = xbox_worker_stack_alloc();
 
     (void)unused;

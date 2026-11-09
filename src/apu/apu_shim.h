@@ -76,12 +76,17 @@ static inline void qemu_cond_timedwait(QemuCond *c, QemuMutex *m, int ms) {
 
 typedef void *(*QemuThreadFunc)(void *arg);
 
+#include "../platform/host_thread_name.h"
+
 #ifndef qemu_thread_create
 static inline void qemu_thread_create(QemuThread *t, const char *name,
                                        void *(*func)(void *), void *arg,
                                        int mode) {
-    (void)name; (void)mode;
+    wchar_t wname[64];
+    (void)mode;
     t->thread = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)func, arg, 0, NULL);
+    if (name && MultiByteToWideChar(CP_UTF8, 0, name, -1, wname, 64))
+        host_thread_name(t->thread, wname);
 }
 #endif
 
