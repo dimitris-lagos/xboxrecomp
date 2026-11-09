@@ -153,6 +153,12 @@ class BinaryImage:
         Code sections get just enough of the fill to finish an instruction
         that starts in the file bytes (an x86 instruction is at most 15
         bytes); more would hand the sweeps zeros to decode as code.
+
+        The result is cached. Building it copies the whole section, and the
+        detection passes ask for a section once per candidate they probe:
+        on Forza Motorsport that was 187,000 copies of a 3 MB .text and a
+        minute of the run. Only an immutable bytes image is cached, and the
+        cache starts over if raw_data is replaced.
         """
         key = (section.raw_addr, section.raw_size, section.virtual_size,
                section.executable)
