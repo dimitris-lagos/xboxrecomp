@@ -275,6 +275,8 @@ typedef struct {
     uint32_t border;                    /* SET_TEXTURE_BORDER_COLOR      */
     int      border_color;              /* FORMAT: BORDER reads `border` */
     int      cube;                      /* FORMAT: six faces, not one    */
+    uint32_t depth;                     /* FORMAT: slices of a volume; 1 */
+    uint32_t slice;                     /* the slice sample_tex reads    */
     int      valid;
 } Texture;
 
@@ -1212,7 +1214,14 @@ static int sample_tex(const Texture *t, uint32_t face_offset,
                         uint32_t px[16]; } cache[4096];
         uint32_t bb = d3d8_format_dxt_block_bytes(fmt);
         uint32_t bx = u >> 2, by = v >> 2, bw = (t->width + 3) >> 2;
-        const uint8_t *blk = mem + base + ((size_t)by * bw + bx) * bb;
+        uint32_t bh = (t->height + 3) >> 2;
+        /* A volume keeps up to four slices together: each block of the
+         * group's first slice is followed by the same block of the others.
+         * Groups of four slices follow one another. */
+        uint32_t d = t->depth > 1 ? t->depth : 1, z = t->slice < d ? t->slice : 0;
+        uint32_t bd = d < 4 ? d : 4;
+        const uint8_t *blk = mem + base
+            + ((((size_t)(z / bd) * bh + by) * bw + bx) * bd + z % bd) * bb;
         uintptr_t key = (uintptr_t)blk;
         size_t slot = ((key / bb) ^ (key >> 16)) & 4095;
         uint64_t raw[2] = {0, 0};
@@ -1220,9 +1229,8 @@ static int sample_tex(const Texture *t, uint32_t face_offset,
         if (cache[slot].key != key || cache[slot].fmt != fmt
             || cache[slot].raw[0] != raw[0] || cache[slot].raw[1] != raw[1]) {
             uint32_t i;
-            for (i = 0; i < 16; i++)
-                d3d8_dxt_decode_texel(mem + base, fmt, bx * 4 + (i & 3),
-                                      by * 4 + (i >> 2), t->width,
+            for (i = 0; i < 16; i++)       /* the block alone, 4 texels wide */
+                d3d8_dxt_decode_texel(blk, fmt, i & 3, i >> 2, 4,
                                       &cache[slot].px[i]);
             cache[slot].key = key;
             cache[slot].fmt = fmt;
@@ -1239,7 +1247,9 @@ static int sample_tex(const Texture *t, uint32_t face_offset,
          * index for every one of them. */
         fmt = linear_twin(fmt);
         p = mem + base;
-        u = swizzle_offset(u, v, t->width, t->height);
+        u = t->depth > 1
+          ? xbox_swizzle_offset_3d(u, v, t->slice, t->width, t->height, t->depth)
+          : swizzle_offset(u, v, t->width, t->height);
     } else {
         p = mem + base + (size_t)v * t->pitch;
     }
@@ -2547,8 +2557,9 @@ static uint32_t tex_face_stride(const Texture *t)
         return (t->pitch * t->height + 127u) & ~127u;
     for (lv = 0; lv < levels; lv++) {
         uint32_t lw = (w >> lv) ? (w >> lv) : 1, lh = (h >> lv) ? (h >> lv) : 1;
-        total += block ? ((lw + 3) / 4) * ((lh + 3) / 4) * block
-                       : lw * lh * tex_texel_bytes(t->color);
+        uint32_t d = t->depth > 1 ? t->depth : 1, ld = (d >> lv) ? (d >> lv) : 1;
+        total += (block ? ((lw + 3) / 4) * ((lh + 3) / 4) * block
+                        : lw * lh * tex_texel_bytes(t->color)) * ld;
     }
     return (total + 127u) & ~127u;
 }
@@ -4341,6 +4352,9 @@ static void tex_stage_method(uint32_t method, uint32_t param)
             t->width  = 1u << ((param >> 20) & 0xF);
             t->height = 1u << ((param >> 24) & 0xF);
         }
+        /* DIMENSIONALITY (bits 4-7) 3 is a volume, BASE_SIZE_P slices deep.
+         * Read as 2D, a volume's slices show through each other in stripes. */
+        t->depth = ((param >> 4) & 0xF) == 3 ? 1u << ((param >> 28) & 0xF) : 1u;
         break;
     case NV097_SET_TEXTURE_PALETTE:
         /* The low six bits carry the DMA context and the entry count. */
