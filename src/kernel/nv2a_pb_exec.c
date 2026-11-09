@@ -3903,6 +3903,11 @@ static void frame_trace_flip(void)
     }
 }
 
+/* Milliseconds the GPU thread spent walking and executing pushbuffer
+ * segments (the ack thread adds them up): what a back end's statistics
+ * compare with the flip interval to tell work from waiting. */
+double g_nv2a_pb_busy_ms;
+
 /* Read once: asked for every method and every draw, and a getenv searches the
  * whole environment. */
 static int exec_verbose(void)
@@ -3922,7 +3927,12 @@ static void draw_primitive(void)
     if (!s_gpu.prim || !s_gpu.idx_count)
         return;
     s_gpu.draws++;
-    if ((s_gpu.draws % 200) == 0)
+    /* A progress line, under RECOMP_PB_EXEC_VERBOSE only: at the default it
+     * was five lines a frame, and the unbuffered stderr writes took a fifth
+     * of the executor thread at 150 frames a second. */
+    if (s_draw_verbose < 0)
+        s_draw_verbose = getenv("RECOMP_PB_EXEC_VERBOSE") != NULL;
+    if (s_draw_verbose && (s_gpu.draws % 200) == 0)
         fprintf(stderr, "  [GPU] draw #%u\n", s_gpu.draws);
     s_gpu.verts += s_gpu.idx_count;
 
