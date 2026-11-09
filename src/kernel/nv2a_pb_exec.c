@@ -4089,9 +4089,12 @@ static void draw_primitive(void)
  * The title's own attribute table is saved and put back: these offsets and
  * strides are ours, and it has not stopped using its.
  *
- * ponytail: each attribute is padded to a whole dword. That is exact for the
- * float and D3DCOLOR formats every inline batch actually uses; a packed
- * sub-dword attribute would need the unpadded layout.
+ * Each attribute takes the bytes its format stores (nv2a_gpu_attr_bytes:
+ * shorts are 2 bytes a component, so a short2 texture coordinate is one
+ * dword) padded to a whole dword. Counting 4 bytes per short component gave
+ * a vertex 4 bytes too long, and every vertex after the first was read from
+ * the wrong place: Forza's tyre smoke (float3 position, D3DCOLOR, short2
+ * texture coordinate) came out as screen-wide streaks.
  */
 static void draw_inline_array(void)
 {
@@ -4104,12 +4107,7 @@ static void draw_inline_array(void)
         uint32_t bytes;
         if (!s_gpu.attr[a].size)
             continue;
-        switch (s_gpu.attr[a].type) {
-        case 0:  bytes = 4;                        break;  /* D3DCOLOR   */
-        case 2:  bytes = 4 * s_gpu.attr[a].size;   break;  /* float      */
-        case 4:  bytes = s_gpu.attr[a].size;       break;  /* ubyte norm */
-        default: bytes = 4 * s_gpu.attr[a].size;   break;
-        }
+        bytes = attr_elem_bytes(&s_gpu.attr[a]);
         s_gpu.attr[a].offset = off;
         off += (bytes + 3u) & ~3u;
     }

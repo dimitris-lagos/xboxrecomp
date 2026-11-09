@@ -476,6 +476,31 @@ int main(void)
         mf(0x0A20, 0.0f); mf(0x0A24, 0.0f);
     }
 
+    /* INLINE_ARRAY with a short2 texture coordinate (particles do this), in
+     * screen space as the CPU path takes inline batches: a vertex is float3 + D3DCOLOR + 2 shorts = 5 dwords. Sizing the shorts as
+     * 4 bytes each made it 6, so the 15 dwords looked like 2 vertices and
+     * nothing was drawn (or, with more vertices, all but the first were read
+     * from the wrong place). */
+    {
+        static const float pos[3][3] = { { 0, 480, 0 }, { 640, 480, 0 }, { 320, 0, 0 } };
+        int before = s_be.draws;
+        m(0x1768, 2);                                 /* attr 2 (normal): off */
+        m(0x1784, 5 | (2 << 4));                      /* attr 9: short2 */
+        m(0x17FC, 5);                                 /* BEGIN_END: triangles */
+        for (i = 0; i < 3; i++) {
+            mf(0x1818, pos[i][0]); mf(0x1818, pos[i][1]); mf(0x1818, pos[i][2]);
+            m(0x1818, 0xFF000010u + i);               /* D3DCOLOR */
+            m(0x1818, (7u << 16) | 3u);               /* s = 3, t = 7 */
+        }
+        m(0x17FC, 0);
+        CHECK(s_be.draws == before + 1);
+        CHECK(s_be.count == 3);
+        CHECK(near_(s_be.v[1].x, 640) && near_(s_be.v[1].y, 480));
+        CHECK(near_(s_be.v[2].x, 320) && near_(s_be.v[2].y, 0));
+        CHECK(s_be.v[1].diffuse == 0xFF000011u && s_be.v[2].diffuse == 0xFF000012u);
+        m(0x1784, 2);                                 /* attr 9: off again */
+    }
+
     /* Clears and flips reach the back end. */
     m(0x1D90, 0xFF102030u);                           /* SET_COLOR_CLEAR_VALUE */
     m(0x1D94, 0xF3);                                  /* CLEAR_SURFACE */

@@ -490,7 +490,6 @@ NTSTATUS __stdcall xbox_NtCreateFile(
          * any other file, and the saves always are. */
         if (xbox_cache_volatile() && xbox_host_path_in_cache(win_path))
             flags_and_attrs |= FILE_ATTRIBUTE_TEMPORARY;
-        DWORD access = xbox_access_to_win32(DesiredAccess);
         WIN32_FILE_ATTRIBUTE_DATA fad;
         /* An overwrite of an existing non-empty file is deferred (see
          * s_overwrite_pending). It needs write access to settle later. */
