@@ -45,4 +45,13 @@ int  apu_wav_close_nowait(int wait_ms);
 
 int  apu_wav_is_open(void);
 
+/* The ring: the last `secs` seconds of what the device is given, kept in
+ * memory for incidents (recomp_incident.h), whether or not a dump is open.
+ * enable allocates it (returns 1 when there is one); push is the frame
+ * thread's, beside apu_wav_write; save writes a WAV of it and never waits
+ * long for the frame thread (on a crash it may be the stopped one). */
+int  apu_wav_ring_enable(int secs);
+void apu_wav_ring_push(const int16_t *samples, int count);
+int  apu_wav_ring_save(const char *path);
+
 #endif /* APU_WAV_H */

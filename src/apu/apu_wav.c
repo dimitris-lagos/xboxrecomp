@@ -206,3 +206,100 @@ int apu_wav_is_open(void)
 {
     return s_fp != NULL;
 }
+
+/* ---- the ring: the last seconds of output, for incidents ---------------- */
+
+#if defined(_WIN32)
+static int16_t *s_ring;             /* frames * channels samples */
+static uint32_t s_ring_frames, s_ring_pos, s_ring_full;
+static volatile LONG s_ring_busy;   /* a save copies it out */
+
+int apu_wav_ring_enable(int secs)
+{
+    if (s_ring || secs <= 0)
+        return s_ring != NULL;
+    s_ring_frames = (uint32_t)secs * APU_WAV_RATE;
+    s_ring = (int16_t *)calloc((size_t)s_ring_frames * APU_WAV_CHANNELS, sizeof *s_ring);
+    return s_ring != NULL;
+}
+
+void apu_wav_ring_push(const int16_t *samples, int count)
+{
+    uint32_t n;
+
+    if (!s_ring || !samples || count <= 0)
+        return;
+    /* A save is copying it: this period is left out of the ring. */
+    if (InterlockedCompareExchange(&s_ring_busy, 1, 0) != 0)
+        return;
+    while (count > 0) {
+        n = s_ring_frames - s_ring_pos;
+        if (n > (uint32_t)count)
+            n = (uint32_t)count;
+        memcpy(s_ring + (size_t)s_ring_pos * APU_WAV_CHANNELS, samples,
+               (size_t)n * APU_WAV_CHANNELS * sizeof *s_ring);
+        s_ring_pos += n;
+        if (s_ring_pos == s_ring_frames) {
+            s_ring_pos = 0;
+            s_ring_full = 1;
+        }
+        samples += n * APU_WAV_CHANNELS;
+        count -= (int)n;
+    }
+    InterlockedExchange(&s_ring_busy, 0);
+}
+
+int apu_wav_ring_save(const char *path)
+{
+    int16_t *copy;
+    uint32_t frames, first, i;
+    uint8_t h[44];
+    FILE *f;
+    int tries;
+
+    if (!s_ring)
+        return 0;
+    /* Never waits long: on a crash the frame thread may be the one stopped. */
+    for (tries = 0; InterlockedCompareExchange(&s_ring_busy, 1, 0) != 0; tries++) {
+        if (tries > 50)
+            return 0;
+        Sleep(1);
+    }
+    frames = s_ring_full ? s_ring_frames : s_ring_pos;
+    first = s_ring_full ? s_ring_pos : 0;
+    copy = (int16_t *)malloc((size_t)frames * FRAME_BYTES + 1);
+    if (copy) {
+        for (i = 0; i < frames; i++) {
+            uint32_t at = (first + i) % s_ring_frames;
+            copy[2 * i] = s_ring[2 * at];
+            copy[2 * i + 1] = s_ring[2 * at + 1];
+        }
+    }
+    InterlockedExchange(&s_ring_busy, 0);
+    if (!copy || !(f = fopen(path, "wb"))) {
+        free(copy);
+        return 0;
+    }
+    memcpy(h, "RIFF", 4);
+    put_le32(h + 4, 36 + frames * FRAME_BYTES);
+    memcpy(h + 8, "WAVEfmt ", 8);
+    put_le32(h + 16, 16);
+    h[20] = 1; h[21] = 0;
+    h[22] = APU_WAV_CHANNELS; h[23] = 0;
+    put_le32(h + 24, APU_WAV_RATE);
+    put_le32(h + 28, APU_WAV_RATE * FRAME_BYTES);
+    h[32] = FRAME_BYTES; h[33] = 0;
+    h[34] = 16; h[35] = 0;
+    memcpy(h + 36, "data", 4);
+    put_le32(h + 40, frames * FRAME_BYTES);
+    fwrite(h, 1, sizeof h, f);
+    fwrite(copy, FRAME_BYTES, frames, f);    /* little-endian hosts only (Windows) */
+    fclose(f);
+    free(copy);
+    return 1;
+}
+#else
+int apu_wav_ring_enable(int secs) { (void)secs; return 0; }
+void apu_wav_ring_push(const int16_t *samples, int count) { (void)samples; (void)count; }
+int apu_wav_ring_save(const char *path) { (void)path; return 0; }
+#endif

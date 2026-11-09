@@ -29,6 +29,7 @@
 #include <pthread.h>
 #include <pthread/qos.h>
 #endif
+#include "../kernel/recomp_incident.h"
 
 /* ============================================================
  * Globals
@@ -529,6 +530,16 @@ typedef struct {
 
 static WaveOutState g_waveout = { 0 };
 
+/* The incident collector (recomp_incident.h): the ring's last seconds. */
+static void apu_incident(const char *dir, const char *reason)
+{
+    char path[700];
+    (void)reason;
+    snprintf(path, sizeof path, "%s/audio-last-30s.wav", dir);
+    if (apu_wav_ring_save(path))
+        fprintf(stderr, "[INCIDENT] audio -> %s\n", path);
+}
+
 void mcpx_apu_monitor_init(MCPXAPUState *d, Error **errp)
 {
     (void)errp;
@@ -544,6 +555,9 @@ void mcpx_apu_monitor_init(MCPXAPUState *d, Error **errp)
         if (wav && *wav)
             apu_wav_open(wav, secs ? atof(secs) : 0.0);
     }
+    /* Incidents (recomp_incident.h) get the last 30 s of the same output. */
+    if (xbox_IncidentOn() && apu_wav_ring_enable(30))
+        xbox_IncidentRegister(apu_incident);
 
     /* Try XAudio2 first (lower latency) */
     if (xa2_init()) {
@@ -938,8 +952,10 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
 
     /* A period dropped while pacing is stalled never reaches the device,
      * so it stays out of the dump too. */
-    if (!(xa2_is_active() && d->pace_stalled))
+    if (!(xa2_is_active() && d->pace_stalled)) {
         apu_wav_write((const int16_t *)period, MIXER_FRAME_SAMPLES);
+        apu_wav_ring_push((const int16_t *)period, MIXER_FRAME_SAMPLES);
+    }
 
     /* RECOMP_MUTE=1: the device gets silence. Everything up to here runs
      * as usual -- the mix, its pacing and the WAV tap above -- so a muted
