@@ -4615,9 +4615,19 @@ static void bridge_NtCreateFile(void)
      * hands them to a real Win32 call, so a bogus one has Windows itself write
      * into Xbox memory. That is how a wild write ends up with a stack inside
      * ntdll and no recompiled frame to blame. */
+    uint64_t t0 = xbox_HostNowNs(), dt;
+
     g_eax = (uint32_t)bridge_create_file_impl(
         handle_va, access, obj_attrs, iostatus,
         file_attrs, share, disposition, options, 1);
+    /* An open the host took long over (a cold directory on a hard disk):
+     * the title's thread waited for it. */
+    dt = xbox_HostNowNs() - t0;
+    if (dt > 15000000ull) {
+        static volatile LONG slow;
+        if (xbox_trace_line(&slow, "[FILE] slow open"))
+            fprintf(stderr, "  [FILE] the open above took %.1f ms\n", dt / 1e6);
+    }
 
     /* FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT. Neither set
      * means the caller wants asynchronous completion on this handle. */
@@ -4993,15 +5003,147 @@ static int bridge_handle_is_async(uint32_t token)
     return 0;
 }
 
-/* Off unless RECOMP_ASYNC_IO is set, so the two behaviours stay comparable
- * rather than one being swapped in blind. */
+/* Asynchronous reads (below): on unless RECOMP_ASYNC_IO=0, which completes
+ * every read on the calling thread as before, for comparison. */
 static int bridge_async_io_enabled(void)
 {
     static int on = -1;
-    if (on < 0)
-        on = getenv("RECOMP_ASYNC_IO") ? 1 : 0;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_ASYNC_IO");
+        on = !(e && e[0] == '0');
+    }
     return on;
 }
+
+#ifdef _WIN32
+/* Asynchronous reads.
+ *
+ * On the console a read on a handle opened without FILE_SYNCHRONOUS_IO_* is
+ * queued: NtReadFile returns STATUS_PENDING at once, the disk fills the
+ * buffer while the title goes on, and the completion writes the status
+ * block and signals the event. Done synchronously here, every such read
+ * cost its caller the disk's time on the spot: a video player that fills
+ * its read-ahead with sixteen 128 KB reads stalled the frame that opened it
+ * (Forza's track previews, 40-90 ms a switch from a hard disk).
+ *
+ * Here a request with an event and an explicit offset is handed to one I/O
+ * thread (a disk serves one request at a time; FIFO keeps their order), which
+ * reads, writes Information and then Status into the block, and sets the
+ * event. A request with an APC routine stays synchronous: its completion
+ * belongs to an alertable wait of the issuing thread, which the deferred-APC
+ * queue models only for that thread. So does a request without an event or
+ * without an offset (one that waits on the file handle, or reads at the file
+ * pointer). The handles are duplicated for the request, so the title may
+ * close its own while the read is in flight. */
+typedef struct AsyncRead {
+    struct AsyncRead *next;
+    HANDLE file, event;
+    uint32_t buffer_va, length, iostatus;
+    LARGE_INTEGER offset;
+} AsyncRead;
+
+static CRITICAL_SECTION s_aio_lock;
+static CONDITION_VARIABLE s_aio_cv;
+static AsyncRead *s_aio_head, *s_aio_tail;
+static HANDLE s_aio_thread;
+static INIT_ONCE s_aio_once = INIT_ONCE_STATIC_INIT;
+static volatile LONG s_aio_queued, s_aio_done, s_aio_max_depth, s_aio_depth;
+
+static DWORD WINAPI async_read_worker(LPVOID arg)
+{
+    (void)arg;
+    host_thread_name(GetCurrentThread(), L"xbox-file-io");
+    for (;;) {
+        AsyncRead *r;
+        XBOX_IO_STATUS_BLOCK ios;
+        NTSTATUS st;
+
+        EnterCriticalSection(&s_aio_lock);
+        while (!s_aio_head)
+            SleepConditionVariableCS(&s_aio_cv, &s_aio_lock, INFINITE);
+        r = s_aio_head;
+        s_aio_head = r->next;
+        if (!s_aio_head)
+            s_aio_tail = NULL;
+        LeaveCriticalSection(&s_aio_lock);
+
+        memset(&ios, 0, sizeof(ios));
+        st = xbox_NtReadFile(r->file, NULL, NULL, NULL, &ios,
+                             XBOX_TO_NATIVE(r->buffer_va), r->length, &r->offset);
+        if ((uint32_t)st >> 30 == 3u)
+            ios.Information = 0;
+        /* Information before Status: a poller (GetOverlappedResult without
+         * waiting) takes the count once the status stops being pending. */
+        if (r->iostatus) {
+            BRIDGE_MEM32(r->iostatus + 4) = (uint32_t)ios.Information;
+            MemoryBarrier();
+            BRIDGE_MEM32(r->iostatus) = (uint32_t)st;
+        }
+        MemoryBarrier();
+        SetEvent(r->event);
+        CloseHandle(r->event);
+        CloseHandle(r->file);
+        free(r);
+        InterlockedIncrement(&s_aio_done);
+        InterlockedDecrement(&s_aio_depth);
+    }
+}
+
+static BOOL CALLBACK async_read_init(PINIT_ONCE o, PVOID p, PVOID *c)
+{
+    (void)o; (void)p; (void)c;
+    InitializeCriticalSection(&s_aio_lock);
+    InitializeConditionVariable(&s_aio_cv);
+    s_aio_thread = CreateThread(NULL, 0, async_read_worker, NULL, 0, NULL);
+    if (s_aio_thread)
+        fprintf(stderr, "  [IO] asynchronous reads: on a file I/O thread (RECOMP_ASYNC_IO=0 completes them in place)\n");
+    return TRUE;
+}
+
+/* Queue the read; 0 when it cannot be (the caller then reads in place). */
+static int async_read_submit(HANDLE file, uint32_t event_token, uint32_t buffer_va,
+                             uint32_t length, const LARGE_INTEGER *offset, uint32_t iostatus)
+{
+    HANDLE ev = bridge_resolve_handle(event_token), me = GetCurrentProcess();
+    AsyncRead *r;
+    LONG depth;
+
+    InitOnceExecuteOnce(&s_aio_once, async_read_init, NULL, NULL);
+    if (!s_aio_thread || !ev || !(r = (AsyncRead *)calloc(1, sizeof *r)))
+        return 0;
+    if (!DuplicateHandle(me, file, me, &r->file, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        free(r);
+        return 0;
+    }
+    if (!DuplicateHandle(me, ev, me, &r->event, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        CloseHandle(r->file);
+        free(r);
+        return 0;
+    }
+    r->buffer_va = buffer_va;
+    r->length = length;
+    r->offset = *offset;
+    r->iostatus = iostatus;
+    /* The event is cleared when the request is queued, as the kernel does,
+     * and the block says pending until the completion writes it. */
+    ResetEvent(ev);
+    if (iostatus)
+        BRIDGE_MEM32(iostatus) = 0x00000103u;      /* STATUS_PENDING */
+    depth = InterlockedIncrement(&s_aio_depth);
+    if (depth > s_aio_max_depth)
+        s_aio_max_depth = depth;
+    InterlockedIncrement(&s_aio_queued);
+    EnterCriticalSection(&s_aio_lock);
+    if (s_aio_tail)
+        s_aio_tail->next = r;
+    else
+        s_aio_head = r;
+    s_aio_tail = r;
+    WakeConditionVariable(&s_aio_cv);
+    LeaveCriticalSection(&s_aio_lock);
+    return 1;
+}
+#endif
 
 /* ── NtReadFile (ordinal 219, 8 args = 32 bytes) ──────── */
 static void bridge_NtReadFile(void)
@@ -5026,6 +5168,27 @@ static void bridge_NtReadFile(void)
         off.HighPart = (LONG)BRIDGE_MEM32(offset_va + 4);
         poff = &off;
     }
+#ifdef _WIN32
+    /* Queued (see async_read_submit) when the title asked for it and waits on
+     * an event. A read at or past the end still fails here and now, as the
+     * kernel's check does before anything is queued (see below). */
+    if (bridge_async_io_enabled() && poff && off.QuadPart >= 0 && length
+        && STACK_ARG(1) && !STACK_ARG(2) && bridge_handle_is_async(STACK_ARG(0))
+        && handle && handle != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER size;
+        if (GetFileSizeEx(handle, &size) && off.QuadPart < size.QuadPart
+            && async_read_submit(handle, STACK_ARG(1), buffer_va, length, &off, iostatus)) {
+            static volatile LONG queued_lines;
+            if (xbox_trace_line(&queued_lines, "[READ] queued")) {
+                fprintf(stderr, "  [READ] from=0x%08X ev=%08X @%lld want=%u queued\n",
+                        g_xbox_kernel_caller, STACK_ARG(1), (long long)off.QuadPart, length);
+                fflush(stderr);
+            }
+            g_eax = 0x00000103u;                /* STATUS_PENDING */
+            return;
+        }
+    }
+#endif
     /* The kernel keeps a file's current byte offset only for a synchronous
      * file object; a read on an asynchronous one leaves it where it was. The
      * host read below moves it to the end of the read, so a title that keeps
