@@ -11146,6 +11146,7 @@ static void kernel_thunk_dispatch_body(void);
  * guest instruction. */
 void guest_cpu_join(void)
 {
+    xbox_SnapshotRegisterThread(NULL);
     xbox_GuestCpuJoin();
 }
 
@@ -11162,10 +11163,13 @@ void guest_cpu_part(void)
 static void kernel_thunk_dispatch(void)
 {
     int slot = g_kernel_dispatch_slot;
-    int held = xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL,
-                                    slot >= 0 && slot < XBOX_KERNEL_THUNK_TABLE_SIZE
-                                    ? g_slot_ordinals[slot] : 0);
+    uint32_t ordinal = slot >= 0 && slot < XBOX_KERNEL_THUNK_TABLE_SIZE
+                     ? g_slot_ordinals[slot] : 0;
+    int held = xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, ordinal);
+    /* What a state snapshot reports this thread is waiting in. */
+    xbox_SnapshotKernelEnter(ordinal);
     kernel_thunk_dispatch_body();
+    xbox_SnapshotKernelLeave();
     if (held)
         xbox_GuestCpuAcquire();
 }

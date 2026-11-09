@@ -27,6 +27,12 @@ get_filename_component(XBOXRECOMP_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOL
 add_library(recomp_exit_hook STATIC recomp_exit_hook.c)
 target_include_directories(recomp_exit_hook PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
+# recomp_snapshot_hook: frame progress and snapshot requests from the D3D and
+# video libraries to the kernel's state snapshot (recomp_snapshot_hook.h),
+# for the same reason: those libraries link without the kernel.
+add_library(recomp_snapshot_hook STATIC recomp_snapshot_hook.c)
+target_include_directories(recomp_snapshot_hook PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
 # host_time: the host's monotonic clock and the timer thread's sleep
 # (host_time.h). A real library on every host, carried by platform to every
 # library of the runtime.
@@ -40,7 +46,7 @@ if(WIN32)
     add_library(platform INTERFACE)
     target_link_libraries(platform INTERFACE host_time)
     target_include_directories(platform INTERFACE ${XBOXRECOMP_SRC_DIR})
-    target_link_libraries(platform INTERFACE recomp_exit_hook)
+    target_link_libraries(platform INTERFACE recomp_exit_hook recomp_snapshot_hook)
 else()
     add_library(platform STATIC win32_compat.c)
     target_include_directories(platform PUBLIC
@@ -48,7 +54,7 @@ else()
         ${CMAKE_CURRENT_SOURCE_DIR}
     )
     find_package(Threads REQUIRED)
-    target_link_libraries(platform PUBLIC Threads::Threads recomp_exit_hook host_time)
+    target_link_libraries(platform PUBLIC Threads::Threads recomp_exit_hook recomp_snapshot_hook host_time)
     if(NOT APPLE)
         target_link_libraries(platform PUBLIC m)   # feclearexcept etc.; libSystem has them on macOS
     endif()

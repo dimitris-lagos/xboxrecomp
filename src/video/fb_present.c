@@ -40,6 +40,7 @@
 #include "keyboard.h"   /* src/input */
 #include "gpu_present.h"
 #include "recomp_exit_hook.h"   /* src/platform */
+#include "recomp_snapshot_hook.h"   /* src/platform: F12 */
 #include <stdbool.h>
 #include "pvideo_scanout.h"
 #include "../nv2a/nv2a_mmio_hook.h"
@@ -280,6 +281,13 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     }
     if (m == WM_SYSKEYDOWN && w == VK_RETURN)
         return 0;                       /* auto-repeat of Alt+Enter */
+    /* F12: a state snapshot (src/kernel/recomp_snapshot.c), when they are on.
+     * First press only; it does not reach the key table. */
+    if (m == WM_KEYDOWN && w == VK_F12) {
+        if (!(l & (1 << 30)))
+            recomp_snapshot_request("key");
+        return 0;
+    }
     switch (m) {
     case WM_CLOSE:
     case WM_DESTROY:

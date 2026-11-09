@@ -4912,6 +4912,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                          : s_gpu.flip_write + 1;
         s_gpu.flips++;
         frame_trace_flip();
+        recomp_snapshot_note_frame();   /* progress, for the stall snapshot */
         return;
 
     case NV097_FLIP_STALL: {

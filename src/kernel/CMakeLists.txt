@@ -23,6 +23,11 @@ set(KERNEL_SOURCES
     kernel_thunks.c
     kernel_bridge.c
     xbox_memory_layout.c
+    recomp_fiber.c
+    recomp_snapshot.c
+    recomp_incident.c
+    recomp_debug_view.c
+    recomp_debug_window.c
     guest_vmem.c
     guest_dirty.c
     icall_feedback.c

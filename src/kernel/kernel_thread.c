@@ -509,9 +509,12 @@ DWORD_PTR xbox_GuestCpuMask(void)
 void xbox_GuestThreadPin(const char *role)
 {
     static int announced, failed;
-    DWORD_PTR mask = xbox_GuestCpuMask();
+    DWORD_PTR mask;
     int core = 0;
 
+    /* The role a state snapshot names this thread by. */
+    xbox_SnapshotRegisterThread(role);
+    mask = xbox_GuestCpuMask();
     if (!mask)
         return;
     while (!((mask >> core) & 1))

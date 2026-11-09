@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "recomp_exit_hook.h"
+#include "recomp_snapshot_hook.h"
 
 /* ================================================================
  * Internal device state
@@ -130,6 +131,7 @@ static HRESULT d3d8_present(void)
     }
     hr = IDXGISwapChain_Present(g_device_state.swap_chain, 1, 0);
     d3d8_gamma_end(g_device_state.default_rtv);
+    recomp_snapshot_note_frame();       /* progress, for the stall snapshot */
     return hr;
 }
 

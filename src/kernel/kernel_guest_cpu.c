@@ -456,6 +456,9 @@ void xbox_GuestCpuPreempt(uint32_t va)
  * call. 1 when this took it, for the leave. */
 int xbox_GuestCpuEnterCallback(void)
 {
+    /* Guest code from here, for a state snapshot (recomp_snapshot.c): the
+     * kernel call around it is not what the thread is waiting in. */
+    xbox_SnapshotGuestEnter();
     if (!t_guest || t_held || !xbox_GuestCpuOn())
         return 0;
     guest_cpu_acquire(1);
@@ -464,6 +467,7 @@ int xbox_GuestCpuEnterCallback(void)
 
 void xbox_GuestCpuLeaveCallback(int took)
 {
+    xbox_SnapshotGuestLeave();
     if (took && t_held)
         guest_cpu_soft_release(XBOX_GUEST_CPU_CALLBACK, 0, 0);
 }

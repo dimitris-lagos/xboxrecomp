@@ -31,6 +31,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include "recomp_snapshot_hook.h"
 
 #ifndef D3D_OK
 #define D3D_OK ((HRESULT)0)
@@ -549,6 +550,7 @@ static HRESULT __stdcall dev_Present(IDirect3DDevice8 *s, const RECT *src, const
 {
     (void)s;(void)src;(void)dst;(void)hwnd;(void)dirty;
     SDL_GL_SwapWindow(g.window);
+    recomp_snapshot_note_frame();       /* progress, for the stall snapshot */
     /* Pump events so the window stays responsive. Quit closes the window
      * but leaves the process running until the game's loop notices. */
     SDL_Event ev;
