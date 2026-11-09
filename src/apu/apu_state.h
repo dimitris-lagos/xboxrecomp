@@ -390,6 +390,7 @@ typedef struct MCPXAPUVoiceFilter {
     float rs_last[2], rs_next[2], rs_pos;
     int   rs_have;
     sv_filter svf[2];
+    float peq_s1, peq_s2;   /* the parametric EQ band's state (mono 2D voices) */
     HrtfFilter hrtf;
     float gain_prev[8];     /* each bin's gain at the end of the last frame */
     bool gain_valid;

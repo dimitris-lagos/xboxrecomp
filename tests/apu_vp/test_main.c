@@ -11,7 +11,9 @@
  *     ramping across the frame.
  *   - mono_hrtf_*: a mono 3D voice was filtered into two HRTF channels, but
  *     the bin mixer still selected channels using the one-channel source
- *     format and copied the left result into every bin.
+ *     format and copied the left result into every bin; then it alternated
+ *     the ears over DirectSound's FL, BL, FR, BR submix slots, so the left
+ *     ear fed both front bins.
  *   - voice_fields_*: voice_set_mask was a plain read-modify-write, so the
  *     frame thread's envelope write could put back a VOICE_OFF's active bit.
  *   - idle_traps_*: each frame trapped on the first idle voice in the list,
@@ -22,6 +24,8 @@
  *     on an idle voice, beside the ISR taking that voice out of its list.
  *   - self_linked_*: an idle voice the ISR had linked to itself but left
  *     reachable took every trap, and the idle voices after it never got one.
+ *   - peq_*: filter modes 2 and 3 (parametric EQ, and DLS2 plus EQ) left the
+ *     EQ out.
  *
  * Run with: ctest --test-dir <build> */
 #include "../../src/apu/apu_vp.c"
@@ -218,15 +222,16 @@ static void gain_ramps_across_a_frame(void)
     }
 }
 
+/* DirectSound sets the HRTF submixes to front-left, back-left, front-right,
+ * back-right (SET_HRTF_SUBMIXES 6, 8, 7, 9): the left ear feeds the first
+ * two slots and the right ear the last two. Slots 0 and 2 are audible here. */
 static void mono_hrtf_keeps_binaural_channels(void)
 {
     static MCPXAPUState d;
     static float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
     const uint16_t v = 0;
-    const uint32_t vola_binaural =
-        0xFFFFFFFFu &
-        ~NV_PAVS_VOICE_TAR_VOLA_VOLUME0 &
-        ~NV_PAVS_VOICE_TAR_VOLA_VOLUME1;
+    const uint32_t vola_slot0 = 0xFFFFFFFFu & ~NV_PAVS_VOICE_TAR_VOLA_VOLUME0;
+    const uint32_t volb_slot2 = 0xFFFFFFFFu & ~NV_PAVS_VOICE_TAR_VOLB_VOLUME2;
     HrtfFilter *hrtf;
 
     memset(s_ram, 0, RAM_SIZE);
@@ -234,8 +239,8 @@ static void mono_hrtf_keeps_binaural_channels(void)
     memset(mixbins, 0, sizeof(mixbins));
     d.regs[NV_PAPU_VPVADDR] = VOICE_BASE;
     d.vp.hrtf_submix[0] = 6;
-    d.vp.hrtf_submix[1] = 7;
-    d.vp.hrtf_submix[2] = 8;
+    d.vp.hrtf_submix[1] = 8;
+    d.vp.hrtf_submix[2] = 7;
     d.vp.hrtf_submix[3] = 9;
 
     set_voice_reg(v, NV_PAVS_VOICE_CFG_FMT,
@@ -243,8 +248,8 @@ static void mono_hrtf_keeps_binaural_channels(void)
     set_voice_reg(v, NV_PAVS_VOICE_PAR_STATE,
                   NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
     set_voice_reg(v, NV_PAVS_VOICE_CFG_HRTF_TARGET, 0);
-    set_voice_reg(v, NV_PAVS_VOICE_TAR_VOLA, vola_binaural);
-    set_voice_reg(v, NV_PAVS_VOICE_TAR_VOLB, 0xFFFFFFFFu);
+    set_voice_reg(v, NV_PAVS_VOICE_TAR_VOLA, vola_slot0);
+    set_voice_reg(v, NV_PAVS_VOICE_TAR_VOLB, volb_slot2);
     set_voice_reg(v, NV_PAVS_VOICE_TAR_VOLC, 0xFFFFFFFFu);
     for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++)
         mixbins[20][i] = 1.0f;
@@ -505,6 +510,76 @@ static void self_linked_idle_voice_is_cut_out(void)
           "0x13 still links to the self-linked 0x17");
 }
 
+/* Voice 100, a mono 2D multipass voice reading mixbin 20, with the
+ * parametric EQ (filter mode 2) set to `fcb` and width code `qcode`, fed a
+ * 0.25 sine at `freq` Hz for 300 frames: its settled peak in bin 1, relative
+ * to the input. */
+static float peq_gain_at(uint32_t fcb, unsigned qcode, float freq)
+{
+    static MCPXAPUState d;
+    static float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
+    const uint16_t v = 100;
+    float peak = 0.0f;
+    int n = 0;
+
+    memset(s_ram, 0, RAM_SIZE);
+    memset(&d, 0, sizeof(d));
+    memset(mixbins, 0, sizeof(mixbins));
+    d.regs[NV_PAPU_VPVADDR] = VOICE_BASE;
+    set_voice_reg(v, NV_PAVS_VOICE_CFG_FMT,
+                  NV_PAVS_VOICE_CFG_FMT_MULTIPASS | (20u << 16));
+    set_voice_reg(v, NV_PAVS_VOICE_PAR_STATE,
+                  NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
+    set_voice_reg(v, NV_PAVS_VOICE_CFG_VBIN, 1);
+    set_voice_reg(v, NV_PAVS_VOICE_TAR_VOLA,
+                  0xFFFFFFFFu & ~NV_PAVS_VOICE_TAR_VOLA_VOLUME0);
+    set_voice_reg(v, NV_PAVS_VOICE_TAR_VOLB, 0xFFFFFFFFu);
+    set_voice_reg(v, NV_PAVS_VOICE_TAR_VOLC, 0xFFFFFFFFu);
+    set_voice_reg(v, NV_PAVS_VOICE_CFG_MISC, (2u << 16) | (qcode << 18));
+    set_voice_reg(v, NV_PAVS_VOICE_TAR_FCB, fcb);
+    for (int f = 0; f < 300; f++) {
+        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++, n++)
+            mixbins[20][i] = 0.25f * sinf(6.2831853f * freq * n / 48000.0f);
+        memset(mixbins[1], 0, sizeof(mixbins[1]));
+        voice_process(&d, mixbins, d.vp.sample_buf, v, 0);
+        if (f >= 250)
+            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++)
+                peak = fmaxf(peak, fabsf(mixbins[1][i]));
+    }
+    return peak / 0.25f;
+}
+
+/* The centre code DirectSound computes for `freq`: 4096 * log2(2 sin(pi f / fs)). */
+static uint32_t peq_centre(float freq)
+{
+    return (uint32_t)(int32_t)lrintf(
+        4096.0f * log2f(2.0f * sinf(3.14159265f * freq / 48000.0f))) & 0xFFFF;
+}
+
+static void peq_band_follows_the_documented_fields(void)
+{
+    const uint32_t c = peq_centre(1000.0f);
+    float g;
+
+    g = peq_gain_at(0x4000u << 16 | c, 0, 1000.0f);
+    CHECK(fabsf(g - 2.0f) < 0.06f, "gain 0x4000 at the centre: %f, expected 2", g);
+    g = peq_gain_at(0x4000u << 16 | c, 0, 8000.0f);
+    CHECK(g < 1.1f, "gain 0x4000 three octaves above the centre: %f, expected near 1", g);
+    /* Width code 0 is the narrowest (Q 1), 7 the widest (Q 1/128). */
+    CHECK(peq_gain_at(0x4000u << 16 | c, 1, 2000.0f) >
+              peq_gain_at(0x4000u << 16 | c, 0, 2000.0f) + 0.1f,
+          "width code 1 is not wider than code 0");
+    g = peq_gain_at(0x4000u << 16 | c, 7, 4000.0f);
+    CHECK(g > 1.8f, "width code 7 two octaves away: %f, expected near 2", g);
+    g = peq_gain_at(0x4000u << 16 | c, 7, 250.0f);
+    CHECK(g > 1.8f, "width code 7 two octaves below: %f, expected near 2", g);
+    /* Cuts run from none at 0xC000 to the deepest at 0xDFFF. */
+    g = peq_gain_at(0xC000u << 16 | c, 0, 1000.0f);
+    CHECK(fabsf(g - 1.0f) < 0.03f, "gain 0xC000 at the centre: %f, expected 1", g);
+    g = peq_gain_at(0xDFFFu << 16 | c, 0, 1000.0f);
+    CHECK(g < 0.05f, "gain 0xDFFF at the centre: %f, expected a deep cut", g);
+}
+
 int main(void)
 {
     s_ram = (uint8_t *)calloc(1, RAM_SIZE);
@@ -520,6 +595,7 @@ int main(void)
     ssl_empty_list_passes_on();
     fe_methods_wait_while_trapped();
     self_linked_idle_voice_is_cut_out();
+    peq_band_follows_the_documented_fields();
 
     free(s_ram);
     if (s_failures) {
@@ -533,6 +609,7 @@ int main(void)
          "idle-voice traps take turns; "
          "a stream voice passes through an empty segment list; "
          "methods wait while the front end is trapped; "
-         "a self-linked idle voice is cut out of its list.");
+         "a self-linked idle voice is cut out of its list; "
+         "the parametric EQ follows its documented centre, gain and width.");
     return 0;
 }

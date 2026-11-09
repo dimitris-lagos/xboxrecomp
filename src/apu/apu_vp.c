@@ -874,10 +874,13 @@ struct VpVoiceStat {
     uint8_t  list;          /* voice list (0 2D, 1 3D, 2 MP) and position in the frame */
     uint16_t order;
     uint8_t  fmode;         /* filter mode and the raw filter target words */
+    uint8_t  peqq;          /* the EQ's width field, CFG_MISC bits 18-20 */
     uint32_t fca, fcb;
+    uint16_t hrtf;          /* 3D voices: the HRTF entry, HRTF_NULL_HANDLE if none */
     const char *cls;
 };
 static struct VpVoiceStat s_vstat[MCPX_HW_MAX_VOICES];
+static const MCPXAPUState *s_vstat_dev; /* for the HRTF entries in the report */
 static int s_vstat_on = -1;
 static int s_trace_full;            /* RECOMP_APU_TRACE, not RECOMP_APU_VSTAT alone */
 static unsigned s_vorder;           /* voices processed so far in this frame */
@@ -971,6 +974,19 @@ static void vp_stat_report(void)
         if (s_vdump_all[v]) fflush(s_vdump_all[v]);
     if (s_vstat_on <= 0) return;
     s_vstat_secs++;
+    if (s_vstat_dev) {
+        /* Every bin's headroom (a right shift when a voice mixes in) and the
+         * HRTF submixes' own. */
+        char line[400];
+        int n = 0;
+        for (int b = 0; b < NUM_MIXBINS; b++)
+            if (s_vstat_dev->vp.submix_headroom[b])
+                n += snprintf(line + n, sizeof(line) - n, " %d:%u", b,
+                              s_vstat_dev->vp.submix_headroom[b]);
+        line[n] = 0;
+        fprintf(stderr, "[APU-VSTAT] t=%us headroom hrtf %u, bins with headroom:%s\n",
+                s_vstat_secs, s_vstat_dev->vp.hrtf_headroom, n ? line : " none");
+    }
     for (unsigned v = 0; v < MCPX_HW_MAX_VOICES; v++) {
         struct VpVoiceStat *s = &s_vstat[v];
         if (!s->frames) continue;
@@ -986,11 +1002,35 @@ static void vp_stat_report(void)
                 s->rate, s->ea, s->vol0, s->vol1, s->bin0, s->bin1, s->addr,
                 s->cls ? s->cls : "?", s->frames,
                 sqrt(s->sq / s->frames) * 32768.0, (double)s->zc / s->frames);
-        fprintf(stderr, "[APU-VSTAT]   v=%u list %u order %u fmode %u fca %08X fcb %08X bins %u:%03X %u:%03X %u:%03X %u:%03X %u:%03X %u:%03X %u:%03X %u:%03X\n",
-                v, s->list, s->order, s->fmode, s->fca, s->fcb,
+        fprintf(stderr, "[APU-VSTAT]   v=%u list %u order %u fmode %u q %u fca %08X fcb %08X bins %u:%03X %u:%03X %u:%03X %u:%03X %u:%03X %u:%03X %u:%03X %u:%03X\n",
+                v, s->list, s->order, s->fmode, s->peqq, s->fca, s->fcb,
                 s->bins[0], s->vols[0], s->bins[1], s->vols[1], s->bins[2], s->vols[2],
                 s->bins[3], s->vols[3], s->bins[4], s->vols[4], s->bins[5], s->vols[5],
                 s->bins[6], s->vols[6], s->bins[7], s->vols[7]);
+        if (v < MCPX_HW_MAX_3D_VOICES && s_vstat_dev && s->hrtf < HRTF_ENTRY_COUNT) {
+            /* The entry's impulse responses as the title wrote them: the sum
+             * of magnitudes (what the filter divides each ear by) and the
+             * gain at a few frequencies, raw. */
+            static const float freqs[4] = { 0.0f, 250.0f, 1000.0f, 4000.0f };
+            const float (*h)[HRTF_NUM_TAPS] = s_vstat_dev->vp.hrtf.entries[s->hrtf].hrir;
+            float l1[2] = { 0, 0 }, g[2][4];
+            for (int c = 0; c < 2; c++) {
+                for (int k = 0; k < HRTF_NUM_TAPS; k++) l1[c] += fabsf(h[c][k]);
+                for (int f = 0; f < 4; f++) {
+                    float w = 6.2831853f * freqs[f] / 48000.0f, re = 0, im = 0;
+                    for (int k = 0; k < HRTF_NUM_TAPS; k++) {
+                        re += h[c][k] * cosf(w * k);
+                        im -= h[c][k] * sinf(w * k);
+                    }
+                    g[c][f] = sqrtf(re * re + im * im);
+                }
+            }
+            fprintf(stderr, "[APU-VSTAT]   v=%u hrtf %u itd %.1f | L sum|h| %.2f gain 0/250/1k/4k %.2f %.2f %.2f %.2f"
+                    " | R sum|h| %.2f gain %.2f %.2f %.2f %.2f\n",
+                    v, s->hrtf, s_vstat_dev->vp.hrtf.entries[s->hrtf].itd,
+                    l1[0], g[0][0], g[0][1], g[0][2], g[0][3],
+                    l1[1], g[1][0], g[1][1], g[1][2], g[1][3]);
+        }
         s->frames = 0; s->zc = 0; s->sq = 0;
     }
 }
@@ -1711,8 +1751,15 @@ static void voice_process(MCPXAPUState *d,
         s_vstat[v].order = (uint16_t)s_vorder;
         s_vstat[v].fmode = (uint8_t)voice_get_mask(d, v, NV_PAVS_VOICE_CFG_MISC,
                                                    NV_PAVS_VOICE_CFG_MISC_FMODE);
+        s_vstat[v].peqq = (uint8_t)((voice_get_mask(d, v, NV_PAVS_VOICE_CFG_MISC,
+                                                     0xFFFFFFFF) >> 18) & 7);
         s_vstat[v].fca = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_FCA, 0xFFFFFFFF);
         s_vstat[v].fcb = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_FCB, 0xFFFFFFFF);
+        s_vstat[v].hrtf = v < MCPX_HW_MAX_3D_VOICES
+            ? (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_CFG_HRTF_TARGET,
+                                       NV_PAVS_VOICE_CFG_HRTF_TARGET_HANDLE)
+            : HRTF_NULL_HANDLE;
+        s_vstat_dev = d;
     }
     s_vorder++;
 
@@ -1753,6 +1800,54 @@ static void voice_process(MCPXAPUState *d,
                 }
                 samples[i][ch] = fminf(fmaxf(samples[i][ch], -1.0f), 1.0f);
             }
+        }
+    }
+
+    /* Parametric EQ: DSFILTER_MODE_PARAMEQ (2), and the EQ half of
+     * DSFILTER_MODE_MULTI (3, after the DLS2 lowpass above), on mono 2D
+     * voices. One peaking band: x + g * band, the band normalised to unity
+     * at its centre. DirectSound's SetFilter puts the centre in FCB's low
+     * word (the same octave code as the DLS2 cutoff: 4096 * log2(2 sin(pi f
+     * / 48000))), the gain in its high word and the width in CFG_MISC bits
+     * 18-20. As the XDK documents them: the width code n gives Q = 2^-n (0
+     * narrowest, 7 widest); 0x0000-0x7FFF boosts (0x4000 taken as +1, the
+     * scale is not documented) and 0xC000-0xDFFF cuts, from none at 0xC000
+     * to the deepest at 0xDFFF; other values do nothing here. The band
+     * comes from a trapezoidal state-variable filter, stable at every width.
+     * Without it a title that shapes a sound with the EQ -- an engine whose
+     * layers are boosted as the revs change -- loses that boost and follows
+     * the lowpass alone. RECOMP_APU_PEQ=0 leaves the EQ out. */
+    static int peq_on = -1;
+    if (peq_on < 0) {
+        const char *e = getenv("RECOMP_APU_PEQ");
+        peq_on = !(e && e[0] == '0');
+    }
+    if (peq_on && v >= MCPX_HW_MAX_3D_VOICES && !stereo && (fmode & 2)) {
+        uint32_t fcb = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_FCB, 0xFFFFFFFF);
+        uint32_t misc = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_MISC, 0xFFFFFFFF);
+        uint16_t gw = (uint16_t)(fcb >> 16);
+        float gain = gw < 0x8000 ? gw / 16384.0f
+                   : (gw >= 0xC000 && gw < 0xE000) ? -(gw - 0xC000) / 8192.0f : 0.0f;
+        if (gain != 0.0f) {
+            float half = 0.5f * powf(2.0f, (int16_t)(fcb & 0xFFFF) / 4096.0f);
+            float w = asinf(clampf(half, 0.0001f, 0.999f));    /* pi f / 48000 */
+            float g = tanf(fminf(w, 1.5f));
+            float k = ldexpf(1.0f, (int)((misc >> 18) & 7));    /* 1 / Q */
+            float a1 = 1.0f / (1.0f + g * (g + k)), a2 = g * a1, a3 = g * a2;
+            MCPXAPUVoiceFilter *pf = &d->vp.filters[v];
+            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+                float x = samples[i][0];
+                float v3 = x - pf->peq_s2;
+                float v1 = a1 * pf->peq_s1 + a2 * v3;
+                float v2 = pf->peq_s2 + a2 * pf->peq_s1 + a3 * v3;
+                float y;
+                pf->peq_s1 = 2.0f * v1 - pf->peq_s1;
+                pf->peq_s2 = 2.0f * v2 - pf->peq_s2;
+                y = fminf(fmaxf(x + gain * k * v1, -1.0f), 1.0f);
+                samples[i][0] = samples[i][1] = y;
+            }
+        } else {
+            d->vp.filters[v].peq_s1 = d->vp.filters[v].peq_s2 = 0.0f;
         }
     }
 
