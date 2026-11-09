@@ -175,11 +175,17 @@ static inline void setup_svf(sv_filter *sv, float fc, float q, int t) {
     }
 }
 
+/* The voice filter's coefficients are those of this filter: f = 2 sin(pi fc
+ * / 48000) and the damping q = 10^(-dB/20) for a DLS2 resonance of dB, the
+ * lowpass at 0 dB below the cutoff and dB above it at the cutoff, as DLS2
+ * defines resonance. The input is not scaled by the resonance (qnrm, kept
+ * for reference) and the band is not soft-limited: both took the whole
+ * response down as the resonance rose -- 11 dB at +17 dB, where a title
+ * raises the resonance to make an engine layer louder -- and 3 dB with
+ * none. */
 static inline float run_svf(sv_filter *sv, float in) {
     float out;
-    in = sv->qnrm * in;
     for (int i = 0; i < F_R; i++) {
-        sv->b = flush_to_zero(sv->b - sv->b * sv->b * sv->b * 0.001f);
         sv->h = flush_to_zero(in - sv->l - sv->q * sv->b);
         sv->b = sv->b + sv->f * sv->h;
         sv->l = flush_to_zero(sv->l + sv->f * sv->b);

@@ -1798,7 +1798,10 @@ static void voice_process(MCPXAPUState *d,
                     if (a > s_flt.out_peak) s_flt.out_peak = a;
                     if (a > 1.0f) s_flt.clamped++;
                 }
-                samples[i][ch] = fminf(fmaxf(samples[i][ch], -1.0f), 1.0f);
+                /* Not clipped here: a resonant lowpass peaks above full
+                 * scale before the voice's volume brings it down, and a
+                 * title tunes those together. The mixbins are limited where
+                 * they meet the DSP. */
             }
         }
     }
@@ -1843,7 +1846,7 @@ static void voice_process(MCPXAPUState *d,
                 float y;
                 pf->peq_s1 = 2.0f * v1 - pf->peq_s1;
                 pf->peq_s2 = 2.0f * v2 - pf->peq_s2;
-                y = fminf(fmaxf(x + gain * k * v1, -1.0f), 1.0f);
+                y = x + gain * k * v1;     /* not clipped: as the lowpass */
                 samples[i][0] = samples[i][1] = y;
             }
         } else {
@@ -2071,7 +2074,8 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
     s_flt.in_frame = 0;
     if (++s_flt.frames % 16384 == 1) {
         fprintf(stderr, "[APU-VP] low-pass: %u voice frames filtered, input peak %.2f, output"
-                        " peak %.2f, %u samples clamped after the filter; fc max %.3f, q min %.3f\n",
+                        " peak %.2f, %u samples above full scale after the filter; fc max %.3f,"
+                        " q min %.3f\n",
                 s_flt.voice_frames, s_flt.in_peak, s_flt.out_peak, s_flt.clamped,
                 s_flt.fc_max, s_flt.q_min);
         fprintf(stderr, "[APU-VP] voices: %u voice frames mixed, at most %u in a frame;"

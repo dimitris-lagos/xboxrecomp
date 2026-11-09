@@ -26,6 +26,8 @@
  *     reachable took every trap, and the idle voices after it never got one.
  *   - peq_*: filter modes 2 and 3 (parametric EQ, and DLS2 plus EQ) left the
  *     EQ out.
+ *   - dls2_*: the lowpass scaled its input down by the resonance, so the
+ *     whole response fell 3 dB with none and 11 dB at +17 dB.
  *
  * Run with: ctest --test-dir <build> */
 #include "../../src/apu/apu_vp.c"
@@ -510,11 +512,12 @@ static void self_linked_idle_voice_is_cut_out(void)
           "0x13 still links to the self-linked 0x17");
 }
 
-/* Voice 100, a mono 2D multipass voice reading mixbin 20, with the
- * parametric EQ (filter mode 2) set to `fcb` and width code `qcode`, fed a
+/* Voice 100, a mono 2D multipass voice reading mixbin 20, with filter mode
+ * `fmode`, coefficients `fca` and `fcb` and EQ width code `qcode`, fed a
  * 0.25 sine at `freq` Hz for 300 frames: its settled peak in bin 1, relative
  * to the input. */
-static float peq_gain_at(uint32_t fcb, unsigned qcode, float freq)
+static float filter_gain_at(unsigned fmode, uint32_t fca, uint32_t fcb,
+                            unsigned qcode, float freq)
 {
     static MCPXAPUState d;
     static float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
@@ -535,7 +538,8 @@ static float peq_gain_at(uint32_t fcb, unsigned qcode, float freq)
                   0xFFFFFFFFu & ~NV_PAVS_VOICE_TAR_VOLA_VOLUME0);
     set_voice_reg(v, NV_PAVS_VOICE_TAR_VOLB, 0xFFFFFFFFu);
     set_voice_reg(v, NV_PAVS_VOICE_TAR_VOLC, 0xFFFFFFFFu);
-    set_voice_reg(v, NV_PAVS_VOICE_CFG_MISC, (2u << 16) | (qcode << 18));
+    set_voice_reg(v, NV_PAVS_VOICE_CFG_MISC, (fmode << 16) | (qcode << 18));
+    set_voice_reg(v, NV_PAVS_VOICE_TAR_FCA, fca);
     set_voice_reg(v, NV_PAVS_VOICE_TAR_FCB, fcb);
     for (int f = 0; f < 300; f++) {
         for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++, n++)
@@ -549,11 +553,35 @@ static float peq_gain_at(uint32_t fcb, unsigned qcode, float freq)
     return peak / 0.25f;
 }
 
+static float peq_gain_at(uint32_t fcb, unsigned qcode, float freq)
+{
+    return filter_gain_at(2, 0, fcb, qcode, freq);
+}
+
 /* The centre code DirectSound computes for `freq`: 4096 * log2(2 sin(pi f / fs)). */
 static uint32_t peq_centre(float freq)
 {
     return (uint32_t)(int32_t)lrintf(
         4096.0f * log2f(2.0f * sinf(3.14159265f * freq / 48000.0f))) & 0xFFFF;
+}
+
+/* DLS2 (filter mode 1): FCA low word the cutoff (the same octave code),
+ * high word the resonance 0x8000 * 10^(-dB/20). DLS2 defines the lowpass at
+ * 0 dB below the cutoff and the resonance as its gain at the cutoff. */
+static void dls2_lowpass_keeps_its_passband(void)
+{
+    const uint32_t c = peq_centre(450.0f);
+    const uint32_t res0 = 0x8000u, res12 = 0x2026u;    /* 0 dB, +12 dB */
+    float g;
+
+    g = filter_gain_at(1, res0 << 16 | c, 0, 0, 100.0f);
+    CHECK(fabsf(g - 1.0f) < 0.05f, "no resonance, 100 Hz under a 450 Hz cutoff: %f, expected 1", g);
+    g = filter_gain_at(1, res0 << 16 | c, 0, 0, 3600.0f);
+    CHECK(g < 0.03f, "no resonance, three octaves above the cutoff: %f, expected < 0.03", g);
+    g = filter_gain_at(1, res12 << 16 | c, 0, 0, 100.0f);
+    CHECK(fabsf(g - 1.0f) < 0.1f, "+12 dB resonance, 100 Hz: %f, expected about 1", g);
+    g = filter_gain_at(1, res12 << 16 | c, 0, 0, 450.0f);
+    CHECK(g > 3.4f && g < 4.6f, "+12 dB resonance at the cutoff: %f, expected about 4", g);
 }
 
 static void peq_band_follows_the_documented_fields(void)
@@ -596,6 +624,7 @@ int main(void)
     fe_methods_wait_while_trapped();
     self_linked_idle_voice_is_cut_out();
     peq_band_follows_the_documented_fields();
+    dls2_lowpass_keeps_its_passband();
 
     free(s_ram);
     if (s_failures) {
@@ -610,6 +639,7 @@ int main(void)
          "a stream voice passes through an empty segment list; "
          "methods wait while the front end is trapped; "
          "a self-linked idle voice is cut out of its list; "
-         "the parametric EQ follows its documented centre, gain and width.");
+         "the parametric EQ follows its documented centre, gain and width; "
+         "the DLS2 lowpass keeps 0 dB below its cutoff and its resonance at it.");
     return 0;
 }
