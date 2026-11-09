@@ -24,6 +24,7 @@
 
 #include "apu_state.h"
 #include "fpconv.h"
+#include "../kernel/xbox_memory_layout.h"   /* xbox_GetMemoryOffset */
 
 #include <stdlib.h>
 #include <string.h>
@@ -189,6 +190,94 @@ static uint32_t *dsp_ack_auto_slot(MCPXAPUState *d)
                 page + GP_DOORBELL_OFFSET);
     }
     return (uint32_t *)(mcpx_apu_phys(page) + GP_DOORBELL_OFFSET);
+}
+
+/* ── The DSP boot ROM's program load ─────────────────────────────────────
+ *
+ * When a GP or EP leaves reset its boot ROM DMAs the first 0x800 words of
+ * the DSP's scratch memory (the pages its xSADDR scatter-gather table maps,
+ * where the driver put the program) into P memory, as xemu's dsp_bootstrap
+ * does. The DSPs do not run here, but their P memory is still read: the
+ * GP and EP windows above the trapped registers are plain memory
+ * (xbox_memory_layout.c), and XDK 5849 DirectSound's DirectSoundDoWork
+ * compares EP P:6 with the 0xCCCCCC its EP image has there, taking anything
+ * else for a hung EP (HandleEPHang: both DSPs and the sequencer reset,
+ * XGSCNT to 0, a 10 ms stall). With P never loaded, every DoWork reset the
+ * audio, and a title calling it from its own audio thread played mostly
+ * silence.
+ *
+ * The reset registers sit in those untrapped windows, so the release is not
+ * seen; the load happens instead the first time the scratch holds a program
+ * while P memory is still empty, once per DSP until P is cleared again. */
+#define DSP_BOOT_WORDS 0x800u
+
+static int dsp_scratch_word(MCPXAPUState *d, uint32_t sge, uint32_t i,
+                            uint32_t *out)
+{
+    uint32_t off = i * 4u;
+    uint32_t page = ldl_le_phys(address_space_memory,
+                                sge + (off / TARGET_PAGE_SIZE) * 8u);
+    (void)d;
+    if (!page || (page & (TARGET_PAGE_SIZE - 1)))
+        return 0;
+    *out = ldl_le_phys(address_space_memory, page + off % TARGET_PAGE_SIZE);
+    return 1;
+}
+
+static void dsp_bootstrap_one(MCPXAPUState *d, const char *name,
+                              uint32_t saddr_reg, uint32_t window)
+{
+    uint32_t *pmem, sge = qatomic_read(&d->regs[saddr_reg]);
+    uint32_t i, w, any = 0;
+    uint8_t *base = (uint8_t *)xbox_GetMemoryOffset();
+
+    if (!sge || !base)
+        return;
+    pmem = (uint32_t *)(base + window + NV_PAPU_GPPMEM);
+    for (i = 0; i < 8; i++)
+        if (pmem[i])
+            return;                          /* loaded */
+    for (i = 0; i < 8; i++) {
+        if (!dsp_scratch_word(d, sge, i, &w))
+            return;                          /* table not filled in yet */
+        any |= w;
+    }
+    if (!any)
+        return;                              /* no program in scratch yet */
+    for (i = 0; i < DSP_BOOT_WORDS; i++) {
+        if (!dsp_scratch_word(d, sge, i, &w))
+            break;
+        pmem[i] = w & 0xFFFFFFu;
+    }
+    fprintf(stderr, "[APU] %s boot: %u words of P memory loaded from scratch"
+                    " (SGE table 0x%08X)\n", name, i, sge);
+}
+
+/* RECOMP_APU_GP_DUMP=<dir> (diagnosis): the GP's scratch words, as its
+ * scatter-gather table maps them, written to <dir>/gp_scratch_<n>.bin each
+ * time the loader's command block (+0x800) holds a command -- the code and
+ * state the command names, as the driver left them. */
+static void dsp_gp_dump(MCPXAPUState *d)
+{
+    static int checked, n;
+    static const char *dir;
+    uint32_t sge = qatomic_read(&d->regs[NV_PAPU_GPSADDR]), i, w;
+    char path[1024];
+    FILE *f;
+
+    if (!checked) {
+        checked = 1;
+        dir = getenv("RECOMP_APU_GP_DUMP");
+    }
+    if (!dir || !sge || n >= 16)
+        return;
+    snprintf(path, sizeof path, "%s/gp_scratch_%02d.bin", dir, n++);
+    if (!(f = fopen(path, "wb")))
+        return;
+    for (i = 0; i < 0x10000u && dsp_scratch_word(d, sge, i, &w); i++)
+        fwrite(&w, 4, 1, f);
+    fclose(f);
+    fprintf(stderr, "[APU] GP scratch dumped: %s (%u words)\n", path, i);
 }
 
 void mcpx_apu_dsp_ack_poll(MCPXAPUState *d)
