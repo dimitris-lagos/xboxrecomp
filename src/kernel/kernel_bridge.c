@@ -27,6 +27,7 @@
 
 #include "kernel.h"
 #include "guest_vmem.h"
+#include "guest_dirty.h"
 #include "kernel_missing.h"
 #include "kernel_trace.h"
 #include "xbox_memory_layout.h"
@@ -2509,6 +2510,7 @@ static void bridge_MmSetAddressProtect(void)
     uint32_t size = STACK_ARG(1);
     uint32_t prot = STACK_ARG(2);
 
+    guest_dirty_touch(XBOX_TO_NATIVE(addr), size);   /* see bridge_NtProtectVirtualMemory */
     xbox_MmSetAddressProtect(XBOX_TO_NATIVE(addr), size, prot);
     g_eax = 0;
 }
@@ -9280,6 +9282,9 @@ static void bridge_NtProtectVirtualMemory(void)
     uint32_t size    = size_ptr ? BRIDGE_MEM32(size_ptr) : 0;
     DWORD old = 0;
 
+    /* The title's protection replaces a GPU back end's write watch there:
+     * count the pages as written so nothing is missed (guest_dirty.h). */
+    guest_dirty_touch(XBOX_TO_NATIVE(base_va), size);
     if (VirtualProtect(XBOX_TO_NATIVE(base_va), size, (DWORD)new_prot, &old)) {
         if (old_ptr)
             BRIDGE_MEM32(old_ptr) = (uint32_t)old;

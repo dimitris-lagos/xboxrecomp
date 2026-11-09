@@ -1,0 +1,16 @@
+cmake_minimum_required(VERSION 3.20)
+project(guest_dirty_test C)
+# Write tracking by page protection: Windows only (VirtualProtect, a vectored
+# exception handler, file-mapping views).
+if(NOT WIN32)
+    message(FATAL_ERROR "guest_dirty needs Windows")
+endif()
+set(CMAKE_C_STANDARD 11)
+add_executable(guest_dirty_test test_main.c ../../src/kernel/guest_dirty.c)
+target_include_directories(guest_dirty_test PRIVATE ../../src/kernel)
+target_compile_definitions(guest_dirty_test PRIVATE _CRT_SECURE_NO_WARNINGS)
+if(MSVC)
+    target_compile_options(guest_dirty_test PRIVATE /W4)
+endif()
+enable_testing()
+add_test(NAME guest_dirty_test COMMAND guest_dirty_test)
