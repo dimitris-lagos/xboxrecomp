@@ -43,6 +43,28 @@ set(KERNEL_SOURCES
 
 add_library(xbox_kernel STATIC ${KERNEL_SOURCES})
 
+# Kernel export names for the debug window (recomp_debug_view.c), taken from
+# the comments of the argument-size table in kernel_bridge.c
+# ("case 159: return 20;  /* KeWaitForSingleObject (5) */") so the names
+# keep a single source. The semicolons go first: CMake would read them as
+# list separators. configure_file only rewrites the header when it changes.
+set(XBOX_KERNEL_BRIDGE_C "${CMAKE_CURRENT_SOURCE_DIR}/kernel_bridge.c")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${XBOX_KERNEL_BRIDGE_C}")
+file(READ "${XBOX_KERNEL_BRIDGE_C}" _bridge_text)
+string(REPLACE ";" "" _bridge_text "${_bridge_text}")
+string(REGEX MATCHALL "case +[0-9]+: return +[0-9]+ +/\\* [A-Za-z_][A-Za-z0-9_]*"
+       _ordinal_lines "${_bridge_text}")
+set(_ordinal_table "/* Generated from kernel_bridge.c by src/kernel/CMakeLists.txt. */\n")
+foreach(_line IN LISTS _ordinal_lines)
+    string(REGEX REPLACE "case +([0-9]+): return +[0-9]+ +/\\* ([A-Za-z0-9_]+)"
+           "    { \\1, \"\\2\" },\n" _entry "${_line}")
+    string(APPEND _ordinal_table "${_entry}")
+endforeach()
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/kernel_ordinal_names.inc.tmp" "${_ordinal_table}")
+configure_file("${CMAKE_CURRENT_BINARY_DIR}/kernel_ordinal_names.inc.tmp"
+               "${CMAKE_CURRENT_BINARY_DIR}/kernel_ordinal_names.inc" COPYONLY)
+target_include_directories(xbox_kernel PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+
 # See src/platform/CMakeLists.txt: resolve src/ relative to this file, not via
 # CMAKE_SOURCE_DIR, which is the consuming project's root under add_subdirectory().
 get_filename_component(XBOXRECOMP_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
@@ -55,7 +77,7 @@ target_include_directories(xbox_kernel PUBLIC
 if(WIN32)
     # platform is an INTERFACE target on Windows: it contributes the src/
     # include path that "platform/xbox_winnt.h" resolves against.
-    target_link_libraries(xbox_kernel PUBLIC platform kernel32 bcrypt)
+    target_link_libraries(xbox_kernel PUBLIC platform kernel32 bcrypt user32 gdi32)
 else()
     # Linux: platform layer (POSIX host primitives) + OpenSSL for crypto.
     find_package(OpenSSL REQUIRED)
