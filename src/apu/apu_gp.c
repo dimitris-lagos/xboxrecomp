@@ -318,6 +318,48 @@ static int gp_create(MCPXAPUState *d)
     return s_gp.core != NULL;
 }
 
+/* RECOMP_APU_GP_MEMDUMP=<dir> (diagnosis): when <dir>/now exists, the GP's
+ * P, X and Y memories and the mix buffer are written there (gp_p.bin,
+ * gp_x.bin, gp_y.bin, gp_mix.bin: one 24-bit word per uint32) and now is
+ * removed. Checked once a second of audio. */
+static void gp_memdump_poll(void)
+{
+    static int checked;
+    static const char *dir;
+    static const struct { const char *name; int space; uint32_t words; } mem[] = {
+        { "p", DSP56K_SPACE_P, GP_P_RAM },
+        { "x", DSP56K_SPACE_X, GP_X_RAM },
+        { "y", DSP56K_SPACE_Y, GP_Y_RAM },
+    };
+    char path[1024];
+    FILE *f;
+    unsigned k;
+
+    if (!checked) {
+        checked = 1;
+        dir = getenv("RECOMP_APU_GP_MEMDUMP");
+    }
+    if (!dir || !s_gp.core)
+        return;
+    snprintf(path, sizeof path, "%s/now", dir);
+    if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES)
+        return;
+    DeleteFileA(path);
+    for (k = 0; k < sizeof mem / sizeof mem[0]; k++) {
+        snprintf(path, sizeof path, "%s/gp_%s.bin", dir, mem[k].name);
+        if ((f = fopen(path, "wb")) != NULL) {
+            fwrite(dsp56k_mem(s_gp.core, mem[k].space), 4, mem[k].words, f);
+            fclose(f);
+        }
+    }
+    snprintf(path, sizeof path, "%s/gp_mix.bin", dir);
+    if ((f = fopen(path, "wb")) != NULL) {
+        fwrite(s_gp.mixbuf, 4, GP_MIXBUF_WORDS, f);
+        fclose(f);
+    }
+    fprintf(stderr, "[APU-GP] memory dumped to %s\n", dir);
+}
+
 int mcpx_apu_gp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME],
                       float out[2][NUM_SAMPLES_PER_FRAME])
 {
@@ -398,6 +440,8 @@ int mcpx_apu_gp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PE
     }
     s_gp.instructions += budget;
     s_gp.frames++;
+    if (s_gp.frames % 1500 == 0)
+        gp_memdump_poll();
     for (i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
         int32_t l = (int32_t)(s_gp.mixbuf[i] << 8) >> 8;
         int32_t r = (int32_t)(s_gp.mixbuf[NUM_SAMPLES_PER_FRAME + i] << 8) >> 8;

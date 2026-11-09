@@ -869,10 +869,18 @@ struct VpVoiceStat {
     uint32_t addr, fmt;
     uint16_t vol0, vol1;
     uint8_t  bin0, bin1;
+    uint16_t vols[8];       /* all eight volumes and bins (RECOMP_APU_VSTAT) */
+    uint8_t  bins[8];
+    uint8_t  list;          /* voice list (0 2D, 1 3D, 2 MP) and position in the frame */
+    uint16_t order;
+    uint8_t  fmode;         /* filter mode and the raw filter target words */
+    uint32_t fca, fcb;
     const char *cls;
 };
 static struct VpVoiceStat s_vstat[MCPX_HW_MAX_VOICES];
 static int s_vstat_on = -1;
+static int s_trace_full;            /* RECOMP_APU_TRACE, not RECOMP_APU_VSTAT alone */
+static unsigned s_vorder;           /* voices processed so far in this frame */
 static int s_vdump_voice = -1;      /* -2: every voice, one file each */
 static FILE *s_vdump;
 static FILE *s_vdump_all[MCPX_HW_MAX_VOICES];
@@ -883,7 +891,10 @@ static unsigned s_vstat_frames, s_vstat_secs;
 static void vp_stat_init(void)
 {
     const char *e;
-    s_vstat_on = apu_env_on("RECOMP_APU_TRACE");
+    /* RECOMP_APU_VSTAT=1: these per-voice lines alone, without the register
+     * trace of RECOMP_APU_TRACE (which is too heavy to judge the sound by). */
+    s_trace_full = apu_env_on("RECOMP_APU_TRACE");
+    s_vstat_on = s_trace_full || apu_env_on("RECOMP_APU_VSTAT");
     e = getenv("RECOMP_APU_VOICE_DUMP");
     if (e && *e) {
         const char *path = getenv("RECOMP_APU_VOICE_DUMP_FILE");
@@ -975,6 +986,11 @@ static void vp_stat_report(void)
                 s->rate, s->ea, s->vol0, s->vol1, s->bin0, s->bin1, s->addr,
                 s->cls ? s->cls : "?", s->frames,
                 sqrt(s->sq / s->frames) * 32768.0, (double)s->zc / s->frames);
+        fprintf(stderr, "[APU-VSTAT]   v=%u list %u order %u fmode %u fca %08X fcb %08X bins %u:%03X %u:%03X %u:%03X %u:%03X %u:%03X %u:%03X %u:%03X %u:%03X\n",
+                v, s->list, s->order, s->fmode, s->fca, s->fcb,
+                s->bins[0], s->vols[0], s->bins[1], s->vols[1], s->bins[2], s->vols[2],
+                s->bins[3], s->vols[3], s->bins[4], s->vols[4], s->bins[5], s->vols[5],
+                s->bins[6], s->vols[6], s->bins[7], s->vols[7]);
         s->frames = 0; s->zc = 0; s->sq = 0;
     }
 }
@@ -1615,6 +1631,10 @@ static void voice_process(MCPXAPUState *d,
             samples[i][0] = mixbins[mp_bin][i];
             samples[i][1] = mixbins[mp_bin][i];
         }
+        /* In the per-voice statistics as address 0xFFFFFF00 + the bin. */
+        vp_stat_samples(v, (const float (*)[2])samples, NUM_SAMPLES_PER_FRAME,
+                        0xFFFFFF00u | (uint32_t)mp_bin,
+                        voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT, 0xFFFFFFFF));
         bool clear_mix = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
                                         NV_PAVS_VOICE_CFG_FMT_CLEAR_MIX) != 0;
         if (clear_mix) {
@@ -1683,7 +1703,18 @@ static void voice_process(MCPXAPUState *d,
         s_vstat[v].rate = rate;
         s_vstat[v].vol0 = vol[0]; s_vstat[v].vol1 = vol[1];
         s_vstat[v].bin0 = (uint8_t)bin[0]; s_vstat[v].bin1 = (uint8_t)bin[1];
+        for (int b = 0; b < 8; b++) {
+            s_vstat[v].vols[b] = vol[b];
+            s_vstat[v].bins[b] = (uint8_t)bin[b];
+        }
+        s_vstat[v].list = (uint8_t)voice_list;
+        s_vstat[v].order = (uint16_t)s_vorder;
+        s_vstat[v].fmode = (uint8_t)voice_get_mask(d, v, NV_PAVS_VOICE_CFG_MISC,
+                                                   NV_PAVS_VOICE_CFG_MISC_FMODE);
+        s_vstat[v].fca = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_FCA, 0xFFFFFFFF);
+        s_vstat[v].fcb = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_FCB, 0xFFFFFFFF);
     }
+    s_vorder++;
 
     if (voice_should_mute(v)) return;
 
@@ -1761,9 +1792,17 @@ static void voice_process(MCPXAPUState *d,
         float g0 = f->gain_valid ? f->gain_prev[b] : g;
         float step = (g - g0) / NUM_SAMPLES_PER_FRAME;
         f->gain_prev[b] = g;
+        /* A 3D voice's first four bins are its HRTF submixes, which
+         * DirectSound sets to front-left, back-left, front-right, back-right
+         * (SET_HRTF_SUBMIXES 6, 8, 7, 9): the left ear feeds the first two,
+         * the right ear the last two. Alternating them sent the left ear to
+         * both front speakers and the right ear to the back pair. */
+        int ch = b % output_channels;
+        if (v < MCPX_HW_MAX_3D_VOICES && b < 4 && output_channels == 2)
+            ch = b >> 1;
         for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
             mixbins[bin[b]][i] +=
-                (g0 + step * (i + 1)) * samples[i][b % output_channels];
+                (g0 + step * (i + 1)) * samples[i][ch];
         }
     }
     d->vp.filters[v].gain_valid = true;
@@ -1803,7 +1842,7 @@ static void vp_trace_positions(MCPXAPUState *d)
 {
     if (s_vstat_on < 0)
         vp_stat_init();
-    if (s_vstat_on <= 0 || ++s_pos_frames % 60)
+    if (!s_trace_full || ++s_pos_frames % 60)
         return;
 
     for (int list = 0; list < 3; list++) {
@@ -1832,6 +1871,7 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
     bool past_last = d->vp.idle_trap_last == 0xFFFF;
 
     memset(d->vp.sample_buf, 0, sizeof(d->vp.sample_buf));
+    s_vorder = 0;
 
     for (int list = 0; list < 3; list++) {
         hwaddr top, current, next;
