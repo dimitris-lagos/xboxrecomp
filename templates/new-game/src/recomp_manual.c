@@ -179,22 +179,71 @@ void recomp_icall_not_code_log(uint32_t va)
  * translation for, in place of the bare comment it used to leave. The
  * instruction is still a no-op; this only stops the omission being silent.
  * RECOMP_UNIMPL_TRAP=1 aborts at the first hit, at the guest address of the
- * cause rather than wherever the damage surfaces. */
+ * cause rather than wherever the damage surfaces.
+ *
+ * Rate-limited per address. A no-op instruction such as wbinvd can sit on a
+ * path a title runs every frame. The cap this replaced, 50 lines in all, let
+ * the first busy site use up the report before another site was reached, and
+ * its getenv ran on every hit. Now each address prints when it is first
+ * reached and again at 10, 100, 1000 ... hits, which says the site is in a
+ * loop without saying it a million times, and the environment is read once.
+ * A title built from an older copy of this function keeps its old output:
+ * copy this one over it. */
 #include <stdlib.h>
 
 void recomp_unimpl(const char *text, uint32_t va)
 {
-    static int printed;
-    const char *trap = getenv("RECOMP_UNIMPL_TRAP");
-    int stop = trap && *trap && *trap != '0';
+    enum { SLOTS = 64 };
+    static uint32_t seen[SLOTS];
+    static uint64_t hits[SLOTS];
+    static int count;
+    static int full_said;
+    static int trap = -1;
+    int i;
 
-    if (printed < 50 || stop) {
-        printed++;
+    if (trap < 0) {
+        const char *v = getenv("RECOMP_UNIMPL_TRAP");
+        trap = v && *v && *v != '0';
+    }
+    if (trap) {
         fprintf(stderr,
                 "[UNIMPL] untranslated instruction REACHED: `%s` at 0x%08X"
                 " (a no-op; set RECOMP_UNIMPL_TRAP=1 to stop here)\n",
                 text, va);
         fflush(stderr);
+        abort();
     }
-    if (stop) abort();
+
+    for (i = 0; i < count; i++)
+        if (seen[i] == va)
+            break;
+    if (i == count) {
+        if (count == SLOTS) {
+            if (!full_said) {
+                full_said = 1;
+                fprintf(stderr, "[UNIMPL] more than %d distinct sites reached;"
+                                " later ones are not listed\n", (int)SLOTS);
+                fflush(stderr);
+            }
+            return;
+        }
+        seen[count] = va;
+        hits[count] = 0;
+        count++;
+    }
+    hits[i]++;
+    /* Report at 1, 10, 100, 1000 ... as recomp_icall_not_code_log does. */
+    {
+        uint64_t n = hits[i];
+        while (n >= 10 && n % 10 == 0)
+            n /= 10;
+        if (n != 1)
+            return;
+    }
+    fprintf(stderr, "[UNIMPL] untranslated instruction REACHED: `%s` at 0x%08X",
+            text, va);
+    if (hits[i] > 1)
+        fprintf(stderr, ", %llu times", (unsigned long long)hits[i]);
+    fprintf(stderr, " (a no-op; set RECOMP_UNIMPL_TRAP=1 to stop here)\n");
+    fflush(stderr);
 }

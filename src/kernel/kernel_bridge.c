@@ -28,6 +28,7 @@
 #include "kernel.h"
 #include "guest_vmem.h"
 #include "kernel_missing.h"
+#include "kernel_trace.h"
 #include "xbox_memory_layout.h"
 #include "platform/host_time.h"
 #include "recomp_icall_feedback.h"
@@ -2059,9 +2060,16 @@ static void bridge_NtCreateEvent(void)
         bridge_write_handle(handle_ptr, local_handle);
     }
 
-    fprintf(stderr, "  [BRIDGE] NtCreateEvent: handle_ptr=0x%08X type=%u init=%u → status=0x%08X handle=0x%08X\n",
-            handle_ptr, event_type, initial_state, (uint32_t)status,
-            (uint32_t)(uintptr_t)local_handle);
+    /* A title that makes an event per request makes thousands, so the line is
+     * capped like the reads (xbox_trace_line). A failure always prints. */
+    {
+        static volatile LONG created;
+
+        if (!NT_SUCCESS(status) || xbox_trace_line(&created, "[BRIDGE] NtCreateEvent"))
+            fprintf(stderr, "  [BRIDGE] NtCreateEvent: handle_ptr=0x%08X type=%u init=%u → status=0x%08X handle=0x%08X\n",
+                    handle_ptr, event_type, initial_state, (uint32_t)status,
+                    (uint32_t)(uintptr_t)local_handle);
+    }
 
     g_eax = (uint32_t)status;
 }
@@ -4372,8 +4380,13 @@ static NTSTATUS bridge_create_file_open(
     }
 
     if (bridge_is_cdrom_device(name.Buffer)) {
-        fprintf(stderr, "  [FILE] %s -> synthetic DVD device handle\n",
-                name.Buffer);
+        static volatile LONG dvd_opens;
+
+        if (xbox_trace_line(&dvd_opens, "[FILE] DVD device")) {
+            fprintf(stderr, "  [FILE] %s -> synthetic DVD device handle\n",
+                    name.Buffer);
+            fflush(stderr);
+        }
         if (handle_va)
             BRIDGE_MEM32(handle_va) = BRIDGE_CDROM_HANDLE;
         bridge_write_iostatus(iostatus_va, 0, 1 /* FILE_OPENED */);
@@ -4401,12 +4414,16 @@ static NTSTATUS bridge_create_file_open(
  * them; their successes only under RECOMP_MISSING_FILES=all, because a
  * title that streams through IoCreateFile would otherwise log
  * every open by default. ntcreate: the caller is NtCreateFile, whose
- * success line has always printed. */
+ * success line used to print every time. It is capped like the other
+ * per-event lines now (xbox_trace_line): a title that opens a file per asset
+ * made it thousands of flushed writes a run. A failed open still prints each
+ * time, unless the report has already named the path. */
 static NTSTATUS bridge_create_file_impl(
     uint32_t handle_va, ACCESS_MASK access, uint32_t obj_attrs_va,
     uint32_t iostatus_va, ULONG file_attrs, ULONG share,
     ULONG disposition, ULONG options, int ntcreate)
 {
+    static volatile LONG opens;
     XBOX_ANSI_STRING name;
     NTSTATUS st = bridge_create_file_open(handle_va, access, obj_attrs_va,
                                           iostatus_va, file_attrs, share,
@@ -4436,21 +4453,25 @@ static NTSTATUS bridge_create_file_impl(
              * are counted rather than printed: a looping stream re-opens a
              * missing file every loop (97 lines in 100 s on one title). The
              * report decides; with it off, every attempt prints as before. */
-            if (!xbox_missing_is_reported(gpath))
+            if (!xbox_missing_is_reported(gpath)) {
                 fprintf(stderr, "  [FILE] %s (disp %u) -> 0x%08X FAILED (win32 err=%u%s)\n",
                         gpath, (unsigned)disposition, status, _e,
                         _e == 32u ? " ERROR_SHARING_VIOLATION"
                       : _e ==  2u ? " ERROR_FILE_NOT_FOUND"
                       : _e ==  3u ? " ERROR_PATH_NOT_FOUND" : "");
+                fflush(stderr);
+            }
             if (name.Buffer)
                 xbox_missing_note(gpath, status, (uint32_t)access,
                                   (uint32_t)disposition, (uint32_t)options, 0);
-        } else if (ntcreate || xbox_missing_verbose())
+        } else if (xbox_missing_verbose()
+                   || (ntcreate && xbox_trace_line(&opens, "[FILE] open"))) {
             fprintf(stderr, "  [FILE] %s (disp %u opts 0x%X from 0x%08X) -> 0x%08X\n",
                     gpath, (unsigned)disposition, (unsigned)options,
                     g_xbox_kernel_caller, status);
+            fflush(stderr);
+        }
     }
-    fflush(stderr);
     return st;
 }
 
@@ -4958,29 +4979,42 @@ static void bridge_NtReadFile(void)
 
     /* What a read actually delivered. A decoder that rejects its input cannot
      * say whether the bytes were wrong or the read was, and the two look
-     * identical from inside the title -- the first bytes settle it. */
+     * identical from inside the title -- the first bytes settle it.
+     *
+     * One line per read is thousands a run, each a flushed write, so only the
+     * first few print unless RECOMP_IO_TRACE is set (xbox_trace_line). A read
+     * that fails for a reason other than the end of the file has a budget of
+     * its own, so a bad handle is not lost behind the successful ones; the
+     * end of the file is how a streamer that reads ahead finds the end, and
+     * counts with the rest. */
     {
-        const uint8_t *p = (const uint8_t *)XBOX_TO_NATIVE(buffer_va);
-        uint32_t got = (uint32_t)ios.Information;
-        /* The offset matters as much as the length. A title streaming a pack
-         * file reads sector-aligned chunks, so the first bytes belong to
-         * whatever precedes the file it actually wants, and a read that stops
-         * early looks identical to one that never started -- until you can
-         * see where each one landed. */
-        if (poff)
-            fprintf(stderr, "  [READ] from=0x%08X ev=%08X apc=%08X @%lld want=%u got=%u st=0x%08X  %02X %02X %02X %02X\n",
-                    g_xbox_kernel_caller, STACK_ARG(1), STACK_ARG(2),
-                    (long long)off.QuadPart, length, got,
-                    (uint32_t)ios.Status,
-                    got > 0 ? p[0] : 0, got > 1 ? p[1] : 0,
-                    got > 2 ? p[2] : 0, got > 3 ? p[3] : 0);
-        else
-            fprintf(stderr, "  [READ] from=0x%08X @seq want=%u got=%u st=0x%08X  %02X %02X %02X %02X\n",
-                    g_xbox_kernel_caller,
-                    length, got, (uint32_t)ios.Status,
-                    got > 0 ? p[0] : 0, got > 1 ? p[1] : 0,
-                    got > 2 ? p[2] : 0, got > 3 ? p[3] : 0);
-        fflush(stderr);
+        static volatile LONG reads, read_errors;
+        int failed = (g_eax >> 30) == 3u && g_eax != 0xC0000011u;
+
+        if (failed ? xbox_trace_line(&read_errors, "[READ] failed")
+                   : xbox_trace_line(&reads, "[READ]")) {
+            const uint8_t *p = (const uint8_t *)XBOX_TO_NATIVE(buffer_va);
+            uint32_t got = (uint32_t)ios.Information;
+            /* The offset matters as much as the length. A title streaming a
+             * pack file reads sector-aligned chunks, so the first bytes belong
+             * to whatever precedes the file it actually wants, and a read that
+             * stops early looks identical to one that never started -- until
+             * you can see where each one landed. */
+            if (poff)
+                fprintf(stderr, "  [READ] from=0x%08X ev=%08X apc=%08X @%lld want=%u got=%u st=0x%08X  %02X %02X %02X %02X\n",
+                        g_xbox_kernel_caller, STACK_ARG(1), STACK_ARG(2),
+                        (long long)off.QuadPart, length, got,
+                        (uint32_t)ios.Status,
+                        got > 0 ? p[0] : 0, got > 1 ? p[1] : 0,
+                        got > 2 ? p[2] : 0, got > 3 ? p[3] : 0);
+            else
+                fprintf(stderr, "  [READ] from=0x%08X @seq want=%u got=%u st=0x%08X  %02X %02X %02X %02X\n",
+                        g_xbox_kernel_caller,
+                        length, got, (uint32_t)ios.Status,
+                        got > 0 ? p[0] : 0, got > 1 ? p[1] : 0,
+                        got > 2 ? p[2] : 0, got > 3 ? p[3] : 0);
+            fflush(stderr);
+        }
     }
 
     /* A read that fails without being queued completes nothing: the status
@@ -5317,6 +5351,32 @@ static void bridge_IoCreateFile(void)
 #define XBOX_DISK_TRACKS_PER_CYL     255u
 #define XBOX_DISK_CYLINDERS          1216u    /* ~10 GB, a retail 8 GB drive */
 
+/* Whether a DVD IOCTL (or MODE SENSE page, keyed 0x5A000000 | page) is worth a
+ * line. What matters is which codes a title sends, and a title that polls the
+ * drive sends the same one every pass, so a code prints the first time and
+ * then stays quiet; RECOMP_IO_TRACE prints every one. The table holds
+ * 16 codes; past that nothing new prints, which only a title that sends 17
+ * different codes to a drive that is not there will notice. */
+static int bridge_dvd_ioctl_new(uint32_t code)
+{
+    static volatile uint32_t seen[16];
+    static volatile LONG used;
+    LONG n = used, i;
+
+    if (xbox_io_trace())
+        return 1;
+    for (i = 0; i < n; i++)
+        if (seen[i] == code)
+            return 0;
+    if (n >= 16)
+        return 0;
+    /* Two threads asking at once can both print the same new code; the table
+     * only needs to stop the repeats, not to count exactly. */
+    seen[n] = code;
+    used = n + 1;
+    return 1;
+}
+
 static void bridge_NtDeviceIoControlFile(void)
 {
     uint32_t handle  = STACK_ARG(0);
@@ -5359,8 +5419,9 @@ static void bridge_NtDeviceIoControlFile(void)
             uint32_t data_len = BRIDGE_MEM32(in_va + 12);
             uint32_t page     = BRIDGE_MEM8(in_va + 30) & 0x3F;
 
-            fprintf(stderr, "  [FILE] DVD MODE SENSE(10) page 0x%02X, "
-                            "%u bytes -> authentication page\n", page, data_len);
+            if (bridge_dvd_ioctl_new(0x5A000000u | page))
+                fprintf(stderr, "  [FILE] DVD MODE SENSE(10) page 0x%02X, "
+                                "%u bytes -> authentication page\n", page, data_len);
 
             if (data_va && data_len) {
                 uint32_t i;
@@ -5415,8 +5476,9 @@ static void bridge_NtDeviceIoControlFile(void)
             return;
         }
 
-        fprintf(stderr, "  [FILE] DVD device IOCTL 0x%X (in=%u out=%u) "
-                        "-> STATUS_SUCCESS\n", ioctl, in_len, out_len);
+        if (bridge_dvd_ioctl_new(ioctl))
+            fprintf(stderr, "  [FILE] DVD device IOCTL 0x%X (in=%u out=%u) "
+                            "-> STATUS_SUCCESS\n", ioctl, in_len, out_len);
         if (out_va && out_len) {
             uint32_t i;
             for (i = 0; i < out_len; i++)
@@ -11037,6 +11099,27 @@ static void kernel_thunk_dispatch(void)
         xbox_GuestCpuAcquire();
 }
 
+/* Milliseconds until the next "[KERNEL] summary", given how many have
+ * printed; 0 is never. The summary answers what a title that sits still is
+ * asking the kernel for. That is worth seeing early and worth little by the
+ * hundredth copy: at one every 2 s a long run wrote a thousand lines of it.
+ * So the gap doubles from 2 s up to 60 s. RECOMP_KERNEL_SUMMARY=<seconds>
+ * fixes the gap (2 is the old rate) and 0 turns the summary off. */
+static DWORD kernel_summary_gap(unsigned printed)
+{
+    static long fixed = -2;
+
+    if (fixed == -2) {
+        const char *env = getenv("RECOMP_KERNEL_SUMMARY");
+        fixed = env ? strtol(env, NULL, 0) : -1;
+        if (fixed > 86400)
+            fixed = 86400;
+    }
+    if (fixed >= 0)
+        return (DWORD)fixed * 1000u;
+    return printed >= 5 ? 60000u : 2000u << printed;
+}
+
 static void kernel_thunk_dispatch_body(void)
 {
     int slot = g_kernel_dispatch_slot;
@@ -11077,9 +11160,12 @@ static void kernel_thunk_dispatch_body(void)
 
     {
         static DWORD last_summary_tick = 0;
+        static unsigned summaries = 0;
         DWORD now = GetTickCount();
+        DWORD gap = kernel_summary_gap(summaries);
         if (last_summary_tick == 0) last_summary_tick = now;
-        if (now - last_summary_tick >= 2000 && g_kernel_call_count > 200) {
+        if (gap && now - last_summary_tick >= gap && g_kernel_call_count > 200) {
+            summaries++;
             fprintf(stderr, "  [KERNEL] summary: %lld total calls, latest ordinal %u (slot %d) esp=0x%08X\n",
                     g_kernel_call_count, ordinal, slot, g_esp);
             /* And which ones, ranked. "Latest" names whatever the sample

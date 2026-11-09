@@ -13,6 +13,8 @@
  */
 
 #include "kernel.h"
+#include "kernel_trace.h"
+#include "platform/host_time.h"
 #include <stdio.h>
 #include <string.h>
 #include <ctype.h>
@@ -375,6 +377,12 @@ int xbox_path_tree(const char *xbox_path)
     return XBOX_TREE_UNKNOWN;
 }
 
+/* One "[PATH]" line per translation is one per open, so a title that opens a
+ * file per asset wrote thousands of them. They print under xbox_trace_line:
+ * the first few, then a notice, or all of them with RECOMP_IO_TRACE=1. A path
+ * that fails to open is named by the bridge's own FAILED line either way. */
+static volatile LONG s_path_lines;
+
 #if defined(_WIN32)
 /* ======================================================================== */
 
@@ -599,8 +607,10 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
     }
 
     if (xbox_partition_device_path(xbox_path, host_path_buf, buf_size)) {
-        fprintf(stderr, "  [PATH] %s -> partition image\n", xbox_path);
-        fflush(stderr);
+        if (xbox_trace_line(&s_path_lines, "[PATH]")) {
+            fprintf(stderr, "  [PATH] %s -> partition image\n", xbox_path);
+            fflush(stderr);
+        }
         return TRUE;
     }
 
@@ -622,8 +632,10 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
 translate:
     if (g_xbox_path_hook)
         g_xbox_path_hook(xbox_path);
-    fprintf(stderr, "  [PATH] %s\n", xbox_path);
-    fflush(stderr);
+    if (xbox_trace_line(&s_path_lines, "[PATH]")) {
+        fprintf(stderr, "  [PATH] %s\n", xbox_path);
+        fflush(stderr);
+    }
     {
         WCHAR remainder_wide[MAX_PATH];
         MultiByteToWideChar(CP_ACP, 0, remainder, -1, remainder_wide, MAX_PATH);
@@ -912,8 +924,10 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
         if (digit) {
             snprintf(host_path_buf, buf_size, "%s/Partition%c.img",
                      s_save_dir, digit);
-            fprintf(stderr, "  [PATH] %s -> partition image\n", xbox_path);
-            fflush(stderr);
+            if (xbox_trace_line(&s_path_lines, "[PATH]")) {
+                fprintf(stderr, "  [PATH] %s -> partition image\n", xbox_path);
+                fflush(stderr);
+            }
             return TRUE;
         }
     }

@@ -330,6 +330,14 @@ Wreckless did exactly this and reached its main loop with no renderer set up.
   `recomp_stubs_unresolved.c`) the first time it runs, with the return address
   and esp. Reaching one skips that code, so a stall or a wrong value far
   downstream can start there.
+- The per-event lines (`[READ]`, `[PATH]`, successful `[FILE]` opens,
+  `[BRIDGE] NtCreateEvent`) print their first 16 each and then go quiet, since a
+  line per event is a flushed write per event and slowed one title by half.
+  `RECOMP_IO_TRACE=1` prints every one -- use it when the question is which
+  reads came before a failure. `RECOMP_KERNEL_SUMMARY=<seconds>` sets the gap
+  between `[KERNEL] summary` blocks (it backs off from 2 s to 60 s by default,
+  `0` is off), and `[UNIMPL]` prints once per address with a count at 10, 100,
+  1000 ... hits.
 
 A shim that makes a wait return without making the thing it waits for happen
 usually moves the stall rather than fixing it. Find the probe that failed.
