@@ -189,8 +189,9 @@ Xbox Path                    → Windows Path
 ───────────────────────────────────────────────
 \Device\CdRom0\Data\foo.dat → <game_dir>\Data\foo.dat
 D:\Data\foo.dat              → <game_dir>\Data\foo.dat
-T:\save.dat                  → <save_dir>\save.dat
-Z:\cache.dat                 → <save_dir>\cache\cache.dat
+T:\save.dat                  → <save_dir>\TitleData\save.dat
+Z:\cache.dat                 → <cache_dir>\Partition5\cache.dat
+\Device\Harddisk0\Partition4\x.cab → <cache_dir>\Partition4\x.cab
 ```
 
 ### Path Setup
@@ -205,12 +206,42 @@ xbox_path_init("Burnout 3 Takedown", "saves");
 `\Device\Harddisk0\Partition1\UDATA` and `...\TDATA` (where XAPI maps U: and T:),
 go to `<save_dir>/UDATA` and `<save_dir>/TDATA`, and its scratch, `...\CACHE`,
 to `<save_dir>/TitleCache`, which keeps the cache a title writes out of the
-game dir. It is not `CACHE`: Z: and Partition3-5 (the cache partitions
-behind X:, Y: and Z:) already use `<save_dir>/Cache`, which is the same
-folder on a case-insensitive host. `RECOMP_SAVE_DIR=<dir>` moves just those
-three under `<dir>` (created if missing; absolute, and under Wine a DOS path
-such as `Z:\home\me\run\save`), so a scripted run can start from an empty
-save without touching the rest of the save dir.
+game dir. It is not `CACHE`: the cache partitions already use
+`<save_dir>/Cache`, which is the same folder on a case-insensitive host.
+`RECOMP_SAVE_DIR=<dir>` moves just those three under `<dir>` (created if
+missing; absolute, and under Wine a DOS path such as `Z:\home\me\run\save`),
+so a scripted run can start from an empty save without touching the rest of
+the save dir.
+
+The cache partitions, `\Device\Harddisk0\Partition3` to `Partition5` (X:, Y:
+and Z: on the console; the utility drives XAPI mounts for a title), get one
+folder each, `<cache_dir>/Partition3` to `/Partition5`, as they are separate
+volumes on the console: a title with two of them mounted (Forza Motorsport
+puts Z: on Partition5 and its secondary utility drive N: on Partition4) must
+not see one file through both, and formatting one must not empty the other.
+`Z:` opened without a mount is Partition5. Their device images
+(`PartitionN.img`, which hold the FATX header the title formats) stay in the
+save dir. The cache root `<cache_dir>` is `<save_dir>/Cache` unless:
+
+- `RECOMP_CACHE_DIR=<dir>` puts it elsewhere -- a fast drive, say. The saves
+  do not move with it. Created if missing; absolute is best, and the folder
+  must be below a drive root (`R:\xboxrecomp`, not `R:\`) for the volatile
+  mode below.
+- `RECOMP_CACHE_VOLATILE=1` empties the cache partitions at every start and
+  resets their images, so the title sees a first boot and installs its
+  caches again, as if they were memory. Only `<cache_dir>/Partition3` to
+  `/Partition5` are emptied: never the save dir, never `UDATA`, `TDATA` or
+  `TitleCache`, never a link's target, and never at all when the cache root
+  is empty, relative, a drive or share root, or inside one of the save trees
+  (the mode is then off for the run and says so). On Windows the files the
+  title creates there are `FILE_ATTRIBUTE_TEMPORARY`, so the OS keeps them
+  in memory while it has room and writes them out only when it must; in a
+  normal run they are written like any other file.
+
+A build before this one kept every cache partition in `<save_dir>/Cache`
+itself. Those files belong to no one partition, so they are not moved: the
+title rebuilds its caches in the new folders, the runtime says once at start
+that the old files are there, and deleting them reclaims the space.
 
 ## Threading
 

@@ -25,6 +25,7 @@
 #if defined(_WIN32)
 #include <shellapi.h>
 #else
+#include <dirent.h>
 #include <ftw.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -325,6 +326,474 @@ static void test_save_dir_root(void)
     }
 }
 
+/* \Device\Harddisk0\PartitionN is the raw device and opens its image file;
+ * PartitionN\ is the root directory of the filesystem on it. XAPI links a
+ * utility drive letter to the latter (XMountSecondaryUtilityDrive: Forza
+ * Motorsport's N:), and the title opens N:\ as a directory. The trailing
+ * separator used to count as the device, so the root was an image file and
+ * the drive had no directory to open. */
+static void test_partition_root(void)
+{
+    char image[1200], file[1200];
+    const char *root;
+
+    printf("partition device and partition root\n");
+    xbox_path_init(g_game, g_save);
+
+    snprintf(image, sizeof image, "%s" SEP "Partition4.img", g_save);
+    expect("\\Device\\Harddisk0\\Partition4", image,
+           "PartitionN with nothing below it is the device (image file)");
+
+    root = host("\\Device\\Harddisk0\\Partition4\\");
+    check(!same(root, image), "PartitionN\\ is not the device");
+    check(strstr(root, ".img") == NULL, "PartitionN\\ opens no image file");
+    check(under(root, g_save), "PartitionN\\ is a directory under the save dir");
+
+    snprintf(file, sizeof file, "%s" SEP "Cache" SEP "Partition4" SEP "cars.cab", g_save);
+    expect("\\Device\\Harddisk0\\Partition4\\cars.cab", file,
+           "a file below PartitionN\\ is in the same tree as its root");
+
+    /* Which partition a path is on, for the volume query. */
+    check(xbox_path_partition("\\Device\\Harddisk0\\Partition4") == 4, "partition of the device");
+    check(xbox_path_partition("\\Device\\Harddisk0\\Partition4\\") == 4, "partition of the root");
+    check(xbox_path_partition("\\Device\\Harddisk0\\Partition4\\a\\b.cab") == 4, "partition of a file");
+    check(xbox_path_partition("\\Device\\Harddisk0\\Partition45") == 0, "Partition45 is no partition");
+    check(xbox_path_partition("D:\\media\\a.xpr") == 0, "D: is on no partition");
+
+    /* The cluster size comes from the FATX header XAPI formatted the image
+     * with: 128 sectors per cluster is the 64 KB XMountSecondaryUtilityDrive
+     * validates against. No header, no answer (the caller keeps 16 KB). */
+    {
+        static const unsigned char fatx[16] = { 'F', 'A', 'T', 'X', 0x47, 0xAA, 0xF4, 0x03,
+                                                0x80, 0, 0, 0, 1, 0, 0, 0 };
+        FILE *f = fopen(image, "r+b");
+        check(f != NULL, "Partition4.img exists after path init");
+        if (f) {
+            fwrite(fatx, 1, sizeof fatx, f);
+            fclose(f);
+        }
+        check(xbox_partition_cluster_bytes(4) == 0x10000, "FATX with 128 sectors per cluster is 64 KB");
+        check(xbox_partition_cluster_bytes(3) == 0, "an unformatted partition has no cluster size");
+        check(xbox_partition_cluster_bytes(9) == 0, "a partition with no image has no cluster size");
+    }
+}
+
+static void make_file(const char *p, const char *text)
+{
+    FILE *f = fopen(p, "wb");
+    if (f) {
+        fputs(text, f);
+        fclose(f);
+    }
+}
+
+static int exists(const char *p)
+{
+#if defined(_WIN32)
+    return GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES;
+#else
+    struct stat st;
+    return lstat(p, &st) == 0;
+#endif
+}
+
+/* A directory with nothing in it (and not a missing one). */
+static int dir_empty(const char *p)
+{
+#if defined(_WIN32)
+    char pattern[700];
+    WIN32_FIND_DATAA fd;
+    HANDLE h;
+    int n = 0;
+    if (!is_dir(p)) return 0;
+    snprintf(pattern, sizeof pattern, "%s\\*", p);
+    h = FindFirstFileA(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    do {
+        if (strcmp(fd.cFileName, ".") && strcmp(fd.cFileName, "..")) n++;
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return n == 0;
+#else
+    DIR *d = opendir(p);
+    struct dirent *e;
+    int n = 0;
+    if (!d) return 0;
+    while ((e = readdir(d)) != NULL)
+        if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) n++;
+    closedir(d);
+    return n == 0;
+#endif
+}
+
+/* A directory link, the kind a user might plant in a cache to put it
+ * elsewhere: a junction on Windows (needs no privilege), a symlink on
+ * POSIX. 1 when it was made. */
+static int make_link(const char *link, const char *target)
+{
+#if defined(_WIN32)
+    char cmd[1500];
+    snprintf(cmd, sizeof cmd, "cmd /c mklink /J \"%s\" \"%s\" >nul 2>&1", link, target);
+    system(cmd);
+    return is_dir(link);
+#else
+    return symlink(target, link) == 0;
+#endif
+}
+
+/* Link the title's drive letter to a partition root, as XAPI's utility
+ * drive mount does. */
+static void mount(const char *letter, const char *target)
+{
+    XBOX_ANSI_STRING l, t;
+    l.Buffer = (PCHAR)letter;
+    l.Length = (USHORT)strlen(letter);
+    l.MaximumLength = (USHORT)(l.Length + 1);
+    t.Buffer = (PCHAR)target;
+    t.Length = (USHORT)strlen(target);
+    t.MaximumLength = (USHORT)(t.Length + 1);
+    xbox_IoCreateSymbolicLink(&l, &t);
+}
+
+static void set_cache_env(const char *dir, const char *volatile_flag)
+{
+    set_env("RECOMP_SAVE_DIR", NULL);
+    set_env("RECOMP_CACHE_DIR", dir);
+    set_env("RECOMP_CACHE_VOLATILE", volatile_flag);
+}
+
+/* Whether a guest path's host path is under the cache root. */
+static int in_cache(const char *guest)
+{
+    xbox_host_char buf[MAX_PATH];
+    if (!xbox_translate_path(guest, buf, MAX_PATH))
+        return -1;
+    return xbox_host_path_in_cache(buf);
+}
+
+/* One folder per cache partition. They used to share <save>/Cache, so a
+ * title with two utility drives mounted (Forza Motorsport: Z: on
+ * Partition5, N: on Partition4) saw one file through both. */
+static void test_cache_partitions(void)
+{
+    char want[1200];
+
+    printf("one folder per cache partition\n");
+    /* Saves in the save dir, so the legacy case above (saves left in the
+     * game dir) no longer applies. */
+    snprintf(want, sizeof want, "%s" SEP "UDATA", g_save);
+    make_dir(want);
+    snprintf(want, sizeof want, "%s" SEP "TDATA", g_save);
+    make_dir(want);
+    set_cache_env(NULL, NULL);
+    xbox_path_init(g_game, g_save);
+
+    snprintf(want, sizeof want, "%s" SEP "Cache" SEP "Partition3" SEP "x.bin", g_save);
+    expect("\\Device\\Harddisk0\\Partition3\\x.bin", want, "Partition3 goes to <save>/Cache/Partition3");
+    snprintf(want, sizeof want, "%s" SEP "Cache" SEP "Partition4" SEP "x.bin", g_save);
+    expect("\\Device\\Harddisk0\\Partition4\\x.bin", want, "Partition4 goes to <save>/Cache/Partition4");
+    snprintf(want, sizeof want, "%s" SEP "Cache" SEP "Partition5" SEP "x.bin", g_save);
+    expect("\\Device\\Harddisk0\\Partition5\\x.bin", want, "Partition5 goes to <save>/Cache/Partition5");
+    expect("Z:\\x.bin", want, "Z: with no utility drive mounted is Partition5");
+
+    mount("\\??\\Z:", "\\Device\\Harddisk0\\Partition5\\");
+    mount("\\??\\N:", "\\Device\\Harddisk0\\Partition4\\");
+    {
+        char z[MAX_PATH * 2];
+        snprintf(z, sizeof z, "%s", host("Z:\\cars.cab"));
+        check(!same(host("N:\\cars.cab"), z), "N:\\cars.cab and Z:\\cars.cab are different files");
+    }
+    snprintf(want, sizeof want, "%s" SEP "Cache" SEP "Partition4" SEP "cars.cab", g_save);
+    expect("N:\\cars.cab", want, "N: (Partition4) has its own folder");
+    snprintf(want, sizeof want, "%s" SEP "Cache" SEP "Partition4", g_save);
+    expect("N:\\", want, "and its root is that folder");
+    check(xbox_path_tree("N:\\cars.cab") == XBOX_TREE_HDD, "xbox_path_tree: a cache partition is the hdd tree");
+
+    snprintf(want, sizeof want, "%s" SEP "Cache" SEP "Partition3", g_save);
+    check(is_dir(want), "path init made <save>/Cache/Partition3");
+    snprintf(want, sizeof want, "%s" SEP "Cache" SEP "Partition5", g_save);
+    check(is_dir(want), "path init made <save>/Cache/Partition5");
+
+    /* The saves and the title's E:\CACHE stay where they were. */
+    snprintf(want, sizeof want, "%s" SEP "UDATA" SEP "4541005b" SEP "a.xbx", g_save);
+    expect("\\Device\\Harddisk0\\Partition1\\UDATA\\4541005b\\a.xbx", want, "UDATA still goes to <save>/UDATA");
+    snprintf(want, sizeof want, "%s" SEP "TitleCache" SEP "x", g_save);
+    expect("\\Device\\Harddisk0\\Partition1\\CACHE\\x", want, "CACHE still goes to <save>/TitleCache");
+    check(!xbox_cache_volatile(), "the cache is not volatile by default");
+}
+
+/* RECOMP_CACHE_DIR moves the cache partitions, and only them. */
+static void test_cache_root(void)
+{
+    char fast[700], want[1200];
+    const char *p;
+
+    printf("cache root = RECOMP_CACHE_DIR\n");
+    snprintf(fast, sizeof fast, "%s" SEP "fast", g_root);
+    set_cache_env(fast, NULL);
+    xbox_path_init(g_game, g_save);
+
+    snprintf(want, sizeof want, "%s" SEP "Partition4" SEP "cars.cab", fast);
+    expect("\\Device\\Harddisk0\\Partition4\\cars.cab", want, "Partition4 goes to <cache>/Partition4");
+    expect("N:\\cars.cab", want, "and so does N: linked to it");
+    snprintf(want, sizeof want, "%s" SEP "Partition5" SEP "x", fast);
+    expect("Z:\\x", want, "Z: goes to <cache>/Partition5");
+    p = host("Z:\\x");
+    check(!under(p, g_save) && !under(p, g_game), "it is under neither the save dir nor the game dir");
+    snprintf(want, sizeof want, "%s" SEP "Partition5", fast);
+    check(is_dir(want), "path init made <cache>/Partition5");
+    check(in_cache("Z:\\x") == 1, "xbox_host_path_in_cache: a cache file");
+    check(in_cache("\\Device\\Harddisk0\\Partition3\\") == 1, "xbox_host_path_in_cache: a partition root");
+
+    snprintf(want, sizeof want, "%s" SEP "Partition4.img", g_save);
+    expect("\\Device\\Harddisk0\\Partition4", want, "the partition image stays in the save dir");
+    snprintf(want, sizeof want, "%s" SEP "UDATA" SEP "4541005b", g_save);
+    expect("\\Device\\Harddisk0\\Partition1\\UDATA\\4541005b", want, "UDATA stays in the save dir");
+    check(in_cache("\\Device\\Harddisk0\\Partition1\\UDATA\\4541005b") == 0, "xbox_host_path_in_cache: a save is not");
+    snprintf(want, sizeof want, "%s" SEP "TitleCache" SEP "x", g_save);
+    expect("\\Device\\Harddisk0\\Partition1\\CACHE\\x", want, "TitleCache stays in the save dir");
+    check(in_cache("\\Device\\Harddisk0\\Partition1\\CACHE\\x") == 0, "xbox_host_path_in_cache: nor is TitleCache");
+    check(in_cache("D:\\default.xbe") == 0, "xbox_host_path_in_cache: nor is the game dir");
+
+    /* A trailing separator and forward slashes, as a user types them. */
+    {
+        char typed[700];
+        size_t i;
+        snprintf(typed, sizeof typed, "%s/", fast);
+        for (i = 0; typed[i]; i++)
+            if (typed[i] == '\\') typed[i] = '/';
+        set_cache_env(typed, NULL);
+        xbox_path_init(g_game, g_save);
+        snprintf(want, sizeof want, "%s" SEP "Partition5" SEP "x", fast);
+        expect("Z:\\x", want, "RECOMP_CACHE_DIR with a trailing slash and forward slashes");
+    }
+}
+
+/* What the volatile mode may empty: exactly the cache partition folders
+ * under a root that is a real folder outside the saves. Pure, so the
+ * refusals can be asked about paths this test never makes. */
+static void test_wipe_guard(void)
+{
+    static const struct { const char *root, *dir; int ok; const char *what; } cases[] = {
+#if defined(_WIN32)
+        { "C:\\xr\\cache",          "C:\\xr\\cache\\Partition3",       1, "<root>\\Partition3 is allowed" },
+        { "C:\\xr\\cache",          "C:\\xr\\cache\\Partition5",       1, "<root>\\Partition5 is allowed" },
+        { "C:\\xr\\cache",          "c:\\XR\\cache\\partition4",       1, "case does not matter on Windows" },
+        { "\\\\host\\share\\cache", "\\\\host\\share\\cache\\Partition4", 1, "a folder on a UNC share is allowed" },
+        { "C:\\xr\\cache",          "C:\\xr\\cache\\Partition6",       0, "Partition6 is no cache partition" },
+        { "C:\\xr\\cache",          "C:\\xr\\cache\\Partition2",       0, "Partition2 is the system partition" },
+        { "C:\\xr\\cache",          "C:\\xr\\cache",                   0, "the root itself is refused" },
+        { "C:\\xr\\cache",          "C:\\xr\\cache\\Partition3\\sub",  0, "anything below PartitionN is refused" },
+        { "C:\\xr\\cache",          "C:\\xr\\other\\Partition3",       0, "a folder outside the root is refused" },
+        { "C:\\xr\\cache",          "C:\\xr\\cache\\UDATA",            0, "UDATA is refused" },
+        { "C:\\xr\\save\\UDATA",    "C:\\xr\\save\\UDATA\\Partition3", 0, "a root inside UDATA is refused" },
+        { "C:\\xr\\TDATA\\c",       "C:\\xr\\TDATA\\c\\Partition3",    0, "a root inside TDATA is refused" },
+        { "C:\\xr\\TitleCache",     "C:\\xr\\TitleCache\\Partition3",  0, "a root inside TitleCache is refused" },
+        { "C:\\",                   "C:\\Partition3",                  0, "a drive root is refused" },
+        { "C:",                     "C:\\Partition3",                  0, "a bare drive is refused" },
+        { "\\\\host\\share",        "\\\\host\\share\\Partition3",     0, "a UNC share root is refused" },
+        { "",                       "\\Partition3",                    0, "an empty root is refused" },
+        { "cache",                  "cache\\Partition3",               0, "a relative root is refused" },
+        { "\\xr\\cache",            "\\xr\\cache\\Partition3",         0, "a drive-relative root is refused" },
+        { "C:\\xr\\cache\\",        "C:\\xr\\cache\\\\Partition3",     0, "a root with a trailing separator is refused" },
+        { "C:\\xr\\..\\cache",      "C:\\xr\\..\\cache\\Partition3",   0, "a root with .. is refused" },
+        { "C:/xr/cache",            "C:/xr/cache/Partition3",          0, "forward slashes are refused (init normalises)" },
+#else
+        { "/home/me/cache",         "/home/me/cache/Partition3",       1, "<root>/Partition3 is allowed" },
+        { "/home/me/cache",         "/home/me/cache/Partition5",       1, "<root>/Partition5 is allowed" },
+        { "/home/me/cache",         "/home/me/cache/Partition6",       0, "Partition6 is no cache partition" },
+        { "/home/me/cache",         "/home/me/cache/Partition2",       0, "Partition2 is the system partition" },
+        { "/home/me/cache",         "/home/me/cache",                  0, "the root itself is refused" },
+        { "/home/me/cache",         "/home/me/cache/Partition3/sub",   0, "anything below PartitionN is refused" },
+        { "/home/me/cache",         "/home/me/other/Partition3",       0, "a folder outside the root is refused" },
+        { "/home/me/cache",         "/home/me/cache/UDATA",            0, "UDATA is refused" },
+        { "/home/me/save/UDATA",    "/home/me/save/UDATA/Partition3",  0, "a root inside UDATA is refused" },
+        { "/home/me/TDATA/c",       "/home/me/TDATA/c/Partition3",     0, "a root inside TDATA is refused" },
+        { "/home/me/TitleCache",    "/home/me/TitleCache/Partition3",  0, "a root inside TitleCache is refused" },
+        { "/",                      "/Partition3",                     0, "the filesystem root is refused" },
+        { "",                       "/Partition3",                     0, "an empty root is refused" },
+        { "cache",                  "cache/Partition3",                0, "a relative root is refused" },
+        { "/home/me/cache/",        "/home/me/cache//Partition3",      0, "a root with a trailing separator is refused" },
+        { "/home/me/../cache",      "/home/me/../cache/Partition3",    0, "a root with .. is refused" },
+#endif
+    };
+    size_t i;
+
+    printf("volatile wipe guard\n");
+    for (i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+#if defined(_WIN32)
+        wchar_t root[300], dir[300];
+        MultiByteToWideChar(CP_UTF8, 0, cases[i].root, -1, root, 300);
+        MultiByteToWideChar(CP_UTF8, 0, cases[i].dir, -1, dir, 300);
+        check(xbox_cache_wipe_allowed(root, dir) == cases[i].ok, cases[i].what);
+#else
+        check(xbox_cache_wipe_allowed(cases[i].root, cases[i].dir) == cases[i].ok, cases[i].what);
+#endif
+    }
+    check(xbox_cache_wipe_allowed(NULL, NULL) == 0, "NULL is refused");
+}
+
+/* RECOMP_CACHE_VOLATILE empties the cache partitions at init: the files in
+ * them, nothing beside them, nothing a link in them points at. */
+static void test_cache_volatile(void)
+{
+    char vol[700], p[1400], outside[700], link[1400], want[1400];
+    int linked;
+
+    printf("volatile cache\n");
+    snprintf(vol, sizeof vol, "%s" SEP "vol", g_root);
+    snprintf(outside, sizeof outside, "%s" SEP "outside", g_root);
+    make_dir(vol);
+    make_dir(outside);
+    snprintf(p, sizeof p, "%s" SEP "file.txt", outside);
+    make_file(p, "the link's target");
+    snprintf(p, sizeof p, "%s" SEP "Partition4", vol);
+    make_dir(p);
+    snprintf(p, sizeof p, "%s" SEP "Partition4" SEP "a", vol);
+    make_dir(p);
+    snprintf(p, sizeof p, "%s" SEP "Partition4" SEP "a" SEP "b.cab", vol);
+    make_file(p, "installed");
+    snprintf(p, sizeof p, "%s" SEP "Partition5", vol);
+    make_dir(p);
+    snprintf(p, sizeof p, "%s" SEP "Partition5" SEP "ro.bin", vol);
+    make_file(p, "read-only");
+#if defined(_WIN32)
+    SetFileAttributesA(p, FILE_ATTRIBUTE_READONLY);
+#endif
+    snprintf(p, sizeof p, "%s" SEP "keep.txt", vol);
+    make_file(p, "beside the partitions");
+    snprintf(p, sizeof p, "%s" SEP "Partition6", vol);
+    make_dir(p);
+    snprintf(p, sizeof p, "%s" SEP "Partition6" SEP "keep.bin", vol);
+    make_file(p, "not a cache partition");
+    snprintf(link, sizeof link, "%s" SEP "Partition4" SEP "link", vol);
+    linked = make_link(link, outside);
+    snprintf(p, sizeof p, "%s" SEP "UDATA", g_save);
+    make_dir(p);
+    snprintf(p, sizeof p, "%s" SEP "UDATA" SEP "save.xbx", g_save);
+    make_file(p, "a save");
+    snprintf(p, sizeof p, "%s" SEP "TitleCache", g_save);
+    make_dir(p);
+    snprintf(p, sizeof p, "%s" SEP "TitleCache" SEP "lc.bin", g_save);
+    make_file(p, "the title's scratch");
+    /* Partition4 formatted by the title on an earlier run. */
+    {
+        static const unsigned char fatx[16] = { 'F', 'A', 'T', 'X', 0x47, 0xAA, 0xF4, 0x03,
+                                                0x80, 0, 0, 0, 1, 0, 0, 0 };
+        FILE *f;
+        snprintf(p, sizeof p, "%s" SEP "Partition4.img", g_save);
+        f = fopen(p, "r+b");
+        if (!f) f = fopen(p, "wb");
+        if (f) { fwrite(fatx, 1, sizeof fatx, f); fclose(f); }
+    }
+
+    set_cache_env(vol, "1");
+    xbox_path_init(g_game, g_save);
+
+    check(xbox_cache_volatile() == 1, "xbox_cache_volatile with RECOMP_CACHE_VOLATILE=1");
+    snprintf(p, sizeof p, "%s" SEP "Partition4", vol);
+    check(dir_empty(p), "Partition4 is empty after init");
+    snprintf(p, sizeof p, "%s" SEP "Partition5", vol);
+    check(dir_empty(p), "Partition5 is empty after init (a read-only file too)");
+    snprintf(p, sizeof p, "%s" SEP "Partition3", vol);
+    check(dir_empty(p), "Partition3 was made, empty");
+    check(xbox_partition_cluster_bytes(4) == 0, "Partition4's image was reset: no FATX volume");
+    snprintf(p, sizeof p, "%s" SEP "keep.txt", vol);
+    check(exists(p), "a file beside the partition folders is kept");
+    snprintf(p, sizeof p, "%s" SEP "Partition6" SEP "keep.bin", vol);
+    check(exists(p), "a Partition6 folder is not a cache partition and is kept");
+    snprintf(p, sizeof p, "%s" SEP "UDATA" SEP "save.xbx", g_save);
+    check(exists(p), "UDATA is kept");
+    snprintf(p, sizeof p, "%s" SEP "TitleCache" SEP "lc.bin", g_save);
+    check(exists(p), "TitleCache is kept");
+    if (linked) {
+        snprintf(p, sizeof p, "%s" SEP "file.txt", outside);
+        check(exists(p), "a link's target outside the cache is kept");
+        check(!exists(link), "the link itself is gone");
+    } else {
+        printf("  (no directory link could be made here; its case is skipped)\n");
+    }
+    snprintf(want, sizeof want, "%s" SEP "Partition5" SEP "x", vol);
+    expect("Z:\\x", want, "the volatile cache maps as before");
+
+    /* A root the guard refuses: the mode goes off, nothing is touched. */
+    snprintf(p, sizeof p, "%s" SEP "UDATA" SEP "Partition3", g_save);
+    make_dir(p);
+    snprintf(p, sizeof p, "%s" SEP "UDATA" SEP "Partition3" SEP "x.bin", g_save);
+    make_file(p, "inside the saves");
+    snprintf(p, sizeof p, "%s" SEP "UDATA", g_save);
+    set_cache_env(p, "1");
+    xbox_path_init(g_game, g_save);
+    check(xbox_cache_volatile() == 0, "a cache root inside UDATA: the volatile mode is refused");
+    snprintf(p, sizeof p, "%s" SEP "UDATA" SEP "Partition3" SEP "x.bin", g_save);
+    check(exists(p), "and nothing there was deleted");
+
+    /* Not volatile: what the title wrote is still there on the next run. */
+    set_cache_env(vol, NULL);
+    xbox_path_init(g_game, g_save);
+    snprintf(p, sizeof p, "%s" SEP "Partition4" SEP "persists.bin", vol);
+    make_file(p, "from run 1");
+    set_cache_env(vol, "0");
+    xbox_path_init(g_game, g_save);
+    check(xbox_cache_volatile() == 0, "RECOMP_CACHE_VOLATILE=0 is off");
+    check(exists(p), "a cache file persists across inits when not volatile");
+}
+
+#if defined(_WIN32)
+/* Files the title creates on a volatile cache partition are temporary, so
+ * the OS need not write them out; nothing else is, ever. */
+static void test_temporary_attribute(void)
+{
+    static const struct { const char *guest, *what; int volatile_on, temporary; } cases[] = {
+        { "\\Device\\Harddisk0\\Partition5\\t.bin", "volatile: a cache file is FILE_ATTRIBUTE_TEMPORARY",  1, 1 },
+        { "N:\\n.bin",                               "volatile: a file on N: (Partition4) is too",          1, 1 },
+        { "\\Device\\Harddisk0\\Partition1\\UDATA\\4541005b\\s.xbx", "volatile: a save is not",            1, 0 },
+        { "\\Device\\Harddisk0\\Partition1\\CACHE\\c.bin", "volatile: the title's E:\\CACHE is not",        1, 0 },
+        { "\\Device\\Harddisk0\\Partition5\\p.bin", "not volatile: a cache file is not",                   0, 0 },
+    };
+    char vol[700];
+    size_t i;
+
+    printf("temporary attribute\n");
+    snprintf(vol, sizeof vol, "%s" SEP "tmpattr", g_root);
+    mount("\\??\\N:", "\\Device\\Harddisk0\\Partition4\\");
+    for (i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        XBOX_ANSI_STRING name;
+        XBOX_OBJECT_ATTRIBUTES oa;
+        XBOX_IO_STATUS_BLOCK ios;
+        HANDLE h = NULL;
+        NTSTATUS st;
+        DWORD attrs;
+        char dir[1400];
+
+        set_cache_env(vol, cases[i].volatile_on ? "1" : NULL);
+        xbox_path_init(g_game, g_save);
+        /* The parent the title would have made first. */
+        snprintf(dir, sizeof dir, "%s", host(cases[i].guest));
+        if (strrchr(dir, SEP[0])) *strrchr(dir, SEP[0]) = '\0';
+        make_dir(dir);
+
+        name.Buffer = (PCHAR)cases[i].guest;
+        name.Length = (USHORT)strlen(cases[i].guest);
+        name.MaximumLength = (USHORT)(name.Length + 1);
+        oa.RootDirectory = NULL;
+        oa.ObjectName = &name;
+        oa.Attributes = 0x40;
+        st = xbox_NtCreateFile(&h, 0xC0100080u /* GENERIC_READ|WRITE|SYNC|READ_ATTR */, &oa, &ios,
+                               NULL, 0, 0, XBOX_FILE_OPEN_IF, XBOX_FILE_SYNCHRONOUS_IO_NONALERT);
+        if (st != 0 || !h) {
+            check(0, cases[i].what);
+            printf("    NtCreateFile %s: 0x%08X\n", cases[i].guest, (unsigned)st);
+            continue;
+        }
+        xbox_NtClose(h);
+        attrs = GetFileAttributesW(xbox_LastHostPath());
+        check(attrs != INVALID_FILE_ATTRIBUTES
+              && !!(attrs & FILE_ATTRIBUTE_TEMPORARY) == cases[i].temporary, cases[i].what);
+    }
+}
+#endif
+
 #if !defined(_WIN32)
 /* The Xbox's file systems ignore case; titles rely on it (a title asks for
  * Data\movies\INTRO.bik where the disc has Data/Movies/intro.bik). On a POSIX
@@ -392,6 +861,14 @@ int main(int argc, char **argv)
     test_default_root();
     test_save_dir_root();
     test_legacy_saves();
+    test_partition_root();
+    test_cache_partitions();
+    test_cache_root();
+    test_wipe_guard();
+    test_cache_volatile();
+#if defined(_WIN32)
+    test_temporary_attribute();
+#endif
 #if !defined(_WIN32)
     test_case_folding();
 #endif

@@ -99,11 +99,13 @@ int main(void)
 {
     char root[]="/tmp/xbox-dir-search-XXXXXX",path[512];
     if(!mkdtemp(root))return 2;
+    /* z: is Partition5; the cache partitions have a folder each. */
     snprintf(path,sizeof path,"%s/Cache",root);if(mkdir(path,0700))return 2;
+    snprintf(path,sizeof path,"%s/Cache/Partition5",root);if(mkdir(path,0700))return 2;
     for(int i=0;i<8;i++) {
-        snprintf(path,sizeof path,"%s/Cache/dir%d",root,i);if(mkdir(path,0700))return 2;
+        snprintf(path,sizeof path,"%s/Cache/Partition5/dir%d",root,i);if(mkdir(path,0700))return 2;
         for(int j=0;j<4;j++) {
-            snprintf(path,sizeof path,"%s/Cache/dir%d/dir%d-%c.%s",root,i,i,'a'+j,j<3?"sav":"txt");
+            snprintf(path,sizeof path,"%s/Cache/Partition5/dir%d/dir%d-%c.%s",root,i,i,'a'+j,j<3?"sav":"txt");
             FILE *f=fopen(path,"wb");if(!f)return 2;fclose(f);
         }
     }
@@ -111,10 +113,11 @@ int main(void)
     lifetime();independent_searches();
     for(int i=0;i<8;i++) {
         for(int j=0;j<4;j++) {
-            snprintf(path,sizeof path,"%s/Cache/dir%d/dir%d-%c.%s",root,i,i,'a'+j,j<3?"sav":"txt");unlink(path);
+            snprintf(path,sizeof path,"%s/Cache/Partition5/dir%d/dir%d-%c.%s",root,i,i,'a'+j,j<3?"sav":"txt");unlink(path);
         }
-        snprintf(path,sizeof path,"%s/Cache/dir%d",root,i);rmdir(path);
+        snprintf(path,sizeof path,"%s/Cache/Partition5/dir%d",root,i);rmdir(path);
     }
+    snprintf(path,sizeof path,"%s/Cache/Partition5",root);rmdir(path);
     snprintf(path,sizeof path,"%s/Cache",root);rmdir(path);rmdir(root);
     return failures?1:0;
 }

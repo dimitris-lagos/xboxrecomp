@@ -466,7 +466,7 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IONBF, 0);
     if (!mkdtemp(tmpl)) return 2;
     setenv("XDG_DATA_HOME", tmpl, 1);
-    snprintf(cache, sizeof cache, "%s/xboxrecomp/Cache", tmpl);
+    snprintf(cache, sizeof cache, "%s/xboxrecomp/Cache/Partition5", tmpl);
     snprintf(cmd, sizeof cmd, "mkdir -p '%s'", cache);
     if (system(cmd) != 0) return 2;
 
