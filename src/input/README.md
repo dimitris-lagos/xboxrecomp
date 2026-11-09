@@ -346,3 +346,32 @@ cmake -S tests/input_map -B build/input-map -DCMAKE_BUILD_TYPE=Release
 cmake --build build/input-map --config Release
 ctest --test-dir build/input-map -C Release --output-on-failure
 ```
+
+## Controllers on Windows (pad_host)
+
+`pad_host_win32.c` owns the host's controllers on one thread and hands
+`xinput_device.c` a raw snapshot per port, which the `input_map` pad mapping
+(remapping, deadzones, trigger threshold) turns into the Xbox pad:
+
+- **SDL3** (when CMake finds it: `-DSDL3_DIR=<SDL3>/cmake`, zlib licence):
+  every controller SDL knows from its built-in mappings plus a
+  `gamecontrollerdb.txt` next to the executable (or `RECOMP_PAD_DB`): Xbox
+  360/One/Series, PlayStation 3 (DsHidMini, or Sony's sixaxis.sys), 4 and 5,
+  Switch, generic HID pads, and an original Xbox pad behind an adapter whose
+  driver presents it as XInput. The executable needs `SDL3.dll` beside it.
+- **XInput** otherwise, or with `api=xinput`.
+
+The `[controller]` section of the settings file (`RECOMP_SETTINGS`, written
+by the settings window's Controller tab) chooses the layer, the controller
+that is player 1 and the mapping:
+
+```ini
+[controller]
+api=auto                 ; auto (SDL3 when built with it) | xinput
+player1=PS3 Controller   ; part of a controller's name, or empty
+map_a=south              ; Xbox control <- positional source (input_map.h names)
+map_black=left_shoulder
+left_stick=left          ; left | right | none
+deadzone_left=10         ; percent
+trigger_threshold=5
+```

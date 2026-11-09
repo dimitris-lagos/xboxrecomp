@@ -6,7 +6,8 @@
  * (analog buttons as bytes, separate trigger channels) and the host
  * (digital face buttons, trigger axes).
  *
- *   _WIN32 -> Windows XInput
+ *   _WIN32 -> pad_host_win32.c: SDL3 gamepads (when built with SDL3) or
+ *             XInput, remapped through input_map
  *   POSIX  -> SDL2 GameController
  */
 
@@ -54,33 +55,87 @@ static void keyboard_merge(XBOX_INPUT_STATE *pState)
 /* ======================================================================== */
 
 #include <xinput.h>
+#include <stdio.h>
+#include "pad_host.h"
 #pragma comment(lib, "xinput.lib")
 
 static BOOL  g_controller_connected[XBOX_MAX_CONTROLLERS] = { FALSE };
-static DWORD g_last_packet[XBOX_MAX_CONTROLLERS] = { 0 };
 
 /* The keyboard on port 0 (RECOMP_KEYBOARD=1) comes from keyboard.c, shared
  * with the SDL backend; the GDI window in fb_present.c records the keys. */
 
+/* The pads come from pad_host (SDL3 gamepads or XInput, read on its own
+ * thread) and are mapped onto the Xbox pad through an InputPadMap: the
+ * identity by default, or the [controller] section of the settings file
+ * (RECOMP_SETTINGS, written by the settings window):
+ *
+ *   api=auto|xinput          the device layer (auto: SDL3 when built with it)
+ *   player1=<name part>      the controller that takes port 1
+ *   map_<control>=<source>   input_map.h names: map_a=south, map_black=left_shoulder
+ *   left_stick, right_stick  left|right|none
+ *   deadzone_left, deadzone_right, trigger_threshold   percent
+ */
+static InputPadMap g_map;
+
+static void load_pad_settings(void)
+{
+    const char *ini = getenv("RECOMP_SETTINGS");
+    char v[96], key[48];
+    int i, api = PAD_API_AUTO;
+
+    xbox_InputMap_PadMapDefaults(&g_map);
+    g_map.deadzone_left = g_map.deadzone_right = 10;
+    v[0] = 0;
+    if (ini && *ini) {
+        GetPrivateProfileStringA("controller", "api", "auto", v, sizeof v, ini);
+        if (!_stricmp(v, "xinput"))
+            api = PAD_API_XINPUT;
+        for (i = 0; i < INPUT_PAD_CONTROL_COUNT; i++) {
+            int s;
+            snprintf(key, sizeof key, "map_%s", xbox_InputMap_ControlName(i));
+            GetPrivateProfileStringA("controller", key, "", v, sizeof v, ini);
+            if (v[0] && (s = xbox_InputMap_SourceFromName(v)) >= 0)
+                g_map.source[i] = (uint8_t)s;
+        }
+        for (i = 0; i < 2; i++) {
+            GetPrivateProfileStringA("controller", i ? "right_stick" : "left_stick", "", v, sizeof v, ini);
+            if (v[0]) {
+                uint8_t st = !_stricmp(v, "left") ? INPUT_STICK_LEFT
+                           : !_stricmp(v, "right") ? INPUT_STICK_RIGHT : INPUT_STICK_NONE;
+                if (i) g_map.right_stick = st; else g_map.left_stick = st;
+            }
+        }
+        g_map.deadzone_left = (uint8_t)GetPrivateProfileIntA("controller", "deadzone_left",
+                                                             g_map.deadzone_left, ini);
+        g_map.deadzone_right = (uint8_t)GetPrivateProfileIntA("controller", "deadzone_right",
+                                                              g_map.deadzone_right, ini);
+        g_map.trigger_threshold = (uint8_t)GetPrivateProfileIntA("controller", "trigger_threshold",
+                                                                 g_map.trigger_threshold, ini);
+        GetPrivateProfileStringA("controller", "player1", "", v, sizeof v, ini);
+    }
+    xbox_PadHostStart(api, v);
+}
+
 void xbox_InputInit(void)
 {
-    for (DWORD i = 0; i < XBOX_MAX_CONTROLLERS; i++) {
-        XINPUT_STATE state;
-        DWORD result = XInputGetState(i, &state);
-        g_controller_connected[i] = (result == ERROR_SUCCESS);
+    static int done;
+    if (!done) {
+        done = 1;
+        load_pad_settings();
     }
 }
 
 DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
 {
-    XINPUT_STATE xi_state;
-    DWORD result;
+    InputRaw raw;
+    unsigned long packet;
 
     if (dwPort >= XBOX_MAX_CONTROLLERS || !pState)
         return ERROR_DEVICE_NOT_CONNECTED;
 
-    result = XInputGetState(dwPort, &xi_state);
-    if (result != ERROR_SUCCESS) {
+    xbox_InputInit();
+    if (!xbox_PadHostGet((int)dwPort, &raw, &packet)) {
+        DWORD result = ERROR_DEVICE_NOT_CONNECTED;
         g_controller_connected[dwPort] = FALSE;
         if (dwPort == 0) {
             /* Keyboard and mouse stand in for an absent pad, so the game is
@@ -97,31 +152,9 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
     }
 
     g_controller_connected[dwPort] = TRUE;
-    g_last_packet[dwPort] = xi_state.dwPacketNumber;
-
     memset(pState, 0, sizeof(XBOX_INPUT_STATE));
-    pState->dwPacketNumber = xi_state.dwPacketNumber;
-    pState->Gamepad.wButtons = xi_state.Gamepad.wButtons & 0x00FF;
-
-    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_A] =
-        (xi_state.Gamepad.wButtons & XINPUT_GAMEPAD_A) ? 255 : 0;
-    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_B] =
-        (xi_state.Gamepad.wButtons & XINPUT_GAMEPAD_B) ? 255 : 0;
-    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_X] =
-        (xi_state.Gamepad.wButtons & XINPUT_GAMEPAD_X) ? 255 : 0;
-    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_Y] =
-        (xi_state.Gamepad.wButtons & XINPUT_GAMEPAD_Y) ? 255 : 0;
-    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_BLACK] =
-        (xi_state.Gamepad.wButtons & XINPUT_GAMEPAD_LEFT_SHOULDER) ? 255 : 0;
-    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_WHITE] =
-        (xi_state.Gamepad.wButtons & XINPUT_GAMEPAD_RIGHT_SHOULDER) ? 255 : 0;
-    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_LTRIGGER] = xi_state.Gamepad.bLeftTrigger;
-    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_RTRIGGER] = xi_state.Gamepad.bRightTrigger;
-
-    pState->Gamepad.sThumbLX = xi_state.Gamepad.sThumbLX;
-    pState->Gamepad.sThumbLY = xi_state.Gamepad.sThumbLY;
-    pState->Gamepad.sThumbRX = xi_state.Gamepad.sThumbRX;
-    pState->Gamepad.sThumbRY = xi_state.Gamepad.sThumbRY;
+    pState->dwPacketNumber = (DWORD)packet;
+    xbox_InputMap_PadMap(&g_map, &raw, &pState->Gamepad);
 
     if (dwPort == 0)
         keyboard_merge(pState);
@@ -136,14 +169,12 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
 
 DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
 {
-    XINPUT_VIBRATION xi_vib;
-
     if (dwPort >= XBOX_MAX_CONTROLLERS || !pVibration)
         return ERROR_DEVICE_NOT_CONNECTED;
-
-    xi_vib.wLeftMotorSpeed = pVibration->wLeftMotorSpeed;
-    xi_vib.wRightMotorSpeed = pVibration->wRightMotorSpeed;
-    return XInputSetState(dwPort, &xi_vib);
+    if (!g_controller_connected[dwPort])
+        return ERROR_DEVICE_NOT_CONNECTED;
+    xbox_PadHostRumble((int)dwPort, pVibration->wLeftMotorSpeed, pVibration->wRightMotorSpeed);
+    return ERROR_SUCCESS;
 }
 
 BOOL xbox_InputIsConnected(DWORD dwPort)
@@ -154,19 +185,18 @@ BOOL xbox_InputIsConnected(DWORD dwPort)
 
 DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILITIES *pCaps)
 {
-    XINPUT_CAPABILITIES xi_caps;
-    DWORD result;
+    InputRaw raw;
+    unsigned long packet;
 
+    (void)dwFlags;
     if (dwPort >= XBOX_MAX_CONTROLLERS || !pCaps)
         return ERROR_DEVICE_NOT_CONNECTED;
-
-    result = XInputGetCapabilities(dwPort, dwFlags, &xi_caps);
-    if (result != ERROR_SUCCESS) return result;
-
+    xbox_InputInit();
+    if (!xbox_PadHostGet((int)dwPort, &raw, &packet))
+        return ERROR_DEVICE_NOT_CONNECTED;
     memset(pCaps, 0, sizeof(XBOX_INPUT_CAPABILITIES));
-    pCaps->Type = xi_caps.Type;
-    pCaps->SubType = xi_caps.SubType;
-    pCaps->Flags = xi_caps.Flags;
+    pCaps->Type    = 1;   /* XINPUT_DEVTYPE_GAMEPAD */
+    pCaps->SubType = 1;   /* XINPUT_DEVSUBTYPE_GAMEPAD */
     return ERROR_SUCCESS;
 }
 
