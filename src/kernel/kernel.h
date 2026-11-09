@@ -939,6 +939,27 @@ void    xbox_Nv2aRaiseGpuIrq(void);
 void    xbox_IrqSafePoint(void);
 /* The [IRQ] summary line, once per 600 vblanks when anything was posted. */
 void    xbox_IrqReport(void);
+
+/* NV2A software methods trapped to the title's GPU interrupt (nv2a_swmethod.c).
+ * Raise is the executor's: it traps the PGRAPH page, raises PMC_INTR_0's
+ * PGRAPH bit and waits until the title's handler clears PGRAPH_INTR (1) or
+ * timeout_ms passes (0). The timer thread delivers what is raised. Fault is
+ * the VEH's, for an access to the trapped page. The rest is the register
+ * semantics on a copy of the page, for tests. */
+int      xbox_Nv2aSwMethodEnabled(void);         /* RECOMP_NV2A_SWMETHOD */
+int      xbox_Nv2aSwMethodRaise(uint32_t subch, uint32_t method, uint32_t param,
+                                uint32_t timeout_ms);
+int      xbox_Nv2aSwMethodRaised(void);
+void     xbox_Nv2aSwMethodDelivering(int delivered);
+int      xbox_Nv2aSwMethodFault(void *context, uint32_t va);
+void     xbox_Nv2aSwTrapFill(uint32_t *page, uint32_t subch, uint32_t method,
+                             uint32_t param);
+void     xbox_Nv2aSwTrapClear(uint32_t *page);
+uint32_t xbox_Nv2aSwRegRead(const uint32_t *page, uint32_t off, int size);
+int      xbox_Nv2aSwRegWrite(uint32_t *page, uint32_t off, uint32_t val, int size);
+/* Start the kernel timer thread (timers, DPCs, vblank, software methods) if
+ * nothing has yet; KeSetTimer starts it otherwise. */
+void     xbox_KernelTimerStart(void);
 /* The thread holding the gate (0 when free), for the ungated-delivery logs. */
 unsigned long xbox_DispatchGateOwner(void);
 /* A model is about to run an ISR without the gate (RECOMP_IRQ_SAFE_POINTS=0,

@@ -842,6 +842,10 @@ int xbox_VehMmioFault(void *exception_pointers)
                    ep->ExceptionRecord->ExceptionInformation[0] ? 1 : 0);
     if (xbox_OhciOwnsAddress(va))
         return xbox_OhciHandleMmio(ep->ContextRecord, va);
+    /* PGRAPH's register page, trapped only while a software method is
+     * pending (nv2a_swmethod.c). */
+    if (xbox_Nv2aSwMethodFault(ep->ContextRecord, va))
+        return 1;
     return 0;
 }
 #else

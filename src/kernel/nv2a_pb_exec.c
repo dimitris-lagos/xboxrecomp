@@ -318,6 +318,10 @@ static struct {
     uint32_t clear_color;
     uint32_t clears, unhandled_total;
     uint32_t flip_read, flip_write, flip_modulo, flips;
+    /* The framebuffer the title's last swap named (software method 1's
+     * payload, what D3D's interrupt handler programs PCRTC_START with), as a
+     * guest VA; 0 before the first swap. */
+    uint32_t scanout_va;
     uint32_t tris_drawn, tris_skipped_offscreen, batches_untransformed;
     /* Why a batch came out flat. "Untextured" has two causes that look
      * identical on screen and want opposite fixes: the batch carried no
@@ -4790,13 +4794,27 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         break;
     case NV097_NO_OPERATION:
         /* Non-zero, it is one of D3D's software methods, which the GPU traps
-         * to D3D's interrupt handler on the console. Only the swap's interval
-         * matters here (nv2a_flip_hold.h); the rest stays a no-op.
-         *
-         * With RECOMP_PGRAPH_TRAP=1 the GPU traps it as the console does:
-         * the method and value are latched, the graphics interrupt raised,
-         * and this thread stops until the title's handler acknowledges.
-         * XDK 3925 needs it: its flips are queued by that handler. */
+         * to D3D's interrupt handler on the console. The swap's interval
+         * (software method 1) has its own path (nv2a_flip_hold.h). The rest
+         * are trapped to the title's handler with RECOMP_NV2A_SWMETHOD
+         * (or, failing that, upstream's RECOMP_PGRAPH_TRAP=1)
+         * (nv2a_swmethod.c) -- the fence wait sleeps until it sees method 5
+         * -- and stay a no-op without it. The executor waits here while the
+         * trap is pending, as the GPU's FIFO does. */
+        if ((param & 0x1Fu) == 1u) {
+            /* The swap: the framebuffer's physical address with the swap
+             * flags in its low four bits, shifted past the method number. */
+            static unsigned named;
+            uint32_t phys = (param >> 5) & 0x07FFFFF0u;
+            if (phys && phys != (s_gpu.scanout_va & 0x07FFFFFFu) && named++ < 8)
+                fprintf(stderr, "  [NV2A] swap names framebuffer 0x%08X\n",
+                        0x80000000u | phys);
+            s_gpu.scanout_va = phys ? 0x80000000u | phys : 0;
+        }
+        if (param && (param & 0x1Fu) != 1u && xbox_Nv2aSwMethodEnabled()) {
+            xbox_Nv2aSwMethodRaise(subch, method, param, 1000);
+            return;
+        }
         if (param && xbox_Nv2aPgraphRaise((subch << 16) | method, param))
             xbox_Nv2aPgraphWaitAck(100);
         if (!nv2a_pb_exec_flip_pacing()) {

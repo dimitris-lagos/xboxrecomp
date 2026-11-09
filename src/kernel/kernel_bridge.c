@@ -3353,6 +3353,38 @@ static void kernel_gpu_trap_tick(void)
     }
 }
 
+/* A software method the executor raised (nv2a_swmethod.c), delivered to the
+ * GPU ISR like a vblank. PMC_INTR_0's PGRAPH bit is already up and the
+ * PGRAPH page trapped. With PMC_INTR_EN_0 masked the ISR's DPC is still
+ * running, and its loop re-reads PMC_INTR_0 and finds the bit itself; so
+ * then, and with the one-CPU gate busy, it waits for the next pass. An ISR
+ * that declines leaves it raised for the next pass too; the executor gives
+ * up on its own after a while. Returns 1 while one is outstanding, so the
+ * loop comes back within a millisecond. */
+static int kernel_swmethod_tick(void)
+{
+    int gated, claimed;
+
+    if (!xbox_Nv2aSwMethodRaised())
+        return 0;
+    if (!xbox_GetConnectedInterrupt(NV2A_VECTOR))
+        return 1;
+    if (!InterlockedCompareExchange(
+            (volatile LONG *)&BRIDGE_MEM32(XBOX_NV2A_REG_BASE + NV2A_PMC_INTR_EN_0),
+            0, 0))
+        return 1;
+    gated = xbox_DispatchGateTryEnter();
+    if (!gated && xbox_DispatchGateOn())
+        return 1;
+    xbox_Nv2aSwMethodDelivering(1);
+    claimed = kernel_call_isr(NV2A_VECTOR);
+    if (claimed <= 0)
+        xbox_Nv2aSwMethodDelivering(0);
+    if (gated)
+        xbox_DispatchGateLeave();
+    return 1;
+}
+
 /* Vblank N is due at t0 + N * 1000 / 60 ms: an absolute schedule, so the
  * rate is 60 Hz however coarse the timer thread's sleep. It used to be
  * "now + 16" checked on a 10 ms tick, which fired every 20 ms -- 50 Hz -- and
@@ -3845,14 +3877,16 @@ static void kernel_timer_loop_ns(void)
     for (;;) {
         uint64_t now, vbl_next, target;
         long long now_ms, timer_due;
-        int ran, busy;
+        int ran, busy, swm;
 
         /* Wakeable: KeInsertQueueDpc ends it, so a DPC that no guest thread
          * drains at a raise runs now rather than at the next edge. */
         xbox_HostTimerSleepNs(wait);
         kernel_vblank_tick_ns(xbox_HostNowNs(), &vbl_next);
         kernel_gpu_trap_tick();
+        swm = kernel_swmethod_tick();     /* its DPC drains just below */
         busy = kernel_drain_dpcs(&ran);   /* deferred work, before due timers */
+        busy |= swm;
         now_ms = kernel_timer_clock_ms();
         kernel_fire_timers(now_ms, &timer_due);
         if (g_dpc_head != g_dpc_tail)     /* a timer DPC queued on a busy gate */
@@ -3914,9 +3948,10 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
             long long timer_due;
             int ran;
 
-            Sleep(10);
+            Sleep(xbox_Nv2aSwMethodRaised() ? 1 : 10);
             kernel_vblank_tick();  /* the GPU's frame clock */
             kernel_gpu_trap_tick();
+            kernel_swmethod_tick();
             kernel_drain_dpcs(&ran);
             kernel_fire_timers(kernel_timer_clock_ms(), &timer_due);
         }
@@ -3941,6 +3976,26 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
     return 0;
 }
 
+/* The timer thread is started by the first KeSetTimer, or by whatever else
+ * needs it running first (a software method raised before any timer: the
+ * thread is what delivers it). Under an INIT_ONCE, since those can come
+ * from two threads at once. */
+static INIT_ONCE g_timer_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK kernel_timer_start_once(PINIT_ONCE o, PVOID p, PVOID *c)
+{
+    (void)o; (void)p; (void)c;
+    InitializeCriticalSection(&g_timer_lock);
+    g_timer_started = 1;
+    CloseHandle(CreateThread(NULL, 0, kernel_timer_thread, NULL, 0, NULL));
+    return TRUE;
+}
+
+void xbox_KernelTimerStart(void)
+{
+    InitOnceExecuteOnce(&g_timer_once, kernel_timer_start_once, NULL, NULL);
+}
+
 /* Shared by KeSetTimer and KeSetTimerEx; period is 0 for the former. */
 static void kernel_set_timer(uint32_t timer_va, long long due_100ns,
                              long period_ms, uint32_t dpc_va)
@@ -3949,11 +4004,7 @@ static void kernel_set_timer(uint32_t timer_va, long long due_100ns,
     int i, free_slot = -1;
     uint32_t was_set = 0;
 
-    if (!g_timer_started) {
-        InitializeCriticalSection(&g_timer_lock);
-        g_timer_started = 1;
-        CloseHandle(CreateThread(NULL, 0, kernel_timer_thread, NULL, 0, NULL));
-    }
+    xbox_KernelTimerStart();
 
     EnterCriticalSection(&g_timer_lock);
     for (i = 0; i < XBOX_MAX_TIMERS; i++) {

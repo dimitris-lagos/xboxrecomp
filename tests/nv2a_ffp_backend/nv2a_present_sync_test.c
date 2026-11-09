@@ -34,6 +34,13 @@ void xbox_FramebufferWindowSet(uint32_t va, uint32_t pitch) { (void)va; (void)pi
 void xbox_FramebufferWindowSetAA(uint32_t sy) { (void)sy; }
 uint32_t xbox_Nv2aFenceWordVa(void) { return 0; }
 int nv2a_pb_dma_walk(void) { return 1; }
+/* The software-method interrupt (nv2a_swmethod.c, off unless
+ * RECOMP_NV2A_SWMETHOD) and the stall snapshot's frame note: not linked here. */
+int xbox_Nv2aSwMethodEnabled(void) { return 0; }
+int xbox_Nv2aSwMethodRaise(uint32_t subch, uint32_t method, uint32_t param,
+                           uint32_t timeout_ms)
+{ (void)subch; (void)method; (void)param; (void)timeout_ms; return 0; }
+void recomp_snapshot_note_frame(void) {}
 void xbox_FramebufferWindowStart(void) {}
 void xbox_FramebufferWindowFrameStats(uint32_t draws) { (void)draws; }
 void xbox_Nv2aFrameCounterFlip(void) {}

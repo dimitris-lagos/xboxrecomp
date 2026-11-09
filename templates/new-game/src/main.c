@@ -225,6 +225,19 @@ static LONG CALLBACK veh_handler(PEXCEPTION_POINTERS ep)
     if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
         uintptr_t fault_addr = ep->ExceptionRecord->ExceptionInformation[1];
 
+        /* Trapped hardware registers (APU, USB OHCI, and PGRAPH's page while
+         * an NV2A software method is pending) -> their models.
+         *
+         * The other half of RECOMP_AC97_READY: reporting the codec ready is
+         * what lets DirectSoundCreate past its first gate, and from there it
+         * drives the APU directly, so the registers have to fault to be seen.
+         * "Handled" means the access was decoded and the instruction stepped
+         * over, so execution resumes instead of unwinding. Asked before the
+         * NV2A range below is passed on: the software-method trap lives in
+         * that range. */
+        if (xbox_VehMmioFault(ep))
+            return EXCEPTION_CONTINUE_EXECUTION;
+
         /*
          * GPU register probe at 0xFD000000 range.
          * Some games probe NV2A registers directly. On real hardware this
@@ -235,16 +248,6 @@ static LONG CALLBACK veh_handler(PEXCEPTION_POINTERS ep)
         if (fault_addr >= 0xFD000000 && fault_addr < 0xFE000000) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
-
-        /* Trapped hardware registers (APU, USB OHCI) -> their models.
-         *
-         * The other half of RECOMP_AC97_READY: reporting the codec ready is
-         * what lets DirectSoundCreate past its first gate, and from there it
-         * drives the APU directly, so the registers have to fault to be seen.
-         * "Handled" means the access was decoded and the instruction stepped
-         * over, so execution resumes instead of unwinding. */
-        if (xbox_VehMmioFault(ep))
-            return EXCEPTION_CONTINUE_EXECUTION;
 
         fprintf(stderr, "[CRASH] Access violation at RIP=0x%llX, fault addr=0x%llX (%s)\n",
             (unsigned long long)ep->ContextRecord->Rip,
