@@ -1221,8 +1221,40 @@ static void se_frame(MCPXAPUState *d)
     float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
     memset(mixbins, 0, sizeof(mixbins));
 
-    mcpx_apu_vp_frame(d, mixbins);
-    mcpx_apu_dsp_frame(d, mixbins);
+    {
+        /* Where a frame's time goes: the voices, then the DSP stage (which
+         * waits for the GP worker's previous frame). A frame is 667 us of
+         * sound; once these add up to more, the device is fed slower than
+         * it plays. Every 10 s, one line. */
+        static LARGE_INTEGER freq;
+        static double vp_sum, dsp_sum, vp_max, dsp_max;
+        static unsigned frames, over;
+        LARGE_INTEGER t0, t1, t2;
+        double vp_us, dsp_us;
+
+        if (!freq.QuadPart)
+            QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&t0);
+        mcpx_apu_vp_frame(d, mixbins);
+        QueryPerformanceCounter(&t1);
+        mcpx_apu_dsp_frame(d, mixbins);
+        QueryPerformanceCounter(&t2);
+        vp_us = (double)(t1.QuadPart - t0.QuadPart) * 1e6 / (double)freq.QuadPart;
+        dsp_us = (double)(t2.QuadPart - t1.QuadPart) * 1e6 / (double)freq.QuadPart;
+        vp_sum += vp_us;
+        dsp_sum += dsp_us;
+        if (vp_us > vp_max) vp_max = vp_us;
+        if (dsp_us > dsp_max) dsp_max = dsp_us;
+        if (vp_us + dsp_us > 1e6 * NUM_SAMPLES_PER_FRAME / 48000.0)
+            over++;
+        if (++frames == 15000) {
+            fprintf(stderr, "[APU] frame time: voices %.0f us avg %.0f max, DSP stage %.0f avg"
+                            " %.0f max; %u of %u frames over 667 us\n",
+                    vp_sum / frames, vp_max, dsp_sum / frames, dsp_max, over, frames);
+            vp_sum = dsp_sum = vp_max = dsp_max = 0.0;
+            frames = over = 0;
+        }
+    }
     mcpx_apu_monitor_frame(d);
 
     d->ep_frame_div++;
@@ -1399,6 +1431,22 @@ static void *mcpx_apu_frame_thread(void *arg)
                         " pace waits may run late\n");
 #endif
     ApuFrameGap gap = { 0 };
+#if defined(_WIN32)
+    /* RECOMP_APU_PRIORITY=above|highest|critical raises this thread (and
+     * the GP worker it starts, which takes the same priority) above the
+     * title's threads; unset leaves it normal. */
+    {
+        const char *e = getenv("RECOMP_APU_PRIORITY");
+        if (e && *e) {
+            int p = !strcmp(e, "critical") ? THREAD_PRIORITY_TIME_CRITICAL
+                  : !strcmp(e, "highest")  ? THREAD_PRIORITY_HIGHEST
+                  : !strcmp(e, "above")    ? THREAD_PRIORITY_ABOVE_NORMAL
+                  : THREAD_PRIORITY_NORMAL;
+            SetThreadPriority(GetCurrentThread(), p);
+            fprintf(stderr, "[APU] frame thread priority %d (RECOMP_APU_PRIORITY=%s)\n", p, e);
+        }
+    }
+#endif
     qemu_mutex_lock(&d->lock);
 
     while (!qatomic_read(&d->exiting)) {
