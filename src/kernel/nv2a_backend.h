@@ -80,6 +80,18 @@ typedef struct {
      * that ignores these draws that pass over the whole surface. */
     uint32_t stencil_enable, stencil_func, stencil_ref, stencil_func_mask;
     uint32_t stencil_write_mask, stencil_fail, stencil_zfail, stencil_zpass;
+    /* SET_CONTROL0 bit 16 (Z_PERSPECTIVE_ENABLE, D3D's D3DZB_USEW): the depth
+     * written is the vertex w interpolated perspective-correctly, in the
+     * zeta format's units, instead of z/w. Xbox D3D sets it for a W-buffer. */
+    uint32_t z_perspective;
+    /* SET_POLY_OFFSET_FILL_ENABLE, SET_POLYGON_OFFSET_SCALE_FACTOR and
+     * _BIAS: glPolygonOffset for filled polygons. The depth of each fragment
+     * moves by factor * (the polygon's depth slope) + units, units being one
+     * step of the zeta format (Z16 or Z24 integer depth). Xbox D3D sets them
+     * from D3DRS_ZBIAS / the solid-offset states, so decals and coplanar
+     * layers win the depth test against the surface under them. */
+    uint32_t poly_offset_fill;
+    float    poly_offset_factor, poly_offset_units;
 } Nv2aRenderState;
 
 typedef struct {
