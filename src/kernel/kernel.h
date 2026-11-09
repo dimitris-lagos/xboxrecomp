@@ -1327,6 +1327,9 @@ NTSTATUS __stdcall xbox_ExSaveNonVolatileSetting(ULONG ValueIndex, ULONG Type, P
 #define XC_VIDEO_FLAGS_HDTV_480p    0x00080000
 #define XC_VIDEO_FLAGS_LETTERBOX    0x00100000
 #define XC_VIDEO_FLAGS_60Hz         0x00400000
+/* The EEPROM video setting the kernel answers XC_VIDEO with: 60 Hz,
+ * plus widescreen under RECOMP_WIDESCREEN=1. */
+ULONG xbox_EepromVideoSetting(void);
 
 /* Unknown ordinals - stub */
 VOID    __stdcall xbox_Unknown_8(void);

@@ -1475,7 +1475,15 @@ VOID __stdcall xbox_AvSendTVEncoderOption(
          * the region reported by ExQueryNonVolatileSetting. */
         *Result = AV_PACK_HDTV
                 | (AV_STANDARD_NTSC_M << AV_STANDARD_SHIFT)
-                | AV_REFRESH_60Hz;
+                | AV_REFRESH_60Hz
+        /* With the user's video setting from the EEPROM in bits 16-23
+         * (widescreen 0x10000, the HDTV modes 0xE0000): D3D takes the
+         * present flags from these (widescreen) and only accepts a mode
+         * whose widescreen bit matches the device's request. Without them a
+         * title that asks for widescreen (because XGetVideoFlags says the
+         * console is set to it) finds no mode, and its device creation
+         * fails. */
+                | (xbox_EepromVideoSetting() & 0x00FF0000u);
         break;
 
     case AV_OPTION_QUERY_MODE:
