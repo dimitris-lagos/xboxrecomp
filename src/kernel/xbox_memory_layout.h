@@ -271,6 +271,8 @@ ptrdiff_t xbox_GetMemoryOffset(void);
 /* Bytes of guest address space mapped, for bounds-checking a guest pointer
  * that came out of guest memory rather than from this side. */
 size_t xbox_GetMappedSize(void);
+/* Bytes of the tiled aperture mapped from XBOX_TILED_BASE (0 if it is not). */
+size_t xbox_GetTiledApertureSize(void);
 void xbox_ProtectMirrorsForDebug(void);
 
 /* Trapped hardware registers (APU, AC'97 bus master, USB OHCI). A title's

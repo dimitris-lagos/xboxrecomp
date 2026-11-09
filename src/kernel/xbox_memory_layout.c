@@ -107,6 +107,18 @@ static void span_release_for(void *addr, size_t size)
 #endif
 }
 static void *g_tiled_view = NULL;
+static size_t g_tiled_size;          /* bytes of it mapped; 0 when it is not */
+
+/* The tiled aperture's mapped length from XBOX_TILED_BASE, for the kernel's
+ * guest-buffer checks: a title reads files straight into texture memory
+ * through it (Forza Motorsport loads its first screen's image to
+ * 0xF0518000), and a check that knows only RAM and the contiguous window
+ * failed that read as an access violation -- which the title reports as a
+ * dirty disc. 0 when the aperture could not be mapped. */
+size_t xbox_GetTiledApertureSize(void)
+{
+    return g_tiled_view ? g_tiled_size : 0;
+}
 
 /* Contiguous / physical memory window (see MemoryLayoutInit).
  * XBOX_CONTIG_BASE / XBOX_CONTIG_SIZE come from kernel.h - the bridges need
@@ -3849,6 +3861,12 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
             ? layout_map_view(g_contig_mapping, tiled_size,
                               (LPVOID)tiled_native)
             : NULL;
+        g_tiled_size = g_tiled_view ? tiled_size : 0;
+        /* Write tracking for GPU back ends (guest_dirty.h) over the
+         * contiguous window and this alias of it. Nothing is protected
+         * until a back end watches a range. */
+        if (g_contig_memory == (void *)(uintptr_t)(XBOX_CONTIG_BASE + g_memory_offset))
+            guest_dirty_init(g_contig_memory, XBOX_CONTIG_SIZE, g_tiled_view, g_tiled_size);
         if (g_tiled_view) {
             /* Prove the alias rather than assert it. Everything the title
              * renders goes through this window and is read back through the

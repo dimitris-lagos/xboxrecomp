@@ -71,7 +71,7 @@ extern recomp_func_t recomp_lookup_kernel(uint32_t xbox_va);
 extern RECOMP_TLS uint32_t g_eax, g_esp;
 extern uint32_t g_xbox_image_lo, g_xbox_image_hi;
 
-enum { S_ALLOC, S_FREE, S_QUERY, S_CALLOC, S_CFREE, S_PROTECT, N_SLOTS };
+enum { S_ALLOC, S_FREE, S_QUERY, S_CALLOC, S_CFREE, S_PROTECT, S_READ, N_SLOTS };
 static const uint32_t ORD[N_SLOTS] = {
     184,   /* NtAllocateVirtualMemory */
     199,   /* NtFreeVirtualMemory */
@@ -79,6 +79,7 @@ static const uint32_t ORD[N_SLOTS] = {
     166,   /* MmAllocateContiguousMemoryEx */
     171,   /* MmFreeContiguousMemory */
     182,   /* MmSetAddressProtect */
+    219,   /* NtReadFile */
 };
 
 static uint32_t scratch;                 /* guest VA of a 64 KB block */
