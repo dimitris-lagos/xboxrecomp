@@ -319,10 +319,43 @@ static int xbox_partition_device_digit(const char *xbox_path)
         return 0;
 
     rest = xbox_path + len + 1;
-    /* Nothing below it, allowing for a single trailing separator. */
-    if (*rest == '\\' || *rest == '/')
-        rest++;
+    /* Nothing below it. A trailing separator is not the device: PartitionN\
+     * is the root directory of the filesystem on it, and that is what XAPI
+     * links a utility drive letter to (XMountSecondaryUtilityDrive gives
+     * Forza Motorsport its N:, and the title opens N:\ as a directory). As
+     * the device it opened the image file, and the drive had no root. */
     return *rest == '\0' ? digit : 0;
+}
+
+/* The partition a guest path lives on, after the title's drive links: N for
+ * \Device\Harddisk0\PartitionN and anything below it, 0 for everything else.
+ * The volume queries use it to answer with the geometry the title formatted
+ * that partition with (xbox_partition_cluster_bytes). */
+int xbox_path_partition(const char *xbox_path)
+{
+    static const char *prefix = "\\Device\\Harddisk0\\Partition";
+    char linked[2][512];
+    const char *p = xbox_path;
+    int hop, len;
+    char digit, after;
+
+    if (!p || !p[0])
+        return 0;
+    for (hop = 0; hop < 8; hop++) {
+        if (!resolve_symlink(p, linked[hop & 1], sizeof linked[0]))
+            break;
+        p = linked[hop & 1];
+    }
+    len = match_prefix(p, prefix);
+    if (!len)
+        return 0;
+    digit = p[len];
+    after = digit ? p[len + 1] : '\0';
+    if (digit < '0' || digit > '9')
+        return 0;
+    if (after != '\0' && after != '\\' && after != '/')
+        return 0;
+    return digit - '0';
 }
 
 /*
@@ -423,6 +456,114 @@ static BOOL xbox_partition_device_path(const char *xbox_path, WCHAR *out, DWORD 
         return FALSE;
     swprintf_s(out, n, L"%s\\Partition%c.img", s_save_dir, (WCHAR)digit);
     return TRUE;
+}
+
+/* The cluster size partition n was formatted with, from the FATX header XAPI
+ * wrote into its image ("FATX", volume id, sectors per cluster); 0 when the
+ * partition has no FATX volume yet. */
+uint32_t xbox_partition_cluster_bytes(int n)
+{
+    WCHAR path[MAX_PATH];
+    unsigned char hdr[16];
+    DWORD got = 0;
+    HANDLE h;
+    uint32_t spc;
+
+    if (n < 0 || n > 9)
+        return 0;
+    swprintf_s(path, MAX_PATH, L"%s\\Partition%d.img", s_save_dir, n);
+    h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE)
+        return 0;
+    if (!ReadFile(h, hdr, sizeof hdr, &got, NULL) || got != sizeof hdr)
+        got = 0;
+    CloseHandle(h);
+    if (!got || memcmp(hdr, "FATX", 4) != 0)
+        return 0;
+    spc = (uint32_t)hdr[8] | (uint32_t)hdr[9] << 8 | (uint32_t)hdr[10] << 16
+        | (uint32_t)hdr[11] << 24;
+    return spc && spc <= 1024 && !(spc & (spc - 1)) ? spc * 512u : 0;
+}
+
+/* The game files' metadata, brought into the host's cache at start-up.
+ *
+ * Opening a file the host has not touched since it started costs the
+ * file system a directory lookup and a read of the file's record: on a hard
+ * disk 25-85 ms, which the title's thread waits for in the middle of a
+ * frame (Forza opens a track's preview video on every move along its track
+ * list). Opening every file of the game directory once for its attributes,
+ * on a thread at background I/O priority, does those reads before the title
+ * asks; no file data is read. RECOMP_PREFETCH_META=0 turns it off. */
+static DWORD WINAPI prefetch_tree(LPVOID arg)
+{
+    WCHAR *stack[64], *dir;
+    int depth = 0;
+    unsigned files = 0;
+    uint64_t t0 = xbox_HostNowNs();
+
+    SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+    stack[depth++] = (WCHAR *)arg;
+    while (depth > 0) {
+        WIN32_FIND_DATAW fd;
+        WCHAR pat[MAX_PATH];
+        HANDLE h;
+
+        dir = stack[--depth];
+        swprintf_s(pat, MAX_PATH, L"%s\\*", dir);
+        h = FindFirstFileExW(pat, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL,
+                             FIND_FIRST_EX_LARGE_FETCH);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                WCHAR *path;
+                if (fd.cFileName[0] == L'.' && (!fd.cFileName[1]
+                        || (fd.cFileName[1] == L'.' && !fd.cFileName[2])))
+                    continue;
+                path = (WCHAR *)malloc(MAX_PATH * sizeof(WCHAR));
+                if (!path)
+                    continue;
+                swprintf_s(path, MAX_PATH, L"%s\\%s", dir, fd.cFileName);
+                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && depth < 64) {
+                    stack[depth++] = path;
+                    continue;
+                }
+                {
+                    HANDLE f = CreateFileW(path, FILE_READ_ATTRIBUTES,
+                                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                           NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+                    if (f != INVALID_HANDLE_VALUE) {
+                        CloseHandle(f);
+                        files++;
+                    }
+                }
+                free(path);
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+        free(dir);
+    }
+    xbox_log(XBOX_LOG_INFO, XBOX_LOG_PATH, "game file metadata prefetched: %u files in %.0f ms",
+             files, (xbox_HostNowNs() - t0) / 1e6);
+    return 0;
+}
+
+static void prefetch_game_metadata(const WCHAR *game_dir)
+{
+    const char *e = getenv("RECOMP_PREFETCH_META");
+    WCHAR *root;
+    HANDLE t;
+
+    if ((e && e[0] == '0') || !game_dir[0])
+        return;
+    root = (WCHAR *)malloc(MAX_PATH * sizeof(WCHAR));
+    if (!root)
+        return;
+    wcscpy_s(root, MAX_PATH, game_dir);
+    t = CreateThread(NULL, 0, prefetch_tree, root, 0, NULL);
+    if (t)
+        CloseHandle(t);
+    else
+        free(root);
 }
 
 void xbox_path_init(const char* game_dir, const char* save_dir)

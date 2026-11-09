@@ -136,6 +136,75 @@ static int cache_vol_take(HANDLE h, int remove)
  * Win32 code its errno corresponds to (NtCreateFile only). */
 uint32_t g_xbox_last_file_error;
 
+/* The partition an open handle is on, for the volume query.
+ *
+ * A title checks a volume it formatted by asking FileFsSizeInformation for
+ * the cluster size it formatted with. XAPI's XMountSecondaryUtilityDrive
+ * formats 64 KB clusters and refuses the drive on any other answer, so the
+ * fixed 16 KB one cost Forza Motorsport its N: (and with it every asset it
+ * installs there). The answer now comes from the partition's own FATX header
+ * (xbox_partition_cluster_bytes), and stays 16 KB for anything unformatted or
+ * off the partitions. The host handle cannot say which partition it is on --
+ * it has a host path, not the guest's -- so the guest path's partition is
+ * noted when the handle opens and dropped when it closes. */
+#define XBOX_VOL_HANDLES 32
+static struct { HANDLE h; int part; } s_vol_handles[XBOX_VOL_HANDLES];
+static CRITICAL_SECTION s_vol_lock;
+static INIT_ONCE s_vol_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK vol_lock_init(PINIT_ONCE o, PVOID p, PVOID *c)
+{
+    (void)o; (void)p; (void)c;
+    InitializeCriticalSection(&s_vol_lock);
+    return TRUE;
+}
+
+static void vol_note(HANDLE h, const char *xbox_path)
+{
+    int part = xbox_path_partition(xbox_path), i, free_slot = -1;
+
+    if (!part)
+        return;
+    InitOnceExecuteOnce(&s_vol_once, vol_lock_init, NULL, NULL);
+    EnterCriticalSection(&s_vol_lock);
+    for (i = 0; i < XBOX_VOL_HANDLES; i++) {
+        if (s_vol_handles[i].h == h) { free_slot = i; break; }
+        if (!s_vol_handles[i].h && free_slot < 0) free_slot = i;
+    }
+    if (free_slot >= 0) {
+        s_vol_handles[free_slot].h = h;
+        s_vol_handles[free_slot].part = part;
+    }
+    LeaveCriticalSection(&s_vol_lock);
+}
+
+static void vol_forget(HANDLE h)
+{
+    int i;
+
+    InitOnceExecuteOnce(&s_vol_once, vol_lock_init, NULL, NULL);
+    EnterCriticalSection(&s_vol_lock);
+    for (i = 0; i < XBOX_VOL_HANDLES; i++)
+        if (s_vol_handles[i].h == h)
+            s_vol_handles[i].h = NULL;
+    LeaveCriticalSection(&s_vol_lock);
+}
+
+/* SectorsPerAllocationUnit for a handle: its partition's, else 16 KB's. */
+static ULONG vol_sectors_per_cluster(HANDLE h)
+{
+    int i, part = 0;
+    uint32_t bytes;
+
+    InitOnceExecuteOnce(&s_vol_once, vol_lock_init, NULL, NULL);
+    EnterCriticalSection(&s_vol_lock);
+    for (i = 0; i < XBOX_VOL_HANDLES; i++)
+        if (s_vol_handles[i].h == h) { part = s_vol_handles[i].part; break; }
+    LeaveCriticalSection(&s_vol_lock);
+    bytes = part ? xbox_partition_cluster_bytes(part) : 0;
+    return bytes ? bytes / XBOX_BYTES_PER_SECTOR : XBOX_SECTORS_PER_CLUSTER;
+}
+
 uint32_t xbox_LastFileError(void)
 {
     return g_xbox_last_file_error;
@@ -475,6 +544,8 @@ NTSTATUS __stdcall xbox_NtCreateFile(
     }
 
     *FileHandle = h;
+    if (!ObjectAttributes->RootDirectory)
+        vol_note(h, get_xbox_path(ObjectAttributes));
     if (IoStatusBlock) {
         IoStatusBlock->Status = STATUS_SUCCESS;
         IoStatusBlock->Information = (CreateDisposition == XBOX_FILE_CREATE) ? 2 : 1;
@@ -568,6 +639,7 @@ NTSTATUS __stdcall xbox_NtClose(HANDLE Handle)
         overwrite_settle(Handle);
         xbox_dir_context_drop(Handle);
         cache_vol_take(Handle, 1);
+        vol_forget(Handle);
         CloseHandle(Handle);
         return STATUS_SUCCESS;
     }
@@ -806,7 +878,7 @@ NTSTATUS __stdcall xbox_NtQueryVolumeInformationFile(
             PXBOX_FILE_FS_SIZE_INFORMATION info = (PXBOX_FILE_FS_SIZE_INFORMATION)FsInformation;
             ULARGE_INTEGER free_bytes, total_bytes, total_free;
             ULONG spc = cache_vol_take(FileHandle, 0)
-                      ? xbox_utility_sectors_per_cluster() : XBOX_SECTORS_PER_CLUSTER;
+                      ? xbox_utility_sectors_per_cluster() : vol_sectors_per_cluster(FileHandle);
             if (GetDiskFreeSpaceExW(NULL, &free_bytes, &total_bytes, &total_free)) {
                 info->BytesPerSector = XBOX_BYTES_PER_SECTOR;
                 info->SectorsPerAllocationUnit = spc;
@@ -1386,6 +1458,8 @@ NTSTATUS __stdcall xbox_NtCreateFile(
     *FileHandle = w32_open_handle(fd, host_path);
     if (cache_volume && *FileHandle && *FileHandle != INVALID_HANDLE_VALUE)
         cache_vol_mark(*FileHandle);
+    if (!ObjectAttributes->RootDirectory)
+        vol_note(*FileHandle, get_xbox_path(ObjectAttributes));
     if (IoStatusBlock) {
         IoStatusBlock->Status = STATUS_SUCCESS;
         IoStatusBlock->Information = (CreateDisposition == XBOX_FILE_CREATE) ? 2 : 1;
@@ -1473,6 +1547,7 @@ NTSTATUS __stdcall xbox_NtClose(HANDLE Handle)
          * back as the next handle, which must not inherit this search. */
         xbox_dir_context_drop(Handle);
         cache_vol_take(Handle, 1);
+        vol_forget(Handle);
         CloseHandle(Handle);
         return STATUS_SUCCESS;
     }
@@ -1741,7 +1816,7 @@ NTSTATUS __stdcall xbox_NtQueryVolumeInformationFile(
              * XBOX_SECTORS_PER_CLUSTER above. */
             info->BytesPerSector = XBOX_BYTES_PER_SECTOR;
             info->SectorsPerAllocationUnit = cache_vol_take(FileHandle, 0)
-                ? xbox_utility_sectors_per_cluster() : XBOX_SECTORS_PER_CLUSTER;
+                ? xbox_utility_sectors_per_cluster() : vol_sectors_per_cluster(FileHandle);
             if (fd >= 0 && fstatvfs(fd, &vfs) == 0) {
                 ULONGLONG cs = (ULONGLONG)info->BytesPerSector * info->SectorsPerAllocationUnit;
                 ULONGLONG total = (ULONGLONG)vfs.f_blocks * vfs.f_frsize;
