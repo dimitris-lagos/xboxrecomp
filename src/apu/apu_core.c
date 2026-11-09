@@ -911,6 +911,8 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
         return;
     }
 
+    /* The GP may still be on the period's last frame (its own thread). */
+    mcpx_apu_dsp_flush(d);
     memcpy(period, d->monitor.frame_buf, sizeof(period));
     /* The VP monitor point accumulates into frame_buf, so the next period
      * has to start from silence. */

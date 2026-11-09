@@ -204,7 +204,10 @@ static inline float run_svf(sv_filter *sv, float in) {
 typedef struct {
     int buf_pos;
     struct {
-        float buf[HRTF_BUFLEN];
+        /* The history twice over (each sample at buf_pos and buf_pos +
+         * HRTF_BUFLEN), so the taps read one contiguous run back from
+         * buf_pos + HRTF_BUFLEN without wrapping. */
+        float buf[2 * HRTF_BUFLEN];
         float hrir_coeff_cur[HRTF_NUM_TAPS];
         float hrir_coeff_tar[HRTF_NUM_TAPS];
     } ch[2];
@@ -263,21 +266,22 @@ static inline void hrtf_filter_process(HrtfFilter *f,
         hrtf_filter_step_parameters(f);
         for (int ch = 0; ch < 2; ch++) {
             float *buf = f->ch[ch].buf;
-            float *coeff = f->ch[ch].hrir_coeff_cur;
-            buf[f->buf_pos] = in[n][ch];
+            const float *coeff = f->ch[ch].hrir_coeff_cur;
+            buf[f->buf_pos] = buf[f->buf_pos + HRTF_BUFLEN] = in[n][ch];
             float d = f->itd_cur * (ch == 0 ? +1.0f : -1.0f);
             if (d < 0.0f) d = 0.0f;
             int di = (int)d;
             float dfrac = d - di;
             float acc = 0.0f;
-            for (int k = 0; k < HRTF_NUM_TAPS; k++) {
-                int idx1 = (f->buf_pos - di - k + HRTF_BUFLEN) % HRTF_BUFLEN;
-                float s = buf[idx1];
-                if (dfrac > 0.0f) {
-                    int idx2 = (idx1 - 1 + HRTF_BUFLEN) % HRTF_BUFLEN;
-                    s = s * (1 - dfrac) + buf[idx2] * dfrac;
-                }
-                acc += coeff[k] * s;
+            /* x[-k] is the sample di + k back; the delay is at most
+             * HRTF_MAX_DELAY_SAMPLES, so x[-k-1] stays inside buf. */
+            const float *x = buf + f->buf_pos + HRTF_BUFLEN - di;
+            if (dfrac > 0.0f) {
+                for (int k = 0; k < HRTF_NUM_TAPS; k++)
+                    acc += coeff[k] * (x[-k] * (1 - dfrac) + x[-k - 1] * dfrac);
+            } else {
+                for (int k = 0; k < HRTF_NUM_TAPS; k++)
+                    acc += coeff[k] * x[-k];
             }
             out[n][ch] = acc;
         }
@@ -559,8 +563,12 @@ void mcpx_apu_dsp_init(MCPXAPUState *d);
 void mcpx_apu_dsp_finalize(MCPXAPUState *d);
 void mcpx_apu_update_dsp_preference(MCPXAPUState *d);
 void mcpx_apu_dsp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME]);
+/* Wait for the frame the GP is still working on and put it in the period
+ * (nothing when none is pending); before a period is handed on. */
+void mcpx_apu_dsp_flush(MCPXAPUState *d);
 void mcpx_apu_dsp_ack_poll(MCPXAPUState *d);
 void mcpx_apu_dsp_gprst_write(uint32_t val);
+int64_t mcpx_apu_dsp_gprst(void);
 
 /* Monitor (host output): call after each 32-sample frame; on the last frame
  * of an EP period it adds the software mixer and test tone to frame_buf and

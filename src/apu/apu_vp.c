@@ -1538,6 +1538,18 @@ done:
  * Voice processing (main per-voice function)
  * ============================================================ */
 
+/* The per-voice low-pass filter over the last ~11 s, for the periodic line:
+ * a resonant setting rings past full scale and is clamped before the voice's
+ * volume, which distorts the voice while the bins stay low. APU thread only. */
+static struct {
+    unsigned frames, voice_frames, clamped;
+    float in_peak, out_peak, fc_max, q_min;
+    /* All voices: how many a frame mixes, and how far up they are pitched
+     * (the linear interpolation in voice_resample aliases above 1). */
+    unsigned mixed, in_frame, most_in_frame, octave_up;
+    float step_max;
+} s_flt = { 0, 0, 0, 0.0f, 0.0f, 0.0f, 1.0f, 0, 0, 0, 0, 0.0f };
+
 static void voice_process(MCPXAPUState *d,
                           float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME],
                           float sample_buf[NUM_SAMPLES_PER_FRAME][2],
@@ -1573,6 +1585,10 @@ static void voice_process(MCPXAPUState *d,
                                         NV_PAVS_VOICE_CFG_ENV0_EF_PITCHSCALE);
     float rate = 1.0f / powf(2.0f, (p + ps * 32 * ef_value) / 4096.0f);
     dbg->rate = rate;
+    s_flt.mixed++;
+    s_flt.in_frame++;
+    if (1.0f / rate > s_flt.step_max) s_flt.step_max = 1.0f / rate;
+    if (rate < 0.5f) s_flt.octave_up++;
 
     /* Step amplitude envelope */
     float ea_value = voice_step_envelope(
@@ -1681,6 +1697,7 @@ static void voice_process(MCPXAPUState *d,
         lpf = stereo ? (fmode == 1) : (fmode & 1) != 0;
     }
     if (lpf) {
+        s_flt.voice_frames++;
         for (int ch = 0; ch < 2; ch++) {
             int16_t fc = (int16_t)voice_get_mask(
                 d, v, NV_PAVS_VOICE_TAR_FCA + (ch % channels) * 4,
@@ -1692,8 +1709,17 @@ static void voice_process(MCPXAPUState *d,
             float q_f = clampf(q / (1.0f * 0x8000), 0.079407f, 1.0f);
             sv_filter *filter = &d->vp.filters[v].svf[ch];
             setup_svf(filter, fc_f, q_f, F_LP);
+            if (fc_f > s_flt.fc_max) s_flt.fc_max = fc_f;
+            if (q_f < s_flt.q_min) s_flt.q_min = q_f;
             for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+                float in = fabsf(samples[i][ch]);
                 samples[i][ch] = run_svf(filter, samples[i][ch]);
+                {
+                    float a = fabsf(samples[i][ch]);
+                    if (in > s_flt.in_peak) s_flt.in_peak = in;
+                    if (a > s_flt.out_peak) s_flt.out_peak = a;
+                    if (a > 1.0f) s_flt.clamped++;
+                }
                 samples[i][ch] = fminf(fmaxf(samples[i][ch], -1.0f), 1.0f);
             }
         }
@@ -1906,6 +1932,22 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
 
     vp_trace_positions(d);
     vp_stat_report();
+    if (s_flt.in_frame > s_flt.most_in_frame) s_flt.most_in_frame = s_flt.in_frame;
+    s_flt.in_frame = 0;
+    if (++s_flt.frames % 16384 == 1) {
+        fprintf(stderr, "[APU-VP] low-pass: %u voice frames filtered, input peak %.2f, output"
+                        " peak %.2f, %u samples clamped after the filter; fc max %.3f, q min %.3f\n",
+                s_flt.voice_frames, s_flt.in_peak, s_flt.out_peak, s_flt.clamped,
+                s_flt.fc_max, s_flt.q_min);
+        fprintf(stderr, "[APU-VP] voices: %u voice frames mixed, at most %u in a frame;"
+                        " %u pitched more than an octave up, highest step %.2f\n",
+                s_flt.mixed, s_flt.most_in_frame, s_flt.octave_up, s_flt.step_max);
+        s_flt.voice_frames = s_flt.clamped = 0;
+        s_flt.in_peak = s_flt.out_peak = s_flt.fc_max = 0.0f;
+        s_flt.q_min = 1.0f;
+        s_flt.mixed = s_flt.most_in_frame = s_flt.octave_up = 0;
+        s_flt.step_max = 0.0f;
+    }
     if (s_ring_on > 0 && ++s_ring_frames % 1500 == 0)
         vp_ring_report(++s_ring_secs);
 

@@ -17,6 +17,12 @@ add_library(xbox_apu STATIC
 
 target_include_directories(xbox_apu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
+# The GP's DSP56300 core and the GP model (apu_gp.c, RECOMP_APU_GP=1).
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/dsp56k.c)
+    target_sources(xbox_apu PRIVATE apu_gp.c dsp56k.c)
+    target_compile_definitions(xbox_apu PRIVATE APU_HAVE_GP=1)
+endif()
+
 # qemu_shim.h lives in nv2a/ - shared QEMU type abstraction
 target_include_directories(xbox_apu PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../nv2a

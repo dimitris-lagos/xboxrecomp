@@ -23,6 +23,7 @@
  */
 
 #include "apu_state.h"
+#include "apu_gp.h"
 #include "fpconv.h"
 #include "../kernel/xbox_memory_layout.h"   /* xbox_GetMemoryOffset */
 
@@ -155,8 +156,20 @@ static void mcpx_apu_note_send_only(float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_F
  * in xemu's gp_write. Nothing else models the GP, so this is kept for the
  * =auto ack alone. Before the first write the GP counts as running: a title
  * that never touches GPRST keeps its ack. */
+static uint32_t s_gprst_last;
+static int s_gprst_seen;
+
+/* The last GPRST value the title wrote through the trapped register, or -1
+ * when none arrived that way (then the window's own word holds it). */
+int64_t mcpx_apu_dsp_gprst(void)
+{
+    return s_gprst_seen ? (int64_t)s_gprst_last : -1;
+}
+
 void mcpx_apu_dsp_gprst_write(uint32_t val)
 {
+    s_gprst_last = val;
+    s_gprst_seen = 1;
     const uint32_t run = NV_PAPU_GPRST_GPRST | NV_PAPU_GPRST_GPDSPRST;
     int held = (val & run) != run;
 
@@ -288,10 +301,13 @@ void mcpx_apu_dsp_ack_poll(MCPXAPUState *d)
         dsp_ack_init();
     if (!d->ram_ptr)
         return;
-    if (s_dsp_ack_auto) {
+    dsp_bootstrap_one(d, "GP", NV_PAPU_GPSADDR, 0xFE830000u);
+    dsp_bootstrap_one(d, "EP", NV_PAPU_EPSADDR, 0xFE850000u);
+    if (s_dsp_ack_auto && !mcpx_apu_gp_running()) {
         uint32_t *slot = dsp_ack_auto_slot(d);
         if (slot && *slot) {
             static int shown;
+            dsp_gp_dump(d);
             if (shown++ < 3)
                 fprintf(stderr, "[APU] DSP doorbell (auto): command 0x%08X"
                                 " acknowledged\n", *slot);
@@ -354,8 +370,108 @@ void mcpx_apu_update_dsp_preference(MCPXAPUState *d)
     (void)d;
 }
 
+/* RECOMP_APU_BIN_STATS=<seconds>: every that many seconds of output, the RMS
+ * of each mixbin that carried signal, to see where a title routes its voices
+ * before the mixdown below folds them into two channels. Off by default. */
+static void mcpx_apu_bin_stats(float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
+{
+    static int period = -1;
+    static double energy[NUM_MIXBINS];
+    static int frames;
+    int b, i;
+
+    if (period < 0) {
+        const char *e = getenv("RECOMP_APU_BIN_STATS");
+        period = (e && *e) ? atoi(e) * 48000 / NUM_SAMPLES_PER_FRAME : 0;
+    }
+    if (period <= 0)
+        return;
+    for (b = 0; b < NUM_MIXBINS; ++b)
+        for (i = 0; i < NUM_SAMPLES_PER_FRAME; ++i)
+            energy[b] += (double)mixbins[b][i] * mixbins[b][i];
+    if (++frames < period)
+        return;
+    {
+        char line[1024];
+        int n = 0;
+        double count = (double)frames * NUM_SAMPLES_PER_FRAME;
+        for (b = 0; b < NUM_MIXBINS; ++b) {
+            if (energy[b] > 0.0 && n < (int)sizeof line - 32)
+                n += snprintf(line + n, sizeof line - n, " %d:%.4f",
+                              b, sqrt(energy[b] / count));
+            energy[b] = 0.0;
+        }
+        line[n] = 0;
+        fprintf(stderr, "[APU-BIN] rms by bin:%s\n", n ? line : " (silence)");
+        frames = 0;
+    }
+}
+
+static void dsp_mixdown(MCPXAPUState *d,
+                        float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME], int off);
+
+/* The GP's front pair for the frame at `off`, into the period. */
+static void gp_out_write(MCPXAPUState *d, float gp_out[2][NUM_SAMPLES_PER_FRAME], int off)
+{
+    for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+        float l = gp_out[0][i], r = gp_out[1][i];
+        l = l > 1.0f ? 1.0f : l < -1.0f ? -1.0f : l;
+        r = r > 1.0f ? 1.0f : r < -1.0f ? -1.0f : r;
+        d->monitor.frame_buf[off + i][0] = (int16_t)(l * 32767.0f);
+        d->monitor.frame_buf[off + i][1] = (int16_t)(r * 32767.0f);
+    }
+}
+
+/* The frame the GP is working on beside the VP (mcpx_apu_gp_submit): where
+ * its output goes, and its bins for the mixdown should the GP not run. */
+static struct {
+    int pending, off;
+    float bins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
+} s_gp_pend;
+
+void mcpx_apu_dsp_flush(MCPXAPUState *d)
+{
+    float gp_out[2][NUM_SAMPLES_PER_FRAME];
+    if (!s_gp_pend.pending)
+        return;
+    s_gp_pend.pending = 0;
+    if (mcpx_apu_gp_collect(gp_out))
+        gp_out_write(d, gp_out, s_gp_pend.off);
+    else
+        dsp_mixdown(d, s_gp_pend.bins, s_gp_pend.off);
+}
+
 void mcpx_apu_dsp_frame(MCPXAPUState *d,
                          float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
+{
+    mcpx_apu_bin_stats(mixbins);
+
+    int off = (d->ep_frame_div % 8) * NUM_SAMPLES_PER_FRAME;
+    float gp_out[2][NUM_SAMPLES_PER_FRAME];
+
+    /* The title's effects image on the GP: its front pair is the output.
+     * Threaded, the previous frame is collected first and this one runs
+     * while the VP mixes the next; mcpx_apu_monitor_frame flushes the last
+     * frame of a period before handing the period to the device. */
+    if (d->monitor.point != MCPX_APU_DEBUG_MON_VP) {
+        mcpx_apu_dsp_flush(d);
+        if (mcpx_apu_gp_submit(d, mixbins)) {
+            s_gp_pend.pending = 1;
+            s_gp_pend.off = off;
+            memcpy(s_gp_pend.bins, mixbins, sizeof s_gp_pend.bins);
+            return;
+        }
+        if (mcpx_apu_gp_frame(d, mixbins, gp_out)) {
+            gp_out_write(d, gp_out, off);
+            return;
+        }
+    }
+    dsp_mixdown(d, mixbins, off);
+}
+
+/* No GP program: the bins folded to the front pair here. */
+static void dsp_mixdown(MCPXAPUState *d,
+                        float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME], int off)
 {
     /* Bypass DSP: take mixbin 0 (front-left) and mixbin 1 (front-right)
      * and write them directly to the monitor frame buffer as the final
