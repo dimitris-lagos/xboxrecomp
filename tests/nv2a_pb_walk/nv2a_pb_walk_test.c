@@ -46,6 +46,26 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
     if (method == s_title_moves_get_at)
         s_get_reg = s_title_get;
 }
+/* The executor takes runs of ARRAY_ELEMENT16 (0x1800) in one call, as the
+ * real one takes its vertex-data methods; each word is recorded as if it had
+ * come alone, so the order checks below see one stream. */
+static int s_bulk_calls;
+static uint32_t s_bulk_last_n;
+
+int nv2a_pb_exec_bulk(uint32_t subch, uint32_t method, const uint32_t *p,
+                      uint32_t n)
+{
+    uint32_t i;
+
+    if (subch != 0 || method != 0x1800)
+        return 0;
+    s_bulk_calls++;
+    s_bulk_last_n = n;
+    for (i = 0; i < n; i++)
+        nv2a_pb_exec_method(subch, method, p[i]);
+    return 1;
+}
+
 /* The executor's constant short path: declined, so every word reaches the
  * recorder above. */
 int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param)
@@ -267,6 +287,31 @@ int main(void)
         nv2a_pb_scan(0xE0C);                               /* in step again */
         CHECK(s_n == n0 + 1);
         expect(n0, 0x0710, 61);
+    }
+
+    /* A non-increasing vertex-data method goes to the executor as runs: up
+     * to PUT, then the rest when PUT moves, in order and nothing twice. A
+     * single word goes the usual way. */
+    {
+        int n0 = s_n;
+
+        title_sets_get(0xF00);
+        put(0xF00, 0x40000000u | (5u << 18) | 0x1800u);
+        put(0xF04, 81); put(0xF08, 82); put(0xF0C, 83); put(0xF10, 84); put(0xF14, 85);
+        put(0xF18, 0x40000000u | (1u << 18) | 0x1800u); put(0xF1C, 86);
+        nv2a_pb_scan(0xF10);                               /* PUT after three */
+        CHECK(s_bulk_calls == 1 && s_bulk_last_n == 3);
+        CHECK(s_n == n0 + 3);
+        expect(n0, 0x1800, 81);
+        expect(n0 + 2, 0x1800, 83);
+        CHECK(s_get_reg == 0xF10);
+        nv2a_pb_scan(0xF20);                               /* the rest, then one */
+        CHECK(s_bulk_calls == 2 && s_bulk_last_n == 2);
+        CHECK(s_n == n0 + 6);
+        expect(n0 + 3, 0x1800, 84);
+        expect(n0 + 4, 0x1800, 85);
+        expect(n0 + 5, 0x1800, 86);
+        CHECK(s_get_reg == 0xF20);
     }
 
     if (!s_fail)
