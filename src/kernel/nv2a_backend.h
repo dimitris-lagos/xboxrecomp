@@ -23,6 +23,11 @@
  * ponytail: register-combiner state and texture stages 1-3 are not passed on:
  * a back end sees stage 0 and the diffuse colour. Extend Nv2aBatch when that
  * matters rather than adding callbacks.
+ *
+ * A back end that renders on a GPU wants the batch before the CPU has
+ * transformed it: nv2a_gpu_backend.h is that interface (vertex arrays,
+ * vertex program or fixed-function state, all four texture stages, the
+ * combiner registers). It takes precedence over this one.
  */
 #ifndef NV2A_BACKEND_H
 #define NV2A_BACKEND_H
@@ -72,6 +77,10 @@ typedef struct {
     uint32_t cull_enable, cull_face, front_face;
     uint32_t zeta_va;                                    /* 0: no depth surface */
     float    depth_min, depth_max;                       /* SET_CLIP_MIN/MAX */
+    /* SET_ZMIN_MAX_CONTROL: 1 when depth outside the clip range is culled
+     * (near/far clipping), 0 when it is clamped or not tested. A sky dome
+     * drawn at the far plane relies on the clamp. */
+    uint32_t depth_clip;
     /* SET_STENCIL_*: compare function as above; ops GL_KEEP 0x1E00, GL_ZERO 0,
      * GL_REPLACE 0x1E01, GL_INCR 0x1E02, GL_DECR 0x1E03, GL_INVERT 0x150A,
      * GL_INCR_WRAP 0x8507, GL_DECR_WRAP 0x8508. Reset values GL_ALWAYS, masks

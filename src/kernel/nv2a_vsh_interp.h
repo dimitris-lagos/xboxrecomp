@@ -62,4 +62,12 @@ const float *nv2a_vsh_constant(uint32_t index);   /* for traces */
 void nv2a_vsh_constant_component(uint32_t index, uint32_t comp, uint32_t word);
 void nv2a_vsh_set_instruction(uint32_t slot, const uint32_t words[4]);
 
+/* The program memory, start slot, constant file and _CXT_WRITE_EN as they
+ * stand, for a GPU back end that runs the program itself
+ * (nv2a_gpu_backend.h). Read-only views of the interpreter's own state. */
+const uint32_t (*nv2a_vsh_program_memory(void))[4];
+uint32_t nv2a_vsh_start_slot(void);
+const float (*nv2a_vsh_constants(void))[4];
+uint32_t nv2a_vsh_cxt_write(void);
+
 #endif

@@ -2058,6 +2058,10 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
             uint32_t put = *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT);
             if (!flip_held
                     && (put != last_put || (now_ms - last_put_ms) > 2000)) {
+                extern double g_nv2a_pb_busy_ms;
+                LARGE_INTEGER busy0, busy1, busyf;
+                QueryPerformanceCounter(&busy0);
+                worked = 1;
                 /* Survey the segment the title just submitted, once. */
                 {
                     extern void nv2a_pb_scan(uint32_t);
@@ -2135,6 +2139,10 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                         nv2a_pb_scan_report();
                     }
                 }
+                QueryPerformanceCounter(&busy1);
+                QueryPerformanceFrequency(&busyf);
+                g_nv2a_pb_busy_ms += (double)(busy1.QuadPart - busy0.QuadPart) * 1000.0
+                                     / (double)busyf.QuadPart;
                 /* Consumed, now that it has actually been executed. */
                 {
                     volatile uint32_t *get =

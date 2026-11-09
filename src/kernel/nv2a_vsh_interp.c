@@ -131,6 +131,19 @@ void nv2a_vsh_set_instruction(uint32_t slot, const uint32_t words[4])
     }
 }
 
+const uint32_t (*nv2a_vsh_program_memory(void))[4]
+{
+    return (const uint32_t (*)[4])s_program;
+}
+
+uint32_t nv2a_vsh_start_slot(void) { return s_start_slot; }
+uint32_t nv2a_vsh_cxt_write(void) { return s_cxt_write; }
+
+const float (*nv2a_vsh_constants(void))[4]
+{
+    return (const float (*)[4])s_const;
+}
+
 /* ---- disassembly (RECOMP_VSH_DUMP) --------------------------------------- */
 
 static const char *const k_mac[16] = {

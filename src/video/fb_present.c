@@ -39,6 +39,7 @@
  * them. */
 #include "keyboard.h"   /* src/input */
 #include "gpu_present.h"
+#include "nv2a_d3d11.h"     /* the GPU back end presents into this window */
 #include "recomp_exit_hook.h"   /* src/platform */
 #include "recomp_snapshot_hook.h"   /* src/platform: F12 */
 #include <stdbool.h>
@@ -219,6 +220,49 @@ static int fb_copy_presented_frame(uint32_t *dst)
     }
     ReleaseSRWLockShared(&s_present_lock);
     return copied;
+}
+
+/* A finished frame that is not in guest memory: the GPU back end
+ * (nv2a_d3d11.c) renders into its own targets and hands the frame over here
+ * at the flip, width x height 0xAARRGGBB. Same double buffer as the guest
+ * path above, cropped or padded with black to the window's frame size. */
+void xbox_FramebufferWindowPresentPixels(const uint32_t *argb, uint32_t width,
+                                         uint32_t height)
+{
+    LONG next;
+    uint32_t y, x, w, sx, sy;
+
+    if (!s_fb_running || !argb || !width || !height)
+        return;
+    if (getenv("RECOMP_FB_VA"))
+        return;                       /* pinned: leave the old path alone */
+    next = (s_present_idx == 0) ? 1 : 0;
+    if (!s_present[next]) {
+        s_present[next] = (uint32_t *)calloc((size_t)s_fb_width * s_fb_height, 4);
+        if (!s_present[next])
+            return;
+    }
+    /* A frame twice the window's width (or height) is a 2x-wide surface the
+     * flip did not recognise as anti-aliased: every other pixel, as the
+     * guest-memory path does from the pitch. */
+    sx = width >= 2 * s_fb_width ? 2 : 1;
+    sy = height >= 2 * s_fb_height ? 2 : 1;
+    for (y = 0; y < s_fb_height; y++) {
+        uint32_t *dst = s_present[next] + (size_t)y * s_fb_width;
+        const uint32_t *src = argb + (size_t)y * sy * width;
+        w = y * sy < height ? (width / sx < s_fb_width ? width / sx : s_fb_width) : 0;
+        if (sx == 1) {
+            if (w)
+                memcpy(dst, src, (size_t)w * 4);
+        } else {
+            for (x = 0; x < w; x++)
+                dst[x] = src[x * 2];
+        }
+        if (w < s_fb_width)
+            memset(dst + w, 0, (size_t)(s_fb_width - w) * 4);
+    }
+    /* Published only once it is whole. */
+    InterlockedExchange(&s_present_idx, next);
 }
 
 /* Title bar, the way ps3recomp's window shows it. Written by the flip,
@@ -523,19 +567,37 @@ static DWORD WINAPI fb_thread(LPVOID unused)
     {
         /* RECOMP_WINDOW_SCALE (1-8, default 2, as in the SDL window): the
          * client area is the frame times this, made smaller until the window
-         * fits the desktop work area, and centred on it. */
-        const char *e = getenv("RECOMP_WINDOW_SCALE");
+         * fits the desktop work area, and centred on it. RECOMP_RESOLUTION
+         * (<width>x<height>, or <height> for a 4:3 width) asks for that client
+         * size instead, shrunk the same way if the desktop is smaller. */
+        const char *e = getenv("RECOMP_WINDOW_SCALE"), *res = getenv("RECOMP_RESOLUTION");
         int scale = e ? atoi(e) : 2;
+        long rw = 0, rh = 0;
         RECT work;
         if (scale < 1 || scale > 8)
             scale = 2;
         if (!SystemParametersInfoA(SPI_GETWORKAREA, 0, &work, 0)) {
             work.left = work.top = 0; work.right = 1920; work.bottom = 1080;
         }
+        if (res && *res) {
+            const char *x = strchr(res, 'x');
+            rh = strtol(x ? x + 1 : res, NULL, 10);
+            rw = x ? strtol(res, NULL, 10) : rh * 4 / 3;
+        }
         for (;; scale--) {
             r.left = 0; r.top = 0;
             r.right = (LONG)s_fb_width * scale; r.bottom = (LONG)s_fb_height * scale;
+            if (rw > 0 && rh > 0) {
+                r.right = (LONG)rw; r.bottom = (LONG)rh;
+            }
             AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
+            if (rw > 0 && rh > 0) {
+                if (r.right - r.left <= work.right - work.left
+                    && r.bottom - r.top <= work.bottom - work.top)
+                    break;
+                rw = rw * 9 / 10; rh = rh * 9 / 10;   /* desktop too small */
+                continue;
+            }
             if (scale <= 1 || (r.right - r.left <= work.right - work.left
                                && r.bottom - r.top <= work.bottom - work.top))
                 break;
@@ -574,6 +636,7 @@ static DWORD WINAPI fb_thread(LPVOID unused)
             s_fb_width, s_fb_height);
     if (gpu_present_enabled())
         gpu_present_init(hwnd, s_fb_width, s_fb_height);
+    nv2a_d3d11_set_window(hwnd);
 
     while (InterlockedCompareExchange(&s_fb_running, 1, 1)) {
         MSG msg;
@@ -582,7 +645,9 @@ static DWORD WINAPI fb_thread(LPVOID unused)
             TranslateMessage(&msg);
             DispatchMessageA(&msg);
         }
-        if (s_rgb && fb_copy_presented_frame(s_rgb)) {
+        if (nv2a_d3d11_presenting()) {
+            /* The GPU back end presents straight into this window. */
+        } else if (s_rgb && fb_copy_presented_frame(s_rgb)) {
             /* A finished frame, published by the flip. Copied into s_rgb so
              * the dump path and GDI see one consistent image even if the
              * next flip lands mid-blit. */

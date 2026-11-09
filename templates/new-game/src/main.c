@@ -366,6 +366,14 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     printf("Initializing kernel bridge...\n");
     xbox_kernel_bridge_init();
 
+    /* The pushbuffer executor's renderer: RECOMP_NV2A_BACKEND=d3d11 draws on
+     * the GPU (src/video/nv2a_d3d11.c) instead of the CPU rasteriser. Before
+     * the title runs, so the first batch already goes there. */
+    {
+        extern int nv2a_d3d11_install_from_env(void);
+        nv2a_d3d11_install_from_env();
+    }
+
     /* Step 6: Initialize stack */
     g_esp = XBOX_STACK_TOP;
 
