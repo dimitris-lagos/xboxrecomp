@@ -169,7 +169,8 @@ typedef struct InputPadMap {
 } InputPadMap;
 
 /* The identity mapping: a pad as the Xbox pad it is shaped like, with the
- * shoulders as Black (left) and White (right) like xinput_device.c.
+ * shoulders as White (left) and Black (right), where the Xbox 360 pad put
+ * them.
  * Deadzones 15%, trigger threshold 5%, an axis counts as a button at 50%. */
 void xbox_InputMap_PadMapDefaults(InputPadMap *m);
 
