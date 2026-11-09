@@ -421,12 +421,12 @@ int main(int argc, char **argv)
 
         snprintf(d, sizeof d, "free said %d", xbox_ContiguousFree(c1));
         c2 = xbox_ContiguousAlloc(0x20000, 4096);
-        if (reclaim) {
+        {
+            /* In every mode: the console's free returns the pages
+             * (RECOMP_CONTIG_RECLAIM=0 alone keeps them). */
             char d2[160];
             snprintf(d2, sizeof d2, "%s, got 0x%08X, expected 0x%08X", d, c2, c1);
             check(c1 && c2 == c1, "a freed contiguous block is reused", d2);
-        } else {
-            check(c1 && c2 != c1, "default: contiguous memory is never reused", d);
         }
     }
 
