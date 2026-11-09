@@ -20,6 +20,8 @@
  *    any kernel call hands over, as NtYieldExecution does;
  *  - a bridge-run callback on a guest thread takes the CPU the call let go
  *    of; a host thread's does not;
+ *  - a thread created by a guest thread runs once its creator lets the CPU
+ *    go, not inside the creating call (and without that, first: recorded);
  *  - the counters: holds, waits, yields, the longest hold and where it ended.
  * A watchdog fails the test instead of hanging it.
  */
@@ -449,6 +451,60 @@ static void callback(void)
     check(s_host_took == 0, "callback: a host thread's routine takes nothing");
 }
 
+/* ── A new thread waits for its creator ────────────────────────────── */
+
+static volatile LONG s_ready_flag, s_child_saw = -1;
+
+static DWORD WINAPI child_thread(LPVOID p)
+{
+    (void)p;
+    xbox_GuestCpuJoin();
+    InterlockedExchange(&s_child_saw, s_ready_flag);
+    xbox_GuestCpuPart();
+    return 0;
+}
+
+/* A title creates a thread and then sets the flag the thread checks first.
+ * The creating call (PsCreateSystemThreadEx) let the CPU go; without the
+ * creator taking it back the child joins on the free CPU and runs first,
+ * sees the flag clear (the race, recorded); with xbox_GuestCpuReadyThread
+ * it queues, and runs only once the creator has set the flag and blocked. */
+static void ready_thread(void)
+{
+    HANDLE t;
+
+    set_lock("1");
+    xbox_GuestCpuJoin();
+
+    s_ready_flag = 0;
+    s_child_saw = -1;
+    xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 255);
+    t = CreateThread(NULL, 0, child_thread, NULL, 0, NULL);
+    check(wait_for(&s_child_saw, 0, 5000),
+          "ready: unheld, the child ran first and saw the flag clear");
+    xbox_GuestCpuAcquire();
+    InterlockedExchange(&s_ready_flag, 1);
+    join(t);
+
+    s_ready_flag = 0;
+    s_child_saw = -1;
+    xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 255);
+    xbox_GuestCpuReadyThread();
+    check(xbox_GuestCpuHeld(), "ready: the creator holds the CPU again");
+    t = CreateThread(NULL, 0, child_thread, NULL, 0, NULL);
+    xbox_GuestCpuAcquire();             /* the thunk's return: held already */
+    check(wait_waiting(1, 5000) && s_child_saw == -1,
+          "ready: the child queues behind its creator");
+    InterlockedExchange(&s_ready_flag, 1);
+    xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 99);  /* a sleep */
+    check(wait_for(&s_child_saw, 1, 5000),
+          "ready: it runs when the creator blocks, and sees the flag set");
+    xbox_GuestCpuAcquire();
+    join(t);
+    xbox_GuestCpuPart();
+    set_lock("0");
+}
+
 /* ── A loop back edge past the quantum (RECOMP_BACK_EDGE) ─────────── */
 
 static volatile LONG s_be_ran;
@@ -706,6 +762,7 @@ int main(void)
     wake();
     dispatch_call();
     callback();
+    ready_thread();
 
     /* The dispatch case reset the counters last, so only it and the
      * callback case are in here. */
