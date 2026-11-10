@@ -20,6 +20,7 @@
 #include "dsp56k.h"
 
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 
 #define M24 0xFFFFFFu
@@ -152,7 +153,12 @@ typedef struct {
     uint8_t op;      /* OP_*; 0 (OP_BAD) with valid == 0 means empty */
     uint8_t len;
     uint8_t valid;
+    uint8_t fast;    /* FAST_*: step() runs it without exec_one */
 } DecodeEntry;
+
+/* One-word parallel instructions that make up most of an effects program,
+ * which step() runs directly (see fast_kind). */
+enum { FAST_NONE, FAST_MOVE_MEM, FAST_MOVE_REG, FAST_ALU };
 
 /* A move destination written after the Data ALU operation. */
 typedef struct {
@@ -187,6 +193,13 @@ struct Dsp56k {
 
     uint32_t illegal_count, illegal_pc, illegal_op;
     uint32_t limited, overflowed;   /* dsp56k_level_counts */
+
+    /* dsp56k_profile: executions per internal P address, and accesses that
+     * went to the bus, per space and low address byte. NULL when off. */
+    uint32_t *prof_pc;
+    uint32_t prof_bus[3][2][256];   /* [space][write][addr & 0xFF] */
+    uint32_t prof_irq_scans;        /* irq_pick passes over a pending, masked set */
+    int stop_req;                   /* dsp56k_stop */
 
     /* Current instruction. */
     uint32_t cur;            /* its address */
@@ -253,6 +266,8 @@ static uint32_t mread(Dsp56k *d, int space, uint32_t addr)
     addr &= M24;
     if (addr < d->size[space])
         return d->mem[space][addr] & M24;
+    if (d->prof_pc)
+        d->prof_bus[space][0][addr & 0xFF]++;
     if (d->bus.read)
         return d->bus.read(d->bus.opaque, space, addr) & M24;
     return 0;
@@ -268,6 +283,8 @@ static void mwrite(Dsp56k *d, int space, uint32_t addr, uint32_t v)
             d->cache[addr].valid = 0;
         return;
     }
+    if (d->prof_pc)
+        d->prof_bus[space][1][addr & 0xFF]++;
     if (d->bus.write)
         d->bus.write(d->bus.opaque, space, addr, v);
 }
@@ -1512,6 +1529,27 @@ static void exec_parallel(Dsp56k *d, int op, uint32_t w)
     int np = 0, do_alu = 1, keep_ccr = 0, i;
     uint32_t mmm = (w >> 11) & 7, rrr = (w >> 8) & 7, v, hi, lo, addr;
 
+    /* A single move with no Data ALU operation -- over half of what an
+     * effects program runs -- has no ALU step between reading its source
+     * and writing its destination: do both at once, in the same order as
+     * below (address update, then source, then destination). */
+    if (!(w & 0xFF)) {
+        if (op == OP_PX && !ea_is_imm((int)mmm, (int)rrr)) {
+            int reg = (int)(((w >> 17) & 0x18) | ((w >> 16) & 7));
+            int space = (w >> 19) & 1;
+            addr = (w & 0x4000) ? ea_addr(d, (int)mmm, (int)rrr) : (w >> 8) & 0x3F;
+            if (w & 0x8000)
+                reg_write(d, reg, mread(d, space, addr));
+            else
+                mwrite(d, space, addr, reg_read(d, reg));
+            return;
+        }
+        if (op == OP_PR) {
+            reg_write(d, (int)((w >> 8) & 0x1F), reg_read(d, (int)((w >> 13) & 0x1F)));
+            return;
+        }
+    }
+
     switch (op) {
     case OP_PNONE:
         break;
@@ -1919,24 +1957,43 @@ static void exec_alu_imm(Dsp56k *d, int op, uint32_t w)
     }
 }
 
+/* Which instructions step() may run without exec_one: one word long,
+ * parallel, and either a single move with no Data ALU operation (not an
+ * immediate or absolute address, which take a second word) or a Data ALU
+ * operation with no move. They do exactly what exec_parallel does for them. */
+static int fast_kind(int op, uint32_t w, int len)
+{
+    if (len != 1)
+        return FAST_NONE;
+    if (op == OP_PX && !(w & 0xFF) && !((w & 0x4000) && ((w >> 11) & 7) == 6))
+        return FAST_MOVE_MEM;
+    if (op == OP_PR && !(w & 0xFF))
+        return FAST_MOVE_REG;
+    if (op == OP_PNONE && (w & 0xFF))
+        return FAST_ALU;
+    return FAST_NONE;
+}
+
 static void exec_one(Dsp56k *d, uint32_t addr)
 {
     uint32_t w, mid, lo, hi, v, a;
     int op, len;
 
     addr &= M24;
-    w = pread(d, addr);
     if (addr < d->size[DSP56K_SPACE_P]) {
         DecodeEntry *e = &d->cache[addr];
+        w = d->mem[DSP56K_SPACE_P][addr] & M24;
         if (!e->valid || e->word != w) {
             e->op = (uint8_t)classify(w, &len);
             e->len = (uint8_t)len;
             e->word = w;
+            e->fast = (uint8_t)fast_kind(e->op, w, len);
             e->valid = 1;
         }
         op = e->op;
         len = e->len;
     } else {
+        w = pread(d, addr);
         op = classify(w, &len);
     }
 
@@ -2359,6 +2416,8 @@ static int irq_pick(const Dsp56k *d)
     int mask = (int)((d->sr >> 8) & 3), best = -1, bl = -1, i;
     if (!d->irq_pending)
         return -1;
+    if (d->prof_pc)
+        ((Dsp56k *)d)->prof_irq_scans++;
     for (i = 0; i < 128; i++) {
         int lv = d->irq[i];
         if (lv < 0 || (lv < 3 && lv < mask))
@@ -2394,8 +2453,55 @@ static int take_irq(Dsp56k *d, int idx)
 
 static int step(Dsp56k *d)
 {
+    uint32_t pc = d->pc;
     d->extra = 0;
-    exec_one(d, d->pc);
+    if (d->prof_pc && pc < d->size[DSP56K_SPACE_P])
+        d->prof_pc[pc]++;
+    if (pc < d->size[DSP56K_SPACE_P]) {
+        const DecodeEntry *e = &d->cache[pc];
+        uint32_t w = d->mem[DSP56K_SPACE_P][pc] & M24;
+        if (e->fast && e->valid && e->word == w) {
+            /* As exec_one and exec_parallel would run it. */
+            d->cur = pc;
+            d->npc = (pc + 1) & M24;
+            d->flow = 0;
+            if (e->fast == FAST_MOVE_MEM) {
+                uint32_t mmm = (w >> 11) & 7, rrr = (w >> 8) & 7, addr;
+                int reg = (int)(((w >> 17) & 0x18) | ((w >> 16) & 7));
+                int space = (w >> 19) & 1;
+                if (!(w & 0x4000)) {
+                    addr = (w >> 8) & 0x3F;
+                } else if (mmm <= 4 && (d->m[rrr] & 0xFFFF) == 0xFFFF) {
+                    /* Linear (Rn)-Nn, (Rn)+Nn, (Rn)-, (Rn)+, (Rn): as
+                     * ea_addr and agu_add compute them. */
+                    static const int8_t sign[5] = { -1, 1, -1, 1, 0 };
+                    uint32_t step_by = mmm <= 1 ? d->n[rrr] & M24 : 1;
+                    addr = d->r[rrr] & M24;
+                    if (mmm < 4)
+                        d->r[rrr] = (sign[mmm] < 0 ? addr - step_by : addr + step_by) & M24;
+                } else {
+                    addr = ea_addr(d, (int)mmm, (int)rrr);
+                }
+                if (w & 0x8000) {
+                    uint32_t v = addr < d->size[space] ? d->mem[space][addr] & M24
+                                                       : mread(d, space, addr);
+                    if (reg >= RC_X0 && reg <= RC_Y1)
+                        d->xr[reg - RC_X0] = v;
+                    else
+                        reg_write(d, reg, v);
+                } else {
+                    mwrite(d, space, addr, reg_read(d, reg));
+                }
+            } else if (e->fast == FAST_MOVE_REG) {
+                reg_write(d, (int)((w >> 8) & 0x1F), reg_read(d, (int)((w >> 13) & 0x1F)));
+            } else {
+                alu_exec(d, w & 0xFF);
+            }
+            goto loop_end;
+        }
+    }
+    exec_one(d, pc);
+loop_end:
     /* End of a hardware loop: the instruction whose last word is at LA. */
     if ((d->sr & SR_LF) && !d->flow && ((d->npc - 1) & M24) == d->la) {
         if (d->sr & SR_FV) {
@@ -2416,19 +2522,62 @@ int dsp56k_run(Dsp56k *d, int max_instructions)
 {
     int n = 0;
     while (n < max_instructions) {
-        int i = irq_pick(d);
+        int i = d->irq_pending ? irq_pick(d) : -1;
         if (i >= 0) {
             d->waiting = 0;
             n += take_irq(d, i);
+            if (d->stop_req)
+                break;
             continue;
         }
         if (d->waiting)
             break;
         n += step(d);
-        if (d->waiting)
+        if (d->waiting || d->stop_req)
             break;
     }
+    d->stop_req = 0;
     return n;
+}
+
+void dsp56k_stop(Dsp56k *d)
+{
+    d->stop_req = 1;
+}
+
+void dsp56k_get_state(const Dsp56k *d, Dsp56kState *s)
+{
+    memset(s, 0, sizeof(*s));
+    memcpy(s->xr, d->xr, sizeof(s->xr));
+    memcpy(s->acc, d->acc, sizeof(s->acc));
+    memcpy(s->r, d->r, sizeof(s->r));
+    memcpy(s->n, d->n, sizeof(s->n));
+    memcpy(s->m, d->m, sizeof(s->m));
+    s->pc = d->pc; s->sr = d->sr; s->omr = d->omr; s->sp = d->sp;
+    s->la = d->la; s->lc = d->lc; s->vba = d->vba; s->sc = d->sc;
+    s->sz = d->sz; s->ep = d->ep;
+    memcpy(s->ssh, d->ssh, sizeof(s->ssh));
+    memcpy(s->ssl, d->ssl, sizeof(s->ssl));
+    memcpy(s->irq, d->irq, sizeof(s->irq));
+    s->irq_pending = d->irq_pending;
+    s->waiting = d->waiting;
+}
+
+void dsp56k_set_state(Dsp56k *d, const Dsp56kState *s)
+{
+    memcpy(d->xr, s->xr, sizeof(s->xr));
+    memcpy(d->acc, s->acc, sizeof(s->acc));
+    memcpy(d->r, s->r, sizeof(s->r));
+    memcpy(d->n, s->n, sizeof(s->n));
+    memcpy(d->m, s->m, sizeof(s->m));
+    d->pc = s->pc; d->sr = s->sr; d->omr = s->omr; d->sp = s->sp;
+    d->la = s->la; d->lc = s->lc; d->vba = s->vba; d->sc = s->sc;
+    d->sz = s->sz; d->ep = s->ep;
+    memcpy(d->ssh, s->ssh, sizeof(s->ssh));
+    memcpy(d->ssl, s->ssl, sizeof(s->ssl));
+    memcpy(d->irq, s->irq, sizeof(s->irq));
+    d->irq_pending = s->irq_pending;
+    d->waiting = s->waiting;
 }
 
 /* ------------------------------------------------------------------ */
@@ -2553,6 +2702,91 @@ int dsp56k_waiting(const Dsp56k *d)
 uint32_t dsp56k_illegal_count(const Dsp56k *d)
 {
     return d->illegal_count;
+}
+
+void dsp56k_profile(Dsp56k *d, int on)
+{
+    if (on && !d->prof_pc)
+        d->prof_pc = (uint32_t *)calloc(d->size[DSP56K_SPACE_P] ? d->size[DSP56K_SPACE_P] : 1,
+                                        sizeof(uint32_t));
+    else if (!on && d->prof_pc) {
+        free(d->prof_pc);
+        d->prof_pc = NULL;
+    }
+}
+
+void dsp56k_profile_report(Dsp56k *d, void *file, unsigned frames, int top)
+{
+    FILE *f = (FILE *)file;
+    uint64_t total = 0;
+    uint32_t a, n = d->size[DSP56K_SPACE_P];
+    int k, s, w;
+
+    if (!d->prof_pc || !frames)
+        return;
+    for (a = 0; a < n; a++)
+        total += d->prof_pc[a];
+    fprintf(f, "[DSP-PROF] %.0f instructions/frame over %u frames; irq_pick scans %.0f/frame\n",
+            (double)total / frames, frames, (double)d->prof_irq_scans / frames);
+    {
+        /* By instruction form, and for parallel forms by Data ALU opcode. */
+        static uint64_t by_op[OP_COUNT], by_alu[256];
+        memset(by_op, 0, sizeof by_op);
+        memset(by_alu, 0, sizeof by_alu);
+        for (a = 0; a < n; a++)
+            if (d->prof_pc[a] && d->cache[a].valid) {
+                by_op[d->cache[a].op] += d->prof_pc[a];
+                if (d->cache[a].op >= OP_PNONE && d->cache[a].op <= OP_PRY2)
+                    by_alu[d->cache[a].word & 0xFF] += d->prof_pc[a];
+            }
+        for (k = 0; k < 12; k++) {
+            int best = -1;
+            for (s = 0; s < OP_COUNT; s++)
+                if (by_op[s] && (best < 0 || by_op[s] > by_op[best]))
+                    best = s;
+            if (best < 0)
+                break;
+            fprintf(f, "[DSP-PROF]   form %-28s %5.1f%%\n", op_names[best],
+                    100.0 * by_op[best] / (double)(total ? total : 1));
+            by_op[best] = 0;
+        }
+        for (k = 0; k < 12; k++) {
+            int best = -1;
+            for (s = 0; s < 256; s++)
+                if (by_alu[s] && (best < 0 || by_alu[s] > by_alu[best]))
+                    best = s;
+            if (best < 0)
+                break;
+            fprintf(f, "[DSP-PROF]   alu %02X %5.1f%%\n", best,
+                    100.0 * by_alu[best] / (double)(total ? total : 1));
+            by_alu[best] = 0;
+        }
+    }
+    for (k = 0; k < top; k++) {
+        uint32_t best = 0, at = 0;
+        for (a = 0; a < n; a++)
+            if (d->prof_pc[a] > best) {
+                best = d->prof_pc[a];
+                at = a;
+            }
+        if (!best)
+            break;
+        fprintf(f, "[DSP-PROF]   P:%04X %06X %-10s %8.1f/frame %5.1f%%\n", at,
+                d->mem[DSP56K_SPACE_P][at] & M24,
+                d->cache[at].valid ? op_names[d->cache[at].op] : "?",
+                (double)best / frames, 100.0 * best / (double)(total ? total : 1));
+        d->prof_pc[at] = 0;
+    }
+    for (s = 0; s < 3; s++)
+        for (w = 0; w < 2; w++)
+            for (a = 0; a < 256; a++)
+                if (d->prof_bus[s][w][a] >= 4 * frames)
+                    fprintf(f, "[DSP-PROF]   bus %s %c:..%02X %8.1f/frame\n",
+                            w ? "write" : "read ", "XYP"[s], a,
+                            (double)d->prof_bus[s][w][a] / frames);
+    memset(d->prof_pc, 0, n * sizeof(uint32_t));
+    memset(d->prof_bus, 0, sizeof(d->prof_bus));
+    d->prof_irq_scans = 0;
 }
 
 void dsp56k_level_counts(const Dsp56k *d, uint32_t *limited, uint32_t *overflowed)

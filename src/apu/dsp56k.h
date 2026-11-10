@@ -169,6 +169,32 @@ void dsp56k_level_counts(const Dsp56k *d, uint32_t *limited, uint32_t *overflowe
  * *form a short description of the instruction form (either may be NULL). */
 int dsp56k_decode(uint32_t opcode, int *words, const char **form);
 
+/* Ask dsp56k_run to return after the instruction in progress, as a halt
+ * register written from the bus callback does on hardware. */
+void dsp56k_stop(Dsp56k *d);
+
+/* The whole programmer-visible and pending-interrupt state, for saving a
+ * core between frames and running the same frames again elsewhere. */
+typedef struct {
+    uint32_t xr[4];
+    uint64_t acc[2];
+    uint32_t r[8], n[8], m[8];
+    uint32_t pc, sr, omr, sp, la, lc, vba, sc, sz, ep;
+    uint32_t ssh[16], ssl[16];
+    int8_t irq[128];
+    int32_t irq_pending, waiting;
+} Dsp56kState;
+
+void dsp56k_get_state(const Dsp56k *d, Dsp56kState *s);
+void dsp56k_set_state(Dsp56k *d, const Dsp56kState *s);
+
+/* Profiling, for finding where a program spends its instructions: with it
+ * on, each internal P address counts its executions, and each access that
+ * goes to the bus counts per space and low address byte. The report prints
+ * the busiest addresses and bus registers per `frames` and starts over. */
+void dsp56k_profile(Dsp56k *d, int on);
+void dsp56k_profile_report(Dsp56k *d, void *file, unsigned frames, int top);
+
 #ifdef __cplusplus
 }
 #endif

@@ -44,6 +44,7 @@
 
 #include "apu_state.h"
 #include "apu_gp.h"
+#include "apu.h"                           /* apu_env_on */
 #include "dsp56k.h"
 #include "../kernel/xbox_memory_layout.h"   /* xbox_GetMemoryOffset */
 
@@ -233,12 +234,166 @@ static void gp_dma_run(void)
     s_gp.ists |= ISTS_DMAEOB;
 }
 
+/* ---- recording frames for an offline replay ------------------------------ */
+
+/* RECOMP_APU_GP_RECORD=<file> (diagnosis): GP frames for running the effects
+ * program again outside the title, to time the interpreter and to check that
+ * a change to it leaves the result bit for bit the same. From frame
+ * RECOMP_APU_GP_RECORD_AT (default 30000), RECOMP_APU_GP_RECORD_FRAMES frames
+ * (default 200). The file is little-endian 32-bit words: "GPR1" and the X, Y
+ * and P sizes; per frame a start record (REC_START, the Dsp56kState, then X,
+ * Y and P memory), the bus events in order (REC_READ and REC_WRITE: space,
+ * address, value; REC_DELTA after a write that changed DSP memory: a count,
+ * then space, address and new value for each word) and an end record
+ * (REC_END, instructions, the Dsp56kState, an FNV-1a hash of X, Y and P). */
+enum { REC_START = 0x46524D30, REC_READ = 1, REC_WRITE = 2, REC_DELTA = 3, REC_END = 4 };
+#define REC_WORDS (GP_X_RAM + GP_Y_RAM + GP_P_RAM)
+static struct {
+    int on;                 /* -1 until the environment is read */
+    FILE *f;
+    uint32_t at, frames, done;
+    int active;             /* the frame running now is being recorded */
+    uint32_t before[REC_WORDS];
+} s_rec = { -1 };
+
+static void rec_words(const uint32_t *w, size_t n)
+{
+    fwrite(w, 4, n, s_rec.f);
+}
+
+static void rec_mem_copy(uint32_t *dst)
+{
+    memcpy(dst, dsp56k_mem(s_gp.core, 0), GP_X_RAM * 4);
+    memcpy(dst + GP_X_RAM, dsp56k_mem(s_gp.core, 1), GP_Y_RAM * 4);
+    memcpy(dst + GP_X_RAM + GP_Y_RAM, dsp56k_mem(s_gp.core, 2), GP_P_RAM * 4);
+}
+
+static void rec_delta(void)
+{
+    static const uint32_t base[3] = { 0, GP_X_RAM, GP_X_RAM + GP_Y_RAM };
+    static const uint32_t size[3] = { GP_X_RAM, GP_Y_RAM, GP_P_RAM };
+    static uint32_t out[3 * REC_WORDS];
+    uint32_t s, a, n = 0, w[2];
+    for (s = 0; s < 3; s++) {
+        const uint32_t *m = dsp56k_mem(s_gp.core, (int)s);
+        for (a = 0; a < size[s]; a++)
+            if (m[a] != s_rec.before[base[s] + a]) {
+                out[3 * n] = s;
+                out[3 * n + 1] = a;
+                out[3 * n + 2] = m[a];
+                n++;
+            }
+    }
+    if (!n)
+        return;
+    w[0] = REC_DELTA;
+    w[1] = n;
+    rec_words(w, 2);
+    rec_words(out, 3 * (size_t)n);
+}
+
+static uint32_t rec_hash(void)
+{
+    static const uint32_t size[3] = { GP_X_RAM, GP_Y_RAM, GP_P_RAM };
+    uint32_t h = 2166136261u, s, a;
+    for (s = 0; s < 3; s++) {
+        const uint32_t *m = dsp56k_mem(s_gp.core, (int)s);
+        for (a = 0; a < size[s]; a++) {
+            h ^= m[a] & 0xFFFFFF;
+            h *= 16777619u;
+        }
+    }
+    return h;
+}
+
+static void rec_frame_begin(void)
+{
+    Dsp56kState st;
+    uint32_t tag = REC_START;
+
+    if (s_rec.on < 0) {
+        const char *p = getenv("RECOMP_APU_GP_RECORD");
+        const char *at = getenv("RECOMP_APU_GP_RECORD_AT");
+        const char *n = getenv("RECOMP_APU_GP_RECORD_FRAMES");
+        s_rec.on = p && *p;
+        s_rec.at = at && *at ? (uint32_t)strtoul(at, NULL, 10) : 30000;
+        s_rec.frames = n && *n ? (uint32_t)strtoul(n, NULL, 10) : 200;
+        if (s_rec.on) {
+            uint32_t h[4] = { 0x31525047u /* "GPR1" */, GP_X_RAM, GP_Y_RAM, GP_P_RAM };
+            s_rec.f = fopen(p, "wb");
+            if (s_rec.f)
+                rec_words(h, 4);
+            else
+                s_rec.on = 0;
+            fprintf(stderr, "[APU-GP] record: %u frames from frame %u to %s%s\n",
+                    s_rec.frames, s_rec.at, p, s_rec.f ? "" : " (cannot open)");
+        }
+    }
+    s_rec.active = 0;
+    if (!s_rec.on || s_gp.frames < s_rec.at || s_rec.done >= s_rec.frames)
+        return;
+    dsp56k_get_state(s_gp.core, &st);
+    rec_words(&tag, 1);
+    fwrite(&st, sizeof st, 1, s_rec.f);
+    rec_mem_copy(s_rec.before);
+    rec_words(s_rec.before, REC_WORDS);
+    s_rec.active = 1;
+}
+
+static void rec_frame_end(int instructions)
+{
+    Dsp56kState st;
+    uint32_t w[2];
+    if (!s_rec.active)
+        return;
+    w[0] = REC_END;
+    w[1] = (uint32_t)instructions;
+    rec_words(w, 2);
+    dsp56k_get_state(s_gp.core, &st);
+    fwrite(&st, sizeof st, 1, s_rec.f);
+    w[0] = rec_hash();
+    rec_words(w, 1);
+    s_rec.active = 0;
+    if (++s_rec.done == s_rec.frames) {
+        fclose(s_rec.f);
+        s_rec.f = NULL;
+        s_rec.on = 0;
+        fprintf(stderr, "[APU-GP] record: %u frames written\n", s_rec.done);
+    }
+}
+
 /* ---- the core's bus ----------------------------------------------------- */
+
+static uint32_t gp_read_raw(int space, uint32_t addr);
+static void gp_write_raw(int space, uint32_t addr, uint32_t v);
 
 static uint32_t gp_read(void *opaque, int space, uint32_t addr)
 {
-    uint32_t *p;
+    uint32_t v = gp_read_raw(space, addr);
     (void)opaque;
+    if (s_rec.active) {
+        uint32_t w[4] = { REC_READ, (uint32_t)space, addr, v };
+        rec_words(w, 4);
+    }
+    return v;
+}
+
+static void gp_write(void *opaque, int space, uint32_t addr, uint32_t v)
+{
+    (void)opaque;
+    if (s_rec.active) {
+        uint32_t w[4] = { REC_WRITE, (uint32_t)space, addr, v & 0xFFFFFF };
+        rec_words(w, 4);
+        rec_mem_copy(s_rec.before);
+    }
+    gp_write_raw(space, addr, v);
+    if (s_rec.active)
+        rec_delta();
+}
+
+static uint32_t gp_read_raw(int space, uint32_t addr)
+{
+    uint32_t *p;
     if (space == 0 && addr >= 0xFFFF80) {
         switch (addr) {
         case PER_ISTS:    return s_gp.ists;
@@ -255,16 +410,20 @@ static uint32_t gp_read(void *opaque, int space, uint32_t addr)
     return 0;
 }
 
-static void gp_write(void *opaque, int space, uint32_t addr, uint32_t v)
+static void gp_write_raw(int space, uint32_t addr, uint32_t v)
 {
     uint32_t *p;
-    (void)opaque;
     v &= 0xFFFFFF;
     if (space == 0 && addr >= 0xFFFF80) {
         switch (addr) {
         case PER_HALT:
-            if (v & 1)
+            /* The DSP halts here until the next frame: stop running it now
+             * rather than at the end of the slice, where it spent about a
+             * thousand instructions a frame polling for that frame. */
+            if (v & 1) {
                 s_gp.halted = 1;
+                dsp56k_stop(s_gp.core);
+            }
             return;
         case PER_ISTS:
             s_gp.ists &= ~v;
@@ -315,6 +474,10 @@ static int gp_create(MCPXAPUState *d)
     bus.read = gp_read;
     bus.write = gp_write;
     s_gp.core = dsp56k_create(&cfg, &bus);
+    /* RECOMP_APU_GP_PROFILE=1 (diagnosis): with the frame line, the busiest
+     * P addresses and bus registers of the effects program. */
+    if (s_gp.core && apu_env_on("RECOMP_APU_GP_PROFILE"))
+        dsp56k_profile(s_gp.core, 1);
     return s_gp.core != NULL;
 }
 
@@ -416,6 +579,7 @@ int mcpx_apu_gp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PE
         }
     s_gp.ists |= ISTS_FRAME;
     s_gp.halted = 0;
+    rec_frame_begin();
     {
         static double tick_us;
         LARGE_INTEGER f;
@@ -438,6 +602,7 @@ int mcpx_apu_gp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PE
         QueryPerformanceCounter(&q);
         s_gp.run_us += (double)q.QuadPart * 1e6 / (double)f.QuadPart;
     }
+    rec_frame_end(budget);
     s_gp.instructions += budget;
     s_gp.frames++;
     if (s_gp.frames % 1500 == 0)
@@ -487,6 +652,8 @@ int mcpx_apu_gp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PE
                 s_gp.dma_blocks, s_gp.dma_bad,
                 s_gp.fail[0], s_gp.fail[1], s_gp.fail[2], s_gp.fail[3], s_gp.fail[4],
                 s_gp.fail[5], s_gp.halted ? "halts" : "NO HALT");
+    if ((s_gp.frames & 0x3FFF) == 0)
+        dsp56k_profile_report(s_gp.core, stderr, 0x4000, 30);
     return 1;
 }
 
