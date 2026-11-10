@@ -1610,28 +1610,40 @@ static char s_dump_dir[600];
 static volatile LONG s_dump_now;
 /* The flight recorder (past_write): the last DREC_MAX draws in brief, kept
  * while incidents are on, so the frames an incident writes come with what
- * each of them drew. */
+ * each of them drew. Allocated when incidents turn out to be on (drec_alloc):
+ * at race rates the ring turns over in about a second, so all of it is in
+ * use, and none of it is needed without them. */
 typedef struct {
     uint32_t frame, target, nidx, verts, vp, tex[4], blend, cmask, sp;
-    uint8_t prim, xf, state, fmt[4], has_box;
-    /* A draw whose texture 0 is a surface drawn on the GPU (a screen-space
-     * pass) with at most DREC_BOX_VERTS vertices: the range of what its
-     * vertex program puts out, run on the CPU -- oPos x, y, w, texture 0 s,
-     * t and diffuse alpha, min then max -- and its vertices from s_dvert[vofs]. */
+    uint32_t box;                   /* its DrawBox in s_dbox + 1, or 0 */
+    uint8_t prim, xf, state, fmt[4];
+} DrawRec;
+/* A draw whose texture 0 is a surface drawn on the GPU (a screen-space pass)
+ * with at most DREC_BOX_VERTS vertices: the range of what its vertex program
+ * puts out, run on the CPU -- oPos x, y, w, texture 0 s, t and diffuse alpha,
+ * min then max -- and its vertices from s_dvert[vofs]. Few draws have one,
+ * so they have a ring of their own; owner is the s_drec slot of the draw, so
+ * an entry the ring has since given to a newer draw is not taken for it. */
+typedef struct {
+    uint32_t owner;
     float box[12];
     uint32_t vofs, nneg;            /* nneg: vertices with oPos.w <= 0 (behind the eye) */
     uint8_t has_verts;              /* its vertices are in s_dvert */
-} DrawRec;
+} DrawBox;
 #define DREC_BOX_VERTS 512u
 #define DREC_ALL_VERTS 16384u       /* RECOMP_NV2A_D3D11_DREC_ALL: every draw up to this */
 /* Per vertex: oPos xyzw, texture 0 stuq, diffuse rgba. */
 #define DVERT_FLOATS 12u
 #define DVERT_MAX (DVERT_FLOATS << 16)      /* whole vertices, so none wraps */
-static float s_dvert[DVERT_MAX];
+static float *s_dvert;
 static uint32_t s_dvert_pos;        /* floats written, ever */
 #define DREC_MAX 400000
-static DrawRec s_drec[DREC_MAX];
+static DrawRec *s_drec;
 static uint32_t s_drec_pos;
+#define DBOX_MAX 16384u             /* a few dozen screen-space draws a frame */
+static DrawBox *s_dbox;
+static uint32_t s_dbox_pos, s_dbox_max;
+static int s_drec_all;              /* RECOMP_NV2A_D3D11_DREC_ALL */
 static int s_past_on = -1;   /* incidents on: the recorder and the past frames */
 static void past_write(const char *dir);
 static uint32_t s_zdiag_fmt[4];
@@ -3981,20 +3993,23 @@ static DrawRec *s_drec_cur;
  * vertices behind the eye keeps them (RECOMP_NV2A_D3D11_DREC_ALL). */
 static void drec_box(DrawRec *e, const Nv2aGpuDraw *d, int keep, int tex)
 {
+    DrawBox *b;
     uint32_t v, a, k;
 
-    e->nneg = 0;
-    e->has_verts = 0;
     if (d->xf.mode != NV2A_GPU_XF_PROGRAM || !d->vertex_count
         || d->vertex_count > (keep ? DREC_BOX_VERTS : DREC_ALL_VERTS))
         return;
+    b = &s_dbox[s_dbox_pos];
+    b->owner = (uint32_t)(e - s_drec);
+    b->nneg = 0;
+    b->has_verts = 0;
     for (k = 0; k < 6; k++) {
-        e->box[k] = 3.0e38f;
-        e->box[6 + k] = -3.0e38f;
+        b->box[k] = 3.0e38f;
+        b->box[6 + k] = -3.0e38f;
     }
-    e->vofs = s_dvert_pos;
+    b->vofs = s_dvert_pos;
     for (v = 0; v < d->vertex_count; v++) {
-        float in[NV2A_VSH_INPUTS][4], o[6], *dv = &s_dvert[(e->vofs + v * DVERT_FLOATS) % DVERT_MAX];
+        float in[NV2A_VSH_INPUTS][4], o[6], *dv = &s_dvert[(b->vofs + v * DVERT_FLOATS) % DVERT_MAX];
         Nv2aVshOutput out;
         memset(&out, 0, sizeof out);
         for (a = 0; a < NV2A_GPU_ATTRS && a < NV2A_VSH_INPUTS; a++) {
@@ -4004,25 +4019,50 @@ static void drec_box(DrawRec *e, const Nv2aGpuDraw *d, int keep, int tex)
             else
                 memcpy(in[a], at->current, 16);
         }
-        if (!nv2a_vsh_run((const float (*)[4])in, &out)) {
-            e->has_box = 0;
-            return;
-        }
+        if (!nv2a_vsh_run((const float (*)[4])in, &out))
+            return;                 /* no box: the entry is not taken */
         memcpy(dv, out.pos, 16); memcpy(dv + 4, out.tex[tex], 16); memcpy(dv + 8, out.d0, 16);
         if (out.pos[3] <= 0.0f)
-            e->nneg++;
+            b->nneg++;
         o[0] = out.pos[0]; o[1] = out.pos[1]; o[2] = out.pos[3];
         o[3] = out.tex[tex][0]; o[4] = out.tex[tex][1]; o[5] = out.d0[3];
         for (k = 0; k < 6; k++) {
-            if (o[k] < e->box[k]) e->box[k] = o[k];
-            if (o[k] > e->box[6 + k]) e->box[6 + k] = o[k];
+            if (o[k] < b->box[k]) b->box[k] = o[k];
+            if (o[k] > b->box[6 + k]) b->box[6 + k] = o[k];
         }
-        e->has_box = 1;
     }
-    if (keep || e->nneg) {
-        e->has_verts = 1;
-        s_dvert_pos = e->vofs + d->vertex_count * DVERT_FLOATS;
+    if (keep || b->nneg) {
+        b->has_verts = 1;
+        s_dvert_pos = b->vofs + d->vertex_count * DVERT_FLOATS;
     }
+    e->box = s_dbox_pos + 1;
+    s_dbox_pos = (s_dbox_pos + 1) % s_dbox_max;
+}
+
+/* The box of the draw in recorder slot n, while the box ring still holds it. */
+static const DrawBox *drec_box_of(const DrawRec *e, uint32_t n)
+{
+    const DrawBox *b = e->box ? &s_dbox[e->box - 1] : NULL;
+    return b && b->owner == n ? b : NULL;
+}
+
+/* The recorder's rings, once incidents turn out to be on: about 28 MB that a
+ * run without them never commits. */
+static int drec_alloc(void)
+{
+    const char *e = getenv("RECOMP_NV2A_D3D11_DREC_ALL");
+
+    s_drec_all = e && *e ? atoi(e) : 0;
+    /* RECOMP_NV2A_D3D11_DREC_ALL gives most draws a box: one for each. */
+    s_dbox_max = s_drec_all > 0 ? DREC_MAX : DBOX_MAX;
+    s_drec = (DrawRec *)calloc(DREC_MAX, sizeof *s_drec);
+    s_dbox = (DrawBox *)calloc(s_dbox_max, sizeof *s_dbox);
+    s_dvert = (float *)calloc(DVERT_MAX, sizeof *s_dvert);
+    if (s_drec && s_dbox && s_dvert)
+        return 1;
+    free(s_drec); free(s_dbox); free(s_dvert);
+    s_drec = NULL; s_dbox = NULL; s_dvert = NULL;
+    return 0;
 }
 
 static void be_draw(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
@@ -4104,7 +4144,7 @@ static void be_draw_body(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
         e->blend = (r->blend_src & 0xFFFF) << 16 | (r->blend_dst & 0xFFFF);
         e->cmask = r->color_mask;
         e->sp = d->combiner ? d->combiner->stage_program : 0;
-        e->has_box = 0; e->has_verts = 0; e->nneg = 0;
+        e->box = 0;
         s_drec_cur = e;
     }
     if (s_trace_left > 0) {
@@ -4258,12 +4298,7 @@ static void be_draw_body(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     rc_setup(d, c, srv, smp, pc.tscale);
     if (s_drec_cur) {
         /* RECOMP_NV2A_D3D11_DREC_ALL=<n> (diagnosis, costly): every draw of at
-         * least n vertices (1: all) gets its output range too. */
-        static int all = -1;
-        if (all < 0) {
-            const char *e = getenv("RECOMP_NV2A_D3D11_DREC_ALL");
-            all = e && *e ? atoi(e) : 0;
-        }
+         * least n vertices (1: all) gets its output range too (drec_alloc). */
         static int t1 = -1;             /* RECOMP_NV2A_D3D11_DREC_T1: diagnosis */
         if (t1 < 0)
             t1 = getenv("RECOMP_NV2A_D3D11_DREC_T1") != NULL;
@@ -4271,7 +4306,7 @@ static void be_draw_body(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
             drec_box(s_drec_cur, d, 1, 0);
         else if (t1 && s_draw_rt1)
             drec_box(s_drec_cur, d, 1, 1);  /* texture 1's coordinates in the box */
-        else if (all > 0 && d->vertex_count >= (uint32_t)all)
+        else if (s_drec_all > 0 && d->vertex_count >= (uint32_t)s_drec_all)
             drec_box(s_drec_cur, d, 0, 0);
         s_drec_cur = NULL;
     }
@@ -4977,7 +5012,7 @@ static void past_record(Target *t)
         /* RECOMP_NV2A_D3D11_PAST=0 (diagnosis): incidents without the
          * past frames, the draw recorder and the mid-frame copies. */
         const char *e = getenv("RECOMP_NV2A_D3D11_PAST");
-        s_past_on = xbox_IncidentOn() && !(e && *e == '0');
+        s_past_on = xbox_IncidentOn() && !(e && *e == '0') && drec_alloc();
     }
     if (!s_past_on || !t->srv)
         return;
@@ -5119,12 +5154,14 @@ static void past_write(const char *dir)
     /* The recorder's draws for those frames: the draws of flip k are shown
      * by past_<k+1>.bmp (the image is taken after the flip count moves on). */
     snprintf(path, sizeof path, "%s\\past_draws.txt", dir);
-    if ((f = fopen(path, "w")) != NULL) {
+    if (s_drec && (f = fopen(path, "w")) != NULL) {
         uint32_t first = s_past_frame[(s_past_pos - s_past_n + PAST_FRAMES) % PAST_FRAMES] - 1, n;
         fprintf(f, "# flip draw: target prim idx verts xf vp | tex0..3 (fmt) | depth-test/write cull "
                    "blend atest stencil | blend src/dst cmask stage-program\n");
         for (n = 0; n < DREC_MAX; n++) {
-            const DrawRec *e = &s_drec[(s_drec_pos + n) % DREC_MAX];
+            const uint32_t slot = (s_drec_pos + n) % DREC_MAX;
+            const DrawRec *e = &s_drec[slot];
+            const DrawBox *b = drec_box_of(e, slot);
             if (!e->target || e->frame < first)
                 continue;
             fprintf(f, "%u %08X p%u i%u v%u xf%u vp%u | %08X(%02X) %08X(%02X) %08X(%02X) %08X(%02X) | "
@@ -5134,11 +5171,11 @@ static void past_write(const char *dir)
                     e->state & 1, (e->state >> 1) & 1, (e->state >> 2) & 1, (e->state >> 3) & 1,
                     (e->state >> 4) & 1, (e->state >> 5) & 1, e->blend >> 16, e->blend & 0xFFFF,
                     e->cmask, e->sp);
-            if (e->has_box)
+            if (b)
                 fprintf(f, "   out x %.1f..%.1f y %.1f..%.1f w %g..%g t0 %g..%g, %g..%g d0a %.3f..%.3f"
                            " behind %u\n",
-                        e->box[0], e->box[6], e->box[1], e->box[7], e->box[2], e->box[8],
-                        e->box[3], e->box[9], e->box[4], e->box[10], e->box[5], e->box[11], e->nneg);
+                        b->box[0], b->box[6], b->box[1], b->box[7], b->box[2], b->box[8],
+                        b->box[3], b->box[9], b->box[4], b->box[10], b->box[5], b->box[11], b->nneg);
         }
         fclose(f);
         /* Their vertices, as far as the ring still holds them. */
@@ -5146,14 +5183,16 @@ static void past_write(const char *dir)
         if ((f = fopen(path, "w")) != NULL) {
             fprintf(f, "# flip target prim verts, then per vertex: oPos x y z w | tex0 s t r q | diffuse r g b a\n");
             for (n = 0; n < DREC_MAX; n++) {
-                const DrawRec *e = &s_drec[(s_drec_pos + n) % DREC_MAX];
+                const uint32_t slot = (s_drec_pos + n) % DREC_MAX;
+                const DrawRec *e = &s_drec[slot];
+                const DrawBox *b = drec_box_of(e, slot);
                 uint32_t v;
-                if (!e->target || e->frame < first || !e->has_verts
-                    || s_dvert_pos - e->vofs > DVERT_MAX - e->verts * DVERT_FLOATS)
+                if (!e->target || e->frame < first || !b || !b->has_verts
+                    || s_dvert_pos - b->vofs > DVERT_MAX - e->verts * DVERT_FLOATS)
                     continue;
                 fprintf(f, "draw %u %08X p%u v%u\n", e->frame, e->target, e->prim, e->verts);
                 for (v = 0; v < e->verts; v++) {
-                    const float *p = &s_dvert[(e->vofs + v * DVERT_FLOATS) % DVERT_MAX];
+                    const float *p = &s_dvert[(b->vofs + v * DVERT_FLOATS) % DVERT_MAX];
                     fprintf(f, "%g %g %g %g | %g %g %g %g | %.3f %.3f %.3f %.3f\n", p[0], p[1], p[2],
                             p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11]);
                 }
