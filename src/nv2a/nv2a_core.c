@@ -83,6 +83,11 @@ void *nv_dma_map(NV2AState *d, hwaddr dma_obj_address, hwaddr *len)
     DMAObject dma = nv_dma_load(d, dma_obj_address);
     dma.address &= 0x07FFFFFF;
 
+    /* A host that keeps graphics memory elsewhere passes no VRAM. */
+    if (!d->vram_ptr) {
+        *len = 0;
+        return NULL;
+    }
     if (dma.address >= memory_region_size(d->vram)) {
         fprintf(stderr, "[NV2A] DMA map address 0x%llx out of VRAM range\n",
                 (unsigned long long)dma.address);
@@ -347,9 +352,7 @@ void pcrtc_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
     case NV_PCRTC_START:
         val &= 0x07FFFFFF;
         d->pcrtc.start = val;
-        NV2A_DPRINTF("PCRTC_START - %x %x %x %x\n",
-                d->vram_ptr[val+64], d->vram_ptr[val+64+1],
-                d->vram_ptr[val+64+2], d->vram_ptr[val+64+3]);
+        NV2A_DPRINTF("PCRTC_START - %x\n", (unsigned)val);
         break;
     default:
         break;

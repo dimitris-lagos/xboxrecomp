@@ -18,7 +18,7 @@
 #define NV2A_PVIDEO_MMIO 0x8000u            /* PVIDEO's 4 KB register block */
 
 static ptrdiff_t g_mem_offset = 0;
-static uint8_t *g_nv2a_vram = NULL;
+static uint8_t *g_nv2a_ramin = NULL;
 
 /* Statistics */
 static int g_mmio_read_count = 0;
@@ -401,23 +401,26 @@ void nv2a_hook_init(ptrdiff_t xbox_mem_offset)
 {
     g_mem_offset = xbox_mem_offset;
 
-    /* Allocate NV2A VRAM (64MB) */
-    g_nv2a_vram = (uint8_t *)VirtualAlloc(NULL, NV2A_VRAM_SIZE + NV2A_RAMIN_SIZE,
-                                            MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!g_nv2a_vram) {
-        fprintf(stderr, "[NV2A] Failed to allocate %u MB for VRAM!\n",
-                (NV2A_VRAM_SIZE + NV2A_RAMIN_SIZE) / (1024*1024));
+    /* RAMIN only. The model's VRAM is the GPU's local memory in xemu, and
+     * this port has none to give it: the title's surfaces, textures and
+     * push buffers are in guest RAM, and their GPU copies in D3D11
+     * resources. Nothing reads or writes the model's VRAM (nv_dma_map, its
+     * one accessor, returns NULL without it), and 64 MB of committed zeros
+     * cost commit charge on every run, and RAM wherever something outside
+     * the process reads the pages. The model still reports 64 MB (PFB). */
+    g_nv2a_ramin = (uint8_t *)VirtualAlloc(NULL, NV2A_RAMIN_SIZE,
+                                             MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!g_nv2a_ramin) {
+        fprintf(stderr, "[NV2A] Failed to allocate %u KB for RAMIN!\n",
+                NV2A_RAMIN_SIZE / 1024);
         return;
     }
 
-    uint8_t *ramin_ptr = g_nv2a_vram + NV2A_VRAM_SIZE;
-
     /* Initialize NV2A state machine */
-    nv2a_init_standalone(g_nv2a_vram, NV2A_VRAM_SIZE,
-                         ramin_ptr, NV2A_RAMIN_SIZE);
+    nv2a_init_standalone(NULL, NV2A_VRAM_SIZE, g_nv2a_ramin, NV2A_RAMIN_SIZE);
 
-    fprintf(stderr, "[NV2A] MMIO hook initialized: VRAM=%p RAMIN=%p\n",
-            (void*)g_nv2a_vram, (void*)ramin_ptr);
+    fprintf(stderr, "[NV2A] MMIO hook initialized: RAMIN=%p (no VRAM backing)\n",
+            (void*)g_nv2a_ramin);
 
     /* The register aperture is plain memory (xbox_memory_layout.c), so a
      * title's PVIDEO writes would never reach the model: STOP would not clear
