@@ -4483,6 +4483,11 @@ static int g_heap_block_count = 0;
  * the main one), and the table above is shared state. */
 static SRWLOCK g_heap_lock = SRWLOCK_INIT;
 
+/* Bumped after every change to the table (a block allocated, freed, merged
+ * or named), so a reader can keep its last answer while this is unchanged
+ * (xbox_PhysRamNamedAt). */
+static volatile LONG g_heap_gen;
+
 /* RECOMP_HEAP_RECLAIM: give memory back properly.
  *
  * Reuse below hands a whole freed block to whatever asks next, however small,
@@ -5138,8 +5143,10 @@ void xbox_PhysNoteRamName(uint32_t va)
          * under the shared lock: nothing moves the table meanwhile. */
         AcquireSRWLockShared(&g_heap_lock);
         i = heap_block_at(va);
-        if (i >= 0 && !g_heap_blocks[i].free)
+        if (i >= 0 && !g_heap_blocks[i].free && !g_heap_blocks[i].named) {
             g_heap_blocks[i].named = 1;
+            InterlockedIncrement(&g_heap_gen);
+        }
         ReleaseSRWLockShared(&g_heap_lock);
     }
 }
@@ -5157,12 +5164,29 @@ void xbox_PhysNoteRamName(uint32_t va)
  * the page's answer, as before. */
 int xbox_PhysRamNamedAt(uint32_t pa)
 {
+    /* The APU asks for every voice fetch and GP DMA block, nearly always
+     * inside the block it asked about last: each thread keeps that block's
+     * range and answer while the table is unchanged, rather than taking the
+     * lock and searching (a tenth of the GP worker's time). */
+    static RECOMP_TLS struct { LONG gen; uint32_t lo, size; int named, valid; } last;
     int i, named;
+    LONG gen;
     if (pa >= XBOX_CONTIG_SIZE || !g_phys_ram_named[pa / CONTIG_PAGE])
         return 0;
+    gen = g_heap_gen;
+    if (last.valid && last.gen == gen && pa - last.lo < last.size)
+        return last.named;
     AcquireSRWLockShared(&g_heap_lock);
+    gen = g_heap_gen;
     i = heap_block_at(pa);
     named = i < 0 || (!g_heap_blocks[i].free && g_heap_blocks[i].named);
+    last.valid = i >= 0;
+    if (i >= 0) {
+        last.gen = gen;
+        last.lo = g_heap_blocks[i].addr;
+        last.size = g_heap_blocks[i].size;
+        last.named = named;
+    }
     ReleaseSRWLockShared(&g_heap_lock);
     return named;
 }
@@ -5269,6 +5293,7 @@ uint32_t xbox_HeapAlloc(uint32_t size, uint32_t alignment)
 
     AcquireSRWLockExclusive(&g_heap_lock);
     r = heap_alloc_locked(size, alignment);
+    InterlockedIncrement(&g_heap_gen);
     ReleaseSRWLockExclusive(&g_heap_lock);
     return r;
 }
@@ -5486,9 +5511,11 @@ void xbox_HeapFree(uint32_t xbox_va)
              * reused at once is named afresh after this, not wiped by it. */
             heap_forget_ram_names(m);
         }
+        InterlockedIncrement(&g_heap_gen);
         ReleaseSRWLockExclusive(&g_heap_lock);
         return;
     }
+    InterlockedIncrement(&g_heap_gen);
     ReleaseSRWLockExclusive(&g_heap_lock);
 }
 
