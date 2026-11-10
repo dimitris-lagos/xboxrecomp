@@ -43,6 +43,7 @@ static LARGE_INTEGER s_last, s_freq;
 
 /* Written by the sampling thread, read by the presenting one. */
 static volatile LONG s_cpu_x10, s_gpu_x10, s_threads, s_vram_mb, s_budget_mb;
+static volatile LONG s_sysmem_mb;   /* the process's GPU allocations in system memory */
 static IDXGIAdapter3 *s_adapter;
 static HANDLE s_sampler;
 
@@ -211,6 +212,8 @@ static DWORD WINAPI sampler_proc(void *arg)
                 InterlockedExchange(&s_vram_mb, (LONG)(mi.CurrentUsage >> 20));
                 InterlockedExchange(&s_budget_mb, (LONG)(mi.Budget >> 20));
             }
+            if (SUCCEEDED(s_adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mi)))
+                InterlockedExchange(&s_sysmem_mb, (LONG)(mi.CurrentUsage >> 20));
         }
         QueryPerformanceCounter(&t1);
         QueryPerformanceFrequency(&fq);
@@ -325,8 +328,10 @@ void perf_overlay_frame(ID3D11Device *dev, IDXGISwapChain *chain)
                 spikes++;
             t_acc += ms;
             if (t_acc >= 10000.0) {
-                fprintf(stderr, "  [OVERLAY] %u frames in %.1f s, %u over twice the average\n",
-                        frames, t_acc / 1000.0, spikes);
+                fprintf(stderr, "  [OVERLAY] %u frames in %.1f s, %u over twice the average;"
+                        " GPU memory %ld MB local (budget %ld), %ld MB in system memory\n",
+                        frames, t_acc / 1000.0, spikes, (long)s_vram_mb, (long)s_budget_mb,
+                        (long)s_sysmem_mb);
                 t_acc = 0.0; frames = spikes = 0;
             }
         }
