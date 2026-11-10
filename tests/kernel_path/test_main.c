@@ -792,6 +792,61 @@ static void test_temporary_attribute(void)
               && !!(attrs & FILE_ATTRIBUTE_TEMPORARY) == cases[i].temporary, cases[i].what);
     }
 }
+
+/* A file opened for writing without intermediate buffering stays unbuffered
+ * on the host -- what is written goes to the disk -- except under the cache
+ * root in the volatile mode, where nothing written outlives the run. Seen
+ * through the one thing that tells them apart: an unbuffered write must be
+ * sector-sized, a buffered one need not be. Flushing either succeeds. */
+static void test_unbuffered_writes(void)
+{
+    static const struct { const char *guest, *what; int buffered; } cases[] = {
+        { "\\Device\\Harddisk0\\Partition5\\u.bin",
+          "volatile: a cache file opened unbuffered for writing is buffered", 1 },
+        { "\\Device\\Harddisk0\\Partition1\\UDATA\\4541005b\\u.xbx",
+          "volatile: a save opened that way stays unbuffered", 0 },
+    };
+    char vol[700];
+    size_t i;
+
+    printf("unbuffered writes\n");
+    snprintf(vol, sizeof vol, "%s" SEP "unbuf", g_root);
+    for (i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        XBOX_ANSI_STRING name;
+        XBOX_OBJECT_ATTRIBUTES oa;
+        XBOX_IO_STATUS_BLOCK ios;
+        LARGE_INTEGER at;
+        HANDLE h = NULL;
+        NTSTATUS st;
+        char dir[1400];
+
+        set_cache_env(vol, "1");
+        xbox_path_init(g_game, g_save);
+        snprintf(dir, sizeof dir, "%s", host(cases[i].guest));
+        if (strrchr(dir, SEP[0])) *strrchr(dir, SEP[0]) = '\0';
+        make_dir(dir);
+
+        name.Buffer = (PCHAR)cases[i].guest;
+        name.Length = (USHORT)strlen(cases[i].guest);
+        name.MaximumLength = (USHORT)(name.Length + 1);
+        oa.RootDirectory = NULL;
+        oa.ObjectName = &name;
+        oa.Attributes = 0x40;
+        st = xbox_NtCreateFile(&h, 0xC0100080u, &oa, &ios, NULL, 0, 0, XBOX_FILE_OPEN_IF,
+                               XBOX_FILE_SYNCHRONOUS_IO_NONALERT
+                               | XBOX_FILE_NO_INTERMEDIATE_BUFFERING);
+        if (st != 0 || !h) {
+            check(0, cases[i].what);
+            printf("    NtCreateFile %s: 0x%08X\n", cases[i].guest, (unsigned)st);
+            continue;
+        }
+        at.QuadPart = 0;
+        st = xbox_NtWriteFile(h, NULL, NULL, NULL, &ios, (PVOID)"abc", 3, &at);
+        check((st == 0) == cases[i].buffered, cases[i].what);
+        check(xbox_NtFlushBuffersFile(h, &ios) == 0, "  and NtFlushBuffersFile succeeds on it");
+        xbox_NtClose(h);
+    }
+}
 #endif
 
 #if !defined(_WIN32)
@@ -868,6 +923,7 @@ int main(int argc, char **argv)
     test_cache_volatile();
 #if defined(_WIN32)
     test_temporary_attribute();
+    test_unbuffered_writes();
 #endif
 #if !defined(_WIN32)
     test_case_folding();

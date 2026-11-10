@@ -482,9 +482,13 @@ NTSTATUS __stdcall xbox_NtCreateFile(
         /* Read-only opens go through the host cache even when the title asks
          * for no buffering: reads are synchronous here, and a title that holds
          * a lock across an async stream read otherwise waits out every disk
-         * stall; read-ahead hides most of them. Writers keep no buffering. */
+         * stall; read-ahead hides most of them. Writers keep no buffering,
+         * except under the cache root in the volatile cache mode, where nothing
+         * written is worth a trip to the disk: there every unbuffered write held
+         * up the file I/O thread, and the reads queued behind it. */
         if ((CreateOptions & XBOX_FILE_NO_INTERMEDIATE_BUFFERING)
-            && (access & (GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA | FILE_APPEND_DATA)))
+            && (access & (GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA | FILE_APPEND_DATA))
+            && !(xbox_cache_volatile() && xbox_host_path_in_cache(win_path)))
             flags_and_attrs |= FILE_FLAG_NO_BUFFERING;
         if (FileAttributes & XBOX_FILE_ATTRIBUTE_READONLY)
             flags_and_attrs |= FILE_ATTRIBUTE_READONLY;
@@ -994,7 +998,20 @@ NTSTATUS __stdcall xbox_NtQueryVolumeInformationFile(
 
 NTSTATUS __stdcall xbox_NtFlushBuffersFile(HANDLE FileHandle, PXBOX_IO_STATUS_BLOCK IoStatusBlock)
 {
-    FlushFileBuffers(FileHandle);
+    /* A flush writes the file's data and the drive's write cache out: on a
+     * hard disk a title that flushes its cache files as it copies them waited
+     * a few hundred milliseconds a time on the thread that draws (Forza
+     * Motorsport, starting a track load). In the volatile cache mode nothing
+     * under the cache root outlives the run, so its files are not flushed;
+     * every other file is, the saves included. */
+    int skip = 0;
+    if (xbox_cache_volatile()) {
+        WCHAR p[MAX_PATH];
+        DWORD n = GetFinalPathNameByHandleW(FileHandle, p, MAX_PATH, FILE_NAME_NORMALIZED);
+        skip = n > 0 && n < MAX_PATH && xbox_host_path_in_cache(p);
+    }
+    if (!skip)
+        FlushFileBuffers(FileHandle);
     if (IoStatusBlock) {
         IoStatusBlock->Status = STATUS_SUCCESS;
         IoStatusBlock->Information = 0;
