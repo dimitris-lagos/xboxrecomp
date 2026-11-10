@@ -1442,6 +1442,23 @@ static UINT s_aniso;
  * extra lines are averaged away by the present's downscale. */
 static int s_widescreen;
 
+/* The scale on each axis. One factor for both (s_scale) has to cover the
+ * wider need: at 16:9 the width (output width / 640) while the height needs
+ * only output height / 480, so every target had a third more lines than the
+ * output can show. And a surface the title anti-aliases itself (twice the
+ * width, or the height, of the picture it stands for, filtered down by the
+ * title) got the full factor on top of the title's own: Forza's 1280x480
+ * race surface rendered 10240x3840 for a 2560x1440 picture with 2x2
+ * supersampling, 10.7 samples per output pixel where 4 were asked for. Each
+ * target now takes its axis's factor, divided by the surface's own
+ * anti-aliasing on that axis (never below the guest's size).
+ * RECOMP_NV2A_D3D11_SCALE_AXES=0: one factor, as before. */
+static float s_scale_x = 1.0f, s_scale_y = 1.0f;
+static int s_scale_axes = 1;
+/* The target bound for drawing: its texture size over its guest size, for
+ * scissors and the polygon offset's slope (bind_targets). */
+static float s_rt_rx = 1.0f, s_rt_ry = 1.0f;
+
 static void scale_init(void)
 {
     const char *e = getenv("RECOMP_RESOLUTION"), *x;
@@ -1462,13 +1479,23 @@ static void scale_init(void)
         h = strtol(x ? x + 1 : e, NULL, 10);
         if (h > 480)
             s_scale = (float)h / 480.0f;
+        s_scale_y = s_scale_x = s_scale;
         if (s_widescreen && x) {
             long w = strtol(e, NULL, 10);
             if (w > 640 && (float)w / 640.0f > s_scale)
-                s_scale = (float)w / 640.0f;
+                s_scale_x = s_scale = (float)w / 640.0f;
         }
     }
     s_scale *= (float)s_ssaa;
+    s_scale_x *= (float)s_ssaa;
+    s_scale_y *= (float)s_ssaa;
+    {
+        const char *ax = getenv("RECOMP_NV2A_D3D11_SCALE_AXES");
+        if (ax && ax[0] == '0') {
+            s_scale_axes = 0;
+            s_scale_x = s_scale_y = s_scale;
+        }
+    }
     /* The largest guest surface (1280 wide) must stay within D3D11's 16384
      * texture limit: x9 is 11520. RECOMP_NV2A_D3D11_SCALE_MAX lowers it. */
     {
@@ -1479,12 +1506,16 @@ static void scale_init(void)
                     s_scale, cap, s_ssaa > 1 ? "; SSAA reduced" : "");
             s_scale = cap;
         }
+        if (cap > 0.0f && s_scale_x > cap) s_scale_x = cap;
+        if (cap > 0.0f && s_scale_y > cap) s_scale_y = cap;
     }
     if (s_scale == 1.0f && !s_aniso)
         return;
-    fprintf(stderr, "  [NV2A-D3D11] internal resolution: guest sizes x %.3f (RECOMP_RESOLUTION=%s%s%s),"
+    fprintf(stderr, "  [NV2A-D3D11] internal resolution: guest sizes x %.3f wide, x %.3f high,"
+                    " halved on an axis the title anti-aliases itself%s (RECOMP_RESOLUTION=%s%s%s),"
                     " anisotropic filtering %ux\n",
-            s_scale, e ? e : "-", s_ssaa > 1 ? ", SSAA 2x2" : "", s_widescreen ? ", 16:9" : "", s_aniso);
+            s_scale_x, s_scale_y, s_scale_axes ? "" : " -- off (RECOMP_NV2A_D3D11_SCALE_AXES=0)",
+            e ? e : "-", s_ssaa > 1 ? ", SSAA 2x2" : "", s_widescreen ? ", 16:9" : "", s_aniso);
     {
         const char *a = getenv("RECOMP_NV2A_D3D11_ATEST_LOD");
         if (a && _stricmp(a, "console") == 0)
@@ -1492,6 +1523,18 @@ static void scale_init(void)
         else if (!(a && a[0] == '0'))
             s_atest_lod_bias = log2f((float)s_ssaa);
     }
+}
+
+/* A guest length on one axis of a target (scale s_scale_x or s_scale_y) of
+ * a surface the title anti-aliases `aa` times on that axis. */
+static uint32_t px_len_axis(uint32_t v, float scale, uint32_t aa)
+{
+    if (s_scale_axes && aa > 1) {
+        scale /= (float)aa;
+        if (scale < 1.0f)
+            scale = 1.0f;
+    }
+    return scale == 1.0f ? v : (uint32_t)((float)v * scale + 0.5f);
 }
 
 /* A guest length in pixels of the internal resolution. */
@@ -1529,6 +1572,7 @@ typedef struct {
     uint32_t pitch, swizzled, bpp, aa;   /* the guest surface's layout, for write-back */
     uint32_t dirty;                 /* drawn since the last write-back */
     uint32_t pw, ph;                /* the texture: w, h at the internal resolution */
+    uint32_t aax, aay;              /* the title's anti-aliasing the size allows for */
     ID3D11Texture2D *tex;
     ID3D11RenderTargetView *rtv;
     ID3D11DepthStencilView *dsv;
@@ -1790,14 +1834,18 @@ static void target_release(Target *t)
     memset(t, 0, sizeof *t);
 }
 
-/* The target standing for guest surface `va`, at least w x h. Growing one
- * keeps what it held (a title narrows and widens the clip on one surface). */
+/* The target standing for guest surface `va`, at least w x h, for a surface
+ * the title anti-aliases aax x aay times (px_len_axis). Growing one keeps
+ * what it held (a title narrows and widens the clip on one surface). */
 static Target *target_get(Target *set, int depth, uint32_t va, uint32_t w,
-                          uint32_t h, const Nv2aGpuSurface *s)
+                          uint32_t h, const Nv2aGpuSurface *s, uint32_t aax, uint32_t aay)
 {
     D3D11_TEXTURE2D_DESC td;
     Target *t = NULL, *old = NULL, fresh;
     int i;
+
+    if (!aax) aax = 1;
+    if (!aay) aay = 1;
 
     if (w > 4096) w = 4096;
     if (h > 4096) h = 4096;
@@ -1811,8 +1859,20 @@ static Target *target_get(Target *set, int depth, uint32_t va, uint32_t w,
      * timeout. Depth targets are kept per address and size. */
     for (i = 0; i < MAX_TARGETS; i++)
         if (set[i].tex && set[i].va == va
-            && (!depth || (set[i].w == w && set[i].h == h))) { t = &set[i]; break; }
-    if (t && t->w >= w && t->h >= h && (!depth || (t->w == w && t->h == h))) {
+            && (!depth || (set[i].w == w && set[i].h == h
+                           && set[i].aax == aax && set[i].aay == aay))) { t = &set[i]; break; }
+    /* A colour surface the title uses with more than one anti-aliasing mode
+     * (Forza draws its 1280x480 race surface 2x1 and also sets it up 2x2)
+     * keeps the target it has as long as it is large enough: made for the
+     * least anti-aliasing seen on each axis, the largest size, it is made
+     * again only to grow. Matching the factors exactly re-made two
+     * 5120x2880 targets every frame; taking the most anti-aliasing halved
+     * the lines of the 2x1 race picture. */
+    if (t && !depth && t->w >= w && t->h >= h && aax >= t->aax && aay >= t->aay) {
+        t->last_used = s_frame;
+        return t;
+    }
+    if (t && depth && t->w == w && t->h == h) {
         t->last_used = s_frame;
         return t;
     }
@@ -1821,6 +1881,8 @@ static Target *target_get(Target *set, int depth, uint32_t va, uint32_t w,
         if (!depth) {            /* keep the larger of each dimension */
             if (old->w > w) w = old->w;
             if (old->h > h) h = old->h;
+            if (old->aax < aax) aax = old->aax;
+            if (old->aay < aay) aay = old->aay;
         }
     } else {
         /* A free slot, or the least recently used. */
@@ -1835,7 +1897,9 @@ static Target *target_get(Target *set, int depth, uint32_t va, uint32_t w,
 
     memset(&fresh, 0, sizeof fresh);
     ZeroMemory(&td, sizeof td);
-    td.Width = px_len(w); td.Height = px_len(h); td.MipLevels = 1; td.ArraySize = 1;
+    td.Width = px_len_axis(w, s_scale_x, aax);
+    td.Height = px_len_axis(h, s_scale_y, aay);
+    td.MipLevels = 1; td.ArraySize = 1;
     /* Depth is typeless so a later pass can sample it: a shadow map is the
      * depth buffer of the pass that drew it (shadow_texture). */
     td.Format = depth ? DXGI_FORMAT_R24G8_TYPELESS : DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -1866,7 +1930,10 @@ static Target *target_get(Target *set, int depth, uint32_t va, uint32_t w,
         if (old) {
             D3D11_BOX box;
             box.left = 0; box.top = 0; box.front = 0;
-            box.right = old->pw; box.bottom = old->ph; box.back = 1;
+            /* An old target made for other anti-aliasing can be larger. */
+            box.right = old->pw < td.Width ? old->pw : td.Width;
+            box.bottom = old->ph < td.Height ? old->ph : td.Height;
+            box.back = 1;
             ID3D11DeviceContext_CopySubresourceRegion(s_ctx, (ID3D11Resource *)fresh.tex, 0,
                 0, 0, 0, (ID3D11Resource *)old->tex, 0, &box);
         } else if (s && s->bytes_per_pixel == 4 && !s->swizzled && s->pitch >= w * 4) {
@@ -1882,6 +1949,7 @@ static Target *target_get(Target *set, int depth, uint32_t va, uint32_t w,
     s_st.tgt_new[depth ? 1 : 0]++;
     fresh.va = va; fresh.w = w; fresh.h = h; fresh.depth = (uint32_t)depth;
     fresh.pw = td.Width; fresh.ph = td.Height;
+    fresh.aax = aax; fresh.aay = aay;
     if (s) {
         fresh.pitch = s->pitch; fresh.swizzled = s->swizzled;
         fresh.bpp = s->bytes_per_pixel; fresh.aa = s->aa_sx > 1 || s->aa_sy > 1;
@@ -1954,15 +2022,17 @@ static int bind_targets(const Nv2aGpuSurface *s, Target **color, Target **depth)
     static const Target *seg_c;
     uint32_t made = s_st.tgt_new[0] + s_st.tgt_new[1];
 
-    c = target_get(s_color, 0, s->color_va, surface_w(s), surface_h(s), s);
+    c = target_get(s_color, 0, s->color_va, surface_w(s), surface_h(s), s, s->aa_sx, s->aa_sy);
     if (!c)
         return 0;
     /* A depth target exactly the colour target's size: D3D11 binds them as
      * a pair. Keyed by the zeta address, 0 included, as the CPU path keys
      * its depth buffers. */
-    d = target_get(s_depth, 1, s->zeta_va, c->w, c->h, NULL);
+    d = target_get(s_depth, 1, s->zeta_va, c->w, c->h, NULL, c->aax, c->aay);
     if (!d)
         return 0;
+    s_rt_rx = (float)c->pw / (float)c->w;
+    s_rt_ry = (float)c->ph / (float)c->h;
     if (c != seg_c || made != s_st.tgt_new[0] + s_st.tgt_new[1]) {
         seg_c = c;
         frame_timer_seg(c->va, c->pw, c->ph, s_st.tgt_new[0] + s_st.tgt_new[1] - made);
@@ -2092,10 +2162,11 @@ static void set_scissor(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
     ID3D11DeviceContext_RSSetScissorRects(s_ctx, 1, &r);
 }
 
-/* A scissor in guest pixels on a target at the internal resolution. */
+/* A scissor in guest pixels on the bound target, at its internal size. */
 static void set_scissor_guest(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
 {
-    set_scissor(px_len(x0), px_len(y0), px_len(x1), px_len(y1));
+    set_scissor((uint32_t)((float)x0 * s_rt_rx + 0.5f), (uint32_t)((float)y0 * s_rt_ry + 0.5f),
+                (uint32_t)((float)x1 * s_rt_rx + 0.5f), (uint32_t)((float)y1 * s_rt_ry + 0.5f));
 }
 
 static void set_raster(int cull_mode, int front_ccw, int depth_clip,
@@ -2203,8 +2274,9 @@ static int draw_state(const Nv2aRenderState *r, const Nv2aGpuSurface *s)
     }
     /* Polygon offset. The depth target is D24, whose bias unit is 2^-24 of
      * the range; the title's units are steps of its own zeta format, which
-     * zmax converts. The slope is measured per pixel, and ours are s_scale
-     * times smaller than the console's, so the factor grows by s_scale. A
+     * zmax converts. The slope is measured per pixel, and ours are smaller
+     * than the console's by the target's scale (the larger of its two axes',
+     * s_rt_rx / s_rt_ry), so the factor grows by that. A
      * w-buffered draw writes its depth in the pixel shader, where the
      * rasterizer's bias does not reach: the shader adds it (nv_zb, in zeta
      * units). */
@@ -2238,12 +2310,12 @@ static int draw_state(const Nv2aRenderState *r, const Nv2aGpuSurface *s)
             }
             if (s_wdepth) {
                 zb_units = r->poly_offset_units;
-                zb_factor = r->poly_offset_factor * s_scale;
+                zb_factor = r->poly_offset_factor * (s_rt_rx > s_rt_ry ? s_rt_rx : s_rt_ry);
                 s_st.poly_offset_w++;
             } else {
                 double b = (double)r->poly_offset_units * 16777216.0 / zmax;
                 bias = (int)(b < 0 ? b - 0.5 : b + 0.5);
-                slope = r->poly_offset_factor * s_scale;
+                slope = r->poly_offset_factor * (s_rt_rx > s_rt_ry ? s_rt_rx : s_rt_ry);
             }
         }
         if (s_wdepth && (s_frame_cb.zs[1] != r->depth_min || s_frame_cb.zs[2] != r->depth_max
