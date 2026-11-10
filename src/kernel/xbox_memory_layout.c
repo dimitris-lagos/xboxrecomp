@@ -5164,31 +5164,39 @@ void xbox_PhysNoteRamName(uint32_t va)
  * the page's answer, as before. */
 int xbox_PhysRamNamedAt(uint32_t pa)
 {
-    /* The APU asks for every voice fetch and GP DMA block, nearly always
-     * inside the block it asked about last: each thread keeps that block's
-     * range and answer while the table is unchanged, rather than taking the
-     * lock and searching (a tenth of the GP worker's time). */
-    static RECOMP_TLS struct { LONG gen; uint32_t lo, size; int named, valid; } last;
+    /* The APU asks for every voice fetch and GP DMA block. Each thread keeps
+     * the range and answer of the block it last found for a page, in a slot
+     * chosen by the page, while the table is unchanged, rather than taking
+     * the lock and searching (a tenth of the GP worker's time). By page, not
+     * by recency: the voice processor walks forty-odd voices in as many
+     * blocks every frame, in the same order, which missed a one-entry memory
+     * at nearly every fetch and a small least-recent one just as often. A
+     * voice stays on one page for many frames. */
+#define NAMED_CACHE 64
+    static RECOMP_TLS struct { LONG gen; uint32_t lo, size; int named; } seen[NAMED_CACHE];
+    unsigned k;
     int i, named;
     LONG gen;
     if (pa >= XBOX_CONTIG_SIZE || !g_phys_ram_named[pa / CONTIG_PAGE])
         return 0;
     gen = g_heap_gen;
-    if (last.valid && last.gen == gen && pa - last.lo < last.size)
-        return last.named;
+    k = (pa / CONTIG_PAGE) % NAMED_CACHE;
+    /* A slot never filled has size 0 and matches nothing. */
+    if (seen[k].gen == gen && pa - seen[k].lo < seen[k].size)
+        return seen[k].named;
     AcquireSRWLockShared(&g_heap_lock);
     gen = g_heap_gen;
     i = heap_block_at(pa);
     named = i < 0 || (!g_heap_blocks[i].free && g_heap_blocks[i].named);
-    last.valid = i >= 0;
     if (i >= 0) {
-        last.gen = gen;
-        last.lo = g_heap_blocks[i].addr;
-        last.size = g_heap_blocks[i].size;
-        last.named = named;
+        seen[k].gen = gen;
+        seen[k].lo = g_heap_blocks[i].addr;
+        seen[k].size = g_heap_blocks[i].size;
+        seen[k].named = named;
     }
     ReleaseSRWLockShared(&g_heap_lock);
     return named;
+#undef NAMED_CACHE
 }
 
 /* A heap page's physical number in the first RAM mirror.
