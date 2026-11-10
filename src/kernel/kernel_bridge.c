@@ -4775,7 +4775,10 @@ static void io_apc_enqueue(uint32_t apc_routine, uint32_t apc_context, uint32_t 
         if (!warned) {
             warned = 1;
             fprintf(stderr, "  [KERNEL] %d file I/O completions queued without an "
-                            "alertable wait; delivering them now, in order\n", n);
+                            "alertable wait; delivering them now, in order (thread %lu, "
+                            "routine 0x%08X, from 0x%08X)\n", n,
+                    (unsigned long)GetCurrentThreadId(), apc_routine,
+                    g_xbox_kernel_caller);
             fflush(stderr);
         }
         memcpy(q, g_io_apc, sizeof(q[0]) * n);
@@ -5144,13 +5147,24 @@ static HANDLE s_aio_thread;
 static INIT_ONCE s_aio_once = INIT_ONCE_STATIC_INIT;
 static volatile LONG s_aio_queued, s_aio_done, s_aio_max_depth, s_aio_depth;
 
-/* Runs on the thread that issued the read, in an alertable host wait (the
+/* Runs on the thread that issued the request, in an alertable host wait (the
  * guest's, or bridge_run_io_apcs's look before one): the completion joins
- * the thread's queue; the guest wait that follows runs it. */
+ * the thread's queue; the guest wait that follows runs it. A thread that
+ * issued more than the queue holds since its last alertable wait (a writer
+ * that streams a chunk a frame) gets the queued ones run here, in order:
+ * this is that alertable wait, so they are due now anyway. */
 static VOID CALLBACK aio_apc_arrived(ULONG_PTR p)
 {
     AsyncIo *r = (AsyncIo *)p;
     g_aio_apc_outstanding--;
+    if (g_io_apc_count >= IO_APC_QUEUE) {
+        uint32_t q[IO_APC_QUEUE][3];
+        int n = g_io_apc_count, i;
+        memcpy(q, g_io_apc, sizeof(q[0]) * n);
+        g_io_apc_count = 0;
+        for (i = 0; i < n; i++)
+            deliver_one_apc(q[i][0], q[i][1], q[i][2]);
+    }
     io_apc_enqueue(r->apc_routine, r->apc_context, r->iostatus);
     free(r);
 }
