@@ -45,6 +45,7 @@
 #include "apu_state.h"
 #include "apu_gp.h"
 #include "apu.h"                           /* apu_env_on */
+#include "../platform/host_thread_name.h"
 #include "dsp56k.h"
 #include "../kernel/xbox_memory_layout.h"   /* xbox_GetMemoryOffset */
 
@@ -705,6 +706,7 @@ int mcpx_apu_gp_submit(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_P
                 s_gpw.thread = CreateThread(NULL, 0, gp_worker, NULL, 0, NULL);
             if (s_gpw.thread) {
                 SetThreadPriority(s_gpw.thread, GetThreadPriority(GetCurrentThread()));
+                host_thread_name(s_gpw.thread, L"mcpx.gp");
             } else {
                 s_gpw.on = 0;
                 fprintf(stderr, "[APU-GP] no worker thread; the GP runs on the frame thread\n");
