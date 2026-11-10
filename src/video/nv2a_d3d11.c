@@ -47,6 +47,7 @@
 #include "nv2a_vsh_hlsl.h"
 #include "nv2a_vsh_interp.h"
 #include "../platform/host_thread_name.h"
+#include "../platform/host_sampler.h"
 #include "perf_overlay.h"
 #include "pvideo_scanout.h"            /* the PVIDEO register layout */
 #include "../nv2a/nv2a_mmio_hook.h"    /* nv2a_hook_pvideo_snapshot / _consume */
@@ -5397,6 +5398,7 @@ static void be_flip(const Nv2aGpuSurface *front)
     if (largest < 0)
         largest = getenv("RECOMP_NV2A_D3D11_FRONT_LARGEST") != NULL;
     spike_log();
+    host_sampler_mark(1);              /* RECOMP_SAMPLE's timeline: a flip */
     s_frame++;
     if (stats_on()) {
         static double prev;

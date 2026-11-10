@@ -2,11 +2,15 @@
  * host_sampler.c - sampling profile of every host thread (see host_sampler.h)
  *
  * Output, one record per line:
- *   # xboxrecomp host samples 1
+ *   # xboxrecomp host samples 2
  *   period_ms <ms> seconds <s> dropped <n>
  *   module <base> <size> <path>              (hex base and size)
  *   thread <index> <tid> <samples> <name>
  *   sample <thread index> <address> <count>  (hex address)
+ *   stack <us> <thread index> <pc> <pc>...   (RECOMP_SAMPLE_STACK; hex pcs,
+ *                                             innermost first)
+ *   mark <us> <tag>                          (host_sampler_mark)
+ * Times are microseconds since sampling began.
  */
 
 #include "host_sampler.h"
@@ -27,6 +31,9 @@
 #define SAMPLER_MAX_THREADS 256
 #define SAMPLER_TABLE_BITS  20                  /* 1M (thread, address) pairs */
 #define SAMPLER_TABLE_SIZE  (1u << SAMPLER_TABLE_BITS)
+#define SAMPLER_STACK_DEPTH 8
+#define SAMPLER_STACKS      (1u << 17)          /* timeline entries kept */
+#define SAMPLER_MARKS       (1u << 18)
 
 typedef struct {
     uint64_t addr;
@@ -38,14 +45,41 @@ typedef struct {
     DWORD tid;
     HANDLE h;
     uint32_t samples;
+    int stack;                /* its name matches RECOMP_SAMPLE_STACK */
+    char name[128];
 } SampledThread;
+
+typedef struct {
+    uint32_t us;
+    uint16_t thread;
+    uint8_t n, pad;
+    uint64_t pc[SAMPLER_STACK_DEPTH];
+} StackSample;
+
+typedef struct {
+    uint32_t us, tag;
+} SampleMark;
 
 static SampleEntry *s_table;
 static SampledThread s_thr[SAMPLER_MAX_THREADS];
 static int s_nthr;
 static uint64_t s_dropped;
 static char s_out[MAX_PATH];
+static char s_stack_name[64];
 static DWORD s_period_ms = 2, s_secs = 60, s_delay_s;
+static StackSample *s_stacks;
+static uint32_t s_nstacks;
+static SampleMark *s_marks;
+static volatile LONG s_nmarks;
+static volatile LONG s_running;     /* between the first sample and the write */
+static LARGE_INTEGER s_t0, s_freq;
+
+static uint32_t sampler_now_us(void)
+{
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return (uint32_t)((t.QuadPart - s_t0.QuadPart) * 1000000 / s_freq.QuadPart);
+}
 
 static void sampler_add(uint32_t t, uint64_t addr)
 {
@@ -67,7 +101,28 @@ static void sampler_add(uint32_t t, uint64_t addr)
     s_dropped++;
 }
 
-/* Opens the process's threads not seen yet (not this one). */
+static void sampler_thread_name(int t)
+{
+    typedef HRESULT (WINAPI *get_desc_fn)(HANDLE, PWSTR *);
+    static get_desc_fn get_desc;
+    static int looked_up;
+    PWSTR desc = NULL;
+
+    if (!looked_up) {
+        get_desc = (get_desc_fn)(void (*)(void))
+            GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetThreadDescription");
+        looked_up = 1;
+    }
+    s_thr[t].name[0] = 0;
+    if (get_desc && SUCCEEDED(get_desc(s_thr[t].h, &desc)) && desc) {
+        WideCharToMultiByte(CP_UTF8, 0, desc, -1, s_thr[t].name, sizeof s_thr[t].name, NULL, NULL);
+        LocalFree(desc);
+    }
+    s_thr[t].stack = s_stack_name[0] && strstr(s_thr[t].name, s_stack_name) != NULL;
+}
+
+/* Opens the process's threads not seen yet (not this one), and reads every
+ * thread's name again: a thread is often named after it starts. */
 static void sampler_refresh_threads(void)
 {
     DWORD pid = GetCurrentProcessId(), self = GetCurrentThreadId();
@@ -98,24 +153,52 @@ static void sampler_refresh_threads(void)
         } while (Thread32Next(snap, &te));
     }
     CloseHandle(snap);
+    for (i = 0; i < s_nthr; i++)
+        sampler_thread_name(i);
 }
+
+#ifdef _MSC_VER
+/* The return addresses above a stopped thread's context, walked from a copy
+ * of its registers after it runs again: unwinding while it is stopped could
+ * wait on a lock it holds (the loader's function tables). Its stack may
+ * change meanwhile -- a thread blocked in a wait, which is what a stall
+ * shows, does not move -- so a bad read just ends the walk. */
+static int sampler_unwind(CONTEXT *c, uint64_t *pc, int max)
+{
+    int n = 0;
+    __try {
+        while (n < max && c->Rip) {
+            DWORD64 base = 0, frame = 0;
+            PVOID hd = NULL;
+            PRUNTIME_FUNCTION fe;
+            pc[n++] = c->Rip;
+            fe = RtlLookupFunctionEntry(c->Rip, &base, NULL);
+            if (fe) {
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c->Rip, fe, c, &hd, &frame, NULL);
+            } else {
+                c->Rip = *(DWORD64 *)c->Rsp;       /* a leaf: the return address */
+                c->Rsp += 8;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return n;
+}
+#endif
 
 static void sampler_write(DWORD seconds)
 {
-    typedef HRESULT (WINAPI *get_desc_fn)(HANDLE, PWSTR *);
-    get_desc_fn get_desc = (get_desc_fn)(void (*)(void))
-        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetThreadDescription");
     HMODULE mods[512];
     DWORD need = 0, m;
     FILE *f = fopen(s_out, "w");
-    uint32_t i;
+    uint32_t i, k, nmarks;
     int t;
 
     if (!f) {
         fprintf(stderr, "[SAMPLE] cannot write %s\n", s_out);
         return;
     }
-    fprintf(f, "# xboxrecomp host samples 1\n");
+    fprintf(f, "# xboxrecomp host samples 2\n");
     fprintf(f, "period_ms %lu seconds %lu dropped %llu\n", (unsigned long)s_period_ms,
             (unsigned long)seconds, (unsigned long long)s_dropped);
     if (K32EnumProcessModules(GetCurrentProcess(), mods, sizeof mods, &need)) {
@@ -129,22 +212,27 @@ static void sampler_write(DWORD seconds)
         }
     }
     for (t = 0; t < s_nthr; t++) {
-        PWSTR desc = NULL;
-        char name[128] = "";
-        if (get_desc && SUCCEEDED(get_desc(s_thr[t].h, &desc)) && desc) {
-            WideCharToMultiByte(CP_UTF8, 0, desc, -1, name, sizeof name, NULL, NULL);
-            LocalFree(desc);
-        }
+        sampler_thread_name(t);
         fprintf(f, "thread %d %lu %u %s\n", t, (unsigned long)s_thr[t].tid, s_thr[t].samples,
-                name[0] ? name : "-");
+                s_thr[t].name[0] ? s_thr[t].name : "-");
     }
     for (i = 0; i < SAMPLER_TABLE_SIZE; i++)
         if (s_table[i].thread)
             fprintf(f, "sample %u %llx %u\n", s_table[i].thread - 1,
                     (unsigned long long)s_table[i].addr, s_table[i].count);
+    for (i = 0; s_stacks && i < s_nstacks && i < SAMPLER_STACKS; i++) {
+        const StackSample *s = &s_stacks[i];
+        fprintf(f, "stack %u %u", s->us, s->thread);
+        for (k = 0; k < s->n; k++)
+            fprintf(f, " %llx", (unsigned long long)s->pc[k]);
+        fputc('\n', f);
+    }
+    nmarks = (uint32_t)s_nmarks;
+    for (i = 0; s_marks && i < nmarks && i < SAMPLER_MARKS; i++)
+        fprintf(f, "mark %u %u\n", s_marks[i].us, s_marks[i].tag);
     fclose(f);
-    fprintf(stderr, "[SAMPLE] %lu s of samples from %d threads written to %s\n",
-            (unsigned long)seconds, s_nthr, s_out);
+    fprintf(stderr, "[SAMPLE] %lu s of samples from %d threads written to %s (%u stacks, %u marks)\n",
+            (unsigned long)seconds, s_nthr, s_out, s_nstacks, nmarks);
 }
 
 static DWORD WINAPI sampler_thread(LPVOID arg)
@@ -153,9 +241,13 @@ static DWORD WINAPI sampler_thread(LPVOID arg)
     (void)arg;
     Sleep(s_delay_s * 1000);
     timeBeginPeriod(1);
+    QueryPerformanceFrequency(&s_freq);
+    QueryPerformanceCounter(&s_t0);
+    InterlockedExchange(&s_running, 1);
     start = GetTickCount64();
-    fprintf(stderr, "[SAMPLE] sampling every %lu ms for %lu s\n",
-            (unsigned long)s_period_ms, (unsigned long)s_secs);
+    fprintf(stderr, "[SAMPLE] sampling every %lu ms for %lu s%s%s\n",
+            (unsigned long)s_period_ms, (unsigned long)s_secs,
+            s_stack_name[0] ? ", stacks of threads named *" : "", s_stack_name);
     while (GetTickCount64() - start < (ULONGLONG)s_secs * 1000) {
         int t;
         if (GetTickCount64() >= next_refresh) {
@@ -167,20 +259,41 @@ static DWORD WINAPI sampler_thread(LPVOID arg)
             uint64_t addr = 0;
             if (SuspendThread(s_thr[t].h) == (DWORD)-1)
                 continue;                      /* ended */
-            c.ContextFlags = CONTEXT_CONTROL;
+            c.ContextFlags = s_thr[t].stack ? (CONTEXT_CONTROL | CONTEXT_INTEGER) : CONTEXT_CONTROL;
             if (GetThreadContext(s_thr[t].h, &c))
                 addr = c.Rip;
             ResumeThread(s_thr[t].h);
-            if (addr) {
-                sampler_add((uint32_t)t, addr);
-                s_thr[t].samples++;
+            if (!addr)
+                continue;
+            sampler_add((uint32_t)t, addr);
+            s_thr[t].samples++;
+#ifdef _MSC_VER
+            if (s_thr[t].stack && s_stacks && s_nstacks < SAMPLER_STACKS) {
+                StackSample *s = &s_stacks[s_nstacks++];
+                s->us = sampler_now_us();
+                s->thread = (uint16_t)t;
+                s->n = (uint8_t)sampler_unwind(&c, s->pc, SAMPLER_STACK_DEPTH);
             }
+#endif
         }
         Sleep(s_period_ms);
     }
+    InterlockedExchange(&s_running, 0);
     timeEndPeriod(1);
     sampler_write(s_secs);
     return 0;
+}
+
+void host_sampler_mark(uint32_t tag)
+{
+    LONG i;
+    if (!s_marks || !s_running)
+        return;
+    i = InterlockedIncrement(&s_nmarks) - 1;
+    if (i < (LONG)SAMPLER_MARKS) {
+        s_marks[i].us = sampler_now_us();
+        s_marks[i].tag = tag;
+    }
 }
 
 void host_sampler_start_from_env(void)
@@ -199,9 +312,14 @@ void host_sampler_start_from_env(void)
         s_secs = (DWORD)strtoul(v, NULL, 10);
     if ((v = getenv("RECOMP_SAMPLE_PERIOD_MS")) && *v)
         s_period_ms = (DWORD)strtoul(v, NULL, 10) ? (DWORD)strtoul(v, NULL, 10) : 1;
+    if ((v = getenv("RECOMP_SAMPLE_STACK")) && *v)
+        snprintf(s_stack_name, sizeof s_stack_name, "%s", v);
     s_table = (SampleEntry *)calloc(SAMPLER_TABLE_SIZE, sizeof(SampleEntry));
     if (!s_table)
         return;
+    s_marks = (SampleMark *)calloc(SAMPLER_MARKS, sizeof(SampleMark));
+    if (s_stack_name[0])
+        s_stacks = (StackSample *)calloc(SAMPLER_STACKS, sizeof(StackSample));
     h = CreateThread(NULL, 0, sampler_thread, NULL, 0, NULL);
     if (h) {
         SetThreadPriority(h, THREAD_PRIORITY_HIGHEST);
@@ -213,6 +331,11 @@ void host_sampler_start_from_env(void)
 
 void host_sampler_start_from_env(void)
 {
+}
+
+void host_sampler_mark(uint32_t tag)
+{
+    (void)tag;
 }
 
 #endif

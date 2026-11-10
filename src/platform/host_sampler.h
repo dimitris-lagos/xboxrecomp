@@ -13,6 +13,10 @@
  *   RECOMP_SAMPLE_DELAY_S=<s>     start this long after launch (0)
  *   RECOMP_SAMPLE_SECS=<s>        sample this long, then write (60)
  *   RECOMP_SAMPLE_PERIOD_MS=<ms>  between samples (2)
+ *   RECOMP_SAMPLE_STACK=<text>    also a timeline of short call stacks of the
+ *                                 threads whose name contains <text>, beside
+ *                                 the marks (host_sampler_mark: each flip),
+ *                                 to see what a thread did during a long frame
  *
  * Nothing allocates while a thread is stopped: the tables are reserved up
  * front, so a thread stopped inside the heap's lock cannot stall the
@@ -26,8 +30,14 @@
 extern "C" {
 #endif
 
+#include <stdint.h>
+
 /* Starts the sampler when RECOMP_SAMPLE is set; does nothing otherwise. */
 void host_sampler_start_from_env(void);
+
+/* A timestamped event (`tag`) on the timeline while sampling; a load and a
+ * branch otherwise. */
+void host_sampler_mark(uint32_t tag);
 
 #ifdef __cplusplus
 }
