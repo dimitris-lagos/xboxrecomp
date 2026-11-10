@@ -69,6 +69,44 @@ static void preempt_set(int32_t v)
     InterlockedExchange((volatile LONG *)&g_xbox_guest_cpu_preempt, (LONG)v);
 }
 
+/* What the flag asks. PREEMPT_QUANTUM: a waiter has waited its quantum (or
+ * was woken), so the holder hands over at its next back edge or kernel call.
+ * PREEMPT_SPIN: a thread waits at all, and only a holder at a spin edge
+ * (below) hands over for it; any other edge drops the flag, and the waiter
+ * raises it again at its next poll. */
+#define PREEMPT_QUANTUM 1
+#define PREEMPT_SPIN    2
+
+/* Back edges of loops that do nothing but wait for another agent to write
+ * memory (another thread, a DPC, the GPU), named by the title
+ * (xbox_GuestCpuSpinEdge). A thread spinning there holds the one CPU for
+ * nothing while a waiter could run: one title's D3D fence wait spun through
+ * half its main thread's time in the menus while its loader thread queued
+ * for the CPU. On the console it would have been preempted at the timer
+ * tick all the same; here it hands over as soon as anyone waits. */
+#define SPIN_EDGES_MAX 16
+static uint32_t s_spin_edges[SPIN_EDGES_MAX];
+static volatile LONG s_nspin;
+
+void xbox_GuestCpuSpinEdge(uint32_t va)
+{
+    LONG n = s_nspin;
+    if (n >= SPIN_EDGES_MAX || !va)
+        return;
+    s_spin_edges[n] = va;
+    MemoryBarrier();
+    InterlockedExchange(&s_nspin, n + 1);
+}
+
+static int spin_edge(uint32_t va)
+{
+    LONG n = s_nspin, i;
+    for (i = 0; i < n; i++)
+        if (s_spin_edges[i] == va)
+            return 1;
+    return 0;
+}
+
 #define GUEST_CPU_POLL_MS 2             /* a waiter's own look at a free CPU */
 
 static CRITICAL_SECTION s_lock;
@@ -232,17 +270,24 @@ static void guest_cpu_acquire(int barge)
         s_waiting++;
         t0 = xbox_HostNowNs();
         if (barge && !s_free)
-            preempt_set(1);
+            preempt_set(PREEMPT_QUANTUM);
+        else if (s_nspin && !preempt_get())
+            preempt_set(PREEMPT_SPIN);
         while (!(s_free && my == s_head)) {
             SleepConditionVariableCS(&s_cv, &s_lock, GUEST_CPU_POLL_MS);
             /* Ask the holder to hand over at its next loop back edge
              * (RECOMP_BACK_EDGE) or kernel call: a woken thread at once,
-             * a queued one past the quantum (the console's timer tick).
-             * The holder clears the flag when it cannot (at DISPATCH),
-             * and the waiter raises it again at its next poll. */
-            if (!preempt_get() && !(s_free && my == s_head)
+             * a queued one past the quantum (the console's timer tick),
+             * and before that at a spin edge. The holder clears the flag
+             * when it cannot (at DISPATCH, or a spin request at another
+             * edge), and the waiter raises it again at its next poll. */
+            if (s_free && my == s_head)
+                break;
+            if (preempt_get() != PREEMPT_QUANTUM
                 && (barge || xbox_HostNowNs() - t0 >= s_quantum_ns))
-                preempt_set(1);
+                preempt_set(PREEMPT_QUANTUM);
+            else if (s_nspin && !preempt_get())
+                preempt_set(PREEMPT_SPIN);
         }
         s_free = 0;
         s_granted = 0;
@@ -390,7 +435,7 @@ int xbox_GuestCpuRelease(int kind, uint32_t where)
             t_kept = 1;
         else if (where == 238 /* NtYieldExecution */
             || (s_waiting && !xbox_IrqlThisThreadBlocksDpcs()
-                && (preempt_get()
+                && (preempt_get() == PREEMPT_QUANTUM
                     || xbox_HostNowNs() - t_turn_ns >= s_quantum_ns)))
             guest_cpu_handoff(kind, where);
         else
@@ -451,10 +496,22 @@ void xbox_GuestCpuBlocked(void)
  * it still waits. */
 void xbox_GuestCpuPreempt(uint32_t va)
 {
+    int32_t p;
+
     if (!t_held)
         return;
     if (!s_waiting || xbox_IrqlThisThreadBlocksDpcs()) {
         preempt_set(0);
+        return;
+    }
+    p = preempt_get();
+    if (p == 0)
+        return;
+    if (p == PREEMPT_SPIN && !spin_edge(va)) {
+        /* Only a spin hands over before the quantum. Dropped only if still
+         * a spin request: a waiter may have raised it to a quantum's. */
+        InterlockedCompareExchange((volatile LONG *)&g_xbox_guest_cpu_preempt,
+                                   0, PREEMPT_SPIN);
         return;
     }
     InterlockedIncrement(&s_preempts);

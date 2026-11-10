@@ -841,6 +841,11 @@ void     xbox_GuestCpuAcquire(void);
 void     xbox_GuestCpuReadyThread(void);  /* the creator keeps the CPU over a new thread */
 void     xbox_GuestCpuBlocked(void);   /* a bridge blocks inside a non-blocking ordinal */
 void     xbox_GuestCpuPreempt(uint32_t va); /* RECOMP_BACK_EDGE with the flag set */
+/* The back edge at va closes a loop that only waits for another agent to
+ * write memory: a holder there hands over as soon as a thread waits for the
+ * CPU, not at the end of its quantum. A title names its known spins at
+ * start-up (at most 16). */
+void     xbox_GuestCpuSpinEdge(uint32_t va);
 int      xbox_GuestCpuEnterCallback(void);      /* 1 when it took the CPU */
 void     xbox_GuestCpuLeaveCallback(int took);
 unsigned long xbox_GuestCpuOwner(void);         /* the holder's tid, 0 when free */

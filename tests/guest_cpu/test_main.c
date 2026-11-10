@@ -23,6 +23,9 @@
  *    of; a host thread's does not;
  *  - a thread created by a guest thread runs once its creator lets the CPU
  *    go, not inside the creating call (and without that, first: recorded);
+ *  - a back edge registered as a spin hands over as soon as a thread waits,
+ *    long before the quantum; any other edge keeps the CPU and drops that
+ *    request;
  *  - the counters: holds, waits, yields, the longest hold and where it ended.
  * A watchdog fails the test instead of hanging it.
  */
@@ -564,6 +567,60 @@ static void back_edge(void)
     preempt_flag_set(0);
 }
 
+/* ── A spin edge hands over as soon as a thread waits ─────────────── */
+
+static volatile LONG s_sp_ran;
+
+static DWORD WINAPI spin_waiter(LPVOID p)
+{
+    (void)p;
+    xbox_GuestCpuJoin();
+    InterlockedExchange(&s_sp_ran, 1);
+    xbox_GuestCpuPart();
+    return 0;
+}
+
+/* A quantum of a second, so only the spin edge can explain a hand-off in
+ * the first 500 ms. Another edge does not hand over for the same request,
+ * and drops it. Run last: the spin edge stays registered. */
+static void spin_edge(void)
+{
+    HANDLE t;
+    uint64_t t0;
+    int other_kept = 1, other_dropped = 0;
+
+    set_lock("1");
+    set_env("RECOMP_GUEST_QUANTUM", "1000");
+    xbox_GuestCpuSpinEdge(0x00020002u);
+    s_sp_ran = 0;
+    xbox_GuestCpuJoin();
+    t = CreateThread(NULL, 0, spin_waiter, NULL, 0, NULL);
+    check(wait_waiting(1, 5000), "spin edge: the other thread waits");
+    /* An ordinary back edge first: it keeps the CPU and drops the request. */
+    t0 = xbox_HostNowNs();
+    while (!other_dropped && xbox_HostNowNs() - t0 < 200000000ull) {
+        if (preempt_flag()) {
+            xbox_GuestCpuPreempt(0x00010001u);
+            other_kept &= xbox_GuestCpuHeld() && !s_sp_ran;
+            other_dropped = !preempt_flag();
+        }
+    }
+    check(other_kept && other_dropped,
+          "spin edge: another edge keeps the CPU and drops the spin request");
+    /* The spin edge: the waiter's next poll asks again, and it hands over. */
+    t0 = xbox_HostNowNs();
+    while (!s_sp_ran && xbox_HostNowNs() - t0 < 500000000ull) {
+        if (preempt_flag())
+            xbox_GuestCpuPreempt(0x00020002u);
+    }
+    check(s_sp_ran, "spin edge: the holder hands over there long before its quantum");
+    check(xbox_GuestCpuHeld(), "spin edge: and has the CPU again after the waiter");
+    join(t);
+    xbox_GuestCpuPart();
+    set_env("RECOMP_GUEST_QUANTUM", NULL);
+    set_lock("0");
+}
+
 /* ── A thread back from a wait preempts the holder at once ─────────── */
 
 static volatile LONG s_wk_ran, s_wk_wait_ms = -1, s_wk_go;
@@ -761,6 +818,7 @@ int main(void)
     dispatch_call();
     callback();
     ready_thread();
+    spin_edge();
 
     /* The dispatch case reset the counters last, so only it and the
      * callback case are in here. */
