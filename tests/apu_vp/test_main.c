@@ -24,6 +24,10 @@
  *     on an idle voice, beside the ISR taking that voice out of its list.
  *   - self_linked_*: an idle voice the ISR had linked to itself but left
  *     reachable took every trap, and the idle voices after it never got one.
+ *   - hrtf_keeps_*: each ear's impulse response was divided by the sum of
+ *     its own magnitudes, so a near and a far ear came out at one level.
+ *   - i3dl2_*: 3D voices had no I3DL2 lowpass, and their room sends took one
+ *     ear of the HRTF output.
  *   - peq_*: filter modes 2 and 3 (parametric EQ, and DLS2 plus EQ) left the
  *     EQ out.
  *   - dls2_*: the lowpass scaled its input down by the resonance, so the
@@ -512,6 +516,84 @@ static void self_linked_idle_voice_is_cut_out(void)
           "0x13 still links to the self-linked 0x17");
 }
 
+/* A 3D voice in filter mode 3 (I3DL2 only) with poles 0.5 (direct, FCB low
+ * word) and 0.25 (reflected, high word), fed a 12 kHz sine: the HRTF submix
+ * (slot 0, an identity HRTF) carries the direct path, |H| = (1 - a) /
+ * sqrt(1 + a^2) at a quarter of the rate, and the send in slot 4 (bin 10)
+ * the reflected path, mono. */
+static void i3dl2_filters_both_paths(void)
+{
+    static MCPXAPUState d;
+    static float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
+    const uint16_t v = 0;
+    HrtfFilter *hrtf;
+    double sd = 0.0, sr = 0.0;
+    int n = 0, count = 0;
+    float want_d = 0.5f / sqrtf(1.25f), want_r = 0.75f / sqrtf(1.0625f), got_d, got_r;
+
+    memset(s_ram, 0, RAM_SIZE);
+    memset(&d, 0, sizeof(d));
+    memset(mixbins, 0, sizeof(mixbins));
+    d.regs[NV_PAPU_VPVADDR] = VOICE_BASE;
+    d.vp.hrtf_submix[0] = 6;
+    d.vp.hrtf_submix[1] = 8;
+    d.vp.hrtf_submix[2] = 7;
+    d.vp.hrtf_submix[3] = 9;
+    set_voice_reg(v, NV_PAVS_VOICE_CFG_FMT,
+                  NV_PAVS_VOICE_CFG_FMT_MULTIPASS | (20u << 16));
+    set_voice_reg(v, NV_PAVS_VOICE_PAR_STATE, NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
+    set_voice_reg(v, NV_PAVS_VOICE_CFG_HRTF_TARGET, 0);
+    set_voice_reg(v, NV_PAVS_VOICE_CFG_VBIN, 10u << 21);             /* V4BIN = 10 */
+    set_voice_reg(v, NV_PAVS_VOICE_TAR_VOLA, 0xFFFFFFFFu & ~NV_PAVS_VOICE_TAR_VOLA_VOLUME0);
+    set_voice_reg(v, NV_PAVS_VOICE_TAR_VOLB, 0xFFFFFFFFu);
+    set_voice_reg(v, NV_PAVS_VOICE_TAR_VOLC, 0xFFFFFFFFu & ~NV_PAVS_VOICE_TAR_VOLC_VOLUME4);
+    set_voice_reg(v, NV_PAVS_VOICE_CFG_MISC, 3u << 16);
+    set_voice_reg(v, NV_PAVS_VOICE_TAR_FCB, 0x4000u << 16 | 0x8000u);
+    hrtf = &d.vp.filters[v].hrtf;
+    hrtf->ch[0].hrir_coeff_cur[0] = hrtf->ch[0].hrir_coeff_tar[0] = 1.0f;
+    hrtf->ch[1].hrir_coeff_cur[0] = hrtf->ch[1].hrir_coeff_tar[0] = 1.0f;
+
+    for (int f = 0; f < 200; f++) {
+        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++, n++)
+            mixbins[20][i] = 0.25f * sinf(1.5707963f * n);
+        memset(mixbins[6], 0, sizeof(mixbins[6]));
+        memset(mixbins[10], 0, sizeof(mixbins[10]));
+        voice_process(&d, mixbins, d.vp.sample_buf, v, 0);
+        if (f >= 100)
+            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++, count++) {
+                sd += (double)mixbins[6][i] * mixbins[6][i];
+                sr += (double)mixbins[10][i] * mixbins[10][i];
+            }
+    }
+    got_d = (float)sqrt(sd / count) * 1.4142136f / 0.25f;
+    got_r = (float)sqrt(sr / count) * 1.4142136f / 0.25f;
+    CHECK(fabsf(got_d - want_d) < 0.03f, "I3DL2 direct path gain %f, expected %f", got_d, want_d);
+    CHECK(fabsf(got_r - want_r) < 0.03f, "I3DL2 reflected path gain %f, expected %f", got_r, want_r);
+}
+
+/* An entry whose near ear has twice the taps of its far ear (a source to the
+ * left): fed a steady 1.0, the left ear must stay four times the right, both
+ * at the one HRTF scale. */
+static void hrtf_keeps_the_level_between_the_ears(void)
+{
+    static HrtfFilter f;
+    float h[2][HRTF_NUM_TAPS] = { { 0 } };
+    float in[HRTF_SAMPLES_PER_FRAME][2], out[HRTF_SAMPLES_PER_FRAME][2];
+
+    h[0][0] = 1.0f; h[0][1] = 1.0f;     /* near ear: gain 2 */
+    h[1][0] = 0.5f;                     /* far ear: gain 0.5 */
+    hrtf_filter_init(&f);
+    hrtf_filter_set_target_params(&f, h, 0.0f);
+    for (int i = 0; i < HRTF_SAMPLES_PER_FRAME; i++)
+        in[i][0] = in[i][1] = 1.0f;
+    for (int n = 0; n < 200; n++)
+        hrtf_filter_process(&f, in, out);
+    CHECK(fabsf(out[31][0] - 2.0f * HRTF_COEFF_SCALE) < 1e-3f,
+          "near ear %f, expected %f", out[31][0], 2.0f * HRTF_COEFF_SCALE);
+    CHECK(fabsf(out[31][1] - 0.5f * HRTF_COEFF_SCALE) < 1e-3f,
+          "far ear %f, expected %f", out[31][1], 0.5f * HRTF_COEFF_SCALE);
+}
+
 /* Voice 100, a mono 2D multipass voice reading mixbin 20, with filter mode
  * `fmode`, coefficients `fca` and `fcb` and EQ width code `qcode`, fed a
  * 0.25 sine at `freq` Hz for 300 frames: its settled peak in bin 1, relative
@@ -623,6 +705,8 @@ int main(void)
     ssl_empty_list_passes_on();
     fe_methods_wait_while_trapped();
     self_linked_idle_voice_is_cut_out();
+    hrtf_keeps_the_level_between_the_ears();
+    i3dl2_filters_both_paths();
     peq_band_follows_the_documented_fields();
     dls2_lowpass_keeps_its_passband();
 
@@ -633,7 +717,9 @@ int main(void)
     }
     puts("PASS: every ADPCM block count the descriptor can name decodes, "
          "VOICE_LOCK waits only for its own voice, and volume "
-         "changes ramp across a frame; mono HRTF keeps both output channels; "
+         "changes ramp across a frame; mono HRTF keeps both output channels "
+         "and the level between the ears; I3DL2 filters the direct and "
+         "reflected paths; "
          "voice fields survive concurrent writes; "
          "idle-voice traps take turns; "
          "a stream voice passes through an empty segment list; "

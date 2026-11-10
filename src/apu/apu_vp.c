@@ -97,6 +97,8 @@ static void voice_reset_filters(MCPXAPUState *d, uint16_t v)
 {
     assert(v < MCPX_HW_MAX_VOICES);
     memset(&d->vp.filters[v].svf, 0, sizeof(d->vp.filters[v].svf));
+    d->vp.filters[v].peq_s1 = d->vp.filters[v].peq_s2 = 0.0f;
+    d->vp.filters[v].i3dl2_d = d->vp.filters[v].i3dl2_r = 0.0f;
     d->vp.filters[v].gain_valid = false;     /* a new voice starts at its level */
     hrtf_filter_clear_history(&d->vp.filters[v].hrtf);
     if (d->vp.filters[v].resampler) {
@@ -1854,6 +1856,42 @@ static void voice_process(MCPXAPUState *d,
         }
     }
 
+    /* I3DL2 on 3D voices (filter modes 1-3): a one-pole lowpass on each of a
+     * 3D voice's two paths, as DirectSound's I3DL2 source computes them for
+     * occlusion and obstruction. The direct path goes through the HRTF to
+     * the voice's four HRTF submixes; the reflected path feeds its other
+     * mixbins (the room sends), mono -- they took one ear of the HRTF output
+     * before, though the HRTF only feeds its own submixes. FCB holds the
+     * poles, direct in the low word and reflected in the high word, each
+     * a / 65536 for y = (1 - a) x + a y[-1]; 0 leaves the path unfiltered.
+     * RECOMP_APU_I3DL2=0 leaves both out (the earlier routing). */
+    static int i3dl2_on = -1;
+    float send_buf[NUM_SAMPLES_PER_FRAME];
+    const float *send = NULL;            /* what a 3D voice's bins 4-7 take */
+    if (i3dl2_on < 0) {
+        const char *e = getenv("RECOMP_APU_I3DL2");
+        i3dl2_on = !(e && e[0] == '0');
+    }
+    if (i3dl2_on && v < MCPX_HW_MAX_3D_VOICES) {
+        MCPXAPUVoiceFilter *pf = &d->vp.filters[v];
+        if (fmode != 0) {
+            uint32_t fcb = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_FCB, 0xFFFFFFFF);
+            float ad = (float)(fcb & 0xFFFF) / 65536.0f;
+            float ar = (float)(fcb >> 16) / 65536.0f;
+            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+                float x = samples[i][0];
+                pf->i3dl2_d = x + ad * (pf->i3dl2_d - x);
+                pf->i3dl2_r = x + ar * (pf->i3dl2_r - x);
+                send_buf[i] = pf->i3dl2_r;
+                samples[i][0] = samples[i][1] = pf->i3dl2_d;
+            }
+        } else {
+            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++)
+                send_buf[i] = samples[i][0];
+        }
+        send = send_buf;
+    }
+
     /* HRTF processing for 3D voices. RECOMP_APU_HRTF=0 turns it off: it is
      * on by default (xemu's), and so far checked on one title. */
     static int hrtf_on = -1;
@@ -1898,6 +1936,11 @@ static void voice_process(MCPXAPUState *d,
         int ch = b % output_channels;
         if (v < MCPX_HW_MAX_3D_VOICES && b < 4 && output_channels == 2)
             ch = b >> 1;
+        if (send && b >= 4) {
+            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++)
+                mixbins[bin[b]][i] += (g0 + step * (i + 1)) * send[i];
+            continue;
+        }
         for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
             mixbins[bin[b]][i] +=
                 (g0 + step * (i + 1)) * samples[i][ch];

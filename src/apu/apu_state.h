@@ -231,23 +231,27 @@ static inline void hrtf_filter_clear_history(HrtfFilter *f) {
     memset(f->ch[1].buf, 0, sizeof(f->ch[1].buf));
 }
 
+/* One scale for every entry and both ears. The coefficients arrive as s.7
+ * bytes (HRIR / 128): a title's DirectSound impulse responses then have
+ * gains of 3-4 for a source straight ahead and up to about 8-12 at the near
+ * ear of one to the side, about 6 on average over the directions (250 Hz-1
+ * kHz). The XDK's audio papers say HRTF processing attenuates a 3D voice by
+ * roughly 6 dB: a further 1/12 puts that average there. (1/8, the frontal
+ * response at -6 dB, drove a racing title's 3D bins past full scale.)
+ * Dividing each ear by the sum of its own magnitudes (as this did) kept
+ * every response under 1, but it scaled the two ears differently, and at
+ * low frequencies the far ear of a source to one side came out louder than
+ * the near ear. */
+#define HRTF_COEFF_SCALE (1.0f / 12.0f)
+
 static inline void
 hrtf_filter_set_target_params(HrtfFilter *f, float hrir_coeff[2][HRTF_NUM_TAPS],
                               float itd) {
     f->itd_tar = fmaxf(-(float)HRTF_MAX_DELAY_SAMPLES,
                         fminf(itd, (float)HRTF_MAX_DELAY_SAMPLES));
-    for (int ch = 0; ch < 2; ch++) {
-        float *coeff = f->ch[ch].hrir_coeff_tar;
-        memcpy(coeff, hrir_coeff[ch], sizeof(f->ch[ch].hrir_coeff_tar));
-        float s = 0.0f;
-        for (int k = 0; k < HRTF_NUM_TAPS; k++) {
-            s += fabsf(coeff[k]);
-        }
-        if (s == 0.0f || s == 1.0f) break;
-        for (int k = 0; k < HRTF_NUM_TAPS; k++) {
-            coeff[k] /= s;
-        }
-    }
+    for (int ch = 0; ch < 2; ch++)
+        for (int k = 0; k < HRTF_NUM_TAPS; k++)
+            f->ch[ch].hrir_coeff_tar[k] = hrir_coeff[ch][k] * HRTF_COEFF_SCALE;
 }
 
 static inline float hrtf_filter_smooth_param(float cur, float tar) {
@@ -397,6 +401,7 @@ typedef struct MCPXAPUVoiceFilter {
     int   rs_have;
     sv_filter svf[2];
     float peq_s1, peq_s2;   /* the parametric EQ band's state (mono 2D voices) */
+    float i3dl2_d, i3dl2_r; /* the I3DL2 lowpasses' state, direct and reflected (3D) */
     HrtfFilter hrtf;
     float gain_prev[8];     /* each bin's gain at the end of the last frame */
     bool gain_valid;
