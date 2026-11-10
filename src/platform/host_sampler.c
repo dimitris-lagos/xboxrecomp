@@ -31,7 +31,7 @@
 #define SAMPLER_MAX_THREADS 256
 #define SAMPLER_TABLE_BITS  20                  /* 1M (thread, address) pairs */
 #define SAMPLER_TABLE_SIZE  (1u << SAMPLER_TABLE_BITS)
-#define SAMPLER_STACK_DEPTH 8
+#define SAMPLER_STACK_DEPTH 16
 #define SAMPLER_STACKS      (1u << 17)          /* timeline entries kept */
 #define SAMPLER_MARKS       (1u << 18)
 
@@ -101,6 +101,25 @@ static void sampler_add(uint32_t t, uint64_t addr)
     s_dropped++;
 }
 
+/* Whether the name contains one of the comma-separated texts in list. */
+static int name_listed(const char *name, const char *list)
+{
+    while (*list) {
+        const char *end = strchr(list, ',');
+        size_t n = end ? (size_t)(end - list) : strlen(list);
+        if (n) {
+            const char *p;
+            for (p = name; *p; p++)
+                if (strncmp(p, list, n) == 0)
+                    return 1;
+        }
+        if (!end)
+            break;
+        list = end + 1;
+    }
+    return 0;
+}
+
 static void sampler_thread_name(int t)
 {
     typedef HRESULT (WINAPI *get_desc_fn)(HANDLE, PWSTR *);
@@ -118,7 +137,7 @@ static void sampler_thread_name(int t)
         WideCharToMultiByte(CP_UTF8, 0, desc, -1, s_thr[t].name, sizeof s_thr[t].name, NULL, NULL);
         LocalFree(desc);
     }
-    s_thr[t].stack = s_stack_name[0] && strstr(s_thr[t].name, s_stack_name) != NULL;
+    s_thr[t].stack = name_listed(s_thr[t].name, s_stack_name);
 }
 
 /* Opens the process's threads not seen yet (not this one), and reads every

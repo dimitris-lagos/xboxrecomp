@@ -13,8 +13,9 @@
  *   RECOMP_SAMPLE_DELAY_S=<s>     start this long after launch (0)
  *   RECOMP_SAMPLE_SECS=<s>        sample this long, then write (60)
  *   RECOMP_SAMPLE_PERIOD_MS=<ms>  between samples (2)
- *   RECOMP_SAMPLE_STACK=<text>    also a timeline of short call stacks of the
- *                                 threads whose name contains <text>, beside
+ *   RECOMP_SAMPLE_STACK=<text>[,<text>...]
+ *                                 also a timeline of short call stacks of the
+ *                                 threads whose name contains a <text>, beside
  *                                 the marks (host_sampler_mark: each flip),
  *                                 to see what a thread did during a long frame
  *
