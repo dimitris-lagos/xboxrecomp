@@ -722,6 +722,11 @@ NTSTATUS __stdcall xbox_NtWriteFile(
     PXBOX_IO_STATUS_BLOCK IoStatusBlock, PVOID Buffer, ULONG Length,
     PLARGE_INTEGER ByteOffset);
 
+/* Finishes a pending FATX overwrite of the file (truncates it to 0) as the
+ * first read or write on the handle does. For a request handed on through a
+ * duplicate of the handle, which the pending mark does not follow. */
+void xbox_file_settle(HANDLE FileHandle);
+
 NTSTATUS __stdcall xbox_NtClose(HANDLE Handle);
 void xbox_dir_context_drop(HANDLE FileHandle);
 

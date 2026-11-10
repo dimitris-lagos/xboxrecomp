@@ -332,6 +332,11 @@ static void overwrite_settle(HANDLE h)
         truncate_to_zero(h);
 }
 
+void xbox_file_settle(HANDLE FileHandle)
+{
+    overwrite_settle(FileHandle);
+}
+
 /* The access a handle was granted (0 if it cannot be read), for failure
  * reports: ERROR_ACCESS_DENIED on a handle says little without it. */
 static ULONG handle_granted_access(HANDLE h)
@@ -1322,6 +1327,11 @@ static void overwrite_settle(int fd)
         s_overwrite_pending[fd] = 0;
         if (ftruncate(fd, 0) != 0) { /* nothing more to do */ }
     }
+}
+
+void xbox_file_settle(HANDLE FileHandle)
+{
+    overwrite_settle(w32_handle_fd(FileHandle));
 }
 
 /* Take the pending mark without truncating (end-of-file set). Returns 1 if

@@ -490,10 +490,15 @@ static int g_defer_io_apc = 0;
 #define IO_APC_QUEUE 256
 static RECOMP_TLS uint32_t g_io_apc[IO_APC_QUEUE][3];   /* routine, ctx, iosb */
 static RECOMP_TLS int g_io_apc_count = 0;
+/* This thread's reads with a completion routine still on the file I/O thread
+ * or whose completion has not reached g_io_apc yet (see aio_apc_arrived). */
+static RECOMP_TLS int g_aio_apc_outstanding = 0;
 
 void xbox_SetDeferredIoApc(int on) { g_defer_io_apc = on; }
 
 static int bridge_run_io_apcs(uint32_t alertable, uint32_t wait_mode);
+static BOOLEAN bridge_host_alertable(uint32_t alertable, uint32_t wait_mode);
+static void bridge_wait_done(uint32_t alertable, uint32_t wait_mode);
 
 /* RECOMP_IO_APC_TRACE=1: each deferred I/O completion queued, and each wait
  * that finds some queued -- whether it ran them, and if not, why (not
@@ -2191,9 +2196,10 @@ static void bridge_KeWaitForSingleObject(void)
         if (ge) {
             g_eax = (uint32_t)xbox_KeWaitForSingleObject(
                 ge, wait_reason, wait_mode,
-                (BOOLEAN)alertable, XBOX_TO_NATIVE(timeout_ptr));
+                bridge_host_alertable(alertable, wait_mode), XBOX_TO_NATIVE(timeout_ptr));
             if (g_eax == 0 && type == 1)               /* synchronization: consumed */
                 BRIDGE_MEM32(object + 4) = 0;
+            bridge_wait_done(alertable, wait_mode);
             return;
         }
     }
@@ -2206,7 +2212,8 @@ static void bridge_KeWaitForSingleObject(void)
 
     g_eax = (uint32_t)xbox_KeWaitForSingleObject(
         h, wait_reason, wait_mode,
-        (BOOLEAN)alertable, XBOX_TO_NATIVE(timeout_ptr));
+        bridge_host_alertable(alertable, wait_mode), XBOX_TO_NATIVE(timeout_ptr));
+    bridge_wait_done(alertable, wait_mode);
 }
 
 /* ── NtWaitForSingleObject (ordinal 233) ─────────────────── */
@@ -2226,6 +2233,7 @@ static void bridge_NtWaitForSingleObject(void)
         return;
     g_eax = (uint32_t)xbox_NtWaitForSingleObject(
         handle, (BOOLEAN)alertable, XBOX_TO_NATIVE(timeout_ptr));
+    bridge_wait_done(alertable, 1);
 }
 
 /* ── NtClearEvent (ordinal 186) ──────────────────────────── */
@@ -2289,8 +2297,9 @@ static void bridge_NtWaitForSingleObjectEx(void)
     if (bridge_run_io_apcs(alertable, wait_mode))
         return;
     g_eax = (uint32_t)xbox_NtWaitForSingleObjectEx(
-        handle, (KPROCESSOR_MODE)wait_mode, (BOOLEAN)alertable,
+        handle, (KPROCESSOR_MODE)wait_mode, bridge_host_alertable(alertable, wait_mode),
         XBOX_TO_NATIVE(timeout_ptr));
+    bridge_wait_done(alertable, wait_mode);
 }
 
 /* ── MmQueryAddressProtect (ordinal 179) ─────────────────── */
@@ -2362,8 +2371,9 @@ static void bridge_NtWaitForMultipleObjectsEx(void)
     if (bridge_run_io_apcs(alertable, wait_mode))
         return;
     g_eax = (uint32_t)xbox_NtWaitForMultipleObjectsEx(
-        count, handles, wait_type, (BOOLEAN)alertable,
+        count, handles, wait_type, bridge_host_alertable(alertable, wait_mode),
         XBOX_TO_NATIVE(timeout_ptr));
+    bridge_wait_done(alertable, wait_mode);
 }
 
 /*
@@ -2472,8 +2482,9 @@ static void bridge_KeDelayExecutionThread(void)
     if (bridge_run_io_apcs(alertable, wait_mode))
         return;
     g_eax = (uint32_t)xbox_KeDelayExecutionThread(
-        (KPROCESSOR_MODE)wait_mode, (BOOLEAN)alertable,
+        (KPROCESSOR_MODE)wait_mode, bridge_host_alertable(alertable, wait_mode),
         XBOX_TO_NATIVE(interval_ptr));
+    bridge_wait_done(alertable, wait_mode);
 }
 
 /* ── KeBugCheck (ordinal 95) / KeBugCheckEx (96) ─────────── */
@@ -4753,6 +4764,34 @@ static void deliver_one_apc(uint32_t apc_routine, uint32_t apc_context,
 
 /* Per-thread pending-APC ring. An APC is delivered on the thread that issued
  * the request, which is also the thread that waits, so thread-local is right. */
+static void io_apc_enqueue(uint32_t apc_routine, uint32_t apc_context, uint32_t iostatus)
+{
+    if (g_defer_io_apc && g_io_apc_count >= IO_APC_QUEUE) {
+        /* Full: the queued ones first, in order, then this one. Running
+         * the newest alone put a completion ahead of older ones. */
+        static int warned;
+        int n = g_io_apc_count, i;
+        uint32_t q[IO_APC_QUEUE][3];
+        if (!warned) {
+            warned = 1;
+            fprintf(stderr, "  [KERNEL] %d file I/O completions queued without an "
+                            "alertable wait; delivering them now, in order\n", n);
+            fflush(stderr);
+        }
+        memcpy(q, g_io_apc, sizeof(q[0]) * n);
+        g_io_apc_count = 0;
+        for (i = 0; i < n; i++)
+            deliver_one_apc(q[i][0], q[i][1], q[i][2]);
+    }
+    if (g_defer_io_apc) {
+        uint32_t *q = g_io_apc[g_io_apc_count++];
+        q[0] = apc_routine; q[1] = apc_context; q[2] = iostatus;
+        io_apc_trace("queued", apc_routine, apc_context, g_io_apc_count);
+    } else {
+        deliver_one_apc(apc_routine, apc_context, iostatus);
+    }
+}
+
 static void bridge_complete_file_io(uint32_t event_token, uint32_t apc_routine,
                                     uint32_t apc_context, uint32_t iostatus)
 {
@@ -4760,32 +4799,8 @@ static void bridge_complete_file_io(uint32_t event_token, uint32_t apc_routine,
         HANDLE ev = bridge_resolve_handle(event_token);
         if (ev) SetEvent(ev);
     }
-    if (apc_routine) {
-        if (g_defer_io_apc && g_io_apc_count >= IO_APC_QUEUE) {
-            /* Full: the queued ones first, in order, then this one. Running
-             * the newest alone put a completion ahead of older ones. */
-            static int warned;
-            int n = g_io_apc_count, i;
-            uint32_t q[IO_APC_QUEUE][3];
-            if (!warned) {
-                warned = 1;
-                fprintf(stderr, "  [KERNEL] %d file I/O completions queued without an "
-                                "alertable wait; delivering them now, in order\n", n);
-                fflush(stderr);
-            }
-            memcpy(q, g_io_apc, sizeof(q[0]) * n);
-            g_io_apc_count = 0;
-            for (i = 0; i < n; i++)
-                deliver_one_apc(q[i][0], q[i][1], q[i][2]);
-        }
-        if (g_defer_io_apc) {
-            uint32_t *q = g_io_apc[g_io_apc_count++];
-            q[0] = apc_routine; q[1] = apc_context; q[2] = iostatus;
-            io_apc_trace("queued", apc_routine, apc_context, g_io_apc_count);
-        } else {
-            deliver_one_apc(apc_routine, apc_context, iostatus);
-        }
-    }
+    if (apc_routine)
+        io_apc_enqueue(apc_routine, apc_context, iostatus);
 }
 
 /* An alertable user-mode wait with APCs queued runs them all and returns
@@ -4795,12 +4810,29 @@ static void bridge_complete_file_io(uint32_t event_token, uint32_t apc_routine,
  * completion cleared the flag before it was set and the wait never ended.
  *
  * The queue is copied out first: a completion routine may issue the next read,
- * which queues again, and that one belongs to the next wait. */
+ * which queues again, and that one belongs to the next wait.
+ *
+ * A read finished on the file I/O thread reaches the queue through a host APC
+ * (aio_apc_arrived), which runs only in an alertable host wait. So before
+ * looking, a thread with such reads out takes the ones already done: an
+ * alertable wait with no timeout on its own thread runs them, and returns at
+ * once either way (a zero-length sleep would also give up the processor
+ * when there are none, at every poll of a title's I/O loop). One that ran
+ * nothing of ours was KeAlertThread's, and the wait reports that. */
 static int bridge_run_io_apcs(uint32_t alertable, uint32_t wait_mode)
 {
     uint32_t q[IO_APC_QUEUE][3];
-    int n = g_io_apc_count, i;
+    int n, i;
 
+    if (alertable && wait_mode == 1 && g_aio_apc_outstanding) {
+        int before = g_aio_apc_outstanding;
+        if (WaitForSingleObjectEx(GetCurrentThread(), 0, TRUE) == WAIT_IO_COMPLETION
+            && g_aio_apc_outstanding == before) {
+            g_eax = 0x00000101u;             /* STATUS_ALERTED */
+            return 1;
+        }
+    }
+    n = g_io_apc_count;
     if (n)
         io_apc_trace(alertable && wait_mode == 1 ? "wait runs them" : "wait skips them",
                      alertable, wait_mode, n);
@@ -4812,6 +4844,24 @@ static int bridge_run_io_apcs(uint32_t alertable, uint32_t wait_mode)
         deliver_one_apc(q[i][0], q[i][1], q[i][2]);
     g_eax = 0x000000C0u;                 /* STATUS_USER_APC */
     return 1;
+}
+
+/* Whether the host wait for a guest wait may be alertable. A user-mode
+ * alertable wait is; so is a kernel-mode one, for KeAlertThread, unless the
+ * thread has reads out whose completions arrive as host APCs: those must not
+ * end a wait that user APCs do not end on the console. */
+static BOOLEAN bridge_host_alertable(uint32_t alertable, uint32_t wait_mode)
+{
+    return (BOOLEAN)(alertable && (wait_mode == 1 || !g_aio_apc_outstanding));
+}
+
+/* After an alertable host wait: one that a read's completion ended (host
+ * APC, reported as STATUS_ALERTED) delivers it now, so the guest's wait
+ * ends with STATUS_USER_APC, as a completion ends it on the console. */
+static void bridge_wait_done(uint32_t alertable, uint32_t wait_mode)
+{
+    if (g_eax == 0x00000101u /* STATUS_ALERTED */ && g_io_apc_count)
+        bridge_run_io_apcs(alertable, wait_mode);
 }
 
 /* -- XeLoadSection / XeUnloadSection (ordinals 327/328, 1 arg = 4 bytes) --
@@ -4973,9 +5023,19 @@ static void bridge_RtlUnwind(void)
  *
  * A flat array because a title has a handful of files open at once and a
  * linear scan of sixty-four entries costs less than a hash would.
+ *
+ * Beside each, the file's size as last seen (-1: not known), for the end of
+ * file check before a read is queued. Asking the host each time stalled the
+ * title: a handle opened for synchronous I/O on the host serialises every
+ * call on its file object, so the size query waited for the read the file
+ * I/O thread had in flight on the same file (26 ms frames in Forza's
+ * races). A read that seems to start at or past the end asks again first,
+ * so a file that grew is seen; setting information on the handle (the end of
+ * file among it) forgets the size.
  */
 #define BRIDGE_ASYNC_MAX 64
 static uint32_t g_async_handles[BRIDGE_ASYNC_MAX];
+static LONGLONG g_async_size[BRIDGE_ASYNC_MAX];
 
 static void bridge_note_async_handle(uint32_t token)
 {
@@ -4983,10 +5043,16 @@ static void bridge_note_async_handle(uint32_t token)
     if (!token)
         return;
     for (i = 0; i < BRIDGE_ASYNC_MAX; i++)
-        if (g_async_handles[i] == token)
+        if (g_async_handles[i] == token) {
+            g_async_size[i] = -1;
             return;
+        }
     for (i = 0; i < BRIDGE_ASYNC_MAX; i++)
-        if (!g_async_handles[i]) { g_async_handles[i] = token; return; }
+        if (!g_async_handles[i]) {
+            g_async_handles[i] = token;
+            g_async_size[i] = -1;
+            return;
+        }
 }
 
 static void bridge_forget_async_handle(uint32_t token)
@@ -4996,15 +5062,28 @@ static void bridge_forget_async_handle(uint32_t token)
         if (g_async_handles[i] == token) { g_async_handles[i] = 0; return; }
 }
 
-static int bridge_handle_is_async(uint32_t token)
+/* The handle's slot in the table, or -1 when it is not asynchronous. */
+static int bridge_async_slot(uint32_t token)
 {
     int i;
     if (!token)
-        return 0;
+        return -1;
     for (i = 0; i < BRIDGE_ASYNC_MAX; i++)
         if (g_async_handles[i] == token)
-            return 1;
-    return 0;
+            return i;
+    return -1;
+}
+
+static int bridge_handle_is_async(uint32_t token)
+{
+    return bridge_async_slot(token) >= 0;
+}
+
+static void bridge_async_size_forget(uint32_t token)
+{
+    int i = bridge_async_slot(token);
+    if (i >= 0)
+        g_async_size[i] = -1;
 }
 
 /* Asynchronous reads (below): on unless RECOMP_ASYNC_IO=0, which completes
@@ -5020,45 +5099,68 @@ static int bridge_async_io_enabled(void)
 }
 
 #ifdef _WIN32
-/* Asynchronous reads.
+/* Asynchronous reads and writes.
  *
- * On the console a read on a handle opened without FILE_SYNCHRONOUS_IO_* is
- * queued: NtReadFile returns STATUS_PENDING at once, the disk fills the
- * buffer while the title goes on, and the completion writes the status
- * block and signals the event. Done synchronously here, every such read
- * cost its caller the disk's time on the spot: a video player that fills
- * its read-ahead with sixteen 128 KB reads stalled the frame that opened it
- * (Forza's track previews, 40-90 ms a switch from a hard disk).
+ * On the console a read or write on a handle opened without
+ * FILE_SYNCHRONOUS_IO_* is queued: NtReadFile / NtWriteFile return
+ * STATUS_PENDING at once, the disk works while the title goes on, and the
+ * completion writes the status block and signals the event. Done
+ * synchronously here, every such request cost its caller the disk's time on
+ * the spot: a video player that fills its read-ahead with sixteen 128 KB
+ * reads stalled the frame that opened it (Forza's track previews, 40-90 ms a
+ * switch from a hard disk).
  *
- * Here a request with an event and an explicit offset is handed to one I/O
- * thread (a disk serves one request at a time; FIFO keeps their order), which
- * reads, writes Information and then Status into the block, and sets the
- * event. A request with an APC routine stays synchronous: its completion
- * belongs to an alertable wait of the issuing thread, which the deferred-APC
- * queue models only for that thread. So does a request without an event or
- * without an offset (one that waits on the file handle, or reads at the file
- * pointer). The handles are duplicated for the request, so the title may
- * close its own while the read is in flight. */
-typedef struct AsyncRead {
-    struct AsyncRead *next;
-    HANDLE file, event;
+ * Here a request with an explicit offset and an event or a completion routine
+ * is handed to one I/O thread (a disk serves one request at a time; FIFO
+ * keeps their order), which reads or writes, puts Information and then
+ * Status into the block, sets the event, and sends the completion routine to
+ * the thread that issued the request, as a host APC. That APC only moves it
+ * into the thread's queue of completions (aio_apc_arrived), and the guest's
+ * next alertable wait runs it, as on the console. A title's I/O scheduler
+ * that keeps several ReadFileEx in flight and polls with SleepEx(0, TRUE) no
+ * longer waits for the disk at each one, and neither does a replay recorder
+ * that streams to the utility drive with WriteFileEx on an unbuffered file
+ * (Forza Motorsport: 30-80 ms frames in a race whenever a read missed the
+ * host's file cache or a write went out; its track loads also took twice as
+ * long, the scheduler's time budget spent on one read at a time). That needs
+ * completions deferred to the alertable wait (xbox_SetDeferredIoApc); with
+ * them inline, such a request stays synchronous, as before. So does one with
+ * neither, or without an offset (one that waits on the file handle, or works
+ * at the file pointer). The handles are duplicated for the request, so the
+ * title may close its own while it is in flight. */
+typedef struct AsyncIo {
+    struct AsyncIo *next;
+    HANDLE file, event, thread;
     uint32_t buffer_va, length, iostatus;
+    uint32_t apc_routine, apc_context;
+    int write;
     LARGE_INTEGER offset;
-} AsyncRead;
+} AsyncIo;
 
 static CRITICAL_SECTION s_aio_lock;
 static CONDITION_VARIABLE s_aio_cv;
-static AsyncRead *s_aio_head, *s_aio_tail;
+static AsyncIo *s_aio_head, *s_aio_tail;
 static HANDLE s_aio_thread;
 static INIT_ONCE s_aio_once = INIT_ONCE_STATIC_INIT;
 static volatile LONG s_aio_queued, s_aio_done, s_aio_max_depth, s_aio_depth;
 
-static DWORD WINAPI async_read_worker(LPVOID arg)
+/* Runs on the thread that issued the read, in an alertable host wait (the
+ * guest's, or bridge_run_io_apcs's look before one): the completion joins
+ * the thread's queue; the guest wait that follows runs it. */
+static VOID CALLBACK aio_apc_arrived(ULONG_PTR p)
+{
+    AsyncIo *r = (AsyncIo *)p;
+    g_aio_apc_outstanding--;
+    io_apc_enqueue(r->apc_routine, r->apc_context, r->iostatus);
+    free(r);
+}
+
+static DWORD WINAPI async_io_worker(LPVOID arg)
 {
     (void)arg;
     host_thread_name(GetCurrentThread(), L"xbox-file-io");
     for (;;) {
-        AsyncRead *r;
+        AsyncIo *r;
         XBOX_IO_STATUS_BLOCK ios;
         NTSTATUS st;
 
@@ -5072,7 +5174,10 @@ static DWORD WINAPI async_read_worker(LPVOID arg)
         LeaveCriticalSection(&s_aio_lock);
 
         memset(&ios, 0, sizeof(ios));
-        st = xbox_NtReadFile(r->file, NULL, NULL, NULL, &ios,
+        st = r->write
+           ? xbox_NtWriteFile(r->file, NULL, NULL, NULL, &ios,
+                              XBOX_TO_NATIVE(r->buffer_va), r->length, &r->offset)
+           : xbox_NtReadFile(r->file, NULL, NULL, NULL, &ios,
                              XBOX_TO_NATIVE(r->buffer_va), r->length, &r->offset);
         if ((uint32_t)st >> 30 == 3u)
             ios.Information = 0;
@@ -5084,53 +5189,85 @@ static DWORD WINAPI async_read_worker(LPVOID arg)
             BRIDGE_MEM32(r->iostatus) = (uint32_t)st;
         }
         MemoryBarrier();
-        SetEvent(r->event);
-        CloseHandle(r->event);
+        if (r->event) {
+            SetEvent(r->event);
+            CloseHandle(r->event);
+        }
         CloseHandle(r->file);
-        free(r);
         InterlockedIncrement(&s_aio_done);
         InterlockedDecrement(&s_aio_depth);
+        if (r->thread) {
+            /* The APC frees the request. A thread that has gone takes no
+             * APC, and nobody is left to run the completion. */
+            HANDLE t = r->thread;
+            if (!QueueUserAPC(aio_apc_arrived, t, (ULONG_PTR)r))
+                free(r);
+            CloseHandle(t);
+        } else {
+            free(r);
+        }
     }
 }
 
-static BOOL CALLBACK async_read_init(PINIT_ONCE o, PVOID p, PVOID *c)
+static BOOL CALLBACK async_io_init(PINIT_ONCE o, PVOID p, PVOID *c)
 {
     (void)o; (void)p; (void)c;
     InitializeCriticalSection(&s_aio_lock);
     InitializeConditionVariable(&s_aio_cv);
-    s_aio_thread = CreateThread(NULL, 0, async_read_worker, NULL, 0, NULL);
+    s_aio_thread = CreateThread(NULL, 0, async_io_worker, NULL, 0, NULL);
     if (s_aio_thread)
-        fprintf(stderr, "  [IO] asynchronous reads: on a file I/O thread (RECOMP_ASYNC_IO=0 completes them in place)\n");
+        fprintf(stderr, "  [IO] asynchronous reads and writes: on a file I/O thread (RECOMP_ASYNC_IO=0 completes them in place)\n");
     return TRUE;
 }
 
-/* Queue the read; 0 when it cannot be (the caller then reads in place). */
-static int async_read_submit(HANDLE file, uint32_t event_token, uint32_t buffer_va,
-                             uint32_t length, const LARGE_INTEGER *offset, uint32_t iostatus)
+/* Queue the request; 0 when it cannot be (the caller then does it in place).
+ * It has an event, a completion routine (apc_routine), or both. A pending
+ * FATX overwrite is settled first, on the title's handle: the mark does not
+ * follow the duplicate the I/O thread uses. */
+static int async_io_submit(int write, HANDLE file, uint32_t event_token, uint32_t apc_routine,
+                           uint32_t apc_context, uint32_t buffer_va, uint32_t length,
+                           const LARGE_INTEGER *offset, uint32_t iostatus)
 {
-    HANDLE ev = bridge_resolve_handle(event_token), me = GetCurrentProcess();
-    AsyncRead *r;
+    HANDLE ev = event_token ? bridge_resolve_handle(event_token) : NULL;
+    HANDLE me = GetCurrentProcess();
+    AsyncIo *r;
     LONG depth;
 
-    InitOnceExecuteOnce(&s_aio_once, async_read_init, NULL, NULL);
-    if (!s_aio_thread || !ev || !(r = (AsyncRead *)calloc(1, sizeof *r)))
+    InitOnceExecuteOnce(&s_aio_once, async_io_init, NULL, NULL);
+    if (!s_aio_thread || (event_token && !ev) || (!ev && !apc_routine)
+        || !(r = (AsyncIo *)calloc(1, sizeof *r)))
         return 0;
+    xbox_file_settle(file);
     if (!DuplicateHandle(me, file, me, &r->file, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
         free(r);
         return 0;
     }
-    if (!DuplicateHandle(me, ev, me, &r->event, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+    if (ev && !DuplicateHandle(me, ev, me, &r->event, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
         CloseHandle(r->file);
         free(r);
         return 0;
     }
+    if (apc_routine && !DuplicateHandle(me, GetCurrentThread(), me, &r->thread, 0, FALSE,
+                                        DUPLICATE_SAME_ACCESS)) {
+        if (r->event)
+            CloseHandle(r->event);
+        CloseHandle(r->file);
+        free(r);
+        return 0;
+    }
+    r->write = write;
     r->buffer_va = buffer_va;
     r->length = length;
     r->offset = *offset;
     r->iostatus = iostatus;
+    r->apc_routine = apc_routine;
+    r->apc_context = apc_context;
+    if (apc_routine)
+        g_aio_apc_outstanding++;
     /* The event is cleared when the request is queued, as the kernel does,
      * and the block says pending until the completion writes it. */
-    ResetEvent(ev);
+    if (ev)
+        ResetEvent(ev);
     if (iostatus)
         BRIDGE_MEM32(iostatus) = 0x00000103u;      /* STATUS_PENDING */
     depth = InterlockedIncrement(&s_aio_depth);
@@ -5173,19 +5310,29 @@ static void bridge_NtReadFile(void)
         poff = &off;
     }
 #ifdef _WIN32
-    /* Queued (see async_read_submit) when the title asked for it and waits on
-     * an event. A read at or past the end still fails here and now, as the
-     * kernel's check does before anything is queued (see below). */
+    /* Queued (see async_io_submit) when the title asked for it and waits on
+     * an event or takes a completion routine at an alertable wait. A read at
+     * or past the end still fails here and now, as the kernel's check does
+     * before anything is queued (see below); the end is the one after a
+     * pending overwrite. */
+    int slot = -1;
     if (bridge_async_io_enabled() && poff && off.QuadPart >= 0 && length
-        && STACK_ARG(1) && !STACK_ARG(2) && bridge_handle_is_async(STACK_ARG(0))
+        && (STACK_ARG(2) ? g_defer_io_apc : STACK_ARG(1) != 0)
+        && (slot = bridge_async_slot(STACK_ARG(0))) >= 0
         && handle && handle != INVALID_HANDLE_VALUE) {
         LARGE_INTEGER size;
-        if (GetFileSizeEx(handle, &size) && off.QuadPart < size.QuadPart
-            && async_read_submit(handle, STACK_ARG(1), buffer_va, length, &off, iostatus)) {
+        if (off.QuadPart >= g_async_size[slot]) {
+            xbox_file_settle(handle);
+            g_async_size[slot] = GetFileSizeEx(handle, &size) ? size.QuadPart : -1;
+        }
+        if (off.QuadPart < g_async_size[slot]
+            && async_io_submit(0, handle, STACK_ARG(1), STACK_ARG(2), STACK_ARG(3),
+                               buffer_va, length, &off, iostatus)) {
             static volatile LONG queued_lines;
             if (xbox_trace_line(&queued_lines, "[READ] queued")) {
-                fprintf(stderr, "  [READ] from=0x%08X ev=%08X @%lld want=%u queued\n",
-                        g_xbox_kernel_caller, STACK_ARG(1), (long long)off.QuadPart, length);
+                fprintf(stderr, "  [READ] from=0x%08X ev=%08X apc=%08X @%lld want=%u queued\n",
+                        g_xbox_kernel_caller, STACK_ARG(1), STACK_ARG(2),
+                        (long long)off.QuadPart, length);
                 fflush(stderr);
             }
             g_eax = 0x00000103u;                /* STATUS_PENDING */
@@ -5300,6 +5447,26 @@ static void bridge_NtWriteFile(void)
         off.HighPart = (LONG)BRIDGE_MEM32(offset_va + 4);
         poff = &off;
     }
+#ifdef _WIN32
+    /* Queued as a read is (see async_io_submit). An offset of -1 (write at
+     * the end of the file) stays here, at the file's current end. */
+    if (bridge_async_io_enabled() && poff && off.QuadPart >= 0 && length
+        && (STACK_ARG(2) ? g_defer_io_apc : STACK_ARG(1) != 0)
+        && bridge_handle_is_async(STACK_ARG(0))
+        && handle && handle != INVALID_HANDLE_VALUE
+        && async_io_submit(1, handle, STACK_ARG(1), STACK_ARG(2), STACK_ARG(3),
+                           buffer_va, length, &off, iostatus)) {
+        static volatile LONG queued_lines;
+        if (xbox_trace_line(&queued_lines, "[WRITE] queued")) {
+            fprintf(stderr, "  [WRITE] from=0x%08X ev=%08X apc=%08X @%lld want=%u queued\n",
+                    g_xbox_kernel_caller, STACK_ARG(1), STACK_ARG(2),
+                    (long long)off.QuadPart, length);
+            fflush(stderr);
+        }
+        g_eax = 0x00000103u;                    /* STATUS_PENDING */
+        return;
+    }
+#endif
     g_eax = (uint32_t)xbox_NtWriteFile(handle, NULL, NULL, NULL, &ios,
                 XBOX_TO_NATIVE(buffer_va), length, poff);
     bridge_write_iostatus(iostatus, ios.Status, (uint32_t)ios.Information);
@@ -5339,6 +5506,7 @@ static void bridge_NtSetInformationFile(void)
     uint32_t infoclass = STACK_ARG(4);
     XBOX_IO_STATUS_BLOCK ios;
 
+    bridge_async_size_forget(STACK_ARG(0));   /* the end of file may move */
     memset(&ios, 0, sizeof(ios));
     if (!bridge_buf_ok(info_va, length, "NtSetInformationFile")) {
         bridge_write_iostatus(ios_va, (NTSTATUS)0xC0000005, 0);
@@ -6426,7 +6594,7 @@ static void bridge_KeWaitForMultipleObjects(void)
     g_eax = (uint32_t)xbox_KeWaitForMultipleObjects(
         count, (PVOID *)handles, wait_type,
         STACK_ARG(3), (KPROCESSOR_MODE)STACK_ARG(4),
-        (BOOLEAN)alertable, XBOX_TO_NATIVE(timeout_va),
+        bridge_host_alertable(alertable, STACK_ARG(4)), XBOX_TO_NATIVE(timeout_va),
         XBOX_TO_NATIVE(STACK_ARG(7)));
 
     /* Only a successful wait consumes synchronization events. WaitAny's
@@ -6437,6 +6605,7 @@ static void bridge_KeWaitForMultipleObjects(void)
              (wait_type != 0 && g_eax < count && g_eax == i)))
             BRIDGE_MEM32(guest_events[i] + 4) = 0;
     }
+    bridge_wait_done(alertable, STACK_ARG(4));
 }
 
 #undef BRIDGE_MAXIMUM_WAIT_OBJECTS
