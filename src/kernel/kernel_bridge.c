@@ -5136,9 +5136,86 @@ typedef struct AsyncIo {
     HANDLE file, event, thread;
     uint32_t buffer_va, length, iostatus;
     uint32_t apc_routine, apc_context;
+    uint32_t caller;                    /* guest VA of the kernel call */
     int write;
     LARGE_INTEGER offset;
+    uint64_t queued_ns;
 } AsyncIo;
+
+/* How long requests wait in the queue and take on the disk, on the I/O
+ * thread only. A title that streams sound while another stream writes (a
+ * replay recorder) hears every write queued before its read: one line every
+ * 10 s with traffic, and a line for each request that took over 250 ms
+ * (the first 100). */
+static struct {
+    uint64_t since_ns;
+    unsigned reads, writes, slow_lines;
+    uint64_t rd_bytes, wr_bytes;
+    uint64_t wait_sum, wait_max, rd_svc_sum, rd_svc_max, wr_svc_sum, wr_svc_max;
+    uint64_t worst_ns, worst_wait;
+    uint32_t worst_caller, worst_len;
+    int worst_write;
+    LONG depth_max;
+} s_aio_stats;
+
+static void aio_stats_note(const AsyncIo *r, uint64_t start_ns, uint64_t end_ns, LONG depth)
+{
+    uint64_t wait = start_ns - r->queued_ns, svc = end_ns - start_ns;
+
+    if (!s_aio_stats.since_ns)
+        s_aio_stats.since_ns = r->queued_ns;
+    if (r->write) {
+        s_aio_stats.writes++;
+        s_aio_stats.wr_bytes += r->length;
+        s_aio_stats.wr_svc_sum += svc;
+        if (svc > s_aio_stats.wr_svc_max) s_aio_stats.wr_svc_max = svc;
+    } else {
+        s_aio_stats.reads++;
+        s_aio_stats.rd_bytes += r->length;
+        s_aio_stats.rd_svc_sum += svc;
+        if (svc > s_aio_stats.rd_svc_max) s_aio_stats.rd_svc_max = svc;
+    }
+    s_aio_stats.wait_sum += wait;
+    if (wait > s_aio_stats.wait_max) s_aio_stats.wait_max = wait;
+    if (depth > s_aio_stats.depth_max) s_aio_stats.depth_max = depth;
+    if (wait + svc > s_aio_stats.worst_ns) {
+        s_aio_stats.worst_ns = wait + svc;
+        s_aio_stats.worst_wait = wait;
+        s_aio_stats.worst_caller = r->caller;
+        s_aio_stats.worst_len = r->length;
+        s_aio_stats.worst_write = r->write;
+    }
+    if (wait + svc > 250000000ull && s_aio_stats.slow_lines < 100) {
+        s_aio_stats.slow_lines++;
+        fprintf(stderr, "  [IO] slow async %s from=0x%08X %u bytes @%lld: waited %.1f ms"
+                        " behind %ld queued, took %.1f ms\n",
+                r->write ? "write" : "read", r->caller, r->length,
+                (long long)r->offset.QuadPart, wait / 1e6, (long)depth - 1, svc / 1e6);
+    }
+    if (end_ns - s_aio_stats.since_ns >= 10000000000ull) {
+        unsigned n = s_aio_stats.reads + s_aio_stats.writes;
+        fprintf(stderr, "  [IO] async %.0f s: %u reads (%.1f MB, %.1f/%.1f ms avg/max on disk),"
+                        " %u writes (%.1f MB, %.1f/%.1f ms), queue wait %.1f/%.1f ms, depth max %ld;"
+                        " slowest %s from=0x%08X %u bytes %.1f ms (%.1f waiting)\n",
+                (end_ns - s_aio_stats.since_ns) / 1e9,
+                s_aio_stats.reads, s_aio_stats.rd_bytes / 1048576.0,
+                s_aio_stats.reads ? s_aio_stats.rd_svc_sum / 1e6 / s_aio_stats.reads : 0.0,
+                s_aio_stats.rd_svc_max / 1e6,
+                s_aio_stats.writes, s_aio_stats.wr_bytes / 1048576.0,
+                s_aio_stats.writes ? s_aio_stats.wr_svc_sum / 1e6 / s_aio_stats.writes : 0.0,
+                s_aio_stats.wr_svc_max / 1e6,
+                n ? s_aio_stats.wait_sum / 1e6 / n : 0.0, s_aio_stats.wait_max / 1e6,
+                (long)s_aio_stats.depth_max,
+                s_aio_stats.worst_write ? "write" : "read", s_aio_stats.worst_caller,
+                s_aio_stats.worst_len, s_aio_stats.worst_ns / 1e6,
+                s_aio_stats.worst_wait / 1e6);
+        {
+            unsigned slow = s_aio_stats.slow_lines;
+            memset(&s_aio_stats, 0, sizeof s_aio_stats);
+            s_aio_stats.slow_lines = slow;
+        }
+    }
+}
 
 static CRITICAL_SECTION s_aio_lock;
 static CONDITION_VARIABLE s_aio_cv;
@@ -5177,6 +5254,8 @@ static DWORD WINAPI async_io_worker(LPVOID arg)
         AsyncIo *r;
         XBOX_IO_STATUS_BLOCK ios;
         NTSTATUS st;
+        uint64_t start_ns;
+        LONG depth;
 
         EnterCriticalSection(&s_aio_lock);
         while (!s_aio_head)
@@ -5187,12 +5266,15 @@ static DWORD WINAPI async_io_worker(LPVOID arg)
             s_aio_tail = NULL;
         LeaveCriticalSection(&s_aio_lock);
 
+        depth = s_aio_depth;
+        start_ns = xbox_HostNowNs();
         memset(&ios, 0, sizeof(ios));
         st = r->write
            ? xbox_NtWriteFile(r->file, NULL, NULL, NULL, &ios,
                               XBOX_TO_NATIVE(r->buffer_va), r->length, &r->offset)
            : xbox_NtReadFile(r->file, NULL, NULL, NULL, &ios,
                              XBOX_TO_NATIVE(r->buffer_va), r->length, &r->offset);
+        aio_stats_note(r, start_ns, xbox_HostNowNs(), depth);
         if ((uint32_t)st >> 30 == 3u)
             ios.Information = 0;
         /* Information before Status: a poller (GetOverlappedResult without
@@ -5276,6 +5358,8 @@ static int async_io_submit(int write, HANDLE file, uint32_t event_token, uint32_
     r->iostatus = iostatus;
     r->apc_routine = apc_routine;
     r->apc_context = apc_context;
+    r->caller = g_xbox_kernel_caller;
+    r->queued_ns = xbox_HostNowNs();
     if (apc_routine)
         g_aio_apc_outstanding++;
     /* The event is cleared when the request is queued, as the kernel does,
