@@ -19,6 +19,7 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <time.h>
 #include "apu_state.h"
 #include "apu.h"
 #include "fpconv.h"
@@ -444,6 +445,30 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
                        NV_PAVS_VOICE_TAR_FCB, 0xFFFFFFFF, argument);
         break;
     case NV1BA0_PIO_SET_VOICE_TAR_PITCH:
+        /* RECOMP_APU_PITCH_LOG=<file>: every pitch a title sets, as
+         * "<ms> <voice> <pitch>" lines, to see how smoothly a voice's pitch
+         * follows what drives it (an engine's revs). Diagnosis only. */
+        {
+            static FILE *plog;
+            static int pinit;
+            if (!pinit) {
+                const char *e = getenv("RECOMP_APU_PITCH_LOG");
+                pinit = 1;
+                if (e && *e && (plog = fopen(e, "w")) != NULL) {
+                    setvbuf(plog, NULL, _IOFBF, 1 << 20);
+                }
+            }
+            if (plog) {
+                fprintf(plog, "%ld %u %d\n", (long)clock(),
+                        (unsigned)d->regs[NV_PAPU_FECV],
+                        (int)(int16_t)((argument & NV1BA0_PIO_SET_VOICE_TAR_PITCH_STEP) >> 16));
+                {
+                    static unsigned lines;
+                    if (++lines % 4096 == 0)
+                        fflush(plog);       /* runs end with a kill */
+                }
+            }
+        }
         voice_set_mask(d, (uint16_t)d->regs[NV_PAPU_FECV],
                        NV_PAVS_VOICE_TAR_PITCH_LINK,
                        NV_PAVS_VOICE_TAR_PITCH_LINK_PITCH,
