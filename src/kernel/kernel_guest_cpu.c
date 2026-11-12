@@ -138,6 +138,28 @@ static XBOX_THREAD_LOCAL int t_soft_kind;
 static XBOX_THREAD_LOCAL uint32_t t_soft_where;
 static XBOX_THREAD_LOCAL unsigned t_soft_acquires;
 
+/* Per guest thread, for the report: how often it got the CPU after waiting
+ * for it, how long it waited (sum and worst), and how long it ran. A thread
+ * that should run every few milliseconds (a title's audio thread) and gets
+ * the CPU late or rarely shows here. Slots are handed out at join. */
+#define GC_THREADS 32
+static struct {
+    volatile LONG tid, prio;
+    volatile LONG gets, waits, max_wait_us;
+    volatile LONG64 wait_us, run_us;
+} s_thr[GC_THREADS];
+static volatile LONG s_nthr;
+static XBOX_THREAD_LOCAL int t_slot = -1;
+
+static void thr_note_join(void)
+{
+    LONG i = InterlockedIncrement(&s_nthr) - 1;
+    if (i < GC_THREADS) {
+        t_slot = (int)i;
+        s_thr[i].tid = (LONG)GetCurrentThreadId();
+    }
+}
+
 /* The window's counters (xbox_GuestCpuReport resets them). */
 static volatile LONG s_turns, s_releases, s_switches, s_waits, s_preempts;
 static volatile LONG s_max_turn_us, s_max_wait_us;
@@ -225,6 +247,8 @@ static void turn_ended(uint64_t end_ns, int kind, uint32_t where)
 
     t_turn_open = 0;
     InterlockedIncrement(&s_turns);
+    if (t_slot >= 0)
+        InterlockedExchangeAdd64(&s_thr[t_slot].run_us, us);
     if (us > s_max_turn_us) {
         /* Three words, racy between threads; the summary is a diagnostic,
          * and a torn record names a turn that did happen. */
@@ -303,10 +327,19 @@ static void guest_cpu_acquire(int barge)
     InterlockedExchange(&s_owner_tid, (LONG)GetCurrentThreadId());
     LeaveCriticalSection(&s_lock);
     t_held = 1;
+    if (t_slot >= 0)
+        InterlockedIncrement(&s_thr[t_slot].gets);
     if (t0) {
         uint64_t now = xbox_HostNowNs();
+        LONG wus = (LONG)((now - t0) / 1000u);
         InterlockedIncrement(&s_waits);
-        raise_max(&s_max_wait_us, (LONG)((now - t0) / 1000u));
+        raise_max(&s_max_wait_us, wus);
+        if (t_slot >= 0) {
+            InterlockedIncrement(&s_thr[t_slot].waits);
+            InterlockedExchangeAdd64(&s_thr[t_slot].wait_us, wus);
+            raise_max(&s_thr[t_slot].max_wait_us, wus);
+            s_thr[t_slot].prio = GetThreadPriority(GetCurrentThread());
+        }
         /* Someone else ran: the turn that was open ended at its soft
          * release, and a new one starts now. */
         if (t_turn_open) {
@@ -387,6 +420,8 @@ static int ordinal_may_block(uint32_t ordinal)
 void xbox_GuestCpuJoin(void)
 {
     t_guest = 1;
+    if (t_slot < 0)
+        thr_note_join();
     if (xbox_GuestCpuOn() && !t_held)
         guest_cpu_acquire(0);
 }
@@ -591,5 +626,28 @@ void xbox_GuestCpuReport(void)
             s.max_turn_us / 1000.0,
             where_str(s.max_turn_kind, s.max_turn_where, w, sizeof w),
             s.max_wait_us / 1000.0);
+    {
+        /* Per thread over the same window: turns (CPU taken), of them after
+         * a wait, average and worst wait, and the share of the window run. */
+        static uint64_t last_ns;
+        uint64_t now = xbox_HostNowNs();
+        double win = last_ns ? (now - last_ns) / 1e6 : 0;
+        LONG n = s_nthr < GC_THREADS ? s_nthr : GC_THREADS, i;
+        last_ns = now;
+        for (i = 0; i < n; i++) {
+            LONG gets = InterlockedExchange(&s_thr[i].gets, 0);
+            LONG waits = InterlockedExchange(&s_thr[i].waits, 0);
+            LONG maxw = InterlockedExchange(&s_thr[i].max_wait_us, 0);
+            LONG64 wus = InterlockedExchange64(&s_thr[i].wait_us, 0);
+            LONG64 rus = InterlockedExchange64(&s_thr[i].run_us, 0);
+            if (!gets || win <= 0)
+                continue;
+            fprintf(stderr, "  [GUEST]   tid %5ld prio %3ld: %6.0f turns/s (%ld after waiting,"
+                    " avg %.2f max %.2f ms), ran %4.1f%%\n",
+                    s_thr[i].tid, s_thr[i].prio, gets * 1000.0 / win, waits,
+                    waits ? wus / 1000.0 / waits : 0.0, maxw / 1000.0,
+                    rus / 10.0 / win);
+        }
+    }
     fflush(stderr);
 }
