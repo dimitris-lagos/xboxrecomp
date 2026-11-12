@@ -82,13 +82,17 @@ static int pb_walk_enabled(void)
 
 /* Slot + 1 of each (subchannel, method) in s_seen. note() runs for every
  * pushbuffer word, so a linear search here was the executor's largest cost
- * (about 40% of its thread in X-Men Legends' levels). */
+ * (about 40% of its thread in X-Men Legends' levels). The inventory is
+ * printed only with RECOMP_PB_SCAN, so without it nothing is counted: the
+ * executor alone (RECOMP_PB_EXEC) spent several percent of its thread here. */
 static uint16_t s_seen_slot[8][0x2000 / 4];
 
 static void note(uint32_t subch, uint32_t method, uint32_t words)
 {
     uint16_t *slot = &s_seen_slot[subch & 7][(method & 0x1FFC) / 4];
 
+    if (s_scan_enabled <= 0)
+        return;
     if (*slot) {
         s_seen[*slot - 1].count += words;
         return;
