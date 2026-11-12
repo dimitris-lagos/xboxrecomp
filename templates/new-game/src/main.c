@@ -395,7 +395,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     printf("Entry point: 0x%08X\n", YOUR_GAME_ENTRY_POINT);
     printf("ESP: 0x%08X\n", g_esp);
 
-    /* Build the flat dispatch table before the guest runs.
+    /* Build the dispatch hash before the guest runs.
      *
      * Without this recomp_lookup falls back to a binary search over the
      * whole function table -- roughly log2(n) branches on *every*
@@ -407,7 +407,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
      * Optional by design: if the allocation fails the search still works,
      * so a failure is worth one line and not a fatal error. */
     if (!recomp_dispatch_init())
-        fprintf(stderr, "[BOOT] flat dispatch unavailable; "
+        fprintf(stderr, "[BOOT] dispatch hash unavailable; "
                         "indirect calls will use the binary search\n");
 
     /* Arm the hang watchdog. Does nothing unless RECOMP_WATCHDOG_SECS is set,

@@ -428,20 +428,27 @@ static inline double recomp_fxtract(double value, double *significand) {
  * ceil() are `fldcw RC=down/up` (via _ctrlfp) around _frnd, a bare frndint,
  * so a frndint lifted as rint() made both of them round to nearest.
  * NaN, the infinities and values already integral come back unchanged, and a
- * zero result keeps the operand's sign, as FRNDINT's does. */
+ * zero result keeps the operand's sign, as FRNDINT's does.
+ * Every |value| >= 2^52 is integral already. Below that, the integer
+ * conversion truncates exactly and value - whole is exact, so each mode is a
+ * compare on the fraction: no library call (floor and fmod were a measurable
+ * share of a title's main thread), and no dependence on the host's own
+ * rounding mode either. */
 static inline double recomp_frndint(double value, uint16_t control) {
-    double rounded;
-    if (!isfinite(value)) return value;
+    int64_t whole;
+    double rounded, fraction;
+    if (!(fabs(value) < 4503599627370496.0)) return value;
+    whole = (int64_t)value;
+    rounded = (double)whole;
+    fraction = value - rounded;           /* |fraction| < 1, sign of value */
     switch((control>>10)&3) {
-    case 1: rounded=floor(value); break;
-    case 2: rounded=ceil(value); break;
-    case 3: rounded=trunc(value); break;
-    default: {
-        double lo=floor(value), fraction=value-lo;
-        rounded=lo;
-        if(fraction>0.5 || (fraction==0.5 && fmod(lo,2.0)!=0.0)) rounded=lo+1.0;
+    case 1: if (fraction < 0.0) rounded -= 1.0; break;
+    case 2: if (fraction > 0.0) rounded += 1.0; break;
+    case 3: break;
+    default:                              /* nearest, halves to even */
+        if (fabs(fraction) > 0.5 || (fabs(fraction) == 0.5 && (whole & 1)))
+            rounded += value < 0.0 ? -1.0 : 1.0;
         break;
-    }
     }
     return rounded == 0.0 ? copysign(0.0, value) : rounded;
 }
@@ -1485,24 +1492,23 @@ typedef void (*recomp_func_t)(void);
 recomp_func_t recomp_lookup(uint32_t xbox_va);
 
 /**
- * Build the flat, directly-indexed dispatch table.
+ * Build the dispatch hash.
  *
  * Turns recomp_lookup from a binary search over every translated function into
- * a bounds check and one indexed load -- the C form of Microsoft's
- * `jmp [table + guest_eip*8]`. Call it once at startup, before any recompiled
- * code runs.
+ * a hash lookup: a multiply, a shift and about one slot, keyed by guest VA.
+ * Call it once at startup, before any recompiled code runs.
  *
  * Entirely optional: if it is never called, or returns 0 because the allocation
  * failed, recomp_lookup keeps using the binary search and everything still
- * works. Costs 8 bytes per byte of guest code span (see
- * recomp_dispatch_flat_bytes), allocated with calloc so the untouched middle
- * stays uncommitted.
+ * works. Costs 16 bytes per slot, at least two slots per function (see
+ * recomp_dispatch_flat_bytes): about 1 MB for 20 000 functions.
  *
- * Returns 1 if the flat table is in use, 0 if the search is.
+ * Returns 1 if the hash is in use, 0 if the search is.
  */
 int recomp_dispatch_init(void);
 
-/** Bytes held by the flat table, or 0 if it was never built. */
+/** Bytes held by the dispatch hash, or 0 if it was never built. (The name is
+ * from the directly-indexed table the hash replaced.) */
 size_t recomp_dispatch_flat_bytes(void);
 
 /**
