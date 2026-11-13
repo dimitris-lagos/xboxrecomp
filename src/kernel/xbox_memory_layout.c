@@ -1341,7 +1341,7 @@ uint32_t xbox_Nv2aFenceWordVa(void)
             continue;
         get_ptr = *(volatile uint32_t *)((uintptr_t)(dev + g_fence_mirrors[i].get_ptr_off)
                                          + g_memory_offset);
-        if (get_ptr >= 0x80000000u && get_ptr - 0x80000000u <= 0x04000000u - 4u
+        if (get_ptr >= 0x80000000u && get_ptr - 0x80000000u <= XBOX_CONTIG_SIZE - 4u
                 && !(get_ptr & 3u) && fence_readable(get_ptr, 4))
             return get_ptr;
     }

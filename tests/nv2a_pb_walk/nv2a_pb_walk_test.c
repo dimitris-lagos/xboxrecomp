@@ -16,6 +16,7 @@
 
 static uint8_t s_mem[MEM_BYTES];
 
+uint32_t g_xbox_contig_size = 64u << 20;   /* the runtime's contiguous window (kernel.h) */
 ptrdiff_t xbox_GetMemoryOffset(void)
 {
     return (ptrdiff_t)s_mem - (ptrdiff_t)0x80000000u;

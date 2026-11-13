@@ -53,6 +53,9 @@
 #include "../nv2a/nv2a_mmio_hook.h"    /* nv2a_hook_pvideo_snapshot / _consume */
 #include "../d3d/d3d8_swizzle.h"      /* d3d8_dxt_decode_texel (the BC volume self-test) */
 
+/* The contiguous window's size (kernel.h): 64 MB, 128 MB with a devkit's RAM. */
+extern uint32_t g_xbox_contig_size;
+
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 /* fb_present.c: hand the window a finished frame. */
 extern void xbox_FramebufferWindowPresentPixels(const uint32_t *argb,
@@ -701,7 +704,9 @@ static ID3D11ShaderResourceView *s_vb_srv;
  * static vertex buffer crosses the bus once, not every draw. s_mirror_gen
  * holds the page's write generation + 1 at its upload (0: never).
  * RECOMP_NV2A_D3D11_NO_MIRROR=1 copies every draw's bytes as before. */
-#define MIRROR_BYTES (64u << 20)
+/* The window's size: 64 MB, or 128 MB when the title runs with a devkit's RAM. */
+static size_t s_mirror_bytes;
+#define MIRROR_BYTES s_mirror_bytes
 static ID3D11Buffer *s_mirror;
 static ID3D11ShaderResourceView *s_mirror_srv;
 static uint32_t *s_mirror_gen;
@@ -721,15 +726,18 @@ static int64_t mirror_range(const uint8_t *p, size_t n)
         D3D11_BUFFER_DESC bd;
         D3D11_SHADER_RESOURCE_VIEW_DESC vd;
         s_mirror_state = -1;
-        if (!(e && *e && *e != '0') && guest_dirty_base()) {
+        s_mirror_bytes = guest_dirty_size();
+        if (s_mirror_bytes > (128u << 20))
+            s_mirror_bytes = 128u << 20;
+        if (!(e && *e && *e != '0') && guest_dirty_base() && s_mirror_bytes) {
             ZeroMemory(&bd, sizeof bd);
-            bd.ByteWidth = MIRROR_BYTES;
+            bd.ByteWidth = (UINT)MIRROR_BYTES;
             bd.Usage = D3D11_USAGE_DEFAULT;
             bd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
             ZeroMemory(&vd, sizeof vd);
             vd.Format = DXGI_FORMAT_R32_UINT;
             vd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
-            vd.Buffer.NumElements = MIRROR_BYTES / 4u;
+            vd.Buffer.NumElements = (UINT)(MIRROR_BYTES / 4u);
             s_mirror_gen = (uint32_t *)calloc(MIRROR_BYTES / 4096u, sizeof *s_mirror_gen);
             if (s_mirror_gen
                 && SUCCEEDED(ID3D11Device_CreateBuffer(s_dev, &bd, NULL, &s_mirror))
@@ -5102,7 +5110,7 @@ static int overlay_update(void)
         if (!iw || !ih || (iw & 1u) || pitch < iw * 2u || (pitch & 3u)
             || ((format & NV_PVIDEO_FORMAT_COLOR) >> 16) != 1u
             || (uint64_t)PV(NV_PVIDEO_OFFSET) + bytes > PV(NV_PVIDEO_LIMIT)
-            || physical + bytes > 0x04000000u)
+            || physical + bytes > g_xbox_contig_size)
             continue;
 #undef PV
         if (!s_ov_tex || s_ov_tw != pitch / 4u || s_ov_th != ih) {

@@ -48,10 +48,18 @@ static uint8_t s_mem[MEM_BYTES];
 
 /* ---- what the executor expects the runtime to provide ------------------ */
 ptrdiff_t xbox_GetMemoryOffset(void) { return (ptrdiff_t)s_mem; }
+uint32_t g_xbox_contig_size = 64u << 20;   /* the runtime's contiguous window (kernel.h) */
 uint32_t g_xbox_image_lo, g_xbox_image_hi;
 uint32_t g_xbox_stack_base, g_xbox_stack_size;
 uint32_t xbox_ContiguousAllocatedBytes(void) { return 0; }
 void xbox_FramebufferWindowSet(uint32_t va, uint32_t pitch) { (void)va; (void)pitch; }
+/* The software-method interrupt (nv2a_swmethod.c) and the stall snapshot's
+ * frame note: not linked here. */
+int xbox_Nv2aSwMethodEnabled(void) { return 0; }
+int xbox_Nv2aSwMethodRaise(uint32_t subch, uint32_t method, uint32_t param,
+                           uint32_t timeout_ms)
+{ (void)subch; (void)method; (void)param; (void)timeout_ms; return 0; }
+void recomp_snapshot_note_frame(void) {}
 void xbox_FramebufferWindowSetAA(uint32_t sy) { (void)sy; }
 uint32_t xbox_Nv2aFenceWordVa(void) { return 0; }
 int nv2a_pb_dma_walk(void) { return 1; }

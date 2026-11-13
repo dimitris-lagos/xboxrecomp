@@ -45,6 +45,7 @@ static uint8_t s_mem[MEM_BYTES];
 
 /* ---- what the executor expects the runtime to provide ------------------ */
 ptrdiff_t xbox_GetMemoryOffset(void) { return (ptrdiff_t)s_mem; }
+uint32_t g_xbox_contig_size = 64u << 20;   /* the runtime's contiguous window (kernel.h) */
 uint32_t g_xbox_image_lo, g_xbox_image_hi;
 uint32_t g_xbox_stack_base, g_xbox_stack_size;
 uint32_t xbox_ContiguousAllocatedBytes(void) { return 0; }
@@ -70,6 +71,8 @@ int xbox_Nv2aSwMethodRaise(uint32_t subch, uint32_t method, uint32_t param,
                            uint32_t timeout_ms)
 { (void)subch; (void)method; (void)param; (void)timeout_ms; return 0; }
 void recomp_snapshot_note_frame(void) {}
+/* The host sampler (host_sampler.c) marks frames for its profile: not linked here. */
+void host_sampler_mark(uint32_t tag) { (void)tag; }
 /* Incidents (recomp_incident.c): off here, no collector runs. */
 int xbox_IncidentOn(void) { return 0; }
 void xbox_IncidentRegister(void (*fn)(const char *dir, const char *reason)) { (void)fn; }

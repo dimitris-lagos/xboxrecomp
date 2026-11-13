@@ -238,6 +238,11 @@ const uint8_t *guest_dirty_base(void)
     return s_view;
 }
 
+size_t guest_dirty_size(void)
+{
+    return s_gen ? s_pages * GD_PAGE : 0;
+}
+
 int guest_dirty_changed(const void *p, size_t n, uint64_t sig)
 {
     size_t a, b;
@@ -306,6 +311,7 @@ int guest_dirty_page_range(const void *p, size_t n, size_t *first, size_t *last,
 uint32_t guest_dirty_page_gen(size_t page) { (void)page; return 0; }
 void guest_dirty_watch_pages(size_t first, size_t last) { (void)first; (void)last; }
 const uint8_t *guest_dirty_base(void) { return NULL; }
+size_t guest_dirty_size(void) { return 0; }
 uint64_t guest_dirty_faults(void) { return 0; }
 unsigned guest_dirty_page_state(size_t page) { (void)page; return 0; }
 

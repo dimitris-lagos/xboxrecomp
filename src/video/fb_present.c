@@ -47,6 +47,9 @@
 #include "../nv2a/nv2a_mmio_hook.h"
 #include "../platform/host_thread_name.h"
 
+/* The contiguous window's size (kernel.h): 64 MB, 128 MB with a devkit's RAM. */
+extern uint32_t g_xbox_contig_size;
+
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 
 static volatile LONG s_fb_running;
@@ -103,7 +106,7 @@ static void fb_overlay(void)
         uint8_t *snapshot;
 
         if (!(regs[NV_PVIDEO_BUFFER / 4] & (1u << (bank * 4u)))) continue;
-        if (!bytes || physical + bytes > 0x04000000u) continue;
+        if (!bytes || physical + bytes > g_xbox_contig_size) continue;
         va = (uintptr_t)(0x80000000u + (uint32_t)physical) +
              (uintptr_t)xbox_GetMemoryOffset();
         if (!VirtualQuery((const void *)va, &mapping, sizeof(mapping)) ||

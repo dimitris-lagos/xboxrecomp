@@ -58,6 +58,8 @@ uint32_t guest_dirty_page_gen(size_t page);
 void guest_dirty_watch_pages(size_t first, size_t last);
 /* The window's first byte (the main view). */
 const uint8_t *guest_dirty_base(void);
+/* The window's size in bytes (0 when nothing is tracked). */
+size_t guest_dirty_size(void);
 
 /* Faults served since init: the cost of tracking. */
 uint64_t guest_dirty_faults(void);

@@ -8411,7 +8411,8 @@ static HANDLE ke_guest_event(uint32_t guest_va, int *type)
         return NULL;
     if (guest_va < 0x10000u || (guest_va & 3u))
         return NULL;
-    if (guest_va >= 0x04000000u && (guest_va < 0x80000000u || guest_va >= 0x84000000u)
+    if (guest_va >= 0x04000000u
+            && (guest_va < XBOX_CONTIG_BASE || guest_va - XBOX_CONTIG_BASE >= XBOX_CONTIG_SIZE)
             && !guest_vmem_committed(guest_va, 16))
         return NULL;     /* RAM, the contiguous window, or committed pages above RAM */
     hdr = BRIDGE_MEM32(guest_va);
