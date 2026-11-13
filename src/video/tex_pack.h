@@ -17,7 +17,8 @@
  * from it. Sampling uses normalised coordinates, so a larger image (an
  * upscale) maps onto the same surface.
  *
- * Both off unless set; the hash is computed only then. Windows (WIC).
+ * Both off unless set ("0" and "off" count as not set); the hash is computed
+ * only then. Windows (WIC).
  */
 #ifndef XBOXRECOMP_TEX_PACK_H
 #define XBOXRECOMP_TEX_PACK_H

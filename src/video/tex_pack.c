@@ -28,6 +28,12 @@ static char s_dump_dir[MAX_PATH], s_pack_dir[MAX_PATH];
 static int s_env_read;
 static ULONGLONG s_t0;          /* dump.csv's time origin */
 
+/* Set, and not "0" or "off" (what a settings window stores for none). */
+static int env_dir(const char *v)
+{
+    return v && *v && strcmp(v, "0") != 0 && _stricmp(v, "off") != 0;
+}
+
 static void read_env(void)
 {
     const char *d, *p;
@@ -37,13 +43,13 @@ static void read_env(void)
     s_env_read = 1;
     d = getenv("RECOMP_TEX_DUMP_DIR");
     p = getenv("RECOMP_TEX_PACK");
-    if (d && *d) {
+    if (env_dir(d)) {
         snprintf(s_dump_dir, sizeof s_dump_dir, "%s", d);
         CreateDirectoryA(s_dump_dir, NULL);
         s_t0 = GetTickCount64();
         fprintf(stderr, "  [TEXPACK] dumping textures to %s\n", s_dump_dir);
     }
-    if (p && *p)
+    if (env_dir(p))
         snprintf(s_pack_dir, sizeof s_pack_dir, "%s", p);
 }
 
