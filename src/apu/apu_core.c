@@ -92,6 +92,7 @@ extern uint32_t g_xbox_image_lo, g_xbox_image_hi;
 extern uint32_t xbox_ContiguousAllocatedBytes(void);
 extern size_t g_xbox_total_ram;
 extern size_t g_xbox_map_size;     /* host mapping; 0 means same as RAM */
+extern uint32_t g_xbox_contig_size; /* the contiguous window: 64 MB, or RAM's 128 MB */
 
 /* How far up the host actually mapped guest RAM: the map size when it was
  * set apart from the RAM size (xbox_SetMapSize), else the RAM size. */
@@ -118,8 +119,17 @@ uint8_t *mcpx_apu_phys(uint64_t addr)
      * read code as PCM: full-scale white noise on every effect, and music
      * that lost its upper half each time its ring crossed the boundary.
      * There is no window up here, so it is RAM as far as the host mapped it;
-     * only above that does the address wrap. */
+     * only above that does the address wrap.
+     * Where the contiguous window is as large as RAM (128 MB), the allocator
+     * also hands out pages above 64 MB, and DirectSound's buffers can be
+     * among them: a page in use there is the window, as below. Read as RAM,
+     * the voices played whatever the heap held at that address -- clipping
+     * noise from the start of a race. */
     if (a >= (64u << 20)) {
+        if (xbox_PhysRamNamedAt(a))
+            return g_apu_ram_ptr + a;
+        if (a < g_xbox_contig_size && xbox_ContiguousPageMap()[a >> 12])
+            return g_apu_ram_ptr + 0x80000000u + a;
         if (a < apu_mapped_ram())
             return g_apu_ram_ptr + a;
         return g_apu_ram_ptr + (a & 0x03FFFFFFu);
@@ -163,10 +173,13 @@ const char *mcpx_apu_phys_class(uint64_t addr)
     uint32_t alias = xbox_PhysRamAlias();
     if (alias && a >= alias && a - alias < (64u << 20))
         return "named";
-    if (a >= (64u << 20))
-        return a < apu_mapped_ram() ? "ram" : "wrap";
     if (xbox_PhysRamNamedAt(a))
         return "named";
+    if (a >= (64u << 20)) {
+        if (a < g_xbox_contig_size && xbox_ContiguousPageMap()[a >> 12])
+            return "win";
+        return a < apu_mapped_ram() ? "ram" : "wrap";
+    }
     if (xbox_ContiguousPageMap()[a >> 12])
         return "win";
     if (a >= g_xbox_image_lo && a < g_xbox_image_hi)
