@@ -56,9 +56,15 @@ static ptrdiff_t g_memory_offset = 0;  /* actual_base - XBOX_BASE_ADDRESS */
 size_t g_xbox_total_ram = XBOX_TOTAL_RAM;
 size_t g_xbox_map_size = 0;   /* 0 = same as RAM */
 
+/* The contiguous window follows physical RAM (see kernel.h). */
+uint32_t g_xbox_contig_size = 64u * 1024u * 1024u;
+
 void xbox_SetTotalRam(size_t bytes)
 {
     g_xbox_total_ram = bytes;
+    g_xbox_contig_size = bytes < 64u * 1024u * 1024u ? 64u * 1024u * 1024u
+                       : bytes > XBOX_CONTIG_SIZE_MAX ? XBOX_CONTIG_SIZE_MAX
+                       : (uint32_t)bytes;
 }
 
 
@@ -288,6 +294,29 @@ static uint64_t ext_vma_span(uint64_t mirror_top)
     return GUEST_VMEM_TOP - mirror_top;
 }
 
+/* How many wrap mirrors to map for `ram_size` bytes of RAM.
+ *
+ * XBOX_NUM_MIRRORS is the count at 64 MB, where the mirrors end at guest
+ * 0x74000000 and RECOMP_EXT_VMA tracks the range above them. At the same count
+ * a larger RAM (128 MB, the devkit size) pushes the top of the mirrors past
+ * user space, so the tracker has no room, and with it goes the rule that a
+ * small reservation gets a 64 KB granule of its own. A title whose small-block
+ * allocator keeps a flag per granule (Forza Motorsport) then frees a heap block
+ * as a pool page and corrupts its heap.
+ *
+ * So with RECOMP_EXT_VMA the mirrors stop at or below where they stop at 64 MB,
+ * whatever the RAM size. Without it nothing changes. */
+static int layout_num_mirrors(size_t ram_size)
+{
+    uint64_t top = (uint64_t)XBOX_TOTAL_RAM * (1u + XBOX_NUM_MIRRORS);
+    uint64_t n;
+
+    if (!getenv("RECOMP_EXT_VMA") || ram_size <= XBOX_TOTAL_RAM)
+        return XBOX_NUM_MIRRORS;
+    n = top / ram_size;
+    return n > 1 ? (int)(n - 1) : 0;
+}
+
 /* Map a view of `mapping` at a fixed host address. On Windows, inside the
  * reserved window, the view replaces the placeholder there. Elsewhere this is
  * the MapViewOfFileEx call it always was. */
@@ -337,7 +366,7 @@ static void *layout_commit_at(void *addr, size_t size)
  *    else is likely to allocate 4 GB of address space in between. */
 static void *win_reserve_guest_window(HANDLE mapping, size_t ram_size)
 {
-    size_t span = ram_size * (size_t)(1 + XBOX_NUM_MIRRORS);
+    size_t span = ram_size * (size_t)(1 + layout_num_mirrors(ram_size));
     size_t window = span > WIN_GUEST_WINDOW ? span : (size_t)WIN_GUEST_WINDOW;
     HMODULE kb = GetModuleHandleA("kernelbase.dll");
     void *ram;
@@ -3262,7 +3291,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
          * above 4 GB, which is why Half-Life 2 (768 MB) never saw it. Doing
          * this on Windows needs placeholder reservations (VirtualAlloc2),
          * which is what RECOMP_WIN_PLACEHOLDER above does. */
-        g_span_size = g_memory_size * (size_t)(1 + XBOX_NUM_MIRRORS);
+        g_span_size = g_memory_size * (size_t)(1 + layout_num_mirrors(g_memory_size));
         /* Stop below the contiguous window: at 128 MB the span would
          * otherwise run to 0xE8000000 and hold 0x80000000 against it. */
         if (g_span_size > XBOX_CONTIG_BASE)
@@ -4077,6 +4106,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
      */
     {
         int mirrors_ok = 0;
+        int num_mirrors = layout_num_mirrors(g_memory_size);
         /* The tiled aperture is a specific architectural alias -- physical RAM
          * a second time at 0xF0000000, which is where titles render -- while
          * these mirrors are a generic emulation of the address wrap. When the
@@ -4091,7 +4121,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
         uint64_t tiled_lo = XBOX_TILED_BASE;
         uint64_t tiled_hi = tiled_lo + xbox_TiledApertureSize();
 
-        for (int m = 0; m < XBOX_NUM_MIRRORS; m++) {
+        for (int m = 0; m < num_mirrors; m++) {
             uintptr_t mirror_base = (uintptr_t)g_memory_base +
                                     (uintptr_t)(m + 1) * g_memory_size;
             uint64_t guest_lo = (uint64_t)(m + 1) * g_memory_size;
@@ -4139,7 +4169,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
             }
         }
         fprintf(stderr, "  RAM mirror: %d/%d views mapped (covers %d MB)\n",
-                mirrors_ok, XBOX_NUM_MIRRORS,
+                mirrors_ok, num_mirrors,
                 (int)((mirrors_ok + 1) * g_memory_size / (1024 * 1024)));
     }
 
@@ -4147,7 +4177,8 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
      * high address. RECOMP_EXT_VMA; a no-op without it. Straight after the
      * mirrors, while a fixed host address is still likely to be free. */
     {
-        uint64_t mirror_top = (uint64_t)g_memory_size * (1u + XBOX_NUM_MIRRORS);
+        uint64_t mirror_top = (uint64_t)g_memory_size
+                            * (1u + (unsigned)layout_num_mirrors(g_memory_size));
         uint64_t ext = ext_vma_span(mirror_top);
 
         /* guest_vmem reserves its range itself, with a plain fixed-address
@@ -4730,6 +4761,7 @@ void xbox_FreeThreadStack(uint32_t stack_top)
  * Locked: textures are created from loader threads as well as the main one. */
 #define CONTIG_PAGE       4096u
 #define CONTIG_PAGES      (XBOX_CONTIG_SIZE / CONTIG_PAGE)
+#define CONTIG_PAGES_MAX  (XBOX_CONTIG_SIZE_MAX / CONTIG_PAGE)   /* table sizes */
 #define CONTIG_USABLE     ((XBOX_CONTIG_SIZE - XBOX_GPU_INSTANCE_DEFAULT) / CONTIG_PAGE)
 
 /* The last megabyte below 16 MB is kept for requests that must sit there.
@@ -4764,9 +4796,9 @@ void xbox_FreeThreadStack(uint32_t stack_top)
  * addresses needs. */
 #define CONTIG_RESERVED   2u
 
-static uint8_t  g_contig_used[CONTIG_PAGES] = { CONTIG_RESERVED };
+static uint8_t  g_contig_used[CONTIG_PAGES_MAX] = { CONTIG_RESERVED };
                                                /* 1 = page belongs to a block */
-static uint32_t g_contig_len[CONTIG_PAGES];    /* pages, at a block's first page */
+static uint32_t g_contig_len[CONTIG_PAGES_MAX];    /* pages, at a block's first page */
 static uint32_t g_contig_pages_in_use;
 static uint32_t g_contig_high = CONTIG_PAGE;   /* high-water mark, bytes */
 static uint32_t g_contig_first_free = 1;       /* no free page below this */
@@ -5103,7 +5135,7 @@ uint32_t xbox_ContiguousInUseBytes(void)
  * pass late (or a cleared one a pass early); the title fills a buffer after
  * naming it and frees it after stopping the voice, so a stale read costs at
  * most one pass of one voice. */
-static volatile uint8_t g_phys_ram_named[CONTIG_PAGES];
+static volatile uint8_t g_phys_ram_named[CONTIG_PAGES_MAX];
 
 /* The heap block holding `va`, live or free, or -1 when none does. Index
  * order is address order (empty slots keep the address they had), so the

@@ -402,7 +402,12 @@ typedef VOID (__stdcall *PXBOX_SYSTEM_ROUTINE)(PVOID StartContext);
  * MmClaimGpuInstanceMemory reports GPU instance memory at its top. Shared so
  * the layout and the bridges cannot disagree about where it is. */
 #define XBOX_CONTIG_BASE 0x80000000u
-#define XBOX_CONTIG_SIZE (64u * 1024u * 1024u)
+/* The window covers physical RAM: 64 MB on a retail console, 128 MB on a
+ * debug kit (xbox_SetTotalRam before xbox_MemoryLayoutInit). Tables sized at
+ * build time use the largest. */
+#define XBOX_CONTIG_SIZE_MAX (128u * 1024u * 1024u)
+extern uint32_t g_xbox_contig_size;
+#define XBOX_CONTIG_SIZE g_xbox_contig_size
 
 /* Default GPU instance size, used when a caller asks to claim everything. */
 #define XBOX_GPU_INSTANCE_DEFAULT (128u * 1024u)
