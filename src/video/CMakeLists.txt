@@ -16,6 +16,7 @@ if(TARGET xbox_d3d8)
 endif()
 if(WIN32)
     # gpu_present.c: the framebuffer window's D3D11 presenter.
+    # tex_pack.c: its texture dumps and replacement packs (WIC: windowscodecs).
     # nv2a_d3d11.c: the pushbuffer executor's D3D11 back end
     # (RECOMP_NV2A_BACKEND=d3d11); it implements src/kernel/nv2a_gpu_backend.h
     # and calls back into xbox_kernel, which the umbrella target links.
@@ -23,11 +24,11 @@ if(WIN32)
     # (launcher_pad_win32.c: its Controller tab; tab control from comctl32).
     # perf_overlay.cpp: the performance overlay (Direct2D / DirectWrite, C++).
     enable_language(CXX)
-    target_sources(xbox_video PRIVATE gpu_present.c nv2a_d3d11.c launcher_win32.c launcher_pad_win32.c
+    target_sources(xbox_video PRIVATE gpu_present.c nv2a_d3d11.c tex_pack.c launcher_win32.c launcher_pad_win32.c
                                        perf_overlay.cpp)
     target_include_directories(xbox_video PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../kernel)
     target_link_libraries(xbox_video PUBLIC mfplat mfreadwrite mfuuid mf ole32
-                          d3d11 dxgi dxguid d3dcompiler d2d1 dwrite pdh comctl32)
+                          d3d11 dxgi dxguid d3dcompiler d2d1 dwrite pdh comctl32 windowscodecs)
 else()
     # The framebuffer window on POSIX hosts: SDL2, on the process main thread
     # (fb_present_sdl.c), which then also pumps the events the game
