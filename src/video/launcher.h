@@ -24,6 +24,16 @@ int recomp_launcher_run(const char *title);
  * title project then picks its own variable time step). */
 int recomp_launcher_unlocked(void);
 
+/* A setting of the title's own, listed under "Game" on the first page. Call
+ * before recomp_launcher_run, with strings that outlive it. The choice is
+ * kept in the ini ([game] key) and, when the title starts, set as the
+ * environment variable env to values[choice]. Without a saved choice the
+ * list starts at the value env already holds, else at the first entry.
+ * Returns 0 when the list is full or the arguments are unusable. */
+int recomp_launcher_add_title_setting(const char *label, const char *key, const char *env,
+                                      const char *const *names, const char *const *values,
+                                      int count);
+
 #ifdef __cplusplus
 }
 #endif

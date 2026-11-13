@@ -92,6 +92,42 @@ static Setting s_set[S_COUNT] = {
       { "On (crash, stall, GPU loss, F10)", "Off" }, { "on", "off" }, 2, 0, NULL },
 };
 
+/* The title's own settings (recomp_launcher_add_title_setting), listed after
+ * the runtime's under their own heading and saved in the [game] section. */
+#define TITLE_SET_MAX 8
+static Setting s_tset[TITLE_SET_MAX];
+static const char *s_tset_env[TITLE_SET_MAX];
+static int s_tset_n;
+#define ALL_COUNT (S_COUNT + s_tset_n)
+
+static Setting *setting_at(int i)
+{
+    return i < S_COUNT ? &s_set[i] : &s_tset[i - S_COUNT];
+}
+
+int recomp_launcher_add_title_setting(const char *label, const char *key, const char *env,
+                                      const char *const *names, const char *const *values,
+                                      int count)
+{
+    Setting *s;
+    int k;
+
+    if (s_tset_n >= TITLE_SET_MAX || !label || !key || !env || !names || !values
+        || count < 1 || count > 24)
+        return 0;
+    s = &s_tset[s_tset_n];
+    memset(s, 0, sizeof *s);
+    s->label = label;
+    s->key = key;
+    for (k = 0; k < count; k++) {
+        s->names[k] = names[k];
+        s->values[k] = values[k];
+    }
+    s->count = count;
+    s_tset_env[s_tset_n++] = env;
+    return 1;
+}
+
 static char s_res_names[24][32], s_res_values[24][16];
 static char s_ini[MAX_PATH];
 static int s_result, s_unlocked;
@@ -191,6 +227,20 @@ static void load(void)
             if (!_stricmp(s->values[k], v))
                 s->sel = k;
     }
+    for (i = 0; i < s_tset_n; i++) {
+        Setting *s = &s_tset[i];
+        char v[64] = "";
+        GetPrivateProfileStringA("game", s->key, "", v, sizeof v, s_ini);
+        if (!*v) {
+            const char *e = getenv(s_tset_env[i]);
+            if (e)
+                snprintf(v, sizeof v, "%s", e);
+        }
+        s->sel = 0;
+        for (k = 0; k < s->count; k++)
+            if (!_stricmp(s->values[k], v))
+                s->sel = k;
+    }
     launcher_pad_load(s_ini);
 }
 
@@ -200,6 +250,9 @@ static void save(void)
     for (i = 0; i < S_COUNT; i++)
         WritePrivateProfileStringA("graphics", s_set[i].key,
                                    s_set[i].values[s_set[i].sel], s_ini);
+    for (i = 0; i < s_tset_n; i++)
+        WritePrivateProfileStringA("game", s_tset[i].key,
+                                   s_tset[i].values[s_tset[i].sel], s_ini);
 }
 
 static void apply(void)
@@ -224,6 +277,14 @@ static void apply(void)
     if (unlocked)
         _putenv_s("RECOMP_FLIP_PACING", "0");
     s_unlocked = unlocked;
+    {
+        int i;
+        for (i = 0; i < s_tset_n; i++) {
+            _putenv_s(s_tset_env[i], s_tset[i].values[s_tset[i].sel]);
+            fprintf(stderr, "  [LAUNCHER] %s: %s (%s)\n", s_tset[i].label,
+                    s_tset[i].values[s_tset[i].sel], s_tset_env[i]);
+        }
+    }
     fprintf(stderr, "  [LAUNCHER] %s %s %s, %s, AA %s, anisotropic %s, %s, vsync %s (%s)\n",
             s_set[S_API].values[s_set[S_API].sel], res, s_set[S_ASPECT].values[s_set[S_ASPECT].sel],
             s_set[S_DISPLAY].values[s_set[S_DISPLAY].sel], s_set[S_AA].values[s_set[S_AA].sel],
@@ -236,7 +297,7 @@ static void apply(void)
 #define ID_TABS 102
 
 /* The Graphics page's controls, shown while its tab is selected. */
-static HWND s_gfx_ctl[S_COUNT * 2 + SECTION_COUNT * 2];
+static HWND s_gfx_ctl[(S_COUNT + TITLE_SET_MAX) * 2 + (SECTION_COUNT + 1) * 2];
 static int s_gfx_n;
 static HWND s_tabs;
 
@@ -249,7 +310,7 @@ static HWND s_tabs;
 #define COL_HEAD     RGB(0, 95, 184)
 static HFONT s_font_title, s_font_head;
 static HBRUSH s_br_band, s_br_foot, s_br_page;
-static HWND s_heads[SECTION_COUNT], s_play, s_exit;
+static HWND s_heads[SECTION_COUNT + 1], s_play, s_exit;   /* + the title's "Game" */
 static int s_band_h, s_foot_h, s_pad;
 static char s_title[128];
 
@@ -307,8 +368,9 @@ static LRESULT CALLBACK launcher_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             || LOWORD(wp) == IDCANCEL) {
             s_result = LOWORD(wp) == ID_PLAY || LOWORD(wp) == IDOK;
             if (s_result) {
-                for (i = 0; i < S_COUNT; i++)
-                    s_set[i].sel = (int)SendMessageA(s_set[i].combo, CB_GETCURSEL, 0, 0);
+                for (i = 0; i < ALL_COUNT; i++)
+                    setting_at(i)->sel = (int)SendMessageA(setting_at(i)->combo, CB_GETCURSEL,
+                                                           0, 0);
                 launcher_pad_save(s_ini);
             }
             DestroyWindow(hwnd);
@@ -335,8 +397,8 @@ static LRESULT CALLBACK launcher_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_CTLCOLORSTATIC:
         SetBkMode((HDC)wp, TRANSPARENT);
-        for (i = 0; i < SECTION_COUNT; i++)
-            if ((HWND)lp == s_heads[i])
+        for (i = 0; i < SECTION_COUNT + 1; i++)
+            if (s_heads[i] && (HWND)lp == s_heads[i])
                 SetTextColor((HDC)wp, COL_HEAD);
         return (LRESULT)s_br_page;
     case WM_CTLCOLORBTN:
@@ -391,8 +453,8 @@ static int show(const char *title)
     if (page_w < lw + cw + pad * 2)
         page_w = lw + cw + pad * 2;
     page_h = launcher_pad_height(page_w, dpi);
-    if (page_h < rh * S_COUNT + hh * SECTION_COUNT)
-        page_h = rh * S_COUNT + hh * SECTION_COUNT;
+    if (page_h < rh * ALL_COUNT + hh * (SECTION_COUNT + (s_tset_n > 0)))
+        page_h = rh * ALL_COUNT + hh * (SECTION_COUNT + (s_tset_n > 0));
     top = s_band_h + pad + th + pad / 2;
     ZeroMemory(&ncm, sizeof ncm);
     ncm.cbSize = sizeof ncm;
@@ -446,11 +508,14 @@ static int show(const char *title)
     s_gfx_n = 0;
     y = top;
     sec = 0;
-    for (i = 0; i < S_COUNT; i++) {
+    for (i = 0; i < ALL_COUNT; i++) {
+        Setting *s = setting_at(i);
         HWND l;
-        if (sec < SECTION_COUNT && s_sections[sec].first == i) {
+        if ((sec < SECTION_COUNT && s_sections[sec].first == i)
+            || (sec == SECTION_COUNT && i == S_COUNT)) {
             HWND line;
-            s_heads[sec] = CreateWindowA("STATIC", s_sections[sec].title,
+            s_heads[sec] = CreateWindowA("STATIC",
+                                         sec < SECTION_COUNT ? s_sections[sec].title : "Game",
                                          WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
                                          pad, y + MulDiv(8, dpi, 96), page_w,
                                          hh - MulDiv(12, dpi, 96), hwnd, NULL, wc.hInstance, NULL);
@@ -463,22 +528,22 @@ static int show(const char *title)
             y += hh;
             sec++;
         }
-        l = CreateWindowA("STATIC", s_set[i].label, WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
+        l = CreateWindowA("STATIC", s->label, WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
                           pad + MulDiv(10, dpi, 96), y + MulDiv(8, dpi, 96), lw, rh,
                           hwnd, NULL, wc.hInstance, NULL);
         SendMessageA(l, WM_SETFONT, (WPARAM)font, TRUE);
-        s_set[i].combo = CreateWindowA("COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP
-                                       | WS_VSCROLL | CBS_DROPDOWNLIST,
-                                       pad + page_w - cw, y + MulDiv(3, dpi, 96), cw,
-                                       MulDiv(300, dpi, 96), hwnd, NULL, wc.hInstance, NULL);
+        s->combo = CreateWindowA("COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP
+                                 | WS_VSCROLL | CBS_DROPDOWNLIST,
+                                 pad + page_w - cw, y + MulDiv(3, dpi, 96), cw,
+                                 MulDiv(300, dpi, 96), hwnd, NULL, wc.hInstance, NULL);
         s_gfx_ctl[s_gfx_n++] = l;
-        s_gfx_ctl[s_gfx_n++] = s_set[i].combo;
-        SendMessageA(s_set[i].combo, WM_SETFONT, (WPARAM)font, TRUE);
-        for (k = 0; k < s_set[i].count; k++)
-            SendMessageA(s_set[i].combo, CB_ADDSTRING, 0, (LPARAM)s_set[i].names[k]);
-        SendMessageA(s_set[i].combo, CB_SETCURSEL, s_set[i].sel, 0);
-        if (s_set[i].count < 2)
-            EnableWindow(s_set[i].combo, FALSE);
+        s_gfx_ctl[s_gfx_n++] = s->combo;
+        SendMessageA(s->combo, WM_SETFONT, (WPARAM)font, TRUE);
+        for (k = 0; k < s->count; k++)
+            SendMessageA(s->combo, CB_ADDSTRING, 0, (LPARAM)s->names[k]);
+        SendMessageA(s->combo, CB_SETCURSEL, s->sel, 0);
+        if (s->count < 2)
+            EnableWindow(s->combo, FALSE);
         y += rh;
     }
     launcher_pad_create(hwnd, font, pad, top, page_w, dpi);
