@@ -470,6 +470,25 @@ void tex_pack_dump(const char *name, const uint32_t *bgra, uint32_t w, uint32_t 
     LeaveCriticalSection(&s_q_cs);
 }
 
+void tex_pack_dump_bytes(const char *name, const void *data, size_t n)
+{
+    static int on = -1;
+    char path[MAX_PATH];
+    FILE *f;
+
+    if (on < 0) {
+        const char *e = getenv("RECOMP_TEX_DUMP_RAW");
+        on = e && *e && *e != '0';
+    }
+    if (!on || !tex_pack_dump_on())
+        return;
+    snprintf(path, sizeof path, "%s\\%s.bin", s_dump_dir, name);
+    if ((f = fopen(path, "wb")) != NULL) {
+        fwrite(data, 1, n, f);
+        fclose(f);
+    }
+}
+
 void tex_pack_flush(void)
 {
     static LONG done;

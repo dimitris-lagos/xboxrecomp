@@ -1080,6 +1080,18 @@ uint32_t nv2a_gpu_texture_face_stride(const Nv2aGpuTexture *tex)
     return tex_face_stride(&t);
 }
 
+/* Bytes of level 0 alone: the image as stored, without the smaller levels
+ * or the cube-face alignment (what names a texture in a pack, tex_pack.h). */
+uint32_t nv2a_gpu_texture_level0_bytes(const Nv2aGpuTexture *tex)
+{
+    Texture t;
+
+    memset(&t, 0, sizeof t);
+    t.width = tex->width; t.height = tex->height; t.pitch = tex->pitch;
+    t.color = tex->color; t.levels = 1; t.depth = tex->depth;
+    return tex_face_stride_raw(&t);
+}
+
 /* Face `face` (0..5: +X -X +Y -Y +Z -Z) of a cube texture, level 0. */
 int nv2a_gpu_decode_texture_face(const Nv2aGpuTexture *tex, uint32_t face,
                                  uint32_t *argb_out)

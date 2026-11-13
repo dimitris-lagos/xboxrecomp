@@ -2627,10 +2627,13 @@ static TexEntry *tex_slot_take(void)
 static struct { char name[48]; ID3D11ShaderResourceView *srv; int rshift; } s_packed[MAX_PACKED];
 static uint32_t s_packed_n, s_packed_old;
 
-static ID3D11ShaderResourceView *packed_view(const char *name, uint32_t width, int *rshift)
+static ID3D11ShaderResourceView *packed_view(const char *name, uint32_t width, uint32_t depth,
+                                             int *rshift)
 {
     D3D11_TEXTURE2D_DESC td;
+    D3D11_TEXTURE3D_DESC vd;
     ID3D11Texture2D *tex = NULL;
+    ID3D11Texture3D *vol = NULL;
     ID3D11ShaderResourceView *srv = NULL;
     uint32_t i, iw = 0, ih = 0, *px;
     int shift = 0;
@@ -2643,7 +2646,27 @@ static ID3D11ShaderResourceView *packed_view(const char *name, uint32_t width, i
     if (!tex_pack_has(name))
         return NULL;
     px = tex_pack_load(name, &iw, &ih);
-    if (px) {
+    if (px && depth > 1) {
+        /* A volume: its slices one under the other, as the dump writes it;
+         * one level, as the title's car liveries (clean and worn) have. */
+        if (ih % depth == 0) {
+            ZeroMemory(&vd, sizeof vd);
+            vd.Width = iw; vd.Height = ih / depth; vd.Depth = depth; vd.MipLevels = 1;
+            vd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            vd.Usage = D3D11_USAGE_DEFAULT;
+            vd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            if (SUCCEEDED(ID3D11Device_CreateTexture3D(s_dev, &vd, NULL, &vol))
+                && SUCCEEDED(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)vol,
+                                                                   NULL, &srv)))
+                ID3D11DeviceContext_UpdateSubresource(s_ctx, (ID3D11Resource *)vol, 0, NULL, px,
+                                                      iw * 4, iw * (ih / depth) * 4);
+            if (vol)
+                ID3D11Texture3D_Release(vol);   /* the view holds it */
+        }
+        free(px);
+        fprintf(stderr, "  [TEXPACK] %s: %ux%u image, %u slices%s\n", name, iw, ih, depth,
+                srv ? "" : " NOT USABLE (height not a multiple of the slices)");
+    } else if (px) {
         /* Level 0 from the image, the rest made from it on the GPU. */
         ZeroMemory(&td, sizeof td);
         td.Width = iw; td.Height = ih; td.MipLevels = 0; td.ArraySize = 1;
@@ -2680,9 +2703,10 @@ static ID3D11ShaderResourceView *packed_view(const char *name, uint32_t width, i
     return srv;
 }
 
-/* RECOMP_TEX_DUMP_DIR / RECOMP_TEX_PACK, for a 2D texture whose bytes are new
- * to the cache: written out once, and the pack's image handed out if it has
- * one. Costs nothing unless one of them is set. */
+/* RECOMP_TEX_DUMP_DIR / RECOMP_TEX_PACK, for a 2D or volume texture whose
+ * bytes are new to the cache: written out once (a volume's slices one under
+ * the other), and the pack's image handed out if it has one. Costs nothing
+ * unless one of them is set. */
 static ID3D11ShaderResourceView *pack_texture(const Nv2aGpuTexture *t, const uint8_t *mem, int *rshift)
 {
     static uint32_t *px;
@@ -2690,21 +2714,35 @@ static ID3D11ShaderResourceView *pack_texture(const Nv2aGpuTexture *t, const uin
     char name[48];
     int dump = tex_pack_dump_on(), load = tex_pack_load_on();
 
-    if ((!dump && !load) || t->cube || t->depth > 1)
+    uint32_t depth = t->depth > 1 ? t->depth : 1, n;
+    int pal;
+
+    if ((!dump && !load) || t->cube)
         return NULL;
+    /* Level 0 only: t->bytes runs to the cube-face alignment, past the
+     * texture into whatever the title put next, and the smaller levels may
+     * still be on their way while level 0 is drawn. */
+    n = nv2a_gpu_texture_level0_bytes(t);
+    if (!n || n > t->bytes)
+        n = t->bytes;
+    /* The palette only for the format that reads one (0x0B, 8-bit index):
+     * the register keeps the last palette the title set, so for any other
+     * format it would tie the name to whatever was drawn before. */
+    pal = t->color == 0x0B && t->palette;
     tex_pack_name(name, sizeof name, t->width, t->height, t->color,
-                  tex_pack_hash(mem + t->offset, t->bytes, t->palette ? mem + t->palette : NULL,
-                                t->palette ? 256u * 4u : 0u));
+                  tex_pack_hash(mem + t->offset, n, pal ? mem + t->palette : NULL,
+                                pal ? 256u * 4u : 0u));
     if (dump && !tex_pack_dumped(name)) {
-        size_t need = (size_t)t->width * t->height;
+        size_t need = (size_t)t->width * t->height * depth;
+        tex_pack_dump_bytes(name, mem + t->offset, n);
         if (need > px_n) {
             uint32_t *p = (uint32_t *)realloc(px, need * 4);
             if (p) { px = p; px_n = need; }
         }
         if (need <= px_n && nv2a_gpu_decode_texture(t, px))
-            tex_pack_dump(name, px, t->width, t->height, t->color, t->offset, s_frame);
+            tex_pack_dump(name, px, t->width, t->height * depth, t->color, t->offset, s_frame);
     }
-    return load ? packed_view(name, t->width, rshift) : NULL;
+    return load ? packed_view(name, t->width, depth, rshift) : NULL;
 }
 
 static TexEntry *texture_entry(const Nv2aGpuTexture *t)
@@ -2780,7 +2818,7 @@ static TexEntry *texture_entry(const Nv2aGpuTexture *t)
             e->rshift = rshift;
             e->offset = t->offset; e->color = t->color; e->width = t->width;
             e->height = t->height; e->pitch = t->pitch; e->palette = t->palette;
-            e->depth = 1;
+            e->depth = t->depth > 1 ? t->depth : 1;
             e->levels = levels;
             e->hash = h;
             e->watched = watched; e->sig = sig; e->psig = psig;

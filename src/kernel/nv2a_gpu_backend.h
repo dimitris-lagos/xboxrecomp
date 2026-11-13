@@ -208,6 +208,8 @@ int nv2a_gpu_decode_texture_level(const Nv2aGpuTexture *tex, uint32_t level,
 int nv2a_gpu_decode_texture_face(const Nv2aGpuTexture *tex, uint32_t face,
                                  uint32_t *argb_out);
 uint32_t nv2a_gpu_texture_face_stride(const Nv2aGpuTexture *tex);
+/* Bytes of level 0 alone (no smaller levels, no face alignment). */
+uint32_t nv2a_gpu_texture_level0_bytes(const Nv2aGpuTexture *tex);
 
 /* One element of an attribute as floats, missing components (0, 0, 0, 1).
  * Returns 0 for a type the executor does not decode (out stays 0,0,0,1).

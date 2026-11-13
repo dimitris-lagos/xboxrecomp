@@ -2,8 +2,9 @@
  * Texture dumps and replacement packs for the GPU back end.
  *
  * A texture is named by its size, its NV097 colour format and a 64-bit hash of
- * its bytes as stored in guest memory (every level, and the palette of a P8
- * texture): "512x512-0C-0123456789abcdef". The name does not depend on where
+ * its level 0 as stored in guest memory (and the palette of an 8-bit indexed
+ * texture, the only format that reads one):
+ * "512x512-0C-0123456789abcdef". The name does not depend on where
  * the title put the texture, so a texture streamed in again at another address
  * keeps it.
  *
@@ -49,6 +50,10 @@ int tex_pack_dumped(const char *name);
  * go into dump.csv. Drops the texture (and says so once) when the queue is full. */
 void tex_pack_dump(const char *name, const uint32_t *bgra, uint32_t w, uint32_t h,
                    uint32_t format, uint32_t guest_va, uint32_t flip);
+
+/* With RECOMP_TEX_DUMP_RAW=1 as well: the bytes the name was made from, as
+ * <name>.bin beside the PNG (diagnosis: what changes between runs). */
+void tex_pack_dump_bytes(const char *name, const void *data, size_t n);
 
 /* 1 when the pack has an image for name (the folder is listed once). */
 int tex_pack_has(const char *name);
