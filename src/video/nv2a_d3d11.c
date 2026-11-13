@@ -2984,8 +2984,9 @@ static D3D11_TEXTURE_ADDRESS_MODE address(uint32_t a, uint32_t border)
     }
 }
 
-/* lod_bias: added to the mip level the sampler picks (D3D11 MipLODBias). */
-static ID3D11SamplerState *sampler_lod(const Nv2aGpuTexture *t, float lod_bias)
+/* lod_bias: added to the mip level the sampler picks (D3D11 MipLODBias);
+ * max_lod: the coarsest level it may pick. */
+static ID3D11SamplerState *sampler_lod_max(const Nv2aGpuTexture *t, float lod_bias, float max_lod)
 {
     D3D11_SAMPLER_DESC sd;
     uint32_t mag = (t->filter >> 24) & 0xF, min = (t->filter >> 16) & 0xFF;
@@ -3005,7 +3006,7 @@ static ID3D11SamplerState *sampler_lod(const Nv2aGpuTexture *t, float lod_bias)
     sd.BorderColor[2] = (float)(t->border & 0xFF) / 255.0f;
     sd.BorderColor[3] = (float)(t->border >> 24) / 255.0f;
     sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
-    sd.MaxLOD = mip ? D3D11_FLOAT32_MAX : 0.0f;
+    sd.MaxLOD = mip ? max_lod : 0.0f;
     sd.MipLODBias = mip ? lod_bias : 0.0f;
     if (s_aniso && lmin && mip) {
         sd.Filter = D3D11_FILTER_ANISOTROPIC;
@@ -3014,9 +3015,210 @@ static ID3D11SamplerState *sampler_lod(const Nv2aGpuTexture *t, float lod_bias)
     return get_samp(&sd);
 }
 
+static ID3D11SamplerState *sampler_lod(const Nv2aGpuTexture *t, float lod_bias)
+{
+    return sampler_lod_max(t, lod_bias, D3D11_FLOAT32_MAX);
+}
+
 static ID3D11SamplerState *sampler_for(const Nv2aGpuTexture *t)
 {
     return sampler_lod(t, 0.0f);
+}
+
+/* Alpha-test coverage across mip levels. A cut-out texture's smaller levels,
+ * as a title stores them (box-filtered alpha), keep a different share of
+ * texels above the alpha reference than its full-size level: in one measured
+ * title a sprite's coverage went 0.45 at level 5, 0.31 at 6, 0.50 at 7 and
+ * 0.00 at 8, and a fence's 0.85-0.89 at levels 0-6 and 1.00 (solid) at 7. As
+ * a model draws nearer the sampler walks down those levels: the cut-out shows
+ * as a block, vanishes, then shows again, and what is seen through a fence
+ * changes look with it. The console walks the same levels, at 480 lines
+ * further away, where little of it shows. For an alpha-tested draw the level
+ * is therefore held at the coarsest one whose coverage stays within half of
+ * the smaller of level 0's passing and cut-away shares (at least 0.02): found
+ * once per texture, compare function and reference from the stored levels
+ * (2D; BC alpha read in place, other formats through the level decoder),
+ * kept by address and the first bytes of the data.
+ * RECOMP_NV2A_D3D11_ATEST_COVERAGE=0 leaves the levels free, =log prints each
+ * decision. */
+#define ATC_SLOTS 4096
+typedef struct { uint32_t va, key, check0, check1; int8_t level; uint8_t used; } AtcEntry;
+static AtcEntry s_atc[ATC_SLOTS];
+static int s_atc_on = -1;
+static int s_atc_dbg;
+
+static void bc_block_alpha(const uint8_t *b, uint32_t color, uint8_t a[16])
+{
+    int i;
+    if (color == 0x0C) {                       /* DXT1: 1-bit alpha */
+        uint32_t c0 = b[0] | (b[1] << 8), c1 = b[2] | (b[3] << 8);
+        uint32_t idx = b[4] | (b[5] << 8) | (b[6] << 16) | ((uint32_t)b[7] << 24);
+        for (i = 0; i < 16; i++)
+            a[i] = (c0 <= c1 && ((idx >> (2 * i)) & 3) == 3) ? 0 : 255;
+    } else if (color == 0x0E) {                /* DXT3: 4-bit alpha */
+        for (i = 0; i < 16; i++)
+            a[i] = (uint8_t)(((b[i / 2] >> ((i & 1) * 4)) & 15) * 17);
+    } else {                                   /* DXT5: interpolated alpha */
+        uint32_t a0 = b[0], a1 = b[1], pal[8], k;
+        uint64_t bits = 0;
+        for (k = 0; k < 6; k++)
+            bits |= (uint64_t)b[2 + k] << (8 * k);
+        pal[0] = a0; pal[1] = a1;
+        if (a0 > a1) {
+            for (k = 1; k < 7; k++) pal[k + 1] = ((7 - k) * a0 + k * a1) / 7;
+        } else {
+            for (k = 1; k < 5; k++) pal[k + 1] = ((5 - k) * a0 + k * a1) / 5;
+            pal[6] = 0; pal[7] = 255;
+        }
+        for (i = 0; i < 16; i++)
+            a[i] = (uint8_t)pal[(bits >> (3 * i)) & 7];
+    }
+}
+
+/* -1: no limit; else the coarsest level an alpha-tested draw may use. */
+static int atest_max_level(const Nv2aGpuTexture *t, uint32_t func, uint32_t ref)
+{
+    const uint8_t *base;
+    uint32_t block, levels, key, h, lv, slot;
+    int bc;
+    static uint32_t *argb;                     /* a decoded level (other formats) */
+    static size_t argb_n;
+    float cov0 = -1.0f;
+    int best = -1;
+    AtcEntry *e;
+
+    if (s_atc_on < 0) {
+        const char *v = getenv("RECOMP_NV2A_D3D11_ATEST_COVERAGE");
+        s_atc_on = !(v && v[0] == '0');
+    }
+    {
+        /* RECOMP_NV2A_D3D11_ATEST_COVERAGE=log: why textures were left free. */
+        static int dbg = -1, shown;
+        if (dbg < 0) {
+            const char *v = getenv("RECOMP_NV2A_D3D11_ATEST_COVERAGE");
+            dbg = v && !_stricmp(v, "log");
+            s_atc_dbg = dbg;
+        }
+        if (dbg && shown < 80 && t->width >= 16 && t->height >= 16
+            && (func != 0x204 && func != 0x206 || t->cube || t->depth > 1
+                || mip_levels(t) < 2)) {
+            static uint32_t seen[80];
+            int k;
+            for (k = 0; k < shown && seen[k] != t->offset; k++)
+                ;
+            if (k == shown) {
+                seen[shown++] = t->offset;
+                fprintf(stderr, "  [NV2A-D3D11] alpha-tested texture %08X %ux%u fmt %02X func %X"
+                                " ref %u levels %u: left free\n", t->offset, t->width, t->height,
+                        t->color, func, ref, mip_levels(t));
+            }
+        }
+    }
+    if (!s_atc_on || t->cube || t->depth > 1)
+        return -1;
+    levels = mip_levels(t);
+    if (levels < 2)
+        return -1;
+    bc = bc_format(t) != DXGI_FORMAT_UNKNOWN;
+    block = t->color == 0x0C ? 8u : 16u;
+    base = (const uint8_t *)xbox_GetMemoryOffset() + t->offset;
+    /* Only the passing comparisons a cut-out uses: greater and greater or
+     * equal (the shader's 0x204, 0x206). */
+    if (func != 0x204 && func != 0x206)
+        return -1;
+    key = (t->width << 20) ^ (t->height << 8) ^ (t->color << 2) ^ (ref << 12) ^ levels
+          ^ (func << 24);
+    h = (t->offset * 0x9E3779B1u) ^ key;
+    for (slot = 0; slot < 8; slot++) {
+        e = &s_atc[(h + slot) & (ATC_SLOTS - 1)];
+        if (!e->used || (e->va == t->offset && e->key == key))
+            break;
+    }
+    if (slot == 8)
+        e = &s_atc[h & (ATC_SLOTS - 1)];     /* full: replace */
+    {
+        uint32_t c0, c1;
+        memcpy(&c0, base, 4);
+        memcpy(&c1, base + 4, 4);
+        if (e->used && e->va == t->offset && e->key == key && e->check0 == c0 && e->check1 == c1)
+            return e->level;
+        e->va = t->offset; e->key = key; e->check0 = c0; e->check1 = c1; e->used = 1;
+    }
+    for (lv = 0; lv < levels; lv++) {
+        uint32_t w = t->width >> lv ? t->width >> lv : 1;
+        uint32_t hh = t->height >> lv ? t->height >> lv : 1;
+        uint32_t bw = (w + 3) / 4, bh = (hh + 3) / 4, bx, by, pass = 0, total = 0;
+        float cov;
+        if (!bc) {
+            /* Any other format: the level as the upload decodes it. */
+            size_t i, n = (size_t)w * hh;
+            if (n > argb_n) {
+                uint32_t *q = (uint32_t *)realloc(argb, n * sizeof *argb);
+                if (!q)
+                    break;
+                argb = q;
+                argb_n = n;
+            }
+            if (!nv2a_gpu_decode_texture_level(t, lv, argb))
+                break;
+            for (i = 0; i < n; i++) {
+                uint32_t a = argb[i] >> 24;
+                pass += func == 0x204 ? a > ref : a >= ref;
+            }
+            total = (uint32_t)n;
+            bh = 0;                            /* no blocks to walk */
+        }
+        for (by = 0; by < bh; by++)
+            for (bx = 0; bx < bw; bx++) {
+                uint8_t a[16];
+                int i;
+                bc_block_alpha(base + (size_t)(by * bw + bx) * block, t->color, a);
+                for (i = 0; i < 16; i++) {
+                    if ((uint32_t)(i & 3) + bx * 4 >= w || (uint32_t)(i >> 2) + by * 4 >= hh)
+                        continue;
+                    total++;
+                    pass += func == 0x204 ? a[i] > ref : a[i] >= ref;
+                }
+            }
+        if (bc)
+            base += (size_t)bw * bh * block;
+        cov = total ? (float)pass / (float)total : 0.0f;
+        if (s_atc_dbg)
+            fprintf(stderr, "%s%.2f", lv ? " " : "  [NV2A-D3D11] coverage per level: ", cov);
+        if (lv == 0) {
+            cov0 = cov;
+            if (cov0 <= 0.0f || cov0 >= 1.0f)
+                break;                         /* nothing cut out: no limit */
+            best = 0;
+            continue;
+        }
+        {
+            /* Half of the smaller of what passes and what is cut away: a
+             * fence at 0.85 that turns solid (1.00) has lost all of its
+             * holes, and what stood behind it changes look. */
+            float side = cov0 < 1.0f - cov0 ? cov0 : 1.0f - cov0;
+            float tol = side * 0.5f > 0.02f ? side * 0.5f : 0.02f;
+            if (fabsf(cov - cov0) > tol)
+                break;
+        }
+        best = (int)lv;
+    }
+    if (best == (int)levels - 1)
+        best = -1;                             /* every level keeps it */
+    e->level = (int8_t)best;
+    if (s_atc_dbg)
+        fprintf(stderr, " -- %08X %ux%u fmt %02X func %X ref %u: limit %d\n", t->offset,
+                t->width, t->height, t->color, func, ref, best);
+    {
+        static int shown;
+        if (best >= 0 && shown < 30) {
+            shown++;
+            fprintf(stderr, "  [NV2A-D3D11] alpha-tested texture %08X %ux%u fmt %02X func %X ref %u:"
+                            " coverage %.2f at level 0, held to levels 0..%d of %u\n",
+                    t->offset, t->width, t->height, t->color, func, ref, cov0, best, levels);
+        }
+    }
+    return best;
 }
 
 /* ---- vertex programs ---------------------------------------------------- */
@@ -3797,8 +3999,30 @@ static int rc_setup(const Nv2aGpuDraw *d, const Target *c, ID3D11ShaderResourceV
          * the level back where the console's is, so what passes the test
          * is what passes on the console. */
         srvs[st] = s;
-        smps[st] = d->state->alpha_test_enable && s_atest_lod_bias != 0.0f
-                 ? sampler_lod(t, s_atest_lod_bias) : sampler_for(t);
+        if (d->state->alpha_test_enable) {
+            /* ... and no coarser than its alpha coverage holds
+             * (atest_max_level). Counted per 10 s for the run log: which
+             * cut-outs a title draws from BC data (the only kind measured)
+             * and which from other formats. */
+            static uint32_t n_lim, n_free, n_other;
+            static ULONGLONG next;
+            int maxlv = atest_max_level(t, d->state->alpha_func, d->state->alpha_ref & 0xFF);
+            if (maxlv >= 0) n_lim++;
+            else if (mip_levels(t) > 1) n_free++;
+            else n_other++;
+            if (GetTickCount64() >= next) {
+                if (next)
+                    fprintf(stderr, "  [NV2A-D3D11] alpha-tested texture uses in 10 s: %u held to"
+                                    " a level, %u with levels left free, %u with one level\n",
+                            n_lim, n_free, n_other);
+                next = GetTickCount64() + 10000;
+                n_lim = n_free = n_other = 0;
+            }
+            smps[st] = sampler_lod_max(t, s_atest_lod_bias,
+                                       maxlv >= 0 ? (float)maxlv : D3D11_FLOAT32_MAX);
+        } else {
+            smps[st] = sampler_for(t);
+        }
         r.ts[st][0] = ts[0]; r.ts[st][1] = ts[1];
     }
     upload(s_cb_rc, &r, sizeof r);
