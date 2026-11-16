@@ -54,6 +54,9 @@
  *      keep what is written. A host thread used to clear the bit, spinning a
  *      core for as long as the title ran; the page is now trapped and the
  *      write completes the flush.
+ *  10. (default too) Contiguous pages a title made read-only (MmSetAddressProtect)
+ *      and freed come back writable and zeroed, reused by the allocator or
+ *      asked for by physical range. Zeroing them faulted.
  *
  *   ext-vma       RECOMP_EXT_VMA=1. A title that reserves a specific address
  *                 above the RAM mirrors gets it, can commit inside it and use
