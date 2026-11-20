@@ -5,9 +5,11 @@
  * tabs: Video and audio, one label and one drop-down list (CBS_DROPDOWNLIST)
  * per setting under section headings; Controller (launcher_pad_win32.c); and
  * Diagnostics, the same kind of lists for logging, profiling and debugging
- * aids (the runtime's, then the title's own under "Game").
+ * aids (the runtime's, then the title's own under "Game"); and Files, the
+ * game folder, the save folder copied from the console and the console's key
+ * file, each a text box with a Browse button ([paths] section).
  * Play and Exit buttons on a band below. The settings are read from and saved to an
- * ini file ([graphics] and [controller] sections); the graphics ones are
+ * ini file ([graphics], [paths] and [controller] sections); the graphics ones are
  * applied as environment variables through _putenv_s, which updates both the
  * CRT's copy that getenv reads and the process environment, and the input
  * layer reads [controller] from the file named by RECOMP_SETTINGS.
@@ -17,6 +19,10 @@
 
 #include <windows.h>
 #include <commctrl.h>
+#include <commdlg.h>
+#include <shlobj.h>
+#include <io.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,7 +36,29 @@ typedef struct {
     int page;                /* the tab it is on: PAGE_VIDEO or PAGE_DIAG */
 } Setting;
 
-enum { PAGE_VIDEO, PAGE_PAD, PAGE_DIAG, PAGE_COUNT };
+enum { PAGE_VIDEO, PAGE_PAD, PAGE_DIAG, PAGE_FILES, PAGE_COUNT };
+
+/* The Files tab: paths the runtime reads from the environment, saved in the
+ * ini's [paths] section; empty leaves the variable as it was (a title's own
+ * default). */
+typedef struct {
+    const char *label, *key, *env, *hint;
+    int folder;                /* a folder (else a file) */
+    const char *must;          /* a file the folder must hold, or NULL */
+    char value[MAX_PATH];
+    HWND edit, browse;
+} PathSetting;
+
+static PathSetting s_paths[] = {
+    { "Game files", "game_dir", "RECOMP_GAME_DIR",
+      "The folder that holds the game's default.xbe.", 1, "default.xbe" },
+    { "Saves", "save_dir", "RECOMP_SAVE_DIR",
+      "Your save folder as copied from the Xbox (it holds UDATA and TDATA). The game plays on it.",
+      1, NULL },
+    { "Console keys", "keys_file", "RECOMP_XBOX_KEYS",
+      "Your console's key file, so the game accepts the saves your Xbox signed.", 0, NULL },
+};
+#define PATH_COUNT ((int)(sizeof s_paths / sizeof s_paths[0]))
 
 /* Visual styles (Common Controls 6): without them every control is drawn
  * the Windows 95 way. */
@@ -41,12 +69,13 @@ enum { PAGE_VIDEO, PAGE_PAD, PAGE_DIAG, PAGE_COUNT };
 #endif
 
 enum { S_API, S_RES, S_ASPECT, S_DISPLAY, S_AA, S_ANISO, S_ATEST, S_SNAP, S_FPS, S_VSYNC, S_AUDIO,
-       S_OVERLAY, S_SPIKES, S_INCIDENT, S_SAMPLE, S_AUDIO_HOST, S_DEBUG_WIN, S_PIPELINE, S_COUNT };
+       S_RUN_LOG, S_OVERLAY, S_SPIKES, S_INCIDENT, S_SAMPLE, S_AUDIO_HOST, S_DEBUG_WIN, S_PIPELINE,
+       S_COUNT };
 
 /* The pages' sections: a heading above the setting it names. */
 static const struct { int first; const char *title; } s_sections[] = {
     { S_API, "Display" }, { S_AA, "Image quality" }, { S_FPS, "Timing" },
-    { S_AUDIO, "Audio" }, { S_OVERLAY, "Logging and profiling" }, { S_PIPELINE, "Experiments" },
+    { S_AUDIO, "Audio" }, { S_RUN_LOG, "Logging and profiling" }, { S_PIPELINE, "Experiments" },
 };
 #define SECTION_COUNT ((int)(sizeof s_sections / sizeof s_sections[0]))
 
@@ -84,6 +113,12 @@ static Setting s_set[S_COUNT] = {
     { "VSync", "vsync", { "On", "Off" }, { "on", "off" }, 2, 0, NULL },
     { "Audio effects (DSP)", "audio_dsp", { "Off (plain mix)", "On - reverb (experimental)" },
       { "off", "on" }, 2, 0, NULL },
+    /* RECOMP_RUN_LOG: the runtime's messages (stderr) to a file in the temp
+     * folder, the previous runs' kept in RECOMP_RUN_LOG_KEEP (run_log_start).
+     * Off, nothing is written to disk. A script that redirects stderr itself
+     * keeps its own file either way. */
+    { "Run log file", "run_log", { "On (troubleshooting)", "Off" }, { "on", "off" }, 2, 0, NULL,
+      PAGE_DIAG },
     { "Performance overlay", "perf_overlay",
       { "Off", "On (frame time, VRAM, GPU, CPU, threads)" }, { "off", "on" }, 2, 0, NULL, PAGE_DIAG },
     /* Diagnosis: every frame over twice the average goes to the run log
@@ -262,6 +297,8 @@ static void load(void)
                 e = *e && *e != '0' ? "on" : "off";
             if (i == S_PIPELINE && (e = getenv("RECOMP_PB_PIPELINE")) != NULL)
                 e = *e == 'a' ? "alt" : *e == '1' ? "1" : "0";
+            if (i == S_RUN_LOG && (e = getenv("RECOMP_RUN_LOG")) != NULL)
+                e = *e == '0' ? "off" : "on";
             if (i == S_RES && !e) {
                 static char desk[16];
                 snprintf(desk, sizeof desk, "%dx%d", GetSystemMetrics(SM_CXSCREEN),
@@ -290,18 +327,132 @@ static void load(void)
             if (!_stricmp(s->values[k], v))
                 s->sel = k;
     }
+    for (i = 0; i < PATH_COUNT; i++) {
+        PathSetting *p = &s_paths[i];
+        const char *e;
+        GetPrivateProfileStringA("paths", p->key, "", p->value, sizeof p->value, s_ini);
+        if (!p->value[0] && (e = getenv(p->env)) != NULL)
+            GetFullPathNameA(e, sizeof p->value, p->value, NULL);
+    }
     launcher_pad_load(s_ini);
+}
+
+/* A path as saved: relative to the working directory when it is on the same
+ * drive, so a moved or copied folder keeps working; else as it is. */
+static void path_for_ini(const char *v, char *out, size_t n)
+{
+    char cwd[MAX_PATH], full[MAX_PATH];
+    size_t k;
+    snprintf(out, n, "%s", v);
+    if (!v[0] || !GetCurrentDirectoryA(sizeof cwd, cwd) || !GetFullPathNameA(v, sizeof full, full, NULL)
+        || _strnicmp(cwd, full, 2))
+        return;
+    k = strlen(cwd);
+    if (k && cwd[k - 1] == '\\')
+        cwd[--k] = 0;
+    if (!_strnicmp(full, cwd, k) && (full[k] == '\\' || !full[k])) {
+        snprintf(out, n, ".%s", full + k);        /* under the working directory */
+        return;
+    }
+    {
+        /* above it: "..\" for each folder of cwd not shared with the path */
+        size_t common = 0, i;
+        char rel[MAX_PATH] = "";
+        for (i = 0; cwd[i] && full[i] && tolower((unsigned char)cwd[i]) == tolower((unsigned char)full[i]); i++)
+            if (cwd[i] == '\\')
+                common = i;
+        if ((!cwd[i] && full[i] == '\\') || (!cwd[i] && !full[i]))
+            common = i;
+        for (i = common; cwd[i]; i++)
+            if (cwd[i] == '\\' && strlen(rel) + 3 < sizeof rel)
+                strcat(rel, "..\\");
+        snprintf(out, n, "%s%s", rel, full[common] == '\\' ? full + common + 1 : full + common);
+    }
 }
 
 static void save(void)
 {
     int i;
+    for (i = 0; i < PATH_COUNT; i++) {
+        char v[MAX_PATH];
+        path_for_ini(s_paths[i].value, v, sizeof v);
+        WritePrivateProfileStringA("paths", s_paths[i].key, v, s_ini);
+    }
     for (i = 0; i < S_COUNT; i++)
         WritePrivateProfileStringA("graphics", s_set[i].key,
                                    s_set[i].values[s_set[i].sel], s_ini);
     for (i = 0; i < s_tset_n; i++)
         WritePrivateProfileStringA("game", s_tset[i].key,
                                    s_tset[i].values[s_tset[i].sel], s_ini);
+}
+
+/* "Run log file": stderr to %TEMP%\<exe name>_last.log (or RECOMP_RUN_LOG_FILE),
+ * the previous run's log first copied into RECOMP_RUN_LOG_KEEP (when set) as
+ * <its time>.log, the newest 15 kept there. Nothing happens when stderr
+ * already goes somewhere (a script's redirection), or with the setting off. */
+static int keep_cmp(const void *a, const void *b)
+{
+    return strcmp((const char *)b, (const char *)a);     /* newest first */
+}
+
+static void run_log_start(void)
+{
+    const char *on = getenv("RECOMP_RUN_LOG"), *e;
+    HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
+    char path[MAX_PATH], exe[MAX_PATH], *base, *dot;
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+
+    if (h && h != INVALID_HANDLE_VALUE && GetFileType(h) != FILE_TYPE_UNKNOWN)
+        return;                            /* already redirected */
+    if (!on || *on != '1')
+        return;
+    if ((e = getenv("RECOMP_RUN_LOG_FILE")) != NULL && *e) {
+        snprintf(path, sizeof path, "%s", e);
+    } else {
+        char tmp[MAX_PATH];
+        GetModuleFileNameA(NULL, exe, sizeof exe);
+        base = strrchr(exe, '\\');
+        base = base ? base + 1 : exe;
+        if ((dot = strrchr(base, '.')) != NULL)
+            *dot = 0;
+        if (!GetTempPathA(sizeof tmp, tmp))
+            snprintf(tmp, sizeof tmp, ".\\");
+        snprintf(path, sizeof path, "%s%s_last.log", tmp, base);
+    }
+    e = getenv("RECOMP_RUN_LOG_KEEP");
+    if (e && *e && GetFileAttributesExA(path, GetFileExInfoStandard, &fa) && fa.nFileSizeLow) {
+        SYSTEMTIME st;
+        FILETIME lt;
+        char dst[MAX_PATH], pat[MAX_PATH];
+        static char names[64][MAX_PATH];
+        WIN32_FIND_DATAA fd;
+        HANDLE fh;
+        int n = 0, k;
+        CreateDirectoryA(e, NULL);
+        FileTimeToLocalFileTime(&fa.ftLastWriteTime, &lt);
+        FileTimeToSystemTime(&lt, &st);
+        snprintf(dst, sizeof dst, "%s\\%04u%02u%02u-%02u%02u%02u.log", e, st.wYear, st.wMonth, st.wDay,
+                 st.wHour, st.wMinute, st.wSecond);
+        CopyFileA(path, dst, FALSE);
+        snprintf(pat, sizeof pat, "%s\\*.log", e);
+        if ((fh = FindFirstFileA(pat, &fd)) != INVALID_HANDLE_VALUE) {
+            do {
+                if (n < 64)
+                    snprintf(names[n++], MAX_PATH, "%s", fd.cFileName);
+            } while (FindNextFileA(fh, &fd));
+            FindClose(fh);
+        }
+        qsort(names, (size_t)n, MAX_PATH, keep_cmp);
+        for (k = 15; k < n; k++) {
+            snprintf(dst, sizeof dst, "%s\\%s", e, names[k]);
+            DeleteFileA(dst);
+        }
+    }
+    if (freopen(path, "w", stderr)) {
+        setvbuf(stderr, NULL, _IONBF, 0);
+        SetStdHandle(STD_ERROR_HANDLE, (HANDLE)_get_osfhandle(_fileno(stderr)));
+        fprintf(stderr, "  [LAUNCHER] run log %s\n", path);
+    }
 }
 
 static void apply(void)
@@ -327,6 +478,14 @@ static void apply(void)
     _putenv_s("RECOMP_AUDIO_HOST", s_set[S_AUDIO_HOST].sel == 1 ? "1" : "0");
     _putenv_s("RECOMP_DEBUG_WINDOW", s_set[S_DEBUG_WIN].sel == 1 ? "1" : "0");
     _putenv_s("RECOMP_PB_PIPELINE", s_set[S_PIPELINE].values[s_set[S_PIPELINE].sel]);
+    _putenv_s("RECOMP_RUN_LOG", s_set[S_RUN_LOG].sel == 0 ? "1" : "0");
+    run_log_start();
+    {
+        int i;
+        for (i = 0; i < PATH_COUNT; i++)
+            if (s_paths[i].value[0])
+                _putenv_s(s_paths[i].env, s_paths[i].value);
+    }
     if (unlocked)
         _putenv_s("RECOMP_FLIP_PACING", "0");
     s_unlocked = unlocked;
@@ -348,11 +507,93 @@ static void apply(void)
 #define ID_PLAY 100
 #define ID_EXIT 101
 #define ID_TABS 102
+#define ID_BROWSE 200                     /* + the path's index */
+
+/* The folder picker opens at the folder the box names. */
+static int CALLBACK browse_init(HWND hwnd, UINT msg, LPARAM lp, LPARAM data)
+{
+    (void)lp;
+    if (msg == BFFM_INITIALIZED && data && *(const char *)data)
+        SendMessageA(hwnd, BFFM_SETSELECTIONA, TRUE, data);
+    return 0;
+}
+
+static void browse(HWND owner, int i)
+{
+    PathSetting *p = &s_paths[i];
+    char cur[MAX_PATH];
+
+    GetWindowTextA(p->edit, cur, sizeof cur);
+    if (p->folder) {
+        BROWSEINFOA bi;
+        PIDLIST_ABSOLUTE id;
+        char out[MAX_PATH];
+        ZeroMemory(&bi, sizeof bi);
+        bi.hwndOwner = owner;
+        bi.lpszTitle = p->hint;
+        bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+        bi.lpfn = browse_init;
+        bi.lParam = (LPARAM)cur;
+        if ((id = SHBrowseForFolderA(&bi)) != NULL) {
+            if (SHGetPathFromIDListA(id, out))
+                SetWindowTextA(p->edit, out);
+            CoTaskMemFree(id);
+        }
+    } else {
+        OPENFILENAMEA of;
+        char out[MAX_PATH];
+        snprintf(out, sizeof out, "%s", cur);
+        ZeroMemory(&of, sizeof of);
+        of.lStructSize = sizeof of;
+        of.hwndOwner = owner;
+        of.lpstrFilter = "Key files (*.txt, *.bin)\0*.txt;*.bin\0All files (*.*)\0*.*\0";
+        of.lpstrFile = out;
+        of.nMaxFile = sizeof out;
+        of.lpstrTitle = p->hint;
+        of.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
+        if (GetOpenFileNameA(&of))
+            SetWindowTextA(p->edit, out);
+    }
+}
+
+/* The Files tab on Play: each box into its setting; 0 (and a message, the
+ * tab shown) when a folder lacks the file it must hold or a path is missing. */
+static int paths_take(HWND owner)
+{
+    int i;
+    for (i = 0; i < PATH_COUNT; i++) {
+        PathSetting *p = &s_paths[i];
+        char v[MAX_PATH], msg[MAX_PATH + 160];
+        DWORD a;
+        GetWindowTextA(p->edit, v, sizeof v);
+        if (v[0]) {
+            a = GetFileAttributesA(v);
+            if (a == INVALID_FILE_ATTRIBUTES || !!(a & FILE_ATTRIBUTE_DIRECTORY) != p->folder) {
+                snprintf(msg, sizeof msg, "%s: %s not found:\n%s", p->label, p->folder ? "folder" : "file", v);
+                MessageBoxA(owner, msg, "Settings", MB_ICONWARNING);
+                return 0;
+            }
+            if (p->must) {
+                char f[MAX_PATH];
+                snprintf(f, sizeof f, "%s\\%s", v, p->must);
+                if (GetFileAttributesA(f) == INVALID_FILE_ATTRIBUTES) {
+                    snprintf(msg, sizeof msg, "%s: the folder has no %s:\n%s", p->label, p->must, v);
+                    MessageBoxA(owner, msg, "Settings", MB_ICONWARNING);
+                    return 0;
+                }
+            }
+        }
+        snprintf(p->value, sizeof p->value, "%s", v);
+    }
+    return 1;
+}
 
 /* The list pages' controls, each shown while its page's tab is selected. */
 #define HEAD_COUNT (SECTION_COUNT + 2)             /* + the title's "Game" on two pages */
-static HWND s_gfx_ctl[(S_COUNT + TITLE_SET_MAX) * 2 + HEAD_COUNT * 2];
-static int s_gfx_page[(S_COUNT + TITLE_SET_MAX) * 2 + HEAD_COUNT * 2];
+#define GFX_MAX ((S_COUNT + TITLE_SET_MAX) * 2 + HEAD_COUNT * 2 + PATH_COUNT * 4 + 2)
+static HWND s_gfx_ctl[GFX_MAX];
+static int s_gfx_page[GFX_MAX];
+static HWND s_files_head, s_hints[PATH_COUNT];
 static int s_gfx_n;
 static HWND s_tabs;
 
@@ -422,6 +663,12 @@ static LRESULT CALLBACK launcher_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (LOWORD(wp) == ID_PLAY || LOWORD(wp) == ID_EXIT || LOWORD(wp) == IDOK
             || LOWORD(wp) == IDCANCEL) {
             s_result = LOWORD(wp) == ID_PLAY || LOWORD(wp) == IDOK;
+            if (s_result && !paths_take(hwnd)) {
+                TabCtrl_SetCurSel(s_tabs, PAGE_FILES);
+                show_page(PAGE_FILES);
+                s_result = 0;
+                return 0;
+            }
             if (s_result) {
                 for (i = 0; i < ALL_COUNT; i++)
                     setting_at(i)->sel = (int)SendMessageA(setting_at(i)->combo, CB_GETCURSEL,
@@ -429,6 +676,10 @@ static LRESULT CALLBACK launcher_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 launcher_pad_save(s_ini);
             }
             DestroyWindow(hwnd);
+            return 0;
+        }
+        if (LOWORD(wp) >= ID_BROWSE && LOWORD(wp) < ID_BROWSE + PATH_COUNT) {
+            browse(hwnd, LOWORD(wp) - ID_BROWSE);
             return 0;
         }
         launcher_pad_command(hwnd, wp, lp);
@@ -455,6 +706,11 @@ static LRESULT CALLBACK launcher_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         for (i = 0; i < HEAD_COUNT; i++)
             if (s_heads[i] && (HWND)lp == s_heads[i])
                 SetTextColor((HDC)wp, COL_HEAD);
+        if ((HWND)lp == s_files_head)
+            SetTextColor((HDC)wp, COL_HEAD);
+        for (i = 0; i < PATH_COUNT; i++)
+            if ((HWND)lp == s_hints[i])
+                SetTextColor((HDC)wp, RGB(96, 96, 96));
         return (LRESULT)s_br_page;
     case WM_CTLCOLORBTN:
         /* Themed buttons fill their corners with the parent's colour. */
@@ -484,7 +740,7 @@ static int show(const char *title)
     MSG m;
     NONCLIENTMETRICSA ncm;
     RECT r;
-    int dpi = 96, i, k, sec, y, lw, cw, pad, rh, hh, w, h, th, top, page_w, page_h, bw, bh;
+    int dpi = 96, i, k, sec, y, lw, cw, pad, rh, hh, w, h, th, top, page_w, page_h, bw, bh, com;
     HDC dc = GetDC(NULL);
     char caption[256];
     INITCOMMONCONTROLSEX icc;
@@ -496,6 +752,7 @@ static int show(const char *title)
     icc.dwSize = sizeof icc;
     icc.dwICC = ICC_TAB_CLASSES | ICC_STANDARD_CLASSES;
     InitCommonControlsEx(&icc);
+    com = SUCCEEDED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED));   /* the folder picker */
     s_pad = pad = MulDiv(18, dpi, 96);
     rh = MulDiv(32, dpi, 96);                  /* a setting's row */
     hh = MulDiv(34, dpi, 96);                  /* a section heading's row */
@@ -518,6 +775,7 @@ static int show(const char *title)
             ph[s_set[s_sections[k].first].page] += hh;
         for (i = 0; i < s_tset_n; i++)
             game[s_tset[i].page] = 1;
+        ph[PAGE_FILES] = hh + PATH_COUNT * rh * 2;     /* a path's row and its hint */
         for (p = 0; p < PAGE_COUNT; p++)
             if (page_h < ph[p] + hh * game[p])
                 page_h = ph[p] + hh * game[p];
@@ -570,6 +828,8 @@ static int show(const char *title)
         TabCtrl_InsertItem(s_tabs, 1, &ti);
         ti.pszText = "Diagnostics";
         TabCtrl_InsertItem(s_tabs, 2, &ti);
+        ti.pszText = "Files";
+        TabCtrl_InsertItem(s_tabs, 3, &ti);
         /* Just the tabs: a taller control draws an empty pane below them. */
         if (TabCtrl_GetItemRect(s_tabs, 0, &r))
             SetWindowPos(s_tabs, NULL, 0, 0, page_w, r.bottom + 1, SWP_NOMOVE | SWP_NOZORDER);
@@ -632,6 +892,51 @@ static int show(const char *title)
             py[p] = y + rh;
         }
     }
+    {
+        /* The Files tab: a heading, then per path a label, a text box and a
+         * Browse button on one row and a line of help under it. */
+        int bwid = MulDiv(84, dpi, 96), ew, x0 = pad + MulDiv(10, dpi, 96);
+        HWND line;
+        y = top;
+        s_files_head = CreateWindowA("STATIC", "Files", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
+                                     pad, y + MulDiv(8, dpi, 96), page_w, hh - MulDiv(12, dpi, 96),
+                                     hwnd, NULL, wc.hInstance, NULL);
+        SendMessageA(s_files_head, WM_SETFONT, (WPARAM)s_font_head, TRUE);
+        line = CreateWindowA("STATIC", "", WS_CHILD | WS_VISIBLE | SS_ETCHEDHORZ,
+                             pad, y + hh - MulDiv(4, dpi, 96), page_w, 2, hwnd, NULL, wc.hInstance, NULL);
+        s_gfx_page[s_gfx_n] = PAGE_FILES;
+        s_gfx_ctl[s_gfx_n++] = s_files_head;
+        s_gfx_page[s_gfx_n] = PAGE_FILES;
+        s_gfx_ctl[s_gfx_n++] = line;
+        y += hh;
+        ew = page_w - (x0 - pad) - MulDiv(120, dpi, 96) - bwid - pad / 2;
+        for (i = 0; i < PATH_COUNT; i++) {
+            PathSetting *ps = &s_paths[i];
+            HWND l = CreateWindowA("STATIC", ps->label, WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
+                                   x0, y + MulDiv(8, dpi, 96), MulDiv(120, dpi, 96), rh,
+                                   hwnd, NULL, wc.hInstance, NULL);
+            ps->edit = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", ps->value,
+                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                                       x0 + MulDiv(120, dpi, 96), y + MulDiv(3, dpi, 96), ew,
+                                       rh - MulDiv(6, dpi, 96), hwnd, NULL, wc.hInstance, NULL);
+            ps->browse = CreateWindowA("BUTTON", "Browse...", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                                       pad + page_w - bwid, y + MulDiv(3, dpi, 96), bwid,
+                                       rh - MulDiv(6, dpi, 96), hwnd, (HMENU)(INT_PTR)(ID_BROWSE + i),
+                                       wc.hInstance, NULL);
+            s_hints[i] = CreateWindowA("STATIC", ps->hint, WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
+                                       x0 + MulDiv(120, dpi, 96), y + rh, page_w - MulDiv(130, dpi, 96),
+                                       rh, hwnd, NULL, wc.hInstance, NULL);
+            SendMessageA(l, WM_SETFONT, (WPARAM)font, TRUE);
+            SendMessageA(ps->edit, WM_SETFONT, (WPARAM)font, TRUE);
+            SendMessageA(ps->browse, WM_SETFONT, (WPARAM)font, TRUE);
+            SendMessageA(s_hints[i], WM_SETFONT, (WPARAM)font, TRUE);
+            s_gfx_page[s_gfx_n] = PAGE_FILES; s_gfx_ctl[s_gfx_n++] = l;
+            s_gfx_page[s_gfx_n] = PAGE_FILES; s_gfx_ctl[s_gfx_n++] = ps->edit;
+            s_gfx_page[s_gfx_n] = PAGE_FILES; s_gfx_ctl[s_gfx_n++] = ps->browse;
+            s_gfx_page[s_gfx_n] = PAGE_FILES; s_gfx_ctl[s_gfx_n++] = s_hints[i];
+            y += rh * 2;
+        }
+    }
     launcher_pad_create(hwnd, font, pad, top, page_w, dpi);
     show_page(0);
     {
@@ -661,6 +966,8 @@ static int show(const char *title)
     DeleteObject(s_br_band);
     DeleteObject(s_br_foot);
     UnregisterClassA("RecompLauncher", wc.hInstance);
+    if (com)
+        CoUninitialize();
     return s_result;
 }
 
@@ -669,9 +976,11 @@ int recomp_launcher_run(const char *title)
     const char *skip = getenv("RECOMP_LAUNCHER");
 
     if (skip && *skip == '0') {
-        /* Scripts and tests set the variables themselves. */
+        /* Scripts and tests set the variables themselves (RECOMP_RUN_LOG=1
+         * included: the run log as the window would start it). */
         const char *ts = getenv("RECOMP_FLIP_PACING");
         s_unlocked = ts && *ts == '0';
+        run_log_start();
         return 1;
     }
     SetProcessDPIAware();

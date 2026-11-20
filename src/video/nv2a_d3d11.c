@@ -292,6 +292,7 @@ static uint32_t             s_draws, s_dropped, s_programs;
  * the GPU and how often, which is where the frame time goes. */
 static struct {
     uint64_t vb, ib, verts;
+    uint64_t vb_inline, vb_outside;   /* copied bytes: no guest address / outside the mirror */
     uint32_t draws, wraps, tex_bc, tex_decoded, tex_bytes, rb_missed;
     uint32_t gpu_frames, rc_spec, rc_interp, rc_wait, vs_compiled, dirty_missed;
     uint32_t tex_clean, tex_written, tex_untracked, tex_failed, const_up, cb_maps;
@@ -3984,6 +3985,13 @@ static int upload_geometry(const Nv2aGpuDraw *d, uint32_t *nidx)
             n = t->span;
         moff[a] = mirror_range(t->data, n);
     }
+    for (a = 0; a < NV2A_GPU_ATTRS; a++) {      /* why bytes are copied (STATS line) */
+        const Nv2aGpuAttr *t = &d->attr[a];
+        if (t->data && d->vertex_count && moff[a] < 0) {
+            uint64_t n = (uint64_t)(d->vertex_count - 1) * t->stride + nv2a_gpu_attr_bytes(t->type, t->size);
+            if (t->guest_va) s_st.vb_outside += n; else s_st.vb_inline += n;
+        }
+    }
 
     /* The bytes each array covers, dword aligned so the shader's loads keep
      * the guest's alignment; arrays in (nearly) the same memory, as the
@@ -6153,6 +6161,30 @@ static void be_flip_body(const Nv2aGpuSurface *front)
     spike_log();
     host_sampler_mark(1);              /* RECOMP_SAMPLE's timeline: a flip */
     s_frame++;
+    {
+        /* RECOMP_FRAME_TIMES=<file> (benchmarks): every flip interval in ms,
+         * one per line after a "# flip" header, for percentiles (99th, 1 %
+         * low) that the per-second [PERF] averages cannot give. Flushed
+         * every 32 flips, so a killed process loses at most those. */
+        static FILE *ft;
+        static int ft_init;
+        static double ft_prev;
+        double now;
+        if (!ft_init) {
+            const char *e = getenv("RECOMP_FRAME_TIMES");
+            ft_init = 1;
+            if (e && *e && (ft = fopen(e, "w")) != NULL)
+                fprintf(ft, "# flip interval ms\n");
+        }
+        if (ft) {
+            now = qpc_ms();
+            if (ft_prev)
+                fprintf(ft, "%.3f\n", now - ft_prev);
+            ft_prev = now;
+            if ((s_frame & 31u) == 0)
+                fflush(ft);
+        }
+    }
     if (stats_on()) {
         static double prev;
         double now = qpc_ms();
@@ -6199,6 +6231,9 @@ static void be_flip_body(const Nv2aGpuSurface *front)
                     s_st.mirror_up / n / 1048576.0, s_st.const_up / n, s_st.cb_maps / n,
                     s_st.poly_offset / n, s_st.poly_offset_w / n,
                     s_st.draw_ms / n, (g_nv2a_pb_busy_ms - busy0) / n, s_st.flip_ms_sum / n);
+            fprintf(stderr, "  [NV2A-D3D11] vertex bytes copied per flip: %.2f MB with no guest address"
+                            " (inline), %.2f MB outside the mirrored window\n",
+                    s_st.vb_inline / n / 1048576.0, s_st.vb_outside / n / 1048576.0);
             stats_memory(n);
             busy0 = g_nv2a_pb_busy_ms;
             faults0 = guest_dirty_faults();
