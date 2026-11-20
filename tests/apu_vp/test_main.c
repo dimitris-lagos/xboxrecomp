@@ -690,6 +690,8 @@ static void peq_band_follows_the_documented_fields(void)
     CHECK(fabsf(g - 1.0f) < 0.03f, "gain 0xC000 at the centre: %f, expected 1", g);
     g = peq_gain_at(0xDFFFu << 16 | c, 0, 1000.0f);
     CHECK(g < 0.05f, "gain 0xDFFF at the centre: %f, expected a deep cut", g);
+}
+
 /* voice_set_mask from two threads on two fields of one word, as the frame
  * thread's envelope and a title's VOICE_OFF share PAR_STATE: each thread
  * counts its own half up, so a write that puts back the other half's old
