@@ -1961,6 +1961,59 @@ static void pfb_trap_disarm(void) {}
 long xbox_Nv2aPfbTrapFaults(void) { return -1; }
 #endif
 
+/* XDK D3D's kickoff flush (set 0x100410 bit 16, spin until it clears) as one
+ * call, for a title that replaces the idiom. With the PFB page trapped it is
+ * the handshake the trap answers, without the trap's three access faults: the
+ * flush completes at once and wakes the executor, unless a flip is held, when
+ * it waits for the release as a held read does. Untrapped, it is the idiom
+ * itself against the register, which the kick-ack thread answers. spin_va
+ * names the title's spin loop for the guest CPU's preemption. */
+void xbox_Nv2aPfbFlush(uint32_t spin_va)
+{
+    volatile uint32_t *r;
+
+#if defined(_WIN32)
+    if (s_pfb_page) {
+        int armed;
+
+        AcquireSRWLockExclusive(&s_pfb_lock);
+        armed = s_pfb_page != NULL;
+        if (armed) {
+            s_pfb_copy[PFB_FLUSH_WORD] |= PFB_FLUSH_BIT;
+            nv2a_exec_kicked();
+            if (!s_pfb_flip_held)
+                s_pfb_copy[PFB_FLUSH_WORD] &= ~PFB_FLUSH_BIT;   /* flushed */
+            else
+                ResetEvent(s_pfb_released);
+        }
+        ReleaseSRWLockExclusive(&s_pfb_lock);
+        if (armed) {
+            while ((((volatile uint32_t *)s_pfb_copy)[PFB_FLUSH_WORD] & PFB_FLUSH_BIT)
+                   && s_pfb_page)
+                WaitForSingleObject(s_pfb_released, PFB_HELD_READ_WAIT_MS);
+            if (s_pfb_page)
+                return;
+            /* disarmed meanwhile: the page is plain memory again, below */
+        }
+    }
+#endif
+    r = xbox_Nv2aRegPtr(NV2A_ACK_PFB_FLUSH);
+    if (!r)
+        return;
+#if defined(_WIN32)
+    InterlockedOr((volatile LONG *)r, (LONG)PFB_FLUSH_BIT);
+#else
+    __atomic_fetch_or(r, PFB_FLUSH_BIT, __ATOMIC_SEQ_CST);
+#endif
+    while (*r & PFB_FLUSH_BIT) {
+        if (*(volatile int32_t *)&g_xbox_guest_cpu_preempt)
+            xbox_GuestCpuPreempt(spin_va);
+#if defined(_WIN32)
+        YieldProcessor();
+#endif
+    }
+}
+
 /* Between passes of the executor thread.
  *
  * It used to Sleep(0), which gives the core to nobody unless another thread

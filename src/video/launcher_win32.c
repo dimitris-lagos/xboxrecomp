@@ -1,9 +1,11 @@
 /*
  * Settings window shown before a title starts (launcher.h).
  *
- * A Win32 window with visual styles, the title on a dark band, and two tabs:
- * Video and audio, one label and one drop-down list (CBS_DROPDOWNLIST) per
- * setting under section headings, and Controller (launcher_pad_win32.c).
+ * A Win32 window with visual styles, the title on a dark band, and three
+ * tabs: Video and audio, one label and one drop-down list (CBS_DROPDOWNLIST)
+ * per setting under section headings; Controller (launcher_pad_win32.c); and
+ * Diagnostics, the same kind of lists for logging, profiling and debugging
+ * aids (the runtime's, then the title's own under "Game").
  * Play and Exit buttons on a band below. The settings are read from and saved to an
  * ini file ([graphics] and [controller] sections); the graphics ones are
  * applied as environment variables through _putenv_s, which updates both the
@@ -25,7 +27,10 @@ typedef struct {
     const char *values[24];  /* saved in the ini */
     int count, sel;
     HWND combo;
+    int page;                /* the tab it is on: PAGE_VIDEO or PAGE_DIAG */
 } Setting;
+
+enum { PAGE_VIDEO, PAGE_PAD, PAGE_DIAG, PAGE_COUNT };
 
 /* Visual styles (Common Controls 6): without them every control is drawn
  * the Windows 95 way. */
@@ -36,12 +41,12 @@ typedef struct {
 #endif
 
 enum { S_API, S_RES, S_ASPECT, S_DISPLAY, S_AA, S_ANISO, S_ATEST, S_SNAP, S_FPS, S_VSYNC, S_AUDIO,
-       S_OVERLAY, S_SPIKES, S_INCIDENT, S_COUNT };
+       S_OVERLAY, S_SPIKES, S_INCIDENT, S_SAMPLE, S_AUDIO_HOST, S_DEBUG_WIN, S_PIPELINE, S_COUNT };
 
-/* The Graphics page's sections: a heading above the setting it names. */
+/* The pages' sections: a heading above the setting it names. */
 static const struct { int first; const char *title; } s_sections[] = {
     { S_API, "Display" }, { S_AA, "Image quality" }, { S_FPS, "Timing" },
-    { S_AUDIO, "Audio" }, { S_OVERLAY, "Diagnostics" },
+    { S_AUDIO, "Audio" }, { S_OVERLAY, "Logging and profiling" }, { S_PIPELINE, "Experiments" },
 };
 #define SECTION_COUNT ((int)(sizeof s_sections / sizeof s_sections[0]))
 
@@ -80,21 +85,41 @@ static Setting s_set[S_COUNT] = {
     { "Audio effects (DSP)", "audio_dsp", { "Off (plain mix)", "On - reverb (experimental)" },
       { "off", "on" }, 2, 0, NULL },
     { "Performance overlay", "perf_overlay",
-      { "Off", "On (frame time, VRAM, GPU, CPU, threads)" }, { "off", "on" }, 2, 0, NULL },
+      { "Off", "On (frame time, VRAM, GPU, CPU, threads)" }, { "off", "on" }, 2, 0, NULL, PAGE_DIAG },
     /* Diagnosis: every frame over twice the average goes to the run log
-     * with what the renderer did for it (RECOMP_NV2A_D3D11_SPIKES). */
-    { "Frame-time spike log", "spike_log",
-      { "Off", "On (written to the run log)" }, { "off", "on" }, 2, 0, NULL },
+     * with what the renderer did for it, and a [PERF] line of where the
+     * frame time went (RECOMP_NV2A_D3D11_SPIKES). */
+    { "Frame-time log", "spike_log",
+      { "Off", "On (spikes and [PERF] lines in the run log)" }, { "off", "on" }, 2, 0, NULL,
+      PAGE_DIAG },
     /* RECOMP_INCIDENT (recomp_incident.h): a crash, a stall, a lost GPU
      * device or F10 writes a folder of evidence (minidump, guest threads,
      * GPU targets, the last 30 s of audio) under RECOMP_INCIDENT_DIR. */
     { "Troubleshooting capture", "incidents",
-      { "On (crash, stall, GPU loss, F10)", "Off" }, { "on", "off" }, 2, 0, NULL },
+      { "On (crash, stall, GPU loss, F10)", "Off" }, { "on", "off" }, 2, 0, NULL, PAGE_DIAG },
+    /* RECOMP_SAMPLE (host_sampler.h): samples every host thread every 2 ms
+     * (RECOMP_SAMPLE_DELAY_S / _SECS / _STACK / _OUT choose when and what).
+     * It suspends the threads it samples: 1-2 % of the frame while on. */
+    { "Sampling profiler", "sampler",
+      { "Off", "On (costs 1-2 % while it samples)" }, { "off", "on" }, 2, 0, NULL, PAGE_DIAG },
+    /* RECOMP_AUDIO_HOST: [AUDIO-HOST] lines, what the title mixed against
+     * what the sound card played, and queue underruns. */
+    { "Audio output log", "audio_host",
+      { "Off", "On (written to the run log)" }, { "off", "on" }, 2, 0, NULL, PAGE_DIAG },
+    /* RECOMP_DEBUG_WINDOW: a second window with the guest's threads and
+     * the renderer's state. */
+    { "Debug window", "debug_window", { "Off", "On" }, { "off", "on" }, 2, 0, NULL, PAGE_DIAG },
+    /* RECOMP_PB_PIPELINE (nv2a_pb_exec.c): the pushbuffer is decoded on one
+     * thread and handed to D3D11 on another; "alternate" switches every
+     * second for an A/B in one run ([PIPE] lines). */
+    { "Executor pipeline", "pb_pipeline",
+      { "Off", "On (decode and submit on two threads)", "Alternate every second (A/B)" },
+      { "0", "1", "alt" }, 3, 0, NULL, PAGE_DIAG },
 };
 
 /* The title's own settings (recomp_launcher_add_title_setting), listed after
  * the runtime's under their own heading and saved in the [game] section. */
-#define TITLE_SET_MAX 8
+#define TITLE_SET_MAX 24
 static Setting s_tset[TITLE_SET_MAX];
 static const char *s_tset_env[TITLE_SET_MAX];
 static int s_tset_n;
@@ -105,9 +130,8 @@ static Setting *setting_at(int i)
     return i < S_COUNT ? &s_set[i] : &s_tset[i - S_COUNT];
 }
 
-int recomp_launcher_add_title_setting(const char *label, const char *key, const char *env,
-                                      const char *const *names, const char *const *values,
-                                      int count)
+static int add_title_setting(int page, const char *label, const char *key, const char *env,
+                             const char *const *names, const char *const *values, int count)
 {
     Setting *s;
     int k;
@@ -124,8 +148,23 @@ int recomp_launcher_add_title_setting(const char *label, const char *key, const 
         s->values[k] = values[k];
     }
     s->count = count;
+    s->page = page;
     s_tset_env[s_tset_n++] = env;
     return 1;
+}
+
+int recomp_launcher_add_title_setting(const char *label, const char *key, const char *env,
+                                      const char *const *names, const char *const *values,
+                                      int count)
+{
+    return add_title_setting(PAGE_VIDEO, label, key, env, names, values, count);
+}
+
+int recomp_launcher_add_title_diagnostic(const char *label, const char *key, const char *env,
+                                         const char *const *names, const char *const *values,
+                                         int count)
+{
+    return add_title_setting(PAGE_DIAG, label, key, env, names, values, count);
 }
 
 static char s_res_names[24][32], s_res_values[24][16];
@@ -213,6 +252,16 @@ static void load(void)
                 e = *e == '0' ? "off" : "on";
             if (i == S_ATEST && (e = getenv("RECOMP_NV2A_D3D11_ATEST_LOD")) != NULL)
                 e = _stricmp(e, "console") ? "screen" : "console";
+            if (i == S_OVERLAY && (e = getenv("RECOMP_PERF_OVERLAY")) != NULL)
+                e = *e && *e != '0' ? "on" : "off";
+            if (i == S_SAMPLE && (e = getenv("RECOMP_SAMPLE")) != NULL)
+                e = atoi(e) > 0 ? "on" : "off";
+            if (i == S_AUDIO_HOST && (e = getenv("RECOMP_AUDIO_HOST")) != NULL)
+                e = *e && *e != '0' ? "on" : "off";
+            if (i == S_DEBUG_WIN && (e = getenv("RECOMP_DEBUG_WINDOW")) != NULL)
+                e = *e && *e != '0' ? "on" : "off";
+            if (i == S_PIPELINE && (e = getenv("RECOMP_PB_PIPELINE")) != NULL)
+                e = *e == 'a' ? "alt" : *e == '1' ? "1" : "0";
             if (i == S_RES && !e) {
                 static char desk[16];
                 snprintf(desk, sizeof desk, "%dx%d", GetSystemMetrics(SM_CXSCREEN),
@@ -274,6 +323,10 @@ static void apply(void)
     _putenv_s("RECOMP_PERF_OVERLAY", s_set[S_OVERLAY].sel == 1 ? "1" : "0");
     _putenv_s("RECOMP_NV2A_D3D11_SPIKES", s_set[S_SPIKES].sel == 1 ? "1" : "0");
     _putenv_s("RECOMP_INCIDENT", s_set[S_INCIDENT].sel == 0 ? "1" : "0");
+    _putenv_s("RECOMP_SAMPLE", s_set[S_SAMPLE].sel == 1 ? "1" : "0");
+    _putenv_s("RECOMP_AUDIO_HOST", s_set[S_AUDIO_HOST].sel == 1 ? "1" : "0");
+    _putenv_s("RECOMP_DEBUG_WINDOW", s_set[S_DEBUG_WIN].sel == 1 ? "1" : "0");
+    _putenv_s("RECOMP_PB_PIPELINE", s_set[S_PIPELINE].values[s_set[S_PIPELINE].sel]);
     if (unlocked)
         _putenv_s("RECOMP_FLIP_PACING", "0");
     s_unlocked = unlocked;
@@ -296,8 +349,10 @@ static void apply(void)
 #define ID_EXIT 101
 #define ID_TABS 102
 
-/* The Graphics page's controls, shown while its tab is selected. */
-static HWND s_gfx_ctl[(S_COUNT + TITLE_SET_MAX) * 2 + (SECTION_COUNT + 1) * 2];
+/* The list pages' controls, each shown while its page's tab is selected. */
+#define HEAD_COUNT (SECTION_COUNT + 2)             /* + the title's "Game" on two pages */
+static HWND s_gfx_ctl[(S_COUNT + TITLE_SET_MAX) * 2 + HEAD_COUNT * 2];
+static int s_gfx_page[(S_COUNT + TITLE_SET_MAX) * 2 + HEAD_COUNT * 2];
 static int s_gfx_n;
 static HWND s_tabs;
 
@@ -310,7 +365,7 @@ static HWND s_tabs;
 #define COL_HEAD     RGB(0, 95, 184)
 static HFONT s_font_title, s_font_head;
 static HBRUSH s_br_band, s_br_foot, s_br_page;
-static HWND s_heads[SECTION_COUNT + 1], s_play, s_exit;   /* + the title's "Game" */
+static HWND s_heads[HEAD_COUNT], s_play, s_exit;
 static int s_band_h, s_foot_h, s_pad;
 static char s_title[128];
 
@@ -318,8 +373,8 @@ static void show_page(int page)
 {
     int i;
     for (i = 0; i < s_gfx_n; i++)
-        ShowWindow(s_gfx_ctl[i], page == 0 ? SW_SHOW : SW_HIDE);
-    launcher_pad_show(page == 1);
+        ShowWindow(s_gfx_ctl[i], s_gfx_page[i] == page ? SW_SHOW : SW_HIDE);
+    launcher_pad_show(page == PAGE_PAD);
 }
 
 static void paint(HWND hwnd)
@@ -397,7 +452,7 @@ static LRESULT CALLBACK launcher_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_CTLCOLORSTATIC:
         SetBkMode((HDC)wp, TRANSPARENT);
-        for (i = 0; i < SECTION_COUNT + 1; i++)
+        for (i = 0; i < HEAD_COUNT; i++)
             if (s_heads[i] && (HWND)lp == s_heads[i])
                 SetTextColor((HDC)wp, COL_HEAD);
         return (LRESULT)s_br_page;
@@ -453,8 +508,20 @@ static int show(const char *title)
     if (page_w < lw + cw + pad * 2)
         page_w = lw + cw + pad * 2;
     page_h = launcher_pad_height(page_w, dpi);
-    if (page_h < rh * ALL_COUNT + hh * (SECTION_COUNT + (s_tset_n > 0)))
-        page_h = rh * ALL_COUNT + hh * (SECTION_COUNT + (s_tset_n > 0));
+    {
+        /* the tallest list page: its rows, its section headings, and a
+         * "Game" heading where the title has settings on it */
+        int ph[PAGE_COUNT] = { 0 }, game[PAGE_COUNT] = { 0 }, p;
+        for (i = 0; i < ALL_COUNT; i++)
+            ph[setting_at(i)->page] += rh;
+        for (k = 0; k < SECTION_COUNT; k++)
+            ph[s_set[s_sections[k].first].page] += hh;
+        for (i = 0; i < s_tset_n; i++)
+            game[s_tset[i].page] = 1;
+        for (p = 0; p < PAGE_COUNT; p++)
+            if (page_h < ph[p] + hh * game[p])
+                page_h = ph[p] + hh * game[p];
+    }
     top = s_band_h + pad + th + pad / 2;
     ZeroMemory(&ncm, sizeof ncm);
     ncm.cbSize = sizeof ncm;
@@ -501,50 +568,69 @@ static int show(const char *title)
         TabCtrl_InsertItem(s_tabs, 0, &ti);
         ti.pszText = "Controller";
         TabCtrl_InsertItem(s_tabs, 1, &ti);
+        ti.pszText = "Diagnostics";
+        TabCtrl_InsertItem(s_tabs, 2, &ti);
         /* Just the tabs: a taller control draws an empty pane below them. */
         if (TabCtrl_GetItemRect(s_tabs, 0, &r))
             SetWindowPos(s_tabs, NULL, 0, 0, page_w, r.bottom + 1, SWP_NOMOVE | SWP_NOZORDER);
     }
     s_gfx_n = 0;
-    y = top;
     sec = 0;
-    for (i = 0; i < ALL_COUNT; i++) {
-        Setting *s = setting_at(i);
-        HWND l;
-        if ((sec < SECTION_COUNT && s_sections[sec].first == i)
-            || (sec == SECTION_COUNT && i == S_COUNT)) {
-            HWND line;
-            s_heads[sec] = CreateWindowA("STATIC",
-                                         sec < SECTION_COUNT ? s_sections[sec].title : "Game",
-                                         WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
-                                         pad, y + MulDiv(8, dpi, 96), page_w,
-                                         hh - MulDiv(12, dpi, 96), hwnd, NULL, wc.hInstance, NULL);
-            SendMessageA(s_heads[sec], WM_SETFONT, (WPARAM)s_font_head, TRUE);
-            line = CreateWindowA("STATIC", "", WS_CHILD | WS_VISIBLE | SS_ETCHEDHORZ,
-                                 pad, y + hh - MulDiv(4, dpi, 96), page_w, 2,
-                                 hwnd, NULL, wc.hInstance, NULL);
-            s_gfx_ctl[s_gfx_n++] = s_heads[sec];
-            s_gfx_ctl[s_gfx_n++] = line;
-            y += hh;
-            sec++;
+    {
+        /* The runtime's settings in order, each page's from the top, then
+         * the title's, under a "Game" heading on each page that has some. */
+        int py[PAGE_COUNT], game_head[PAGE_COUNT] = { 0 }, nhead = 0, p;
+        for (p = 0; p < PAGE_COUNT; p++)
+            py[p] = top;
+        for (i = 0; i < ALL_COUNT; i++) {
+            Setting *s = setting_at(i);
+            const char *head = NULL;
+            HWND l;
+            p = s->page;
+            y = py[p];
+            if (sec < SECTION_COUNT && s_sections[sec].first == i)
+                head = s_sections[sec++].title;
+            else if (i >= S_COUNT && !game_head[p]) {
+                game_head[p] = 1;
+                head = "Game";
+            }
+            if (head && nhead < HEAD_COUNT) {
+                HWND line;
+                s_heads[nhead] = CreateWindowA("STATIC", head,
+                                               WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
+                                               pad, y + MulDiv(8, dpi, 96), page_w,
+                                               hh - MulDiv(12, dpi, 96), hwnd, NULL,
+                                               wc.hInstance, NULL);
+                SendMessageA(s_heads[nhead], WM_SETFONT, (WPARAM)s_font_head, TRUE);
+                line = CreateWindowA("STATIC", "", WS_CHILD | WS_VISIBLE | SS_ETCHEDHORZ,
+                                     pad, y + hh - MulDiv(4, dpi, 96), page_w, 2,
+                                     hwnd, NULL, wc.hInstance, NULL);
+                s_gfx_page[s_gfx_n] = p;
+                s_gfx_ctl[s_gfx_n++] = s_heads[nhead++];
+                s_gfx_page[s_gfx_n] = p;
+                s_gfx_ctl[s_gfx_n++] = line;
+                y += hh;
+            }
+            l = CreateWindowA("STATIC", s->label, WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
+                              pad + MulDiv(10, dpi, 96), y + MulDiv(8, dpi, 96), lw, rh,
+                              hwnd, NULL, wc.hInstance, NULL);
+            SendMessageA(l, WM_SETFONT, (WPARAM)font, TRUE);
+            s->combo = CreateWindowA("COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP
+                                     | WS_VSCROLL | CBS_DROPDOWNLIST,
+                                     pad + page_w - cw, y + MulDiv(3, dpi, 96), cw,
+                                     MulDiv(300, dpi, 96), hwnd, NULL, wc.hInstance, NULL);
+            s_gfx_page[s_gfx_n] = p;
+            s_gfx_ctl[s_gfx_n++] = l;
+            s_gfx_page[s_gfx_n] = p;
+            s_gfx_ctl[s_gfx_n++] = s->combo;
+            SendMessageA(s->combo, WM_SETFONT, (WPARAM)font, TRUE);
+            for (k = 0; k < s->count; k++)
+                SendMessageA(s->combo, CB_ADDSTRING, 0, (LPARAM)s->names[k]);
+            SendMessageA(s->combo, CB_SETCURSEL, s->sel, 0);
+            if (s->count < 2)
+                EnableWindow(s->combo, FALSE);
+            py[p] = y + rh;
         }
-        l = CreateWindowA("STATIC", s->label, WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
-                          pad + MulDiv(10, dpi, 96), y + MulDiv(8, dpi, 96), lw, rh,
-                          hwnd, NULL, wc.hInstance, NULL);
-        SendMessageA(l, WM_SETFONT, (WPARAM)font, TRUE);
-        s->combo = CreateWindowA("COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP
-                                 | WS_VSCROLL | CBS_DROPDOWNLIST,
-                                 pad + page_w - cw, y + MulDiv(3, dpi, 96), cw,
-                                 MulDiv(300, dpi, 96), hwnd, NULL, wc.hInstance, NULL);
-        s_gfx_ctl[s_gfx_n++] = l;
-        s_gfx_ctl[s_gfx_n++] = s->combo;
-        SendMessageA(s->combo, WM_SETFONT, (WPARAM)font, TRUE);
-        for (k = 0; k < s->count; k++)
-            SendMessageA(s->combo, CB_ADDSTRING, 0, (LPARAM)s->names[k]);
-        SendMessageA(s->combo, CB_SETCURSEL, s->sel, 0);
-        if (s->count < 2)
-            EnableWindow(s->combo, FALSE);
-        y += rh;
     }
     launcher_pad_create(hwnd, font, pad, top, page_w, dpi);
     show_page(0);

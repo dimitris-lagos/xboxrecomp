@@ -34,6 +34,12 @@ int recomp_launcher_add_title_setting(const char *label, const char *key, const 
                                       const char *const *names, const char *const *values,
                                       int count);
 
+/* The same for a diagnosis aid of the title's own (a log, a profile, an A/B
+ * switch), listed under "Game" on the Diagnostics page. */
+int recomp_launcher_add_title_diagnostic(const char *label, const char *key, const char *env,
+                                         const char *const *names, const char *const *values,
+                                         int count);
+
 #ifdef __cplusplus
 }
 #endif

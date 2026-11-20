@@ -768,9 +768,417 @@ void nv2a_backend_register(const Nv2aBackend *backend)
  * clears and presentation, and the CPU rasteriser stays out of guest memory. */
 static const Nv2aGpuBackend *s_gpu_backend;
 
+/* ---- Executor pipeline (RECOMP_PB_PIPELINE=1) ---------------------------
+ *
+ * The executor thread used to decode the push buffer and drive the GPU back
+ * end in turn, so a frame cost the decode (methods, register state, building
+ * the batch) plus the back end (D3D11 calls, uploads, Present). The title
+ * fences every frame on the GPU (D3DDevice_BlockOnFence), so that sum was the
+ * frame time. With the pipeline the executor only decodes; each back-end call
+ * is copied, with everything it points at that the decoder will change, into
+ * a ring that a second thread ("nv2a-submit") plays to the real back end. The
+ * two halves of a frame then run side by side.
+ *
+ * What a record carries: the surface, the batch, its indices, inline vertex
+ * arrays (guest_va 0: the decoder's own buffers), the render state, the
+ * combiner, the composite matrix, and the vertex program, its constants and
+ * the register mirror as shared snapshots, copied only when they changed.
+ * Arrays and textures in guest memory stay pointers: the title reuses them
+ * only after a fence, and the fence (semaphore release, the kick's latch,
+ * D3D's software-method interrupt) is played by the submit thread in stream
+ * order, after every record before it. The decoder therefore never makes the
+ * title believe the GPU is further than it is, and adds no frame of delay.
+ * Default off until verified; RECOMP_PB_PIPELINE=1 turns it on. */
+#if defined(_WIN32)
+#define PL_RING_BYTES (64u << 20)
+enum { PL_DRAW = 1, PL_CLEAR, PL_FLIP, PL_SEM, PL_LATCH, PL_SWM, PL_WRAP };
+
+typedef struct PlSnap {
+    volatile LONG refs;
+    uint32_t bytes;
+    uint32_t gen;
+    uint32_t pad;
+    uint8_t data[];
+} PlSnap;
+
+typedef struct {
+    uint32_t type, bytes;            /* bytes: the whole record, header included */
+} PlHead;
+
+typedef struct {
+    PlHead h;
+    Nv2aGpuSurface surf;
+    Nv2aGpuDraw d;
+    Nv2aRenderState rs;
+    Nv2aCombiner rc;
+    float composite[16];
+    PlSnap *prog, *cons, *regs;
+    /* indices and inline arrays follow */
+} PlDraw;
+
+typedef struct {
+    PlHead h;
+    Nv2aGpuSurface surf;
+    Nv2aRenderState rs;
+    Nv2aGpuClear c;
+} PlClear;
+
+typedef struct {
+    PlHead h;
+    Nv2aGpuSurface front;
+} PlFlip;
+
+typedef struct {
+    PlHead h;
+    uint32_t a, b, c;
+    volatile uint32_t *reg;
+} PlOp;
+
+static const Nv2aGpuBackend *s_pl_real;  /* the back end the records are played to */
+static Nv2aGpuBackend s_pl_proxy;
+static int s_pl_on = -1;
+static uint8_t *s_pl_ring;
+static volatile LONG64 s_pl_wr_pub, s_pl_rd_pub;   /* bytes written / played, published */
+static uint64_t s_pl_wr;                           /* the decoder's own count */
+static volatile LONG s_pl_sub_sleeping, s_pl_dec_sleeping;
+static HANDLE s_pl_ev_data, s_pl_ev_space;
+static PlSnap *s_pl_prog, *s_pl_cons, *s_pl_regs; /* the decoder's latest snapshots */
+static uint32_t s_reg_gen;                         /* raised by every register-mirror write */
+static volatile LONG64 s_pl_records, s_pl_waits_full, s_pl_snaps;
+static uint32_t s_pl_regs_gen = ~0u;
+
+static void pl_snap_release(PlSnap *s)
+{
+    if (s && InterlockedDecrement(&s->refs) == 0)
+        free(s);
+}
+
+/* The decoder's current copy of `src`, a new one when it changed. The
+ * returned snapshot carries one reference for the record. */
+static PlSnap *pl_snap(PlSnap **cur, const void *src, uint32_t bytes, int changed)
+{
+    PlSnap *s = *cur;
+    if (!s || s->bytes != bytes || changed) {
+        s = (PlSnap *)malloc(sizeof *s + bytes);
+        if (!s)
+            return NULL;
+        s->refs = 1;                   /* the decoder's own */
+        s->bytes = bytes;
+        memcpy(s->data, src, bytes);
+        pl_snap_release(*cur);
+        *cur = s;
+        InterlockedIncrement64(&s_pl_snaps);
+    }
+    InterlockedIncrement(&s->refs);
+    return s;
+}
+
+/* Room for `bytes` (a multiple of 16) at the write position; waits while
+ * the ring is full. */
+static uint8_t *pl_alloc(uint32_t bytes)
+{
+    for (;;) {
+        uint64_t rd = (uint64_t)InterlockedCompareExchange64(&s_pl_rd_pub, 0, 0);
+        uint32_t pos = (uint32_t)(s_pl_wr % PL_RING_BYTES);
+        uint32_t skip = pos + bytes > PL_RING_BYTES ? PL_RING_BYTES - pos : 0;
+        if (PL_RING_BYTES - (s_pl_wr - rd) >= (uint64_t)bytes + skip + 16u) {
+            if (skip) {
+                PlHead *w = (PlHead *)(s_pl_ring + pos);
+                w->type = PL_WRAP;
+                w->bytes = skip;
+                s_pl_wr += skip;
+                pos = 0;
+            }
+            return s_pl_ring + pos;
+        }
+        InterlockedIncrement64(&s_pl_waits_full);
+        InterlockedExchange(&s_pl_dec_sleeping, 1);
+        MemoryBarrier();
+        if ((uint64_t)InterlockedCompareExchange64(&s_pl_rd_pub, 0, 0) == rd)
+            WaitForSingleObject(s_pl_ev_space, 20);
+        InterlockedExchange(&s_pl_dec_sleeping, 0);
+    }
+}
+
+static void pl_publish(uint32_t bytes)
+{
+    s_pl_wr += bytes;
+    InterlockedIncrement64(&s_pl_records);
+    InterlockedExchange64(&s_pl_wr_pub, (LONG64)s_pl_wr);
+    if (InterlockedCompareExchange(&s_pl_sub_sleeping, 0, 0))
+        SetEvent(s_pl_ev_data);
+}
+
+static uint32_t pl_round(uint32_t n)
+{
+    return (n + 15u) & ~15u;
+}
+
+static void pl_draw(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
+{
+    uint32_t bytes = pl_round(sizeof(PlDraw)), a, ib = d->index_count * 4u, inl[NV2A_GPU_ATTRS];
+    PlDraw *r;
+    uint8_t *p;
+
+    for (a = 0; a < NV2A_GPU_ATTRS; a++) {
+        const Nv2aGpuAttr *t = &d->attr[a];
+        inl[a] = 0;
+        if (t->data && !t->guest_va) {
+            uint32_t n = d->vertex_count ? (d->vertex_count - 1) * t->stride + nv2a_gpu_attr_bytes(t->type, t->size) : 0;
+            if (t->span && n > t->span)
+                n = t->span;
+            inl[a] = n;
+            bytes += pl_round(n);
+        }
+    }
+    bytes += pl_round(ib);
+    r = (PlDraw *)pl_alloc(bytes);
+    r->h.type = PL_DRAW;
+    r->h.bytes = bytes;
+    r->surf = *s;
+    r->d = *d;
+    if (d->state) { r->rs = *d->state; r->d.state = &r->rs; }
+    if (d->combiner) { r->rc = *d->combiner; r->d.combiner = &r->rc; }
+    if (d->xf.composite) {
+        memcpy(r->composite, d->xf.composite, sizeof r->composite);
+        r->d.xf.composite = r->composite;
+    }
+    r->prog = d->xf.program ? pl_snap(&s_pl_prog, d->xf.program, NV2A_GPU_PROGRAM_SLOTS * 16u,
+                                      s_pl_prog && memcmp(s_pl_prog->data, d->xf.program,
+                                                          NV2A_GPU_PROGRAM_SLOTS * 16u) != 0)
+                            : NULL;
+    r->cons = d->xf.constants ? pl_snap(&s_pl_cons, d->xf.constants, NV2A_GPU_CONSTANTS * 16u,
+                                        s_pl_cons && memcmp(s_pl_cons->data, d->xf.constants,
+                                                            NV2A_GPU_CONSTANTS * 16u) != 0)
+                              : NULL;
+    r->regs = d->regs ? pl_snap(&s_pl_regs, d->regs, sizeof s_reg, s_pl_regs_gen != s_reg_gen) : NULL;
+    s_pl_regs_gen = s_reg_gen;
+    if (r->prog) r->d.xf.program = (const uint32_t (*)[4])r->prog->data;
+    if (r->cons) r->d.xf.constants = (const float (*)[4])r->cons->data;
+    if (r->regs) r->d.regs = (const uint32_t *)r->regs->data;
+    p = (uint8_t *)r + pl_round(sizeof(PlDraw));
+    if (ib) {
+        memcpy(p, d->indices, ib);
+        r->d.indices = (const uint32_t *)p;
+        p += pl_round(ib);
+    }
+    for (a = 0; a < NV2A_GPU_ATTRS; a++)
+        if (inl[a]) {
+            memcpy(p, d->attr[a].data, inl[a]);
+            r->d.attr[a].data = p;
+            p += pl_round(inl[a]);
+        }
+    pl_publish(bytes);
+}
+
+static void pl_clear(const Nv2aGpuSurface *s, const Nv2aRenderState *rs, const Nv2aGpuClear *c)
+{
+    uint32_t bytes = pl_round(sizeof(PlClear));
+    PlClear *r = (PlClear *)pl_alloc(bytes);
+    r->h.type = PL_CLEAR;
+    r->h.bytes = bytes;
+    r->surf = *s;
+    r->rs = *rs;
+    r->c = *c;
+    pl_publish(bytes);
+}
+
+static void pl_flip(const Nv2aGpuSurface *front)
+{
+    uint32_t bytes = pl_round(sizeof(PlFlip));
+    PlFlip *r = (PlFlip *)pl_alloc(bytes);
+    r->h.type = PL_FLIP;
+    r->h.bytes = bytes;
+    r->front = *front;
+    pl_publish(bytes);
+}
+
+/* A side effect the title sees, played after every record before it. */
+static void pl_op(uint32_t type, uint32_t a, uint32_t b, uint32_t c, volatile uint32_t *reg)
+{
+    uint32_t bytes = pl_round(sizeof(PlOp));
+    PlOp *r = (PlOp *)pl_alloc(bytes);
+    r->h.type = type;
+    r->h.bytes = bytes;
+    r->a = a; r->b = b; r->c = c;
+    r->reg = reg;
+    pl_publish(bytes);
+}
+
+static DWORD WINAPI pl_submit_thread(LPVOID unused)
+{
+    uint64_t rd = 0;
+    (void)unused;
+    host_thread_name(GetCurrentThread(), L"nv2a-submit");
+    for (;;) {
+        uint64_t wr = (uint64_t)InterlockedCompareExchange64(&s_pl_wr_pub, 0, 0);
+        if (rd == wr) {
+            int spin;
+            for (spin = 0; spin < 4000 && rd == wr; spin++) {
+                YieldProcessor();
+                wr = (uint64_t)InterlockedCompareExchange64(&s_pl_wr_pub, 0, 0);
+            }
+            if (rd == wr) {
+                InterlockedExchange(&s_pl_sub_sleeping, 1);
+                MemoryBarrier();
+                if ((uint64_t)InterlockedCompareExchange64(&s_pl_wr_pub, 0, 0) == rd)
+                    WaitForSingleObject(s_pl_ev_data, 20);
+                InterlockedExchange(&s_pl_sub_sleeping, 0);
+                continue;
+            }
+        }
+        while (rd < wr) {
+            PlHead *h = (PlHead *)(s_pl_ring + rd % PL_RING_BYTES);
+            switch (h->type) {
+            case PL_DRAW: {
+                PlDraw *r = (PlDraw *)h;
+                s_pl_real->draw(&r->surf, &r->d);
+                pl_snap_release(r->prog);
+                pl_snap_release(r->cons);
+                pl_snap_release(r->regs);
+                break;
+            }
+            case PL_CLEAR: {
+                PlClear *r = (PlClear *)h;
+                s_pl_real->clear(&r->surf, &r->rs, &r->c);
+                break;
+            }
+            case PL_FLIP:
+                s_pl_real->flip(&((PlFlip *)h)->front);
+                break;
+            case PL_SEM: {
+                PlOp *r = (PlOp *)h;
+                *(volatile uint32_t *)((uint8_t *)xbox_GetMemoryOffset() + r->a) = r->b;
+                break;
+            }
+            case PL_LATCH: {
+                PlOp *r = (PlOp *)h;
+                *r->reg = r->a;
+                break;
+            }
+            case PL_SWM: {
+                PlOp *r = (PlOp *)h;
+                xbox_Nv2aSwMethodRaise(r->a, r->b, r->c, 1000);
+                break;
+            }
+            default:
+                break;                  /* PL_WRAP */
+            }
+            rd += h->bytes;
+            InterlockedExchange64(&s_pl_rd_pub, (LONG64)rd);
+            if (InterlockedCompareExchange(&s_pl_dec_sleeping, 0, 0))
+                SetEvent(s_pl_ev_space);
+        }
+    }
+}
+
+/* The pipeline in front of `real`, when RECOMP_PB_PIPELINE=1. */
+static const Nv2aGpuBackend *pl_wrap(const Nv2aGpuBackend *real)
+{
+    if (s_pl_on < 0) {
+        const char *e = getenv("RECOMP_PB_PIPELINE");
+        s_pl_on = e && (e[0] == '1' || e[0] == 'a');
+    }
+    if (!s_pl_on || !real || !real->draw)
+        return real;
+    if (!s_pl_ring) {
+        HANDLE t;
+        s_pl_ring = (uint8_t *)VirtualAlloc(NULL, PL_RING_BYTES, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        s_pl_ev_data = CreateEventW(NULL, FALSE, FALSE, NULL);
+        s_pl_ev_space = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (!s_pl_ring || !s_pl_ev_data || !s_pl_ev_space) {
+            fprintf(stderr, "  [PB-PIPE] could not set up the pipeline; the executor drives the back end itself\n");
+            s_pl_on = 0;
+            return real;
+        }
+        s_pl_real = real;
+        t = CreateThread(NULL, 0, pl_submit_thread, NULL, 0, NULL);
+        if (!t) {
+            s_pl_on = 0;
+            return real;
+        }
+        SetThreadPriority(t, THREAD_PRIORITY_ABOVE_NORMAL);
+        CloseHandle(t);
+        fprintf(stderr, "  [PB-PIPE] on: the executor decodes, thread nv2a-submit drives the back end"
+                        " (%u MB ring)\n", PL_RING_BYTES >> 20);
+    }
+    s_pl_real = real;
+    s_pl_proxy.draw = pl_draw;
+    s_pl_proxy.clear = real->clear ? pl_clear : NULL;
+    s_pl_proxy.flip = real->flip ? pl_flip : NULL;
+    return &s_pl_proxy;
+}
+
+/* For the [PB-PIPE] statistics line. */
+void nv2a_pb_pipeline_stats(uint64_t *records, uint64_t *full_waits, uint64_t *snaps, uint64_t *queued_bytes)
+{
+    *records = (uint64_t)s_pl_records;
+    *full_waits = (uint64_t)s_pl_waits_full;
+    *snaps = (uint64_t)s_pl_snaps;
+    *queued_bytes = (uint64_t)(s_pl_wr_pub - s_pl_rd_pub);
+}
+
+static int pl_active(void)
+{
+    return s_pl_on == 1 && s_pl_ring && s_gpu_backend == &s_pl_proxy;
+}
+#define PL_HAVE_ALT 1
+
+/* RECOMP_PB_PIPELINE=alt (A/B): on and off by turns, two seconds each,
+ * switched at a flip after the ring has drained; each switch is logged so
+ * the [PERF] lines between can be told apart. Called at every flip. */
+static void pl_drain(void);
+static void pl_alt_tick(void)
+{
+    static int alt = -1;
+    static ULONGLONG next;
+    ULONGLONG now;
+    if (alt < 0) {
+        const char *e = getenv("RECOMP_PB_PIPELINE");
+        alt = e && e[0] == 'a';
+    }
+    if (!alt || !s_pl_ring)
+        return;
+    now = GetTickCount64();
+    if (now < next)
+        return;
+    next = now + 2000;
+    if (s_gpu_backend == &s_pl_proxy) {
+        pl_drain();
+        s_gpu_backend = s_pl_real;
+        fprintf(stderr, "[PB-PIPE] alt: off\n");
+    } else if (s_gpu_backend == s_pl_real) {
+        s_gpu_backend = &s_pl_proxy;
+        fprintf(stderr, "[PB-PIPE] alt: on\n");
+    }
+}
+
+/* Waits until the submit thread has played every record. */
+static void pl_drain(void)
+{
+    while ((uint64_t)InterlockedCompareExchange64(&s_pl_rd_pub, 0, 0) != s_pl_wr) {
+        InterlockedExchange(&s_pl_dec_sleeping, 1);
+        MemoryBarrier();
+        if ((uint64_t)InterlockedCompareExchange64(&s_pl_rd_pub, 0, 0) != s_pl_wr)
+            WaitForSingleObject(s_pl_ev_space, 5);
+        InterlockedExchange(&s_pl_dec_sleeping, 0);
+    }
+}
+#else
+static const Nv2aGpuBackend *pl_wrap(const Nv2aGpuBackend *real) { return real; }
+static int pl_active(void) { return 0; }
+static void pl_drain(void) { }
+static uint32_t s_reg_gen;
+enum { PL_SEM = 4, PL_LATCH, PL_SWM };
+static void pl_op(uint32_t type, uint32_t a, uint32_t b, uint32_t c, volatile uint32_t *reg)
+{
+    (void)type; (void)a; (void)b; (void)c; (void)reg;
+}
+#endif
+
 void nv2a_gpu_backend_register(const Nv2aGpuBackend *backend)
 {
-    s_gpu_backend = backend;
+    s_gpu_backend = pl_wrap(backend);
 }
 
 const Nv2aGpuBackend *nv2a_gpu_backend_current(void)
@@ -5049,6 +5457,7 @@ int nv2a_pb_exec_bulk(uint32_t subch, uint32_t method, const uint32_t *p,
         return 0;
     }
     s_reg[method / 4] = p[n - 1];
+    s_reg_gen++;
     return 1;
 }
 
@@ -5074,6 +5483,7 @@ int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param)
     if (!on || !s_exec_inited)
         return 0;
     s_reg[(method & 0x1FFCu) / 4] = param;
+    s_reg_gen++;
     nv2a_vsh_constant_word(param);
     return 1;
 }
@@ -5118,6 +5528,10 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
      * held 0xFF000000 at times, which put the write outside guest memory). */
     if (subch == 0 && method == 0x1D70 && s_sem_va) {
         uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
+        if (pl_active()) {             /* after the batches before it are drawn */
+            pl_op(PL_SEM, s_sem_va, param, 0, NULL);
+            return;
+        }
         *(volatile uint32_t *)(mem + s_sem_va) = param;
         return;
     }
@@ -5129,6 +5543,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         s_reg[0x0364 / 4] = 0x207u;                            /* FUNC */
         s_reg[0x0360 / 4] = s_reg[0x036C / 4] = 0xFFu;         /* MASK, FUNC_MASK */
         s_reg[0x0370 / 4] = s_reg[0x0374 / 4] = s_reg[0x0378 / 4] = 0x1E00u;
+        s_reg_gen++;
         s_gpu.color_mask = 0x01010101u;           /* all channels, as reset */
         {
             int i;
@@ -5140,6 +5555,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
     }
     if (subch == 0) {                      /* the 3D class's register file */
         s_reg[(method & 0x1FFCu) / 4] = param;
+        s_reg_gen++;
         if ((method & 0x1FFCu) == 0x1D78)
             s_zminmax_seen = 1;
     }
@@ -5216,6 +5632,10 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                                ((uint8_t *)xbox_GetMemoryOffset() + va);
                 param = (param & ~0x7Cu) | ((sem & 0x1Fu) << 2);
             }
+        }
+        if (pl_active()) {
+            pl_op(PL_LATCH, param, 0, 0, r);
+            return;
         }
         *r = param;
         return;
@@ -5411,6 +5831,11 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             s_gpu.scanout_va = phys ? 0x80000000u | phys : 0;
         }
         if (param && (param & 0x1Fu) != 1u && xbox_Nv2aSwMethodEnabled()) {
+            /* The FIFO stops here until the title's handler has run, and the
+             * handler may rewrite what follows: with the pipeline every record
+             * before it is played first, then the decoder raises it itself. */
+            if (pl_active())
+                pl_drain();
             xbox_Nv2aSwMethodRaise(subch, method, param, 1000);
             return;
         }
@@ -5531,6 +5956,9 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                 gpu_current_surface(&front);
             front.scanout_va = s_gpu.scanout_va;
             s_gpu_backend->flip(&front);
+#ifdef PL_HAVE_ALT
+            pl_alt_tick();
+#endif
         }
         s_gpu.drawn_stale = 1;
         if (s_backend && s_backend->flip && !s_gpu_backend)

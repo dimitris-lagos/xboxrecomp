@@ -99,6 +99,38 @@ def test_chunk_defines_the_mode_once():
     assert cache_chunk(out) == out
 
 
+def test_sse_and_mmx_registers_are_cached_too():
+    out = cache_function(_fn(
+        "    xmm1 = XMM_SCALAR(MEMF(esi));\n"
+        "    mm2 = MMX_PADDB(mm2, mm2);\n"
+        "    PUSH32(esp, 0x00011010u); RECOMP_ABI_CALL(0x00012000u, sub_00012000);\n"
+        "    xmm0 = xmm1;"))
+    assert "RecompXmm r_xmm0 = g_xmm0;" in out and "RecompXmm r_xmm1 = g_xmm1;" in out
+    assert "RecompMmx r_mm2 = g_mm2;" in out and "r_xmm2" not in out
+    assert "g_xmm1 = r_xmm1" in out and "r_mm2 = g_mm2" in out
+    # A function that keeps the globals maps the vector names back as well.
+    kept = cache_function(_fn("    if (!recomp_guest_longjmp(MEM32(esp), 0)) { xmm0 = xmm1; }"))
+    assert "#define xmm0 g_xmm0" in kept and "#define xmm0 r_xmm0" in kept
+
+
+def test_every_function_declares_the_local_memory_base():
+    # Cached, register-free and kept-globals functions alike: in a
+    # RECOMP_REG_CACHE chunk XBOX_PTR names the local, so each needs it first.
+    for body in ("    eax = MEM32(ecx);", "    MEM32(0x1000u) = 1;",
+                 "    if (!recomp_guest_longjmp(MEM32(esp), 0)) { eax = 0; }"):
+        out = cache_function(_fn(body))
+        head = out.index("{\n", out.index("void sub_00011000(void)"))
+        assert out[head + 2:].lstrip().startswith("RECOMP_MEMBASE_DECL;")
+
+
+def test_runtime_header_rebases_xbox_ptr_last():
+    text = open(HEADER, encoding="utf-8").read()
+    at = text.index("#define XBOX_PTR(addr) ((uintptr_t)(uint32_t)(addr) + _rmb)")
+    # After every static inline helper, which keeps the global form.
+    assert text.rfind("static inline") < at
+    assert "#define RECOMP_MEMBASE_DECL" in text[at:]
+
+
 def test_runtime_header_maps_names_to_locals_under_the_mode():
     text = open(HEADER, encoding="utf-8").read()
     block = text[text.index("#ifdef RECOMP_REG_CACHE"):]
@@ -120,6 +152,8 @@ static uint8_t g_mem[4096];
 #define MEM32(a) (*(uint32_t *)(g_mem + ((uint32_t)(a) & 0xFFFu)))
 #define PUSH32(sp, v) do { uint32_t _pv = (uint32_t)(v); (sp) -= 4; MEM32(sp) = _pv; } while (0)
 #define RECOMP_ABI_CALL(va, fn) (fn)()
+/* The real header makes it the function's copy of the memory base. */
+#define RECOMP_MEMBASE_DECL const uintptr_t _rmb = 0; (void)_rmb
 #ifdef RECOMP_REG_CACHE
 #define eax r_eax
 #define ecx r_ecx

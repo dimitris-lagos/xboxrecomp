@@ -196,6 +196,10 @@ int xbox_Nv2aPgraphWaitAck(uint32_t timeout_ms);
 void xbox_Nv2aExecWake(void);
 /* Faults taken by the PFB register trap so far; -1 when it is not armed. */
 long xbox_Nv2aPfbTrapFaults(void);
+/* XDK D3D's kickoff flush (0x100410 bit 16 set, then waited clear) in one
+ * call: for a title that replaces the idiom, which costs three faults on the
+ * trapped PFB page. spin_va names the title's spin loop (guest preemption). */
+void xbox_Nv2aPfbFlush(uint32_t spin_va);
 /* Registered counters the title turned out to move itself (its vblank DPC),
  * which the toolkit has stopped bumping; for the [GPU] report. */
 uint32_t xbox_Nv2aFrameCountersOwned(void);

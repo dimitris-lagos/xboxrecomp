@@ -329,9 +329,10 @@ void perf_overlay_frame(ID3D11Device *dev, IDXGISwapChain *chain)
             t_acc += ms;
             if (t_acc >= 10000.0) {
                 fprintf(stderr, "  [OVERLAY] %u frames in %.1f s, %u over twice the average;"
-                        " GPU memory %ld MB local (budget %ld), %ld MB in system memory\n",
+                        " GPU memory %ld MB local (budget %ld), %ld MB in system memory;"
+                        " GPU busiest engine %.1f %%, process CPU %.1f %%\n",
                         frames, t_acc / 1000.0, spikes, (long)s_vram_mb, (long)s_budget_mb,
-                        (long)s_sysmem_mb);
+                        (long)s_sysmem_mb, s_gpu_x10 / 10.0, s_cpu_x10 / 10.0);
                 t_acc = 0.0; frames = spikes = 0;
             }
         }

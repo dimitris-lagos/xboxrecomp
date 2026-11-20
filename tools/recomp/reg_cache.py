@@ -38,6 +38,9 @@ import re
 import sys
 
 REGS = ("eax", "ecx", "edx", "ebx", "esi", "edi", "esp")
+# SSE and MMX registers, cached the same way (RecompXmm / RecompMmx locals).
+VREGS = tuple("xmm%d" % i for i in range(8)) + tuple("mm%d" % i for i in range(8))
+VTYPE = {r: ("RecompXmm" if r.startswith("xmm") else "RecompMmx") for r in VREGS}
 
 # Helpers and macros that read and write only their arguments, guest memory,
 # or state other than the guest general-purpose registers (FPU, SSE, MMX,
@@ -145,7 +148,7 @@ def _statement_position(code, at):
 
 
 def _used_regs(code):
-    return [r for r in REGS if re.search(r"\b%s\b" % r, code)]
+    return [r for r in REGS + VREGS if re.search(r"\b%s\b" % r, code)]
 
 
 def rewrite_function(text):
@@ -199,7 +202,7 @@ def rewrite_function(text):
             pos = r.end()
             continue
         name = m.group(1)
-        if name in C_KEYWORDS or name in REGS or _is_pure(name):
+        if name in C_KEYWORDS or name in REGS or name in VREGS or _is_pure(name):
             pos = m.end()
             continue
         open_at = m.end() - 1
@@ -236,15 +239,33 @@ def rewrite_function(text):
     defs = ["#define RECOMP_REGS_STORE() ((void)(%s))" % store,
             "#define RECOMP_REGS_LOAD() ((void)(%s))" % load]
     undefs = ["#undef RECOMP_REGS_STORE", "#undef RECOMP_REGS_LOAD"]
-    decl = "    uint32_t %s;" % ", ".join("r_%s = g_%s" % (r, r) for r in regs)
+    gprs = [r for r in regs if r in REGS]
+    decls = []
+    if gprs:
+        decls.append("    uint32_t %s;" % ", ".join("r_%s = g_%s" % (r, r) for r in gprs))
+    for r in regs:
+        if r in VTYPE:
+            decls.append("    %s r_%s = g_%s;" % (VTYPE[r], r, r))
+    decl = "\n".join(decls)
     fall_off = "    RECOMP_REGS_STORE();"
     return "\n".join(lines[:head] + defs + lines[head:head + 2]) + "\n" \
         + decl + "\n" + new_body + fall_off + "\n" \
         + "\n".join(lines[close:] + undefs)
 
 
-_GLOBAL_NAMES = "\n".join("#undef %s\n#define %s g_%s" % (r, r, r) for r in REGS)
-_LOCAL_NAMES = "\n".join("#undef %s\n#define %s r_%s" % (r, r, r) for r in REGS)
+_GLOBAL_NAMES = "\n".join("#undef %s\n#define %s g_%s" % (r, r, r) for r in REGS + VREGS)
+_LOCAL_NAMES = "\n".join("#undef %s\n#define %s r_%s" % (r, r, r) for r in REGS + VREGS)
+
+
+def with_membase(text):
+    """The function with RECOMP_MEMBASE_DECL as its first statement: in a
+    RECOMP_REG_CACHE chunk XBOX_PTR names that local (recomp_types.h)."""
+    lines = text.split("\n")
+    for idx, line in enumerate(lines):
+        if _FUNC_START.match(line) and idx + 1 < len(lines) and lines[idx + 1].strip() == "{":
+            lines.insert(idx + 2, "    RECOMP_MEMBASE_DECL;")
+            return "\n".join(lines)
+    return text  # not a function split_functions recognises; left as it is
 
 
 def cache_function(text, stats=None):
@@ -257,10 +278,10 @@ def cache_function(text, stats=None):
             stats.setdefault("reasons", {}).setdefault(str(e), 0)
             stats["reasons"][str(e)] += 1
         return ("/* register cache off: kept the globals */\n"
-                + _GLOBAL_NAMES + "\n" + text + "\n" + _LOCAL_NAMES)
+                + _GLOBAL_NAMES + "\n" + with_membase(text) + "\n" + _LOCAL_NAMES)
     if stats is not None:
         stats["cached"] = stats.get("cached", 0) + 1
-    return text if new is None else new
+    return with_membase(text if new is None else new)
 
 
 def split_functions(chunk):

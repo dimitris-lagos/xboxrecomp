@@ -2319,6 +2319,27 @@ static inline RecompMmx MMX_PSADBW(RecompMmx a, RecompMmx b) {
 
 #endif /* x86-64 MMX intrinsics */
 
+#ifdef RECOMP_REG_CACHE
+/* --reg-cache: the SSE and MMX registers a function names live in its locals
+ * too, synced with the globals at the same points as the general registers
+ * (reg_cache.py). Every XMM_ / MMX_ helper takes its operands by value. */
+#define xmm0 r_xmm0
+#define xmm1 r_xmm1
+#define xmm2 r_xmm2
+#define xmm3 r_xmm3
+#define xmm4 r_xmm4
+#define xmm5 r_xmm5
+#define xmm6 r_xmm6
+#define xmm7 r_xmm7
+#define mm0 r_mm0
+#define mm1 r_mm1
+#define mm2 r_mm2
+#define mm3 r_mm3
+#define mm4 r_mm4
+#define mm5 r_mm5
+#define mm6 r_mm6
+#define mm7 r_mm7
+#else
 #define xmm0 g_xmm0
 #define xmm1 g_xmm1
 #define xmm2 g_xmm2
@@ -2335,6 +2356,7 @@ static inline RecompMmx MMX_PSADBW(RecompMmx a, RecompMmx b) {
 #define mm5 g_mm5
 #define mm6 g_mm6
 #define mm7 g_mm7
+#endif
 /* ebp is NOT global - it's local in each function.
  * For __SEH_prolog/epilog, use g_seh_ebp to bridge. */
 #endif
@@ -2364,5 +2386,19 @@ static inline RecompMmx MMX_PSADBW(RecompMmx a, RecompMmx b) {
  * enumerates every site whether or not it is ever reached. */
 void recomp_unimpl(const char *text, uint32_t va);
 #define RECOMP_UNIMPL(_text, _va) recomp_unimpl((_text), (_va))
+
+/* --reg-cache chunks: guest addresses from the function's own copy of the
+ * memory base. g_xbox_mem_offset is set once at start-up, but every guest
+ * store may alias a global as far as the compiler knows, so the global form
+ * reloads it after each store (59 reloads in one 47-instruction function).
+ * A local whose address is never taken cannot alias, and stays in a host
+ * register. tools/recomp/reg_cache.py declares RECOMP_MEMBASE_DECL first in
+ * every function of such a chunk. Redefined here, at the end, so the static
+ * inline helpers above keep the global form they were defined with. */
+#if defined(RECOMP_GENERATED_CODE) && defined(RECOMP_REG_CACHE)
+#undef XBOX_PTR
+#define XBOX_PTR(addr) ((uintptr_t)(uint32_t)(addr) + _rmb)
+#define RECOMP_MEMBASE_DECL const uintptr_t _rmb = (uintptr_t)g_xbox_mem_offset; (void)_rmb
+#endif
 
 #endif /* RECOMP_TYPES_H */

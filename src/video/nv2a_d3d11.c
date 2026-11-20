@@ -54,6 +54,227 @@
 #include "../nv2a/nv2a_mmio_hook.h"    /* nv2a_hook_pvideo_snapshot / _consume */
 #include "../d3d/d3d8_swizzle.h"      /* d3d8_dxt_decode_texel (the BC volume self-test) */
 
+/* Redundant state filter. Every draw used to bind its shaders, constant
+ * buffers, views, samplers and fixed-function states again, ten to fifteen
+ * context calls, most of them the same objects as the draw before; each call
+ * costs runtime and driver work even when nothing changes. The calls below go
+ * through a shadow of what is bound and reach the context only when the value
+ * differs. D3D11 holds a reference on what is bound, so a cached pointer can
+ * not be reused by a new object while it is still bound.
+ * Binding a render target unbinds shader views of the same resource (the
+ * runtime's hazard rule), so every OMSetRenderTargets forgets the bound views;
+ * code outside this file that draws on the context (the present path, the
+ * overlay) runs inside be_flip, which forgets everything after it.
+ * RECOMP_NV2A_D3D11_STATE_FILTER=0 sends every call (diagnosis). */
+/* Frames the CPU may queue ahead of the GPU (IDXGIDevice1 maximum frame
+ * latency). One kept the executor waiting in Present for the GPU every frame:
+ * 11 % of its time in a race (profile 2026-11-17), while the title's thread
+ * waited on the executor, so CPU and GPU never overlapped. Two lets the next
+ * frame's commands be translated while the GPU draws this one; three (the
+ * D3D default) once starved the desktop compositor when GPU-bound.
+ * Default 1: the user rejected the added input delay of 2 (2026-11-17).
+ * RECOMP_NV2A_D3D11_LATENCY=1..3 (default 1); "alt": 1 and 2 by turns, a
+ * second each, for an A/B in one run ([PERF] says which). */
+static int s_latency = -1, s_latency_alt;
+
+static int latency_get(void)
+{
+    if (s_latency < 0) {
+        const char *e = getenv("RECOMP_NV2A_D3D11_LATENCY");
+        s_latency = 1;
+        if (e && *e == 'a')
+            s_latency_alt = 1;
+        else if (e && atoi(e) >= 1 && atoi(e) <= 3)
+            s_latency = atoi(e);
+    }
+    return s_latency;
+}
+
+static void latency_set(ID3D11Device *dev, int n)
+{
+    IDXGIDevice1 *d1 = NULL;
+    s_latency = n;
+    if (dev && SUCCEEDED(ID3D11Device_QueryInterface(dev, &IID_IDXGIDevice1, (void **)&d1))) {
+        IDXGIDevice1_SetMaximumFrameLatency(d1, (UINT)n);
+        IDXGIDevice1_Release(d1);
+    }
+}
+
+#define SC_SLOTS 16
+static struct {
+    int on;                                   /* -1 unknown, 0 off, 1 on */
+    int alt;                                  /* A/B: toggled every [PERF] second */
+    int valid;                                /* the shadow matches the context */
+    ID3D11VertexShader *vs; ID3D11PixelShader *ps;
+    ID3D11InputLayout *il; D3D11_PRIMITIVE_TOPOLOGY topo;
+    ID3D11Buffer *ib; DXGI_FORMAT ib_fmt; UINT ib_off;
+    ID3D11Buffer *vcb[SC_SLOTS], *pcb[SC_SLOTS];
+    ID3D11ShaderResourceView *vsrv[SC_SLOTS], *psrv[SC_SLOTS];
+    ID3D11SamplerState *psmp[SC_SLOTS];
+    uint16_t vcb_ok, pcb_ok, vsrv_ok, psrv_ok, psmp_ok;   /* slot bits known */
+    ID3D11BlendState *bs; FLOAT bf[4]; UINT bmask;
+    ID3D11DepthStencilState *dss; UINT sref;
+    ID3D11RasterizerState *rs;
+    uint8_t vs_ok, ps_ok, il_ok, topo_ok, ib_ok, bs_ok, dss_ok, rs_ok;
+    uint64_t sent, skipped;
+} s_sc = { -1 };
+
+static int sc_on(void)
+{
+    if (s_sc.on < 0) {
+        const char *e = getenv("RECOMP_NV2A_D3D11_STATE_FILTER");
+        s_sc.on = !(e && *e == '0');
+        s_sc.alt = e && *e == 'a';   /* "alt": on and off by turns, a second each (A/B) */
+    }
+    return s_sc.on;
+}
+
+static void sc_forget(void)
+{
+    s_sc.vs_ok = s_sc.ps_ok = s_sc.il_ok = s_sc.topo_ok = s_sc.ib_ok = 0;
+    s_sc.bs_ok = s_sc.dss_ok = s_sc.rs_ok = 0;
+    s_sc.vcb_ok = s_sc.pcb_ok = s_sc.vsrv_ok = s_sc.psrv_ok = s_sc.psmp_ok = 0;
+}
+
+static void sc_vs(ID3D11DeviceContext *c, ID3D11VertexShader *s, ID3D11ClassInstance *const *ci, UINT n)
+{
+    if (sc_on() && !n && s_sc.vs_ok && s_sc.vs == s) { s_sc.skipped++; return; }
+    c->lpVtbl->VSSetShader(c, s, ci, n);
+    s_sc.vs = s; s_sc.vs_ok = !n; s_sc.sent++;
+}
+
+static void sc_ps(ID3D11DeviceContext *c, ID3D11PixelShader *s, ID3D11ClassInstance *const *ci, UINT n)
+{
+    if (sc_on() && !n && s_sc.ps_ok && s_sc.ps == s) { s_sc.skipped++; return; }
+    c->lpVtbl->PSSetShader(c, s, ci, n);
+    s_sc.ps = s; s_sc.ps_ok = !n; s_sc.sent++;
+}
+
+static void sc_il(ID3D11DeviceContext *c, ID3D11InputLayout *l)
+{
+    if (sc_on() && s_sc.il_ok && s_sc.il == l) { s_sc.skipped++; return; }
+    c->lpVtbl->IASetInputLayout(c, l);
+    s_sc.il = l; s_sc.il_ok = 1; s_sc.sent++;
+}
+
+static void sc_topo(ID3D11DeviceContext *c, D3D11_PRIMITIVE_TOPOLOGY t)
+{
+    if (sc_on() && s_sc.topo_ok && s_sc.topo == t) { s_sc.skipped++; return; }
+    c->lpVtbl->IASetPrimitiveTopology(c, t);
+    s_sc.topo = t; s_sc.topo_ok = 1; s_sc.sent++;
+}
+
+static void sc_ib(ID3D11DeviceContext *c, ID3D11Buffer *b, DXGI_FORMAT f, UINT off)
+{
+    if (sc_on() && s_sc.ib_ok && s_sc.ib == b && s_sc.ib_fmt == f && s_sc.ib_off == off) {
+        s_sc.skipped++;
+        return;
+    }
+    c->lpVtbl->IASetIndexBuffer(c, b, f, off);
+    s_sc.ib = b; s_sc.ib_fmt = f; s_sc.ib_off = off; s_sc.ib_ok = 1; s_sc.sent++;
+}
+
+/* A range of slots: skipped when every slot is known and the same. */
+static int sc_same(void *const *have, uint16_t ok, UINT start, UINT n, void *const *want)
+{
+    UINT i;
+    if (!sc_on() || start + n > SC_SLOTS)
+        return 0;
+    for (i = 0; i < n; i++)
+        if (!(ok & (1u << (start + i))) || have[start + i] != (want ? want[i] : NULL))
+            return 0;
+    return 1;
+}
+
+static uint16_t sc_note(void **have, uint16_t ok, UINT start, UINT n, void *const *want)
+{
+    UINT i;
+    for (i = 0; i < n && start + i < SC_SLOTS; i++) {
+        have[start + i] = want ? want[i] : NULL;
+        ok |= (uint16_t)(1u << (start + i));
+    }
+    return ok;
+}
+
+#define SC_RANGE(name, call, arr, okf, T)                                            \
+static void name(ID3D11DeviceContext *c, UINT start, UINT n, T *const *v)             \
+{                                                                                     \
+    if (sc_same((void *const *)s_sc.arr, s_sc.okf, start, n, (void *const *)v)) {     \
+        s_sc.skipped++;                                                               \
+        return;                                                                       \
+    }                                                                                 \
+    c->lpVtbl->call(c, start, n, v);                                                  \
+    s_sc.okf = sc_note((void **)s_sc.arr, s_sc.okf, start, n, (void *const *)v);      \
+    s_sc.sent++;                                                                      \
+}
+SC_RANGE(sc_vcb, VSSetConstantBuffers, vcb, vcb_ok, ID3D11Buffer)
+SC_RANGE(sc_pcb, PSSetConstantBuffers, pcb, pcb_ok, ID3D11Buffer)
+SC_RANGE(sc_vsrv, VSSetShaderResources, vsrv, vsrv_ok, ID3D11ShaderResourceView)
+SC_RANGE(sc_psrv, PSSetShaderResources, psrv, psrv_ok, ID3D11ShaderResourceView)
+SC_RANGE(sc_psmp, PSSetSamplers, psmp, psmp_ok, ID3D11SamplerState)
+#undef SC_RANGE
+
+static void sc_bs(ID3D11DeviceContext *c, ID3D11BlendState *b, const FLOAT f[4], UINT mask)
+{
+    static const FLOAT one[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    const FLOAT *ff = f ? f : one;     /* NULL means a factor of all ones */
+    if (sc_on() && s_sc.bs_ok && s_sc.bs == b && s_sc.bmask == mask && !memcmp(s_sc.bf, ff, sizeof s_sc.bf)) {
+        s_sc.skipped++;
+        return;
+    }
+    c->lpVtbl->OMSetBlendState(c, b, f, mask);
+    s_sc.bs = b; s_sc.bmask = mask; memcpy(s_sc.bf, ff, sizeof s_sc.bf); s_sc.bs_ok = 1; s_sc.sent++;
+}
+
+static void sc_dss(ID3D11DeviceContext *c, ID3D11DepthStencilState *d, UINT ref)
+{
+    if (sc_on() && s_sc.dss_ok && s_sc.dss == d && s_sc.sref == ref) { s_sc.skipped++; return; }
+    c->lpVtbl->OMSetDepthStencilState(c, d, ref);
+    s_sc.dss = d; s_sc.sref = ref; s_sc.dss_ok = 1; s_sc.sent++;
+}
+
+static void sc_rs(ID3D11DeviceContext *c, ID3D11RasterizerState *r)
+{
+    if (sc_on() && s_sc.rs_ok && s_sc.rs == r) { s_sc.skipped++; return; }
+    c->lpVtbl->RSSetState(c, r);
+    s_sc.rs = r; s_sc.rs_ok = 1; s_sc.sent++;
+}
+
+static void sc_rt(ID3D11DeviceContext *c, UINT n, ID3D11RenderTargetView *const *rtv, ID3D11DepthStencilView *dsv)
+{
+    c->lpVtbl->OMSetRenderTargets(c, n, rtv, dsv);
+    s_sc.vsrv_ok = s_sc.psrv_ok = 0;   /* the runtime may have unbound views of these */
+}
+
+#undef ID3D11DeviceContext_VSSetShader
+#define ID3D11DeviceContext_VSSetShader(c, s, ci, n)            sc_vs(c, s, ci, n)
+#undef ID3D11DeviceContext_PSSetShader
+#define ID3D11DeviceContext_PSSetShader(c, s, ci, n)            sc_ps(c, s, ci, n)
+#undef ID3D11DeviceContext_IASetInputLayout
+#define ID3D11DeviceContext_IASetInputLayout(c, l)              sc_il(c, l)
+#undef ID3D11DeviceContext_IASetPrimitiveTopology
+#define ID3D11DeviceContext_IASetPrimitiveTopology(c, t)        sc_topo(c, t)
+#undef ID3D11DeviceContext_IASetIndexBuffer
+#define ID3D11DeviceContext_IASetIndexBuffer(c, b, f, o)        sc_ib(c, b, f, o)
+#undef ID3D11DeviceContext_VSSetConstantBuffers
+#define ID3D11DeviceContext_VSSetConstantBuffers(c, s, n, v)    sc_vcb(c, s, n, v)
+#undef ID3D11DeviceContext_PSSetConstantBuffers
+#define ID3D11DeviceContext_PSSetConstantBuffers(c, s, n, v)    sc_pcb(c, s, n, v)
+#undef ID3D11DeviceContext_VSSetShaderResources
+#define ID3D11DeviceContext_VSSetShaderResources(c, s, n, v)    sc_vsrv(c, s, n, v)
+#undef ID3D11DeviceContext_PSSetShaderResources
+#define ID3D11DeviceContext_PSSetShaderResources(c, s, n, v)    sc_psrv(c, s, n, v)
+#undef ID3D11DeviceContext_PSSetSamplers
+#define ID3D11DeviceContext_PSSetSamplers(c, s, n, v)           sc_psmp(c, s, n, v)
+#undef ID3D11DeviceContext_OMSetBlendState
+#define ID3D11DeviceContext_OMSetBlendState(c, b, f, m)         sc_bs(c, b, f, m)
+#undef ID3D11DeviceContext_OMSetDepthStencilState
+#define ID3D11DeviceContext_OMSetDepthStencilState(c, d, r)     sc_dss(c, d, r)
+#undef ID3D11DeviceContext_RSSetState
+#define ID3D11DeviceContext_RSSetState(c, r)                    sc_rs(c, r)
+#undef ID3D11DeviceContext_OMSetRenderTargets
+#define ID3D11DeviceContext_OMSetRenderTargets(c, n, r, d)      sc_rt(c, n, r, d)
+
 /* The contiguous window's size (kernel.h): 64 MB, 128 MB with a devkit's RAM. */
 extern uint32_t g_xbox_contig_size;
 
@@ -172,6 +393,9 @@ static struct {
     uint32_t seg_va[FT_SEGS], seg_w[FT_SEGS], seg_h[FT_SEGS], seg_new[FT_SEGS], nseg;
 } s_ft[FRAME_TIMER_N];
 static uint32_t s_ft_cur;
+/* The GPU time of the frames read back since the last [PERF] line. */
+static double s_ft_gpu_sum, s_ft_gpu_max;
+static uint32_t s_ft_gpu_n;
 
 /* A render target bound in the open frame: a timestamp before its draws. */
 static void frame_timer_seg(uint32_t va, uint32_t pw, uint32_t ph, uint32_t created)
@@ -227,6 +451,10 @@ static void frame_timer(int after_present)
                                        D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK
         && !dj.Disjoint && dj.Frequency && t1 >= t0) {
         double ms = (double)(t1 - t0) * 1000.0 / (double)dj.Frequency;
+        s_ft_gpu_sum += ms;
+        s_ft_gpu_n++;
+        if (ms > s_ft_gpu_max)
+            s_ft_gpu_max = ms;
         if (ms > 25.0 || s_ft[i].present > 25.0) {
             /* The segments from each target switch to the next (the last to
              * the frame's end), longest first, at most five. */
@@ -5716,7 +5944,7 @@ static int present_target(Target *t, uint32_t lw, uint32_t lh)
                  * system stuttered (and input lagged by three frames). */
                 IDXGIDevice1 *d1 = NULL;
                 if (SUCCEEDED(ID3D11Device_QueryInterface(s_dev, &IID_IDXGIDevice1, (void **)&d1))) {
-                    IDXGIDevice1_SetMaximumFrameLatency(d1, 1);
+                    IDXGIDevice1_SetMaximumFrameLatency(d1, (UINT)latency_get());
                     IDXGIDevice1_Release(d1);
                 }
             }
@@ -5840,6 +6068,58 @@ static void spike_log(void)
                     (unsigned long long)(guest_dirty_faults() - f0));
         avg = avg > 0.0 ? avg * 0.95 + ms * 0.05 : ms;
     }
+    {
+        /* [PERF]: where the frame time went, per second while the rate is
+         * under RECOMP_PERF_LOW fps (default 140), otherwise every 10 s:
+         * flip-to-flip time, the GPU time of the frame's commands
+         * (timestamps), the executor (pushbuffer to D3D11), its draw
+         * submission, Present, and draws per frame. A frame whose GPU time
+         * is near its flip time is GPU-bound; one whose executor and GPU
+         * times are well under it waits on the title's own CPU work. */
+        static double w0, wmax, ex0, dr0, pr0;
+        static uint64_t sc_sent0, sc_skip0;
+        static uint32_t wn, wd0, quiet;
+        static int low = -1;
+        double span;
+        if (low < 0) {
+            const char *e = getenv("RECOMP_PERF_LOW");
+            low = e ? atoi(e) : 140;
+        }
+        if (!w0) {
+            w0 = now; ex0 = g_nv2a_pb_busy_ms; dr0 = s_st.draw_ms; pr0 = s_st.t_present; wd0 = s_st.draws;
+        }
+        wn++;
+        if (ms > wmax)
+            wmax = ms;
+        span = now - w0;
+        if (span >= 1000.0) {
+            double fps = wn * 1000.0 / span;
+            quiet++;
+            if (fps < low || quiet >= 10 || s_sc.alt || s_latency_alt) {
+                fprintf(stderr, "[PERF] %.0f fps over %.1f s (%s): frame %.2f ms (worst %.1f), GPU %.2f ms"
+                                " (worst %.1f, %u frames timed), executor %.2f, be_draw %.2f, Present %.2f ms,"
+                                " %u draws per frame; state calls %u sent, %u filtered per frame; latency %d\n",
+                        fps, span / 1000.0, fps < low ? "low" : "10 s mark", span / wn, wmax,
+                        s_ft_gpu_n ? s_ft_gpu_sum / s_ft_gpu_n : 0.0, s_ft_gpu_max, s_ft_gpu_n,
+                        (g_nv2a_pb_busy_ms - ex0) / wn, (s_st.draw_ms - dr0) / wn,
+                        (s_st.t_present - pr0) / wn, (s_st.draws - wd0) / wn,
+                        (uint32_t)((s_sc.sent - sc_sent0) / wn), (uint32_t)((s_sc.skipped - sc_skip0) / wn),
+                        s_latency);
+                quiet = 0;
+            }
+            w0 = now; wn = 0; wmax = 0.0;
+            ex0 = g_nv2a_pb_busy_ms; dr0 = s_st.draw_ms; pr0 = s_st.t_present; wd0 = s_st.draws;
+            s_ft_gpu_sum = s_ft_gpu_max = 0.0;
+            s_ft_gpu_n = 0;
+            sc_sent0 = s_sc.sent; sc_skip0 = s_sc.skipped;
+            if (s_sc.alt) {
+                s_sc.on = !s_sc.on;
+                sc_forget();
+            }
+            if (s_latency_alt)
+                latency_set(s_dev, latency_get() == 1 ? 2 : 1);
+        }
+    }
     draws0 = s_st.draws; dec0 = s_st.tex_decoded; bc0 = s_st.tex_bc; bytes0 = s_st.tex_bytes;
     hash0 = s_st.hashed; mir0 = s_st.mirror_up; vs0 = (uint32_t)s_vsw_done + s_st.vs_compiled;
     rc0 = s_rcp_n; ri0 = s_st.rc_interp; rw0 = s_st.rc_wait; tg0 = s_st.tgt_new[0] + s_st.tgt_new[1]; pb0 = g_nv2a_pb_busy_ms;
@@ -5850,7 +6130,18 @@ static void spike_log(void)
     s_st.t_map_max = 0.0; s_st.t_map_line = 0;
 }
 
+static void be_flip_body(const Nv2aGpuSurface *front);
+
+/* The present path and the overlay draw on the context during a flip: the
+ * state filter forgets what it knew before and after. */
 static void be_flip(const Nv2aGpuSurface *front)
+{
+    sc_forget();
+    be_flip_body(front);
+    sc_forget();
+}
+
+static void be_flip_body(const Nv2aGpuSurface *front)
 {
     static uint32_t *full, *frame;
     static size_t full_n, frame_n;
