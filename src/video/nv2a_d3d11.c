@@ -48,6 +48,7 @@
 #include "nv2a_vsh_interp.h"
 #include "../platform/host_thread_name.h"
 #include "../platform/host_sampler.h"
+#include "../platform/recomp_log.h"    /* recomp_log_on: who reads the timing */
 #include "perf_overlay.h"
 #include "pvideo_scanout.h"            /* the PVIDEO register layout */
 #include "tex_pack.h"                  /* RECOMP_TEX_DUMP_DIR / RECOMP_TEX_PACK */
@@ -115,7 +116,9 @@ static struct {
     ID3D11BlendState *bs; FLOAT bf[4]; UINT bmask;
     ID3D11DepthStencilState *dss; UINT sref;
     ID3D11RasterizerState *rs;
-    uint8_t vs_ok, ps_ok, il_ok, topo_ok, ib_ok, bs_ok, dss_ok, rs_ok;
+    ID3D11RenderTargetView *rtv[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+    ID3D11DepthStencilView *dsv; UINT rt_n;
+    uint8_t vs_ok, ps_ok, il_ok, topo_ok, ib_ok, bs_ok, dss_ok, rs_ok, rt_ok;
     uint64_t sent, skipped;
 } s_sc = { -1 };
 
@@ -129,10 +132,16 @@ static int sc_on(void)
     return s_sc.on;
 }
 
+/* be_draw's same-state path: the context still holds everything the last
+ * full draw set up. Anything else that draws or binds on the context (a
+ * clear, a blit, a flip, a surface read) ends it. */
+static int s_same_ok;
+
 static void sc_forget(void)
 {
+    s_same_ok = 0;
     s_sc.vs_ok = s_sc.ps_ok = s_sc.il_ok = s_sc.topo_ok = s_sc.ib_ok = 0;
-    s_sc.bs_ok = s_sc.dss_ok = s_sc.rs_ok = 0;
+    s_sc.bs_ok = s_sc.dss_ok = s_sc.rs_ok = s_sc.rt_ok = 0;
     s_sc.vcb_ok = s_sc.pcb_ok = s_sc.vsrv_ok = s_sc.psrv_ok = s_sc.psmp_ok = 0;
 }
 
@@ -240,10 +249,29 @@ static void sc_rs(ID3D11DeviceContext *c, ID3D11RasterizerState *r)
     s_sc.rs = r; s_sc.rs_ok = 1; s_sc.sent++;
 }
 
+/* The same targets again change nothing, the views bound for reading
+ * included: the runtime unbinds those only when a target is bound. (Binding a
+ * view of a bound target unbinds the view, never the target, so the targets
+ * the shadow holds stay bound.) It was sent for every full draw. */
 static void sc_rt(ID3D11DeviceContext *c, UINT n, ID3D11RenderTargetView *const *rtv, ID3D11DepthStencilView *dsv)
 {
+    UINT i;
+    if (sc_on() && s_sc.rt_ok && s_sc.rt_n == n && s_sc.dsv == dsv
+            && n <= D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT) {
+        for (i = 0; i < n && s_sc.rtv[i] == (rtv ? rtv[i] : NULL); i++)
+            ;
+        if (i == n) {
+            s_sc.skipped++;
+            return;
+        }
+    }
     c->lpVtbl->OMSetRenderTargets(c, n, rtv, dsv);
     s_sc.vsrv_ok = s_sc.psrv_ok = 0;   /* the runtime may have unbound views of these */
+    s_sc.rt_ok = n <= D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT;
+    s_sc.rt_n = n; s_sc.dsv = dsv;
+    for (i = 0; i < n && i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; i++)
+        s_sc.rtv[i] = rtv ? rtv[i] : NULL;
+    s_sc.sent++;
 }
 
 #undef ID3D11DeviceContext_VSSetShader
@@ -315,11 +343,17 @@ static void shader_time_note(const char *what, double compile_ms, double create_
  * a buffer still in use) stalls the executor, and the spike log names the
  * slowest one by source line. */
 #define map_timed(ctx, res, sub, type, flags, m) map_timed_(ctx, res, sub, type, flags, m, __LINE__)
+static int s_time_on = 1;   /* per-draw and per-Map clocks (be_draw_inner) */
+
 static HRESULT map_timed_(ID3D11DeviceContext *ctx, ID3D11Resource *res, UINT sub, D3D11_MAP type,
                           UINT flags, D3D11_MAPPED_SUBRESOURCE *m, int line)
 {
-    double t0 = qpc_ms(), dt;
-    HRESULT hr = ID3D11DeviceContext_Map(ctx, res, sub, type, flags, m);
+    double t0, dt;
+    HRESULT hr;
+    if (!s_time_on)
+        return ID3D11DeviceContext_Map(ctx, res, sub, type, flags, m);
+    t0 = qpc_ms();
+    hr = ID3D11DeviceContext_Map(ctx, res, sub, type, flags, m);
     dt = qpc_ms() - t0;
     s_st.t_map += dt;
     if (dt > s_st.t_map_max) {
@@ -392,7 +426,17 @@ static struct {
     uint32_t flip; double present; int open;
     ID3D11Query *seg[FT_SEGS];
     uint32_t seg_va[FT_SEGS], seg_w[FT_SEGS], seg_h[FT_SEGS], seg_new[FT_SEGS], nseg;
+    /* Draw windows: a timestamp every DW_STEP draws and around each draw
+     * that made something new (dw_note), with what it made. */
+#define DW_MAX  192
+#define DW_STEP 32
+    ID3D11Query *dw[DW_MAX], *dws[DW_MAX];   /* timestamp, pipeline statistics */
+    uint32_t dw_draw[DW_MAX], dw_ev[DW_MAX], ndw, draw0;
+    /* The frame's draws, for the longest window's list. */
+#define DW_DRAWS 4096
+    struct { uint32_t prim, idx, verts, tex0, tex0wh, blend; } rec[DW_DRAWS];
 } s_ft[FRAME_TIMER_N];
+static void dw_ev_str(uint32_t ev, char *b, size_t n);
 static uint32_t s_ft_cur;
 /* The GPU time of the frames read back since the last [PERF] line. */
 static double s_ft_gpu_sum, s_ft_gpu_max;
@@ -430,6 +474,8 @@ static void frame_timer(int after_present)
         return;
     if (!after_present) {
         i = s_ft_cur % FRAME_TIMER_N;
+        if (s_ft[i].open == 1 && s_ft[i].ndw && s_ft[i].dws[s_ft[i].ndw - 1])
+            ID3D11DeviceContext_End(s_ctx, (ID3D11Asynchronous *)s_ft[i].dws[s_ft[i].ndw - 1]);
         if (s_ft[i].open) {
             ID3D11DeviceContext_End(s_ctx, (ID3D11Asynchronous *)s_ft[i].end);
             ID3D11DeviceContext_End(s_ctx, (ID3D11Asynchronous *)s_ft[i].disjoint);
@@ -461,7 +507,7 @@ static void frame_timer(int after_present)
              * the frame's end), longest first, at most five. */
             double seg_ms[FT_SEGS];
             UINT64 ts[FT_SEGS + 1];
-            uint32_t k, n = s_ft[i].nseg, shown;
+            uint32_t k, n = s_ft[i].nseg, shown, top = DW_MAX;
             fprintf(stderr, "  [GPUFRAME] flip %u: GPU %.1f ms from its first to its last command, Present %.1f ms;"
                             " %u target switches", s_ft[i].flip, ms, s_ft[i].present, n);
             for (k = 0; k < n; k++)
@@ -485,10 +531,74 @@ static void frame_timer(int after_present)
                     seg_ms[best] = -1.0;
                 }
             }
+            n = s_ft[i].ndw;
+            {
+                /* The longest draw windows, at most four: draws (within the
+                 * frame) from one window's first to the next one's. */
+                static UINT64 dts[DW_MAX + 1];
+                static double dms[DW_MAX];
+                for (k = 0; k < n; k++)
+                    if (ID3D11DeviceContext_GetData(s_ctx, (ID3D11Asynchronous *)s_ft[i].dw[k], &dts[k],
+                                                    sizeof dts[k], D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK)
+                        break;
+                if (!n || k != n)
+                    n = 0;
+                dts[n] = t1;
+                for (k = 0; k < n; k++)
+                    dms[k] = dts[k + 1] >= dts[k] ? (double)(dts[k + 1] - dts[k]) * 1000.0 / (double)dj.Frequency : 0.0;
+                fprintf(stderr, "; windows %u", n);
+                for (shown = 0; shown < 4; shown++) {
+                    uint32_t best = n;
+                    char evs[96];
+                    D3D11_QUERY_DATA_PIPELINE_STATISTICS ps;
+                    for (k = 0; k < n; k++)
+                        if (dms[k] >= 0.0 && (best == n || dms[k] > dms[best])) best = k;
+                    if (best == n || dms[best] < 2.0)
+                        break;
+                    if (shown == 0)
+                        top = best;
+                    dw_ev_str(s_ft[i].dw_ev[best], evs, sizeof evs);
+                    if (best + 1 < n)
+                        fprintf(stderr, "; draws %u-%u %.1f ms%s", s_ft[i].dw_draw[best],
+                                s_ft[i].dw_draw[best + 1] - 1, dms[best], evs);
+                    else
+                        fprintf(stderr, "; draws %u-end %.1f ms%s", s_ft[i].dw_draw[best], dms[best], evs);
+                    /* What the GPU did in it: pixels shaded, primitives sent
+                     * to and out of the clipper, vertices shaded. */
+                    if (s_ft[i].dws[best]
+                        && ID3D11DeviceContext_GetData(s_ctx, (ID3D11Asynchronous *)s_ft[i].dws[best], &ps,
+                                                       sizeof ps, D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK)
+                        fprintf(stderr, " [pixels %.2f M, primitives %llu in %llu out, vertices %llu]",
+                                (double)ps.PSInvocations / 1e6, (unsigned long long)ps.CInvocations,
+                                (unsigned long long)ps.CPrimitives, (unsigned long long)ps.VSInvocations);
+                    dms[best] = -1.0;
+                }
+            }
             fprintf(stderr, "\n");
+            if (top < s_ft[i].ndw) {
+                /* The longest window's draws: primitive, indices, vertex
+                 * range, stage-0 texture, blend (src dst when on). */
+                uint32_t a = s_ft[i].dw_draw[top];
+                uint32_t b = top + 1 < s_ft[i].ndw ? s_ft[i].dw_draw[top + 1] : a + DW_STEP;
+                fprintf(stderr, "  [GPUFRAME-DRAWS] flip %u:", s_ft[i].flip);
+                for (k = a; k < b && k < DW_DRAWS; k++) {
+                    fprintf(stderr, " #%u p%u i%u v%u", k, s_ft[i].rec[k].prim, s_ft[i].rec[k].idx,
+                            s_ft[i].rec[k].verts);
+                    if (s_ft[i].rec[k].tex0)
+                        fprintf(stderr, " t%08X/%ux%u", s_ft[i].rec[k].tex0, s_ft[i].rec[k].tex0wh >> 16,
+                                s_ft[i].rec[k].tex0wh & 0xFFFF);
+                    if (s_ft[i].rec[k].blend & 0x80000000u)
+                        fprintf(stderr, " b%X/%X", (s_ft[i].rec[k].blend >> 15) & 0xFFFF,
+                                s_ft[i].rec[k].blend & 0x7FFF);
+                    fprintf(stderr, ";");
+                }
+                fprintf(stderr, "\n");
+            }
         }
     }
     s_ft[i].nseg = 0;
+    s_ft[i].ndw = 0;
+    s_ft[i].draw0 = s_st.draws;
     if (!s_ft[i].disjoint) {
         ZeroMemory(&qd, sizeof qd);
         qd.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
@@ -1002,9 +1112,9 @@ static int64_t mirror_range(const uint8_t *p, size_t n)
                     if (++s_mirror_missed <= 20)
                         fprintf(stderr, "  [NV2A-D3D11] MISSED WRITE: mirror page %zu (guest +0x%08zX)"
                                         " changed without a write fault: %u dwords, first +0x%03X"
-                                        " %08X -> %08X; watched %u writable %u\n", i, i * 4096u,
+                                        " %08X -> %08X; watched %u writable %u, flip %u\n", i, i * 4096u,
                                 diff, first * 4, o[first], g[first],
-                                guest_dirty_page_state(i) & 1u, (guest_dirty_page_state(i) >> 1) & 1u);
+                                guest_dirty_page_state(i) & 1u, (guest_dirty_page_state(i) >> 1) & 1u, s_frame);
                 }
                 s_mirror_gen[i] = 0;                /* send it again */
             } else {
@@ -1052,6 +1162,10 @@ static ID3DBlob *compile(const char *src, size_t len, const char *entry,
                          const char *target, const D3D_SHADER_MACRO *defs);
 static ID3DBlob *compile_ex(const char *src, size_t len, const char *entry,
                             const char *target, const D3D_SHADER_MACRO *defs, int cache_only);
+static uint64_t shader_key(const char *src, size_t len, const char *entry, const char *target,
+                           const D3D_SHADER_MACRO *defs);
+static IUnknown *precache_get(uint64_t key, uint32_t srclen, int vertex);
+static uint32_t s_precache_hits;     /* programs the render thread took from the precache */
 
 /* ---- specialised combiner programs --------------------------------------
  * ps_rc interprets the combiner registers per pixel: every decision is a
@@ -1068,7 +1182,13 @@ typedef struct {
     uint32_t key[RC_KEY_WORDS];
     volatile LONG state;              /* 0 free, 1 queued, 2 ready, 3 failed */
     ID3D11PixelShader *ps;
+    int used;                         /* drawn with (render thread only) */
 } RcProg;
+/* Spike diagnosis: programs taken from the disk cache on the render thread
+ * and the time that took (hits and misses), and first draws with a program
+ * a worker made. */
+static uint32_t s_rc_loaded, s_rc_first;
+static double s_rc_load_ms;
 static RcProg *s_rcp;
 static uint32_t s_rcp_n;
 static int s_rcq[RC_PROGS];
@@ -1136,6 +1256,13 @@ static ID3D11PixelShader *rc_compile(const uint32_t k[RC_KEY_WORDS], int cache_o
     memcpy(src, head, hn);
     memcpy(src + hn, s_prelude, sizeof s_prelude - 1);
     memcpy(src + hn + sizeof s_prelude - 1, s_builtin, sizeof s_builtin);
+    /* Created at start by the precache: no file read, no driver compile. */
+    if ((ps = (ID3D11PixelShader *)precache_get(shader_key(src, n, "ps_rc", "ps_4_0", NULL),
+                                                (uint32_t)n, 0)) != NULL) {
+        free(src);
+        InterlockedIncrement((volatile LONG *)&s_precache_hits);
+        return ps;
+    }
     {
         double c0 = qpc_ms(), c1;
         b = compile_ex(src, n, "ps_rc", "ps_4_0", NULL, cache_only);
@@ -1146,7 +1273,8 @@ static ID3D11PixelShader *rc_compile(const uint32_t k[RC_KEY_WORDS], int cache_o
         if (FAILED(ID3D11Device_CreatePixelShader(s_dev, ID3D10Blob_GetBufferPointer(b),
                                                   ID3D10Blob_GetBufferSize(b), NULL, &ps)))
             ps = NULL;
-        shader_time_note("combiner ps", c1 - c0, qpc_ms() - c1);
+        shader_time_note(cache_only ? "combiner ps from the disk cache" : "combiner ps",
+                         c1 - c0, qpc_ms() - c1);
     }
     ID3D10Blob_Release(b);
     return ps;
@@ -1241,8 +1369,15 @@ static ID3D11PixelShader *rc_program(const CbRc *r)
              * 1440p: 2-4 frames a second on it against ~160); at a high
              * internal resolution the draws of a new scene spent 100-400 ms
              * of GPU time in it while their programs were loaded. */
-            if ((p->ps = rc_compile(k, 1)) != NULL) {
+            {
+                double l0 = qpc_ms();
+                p->ps = rc_compile(k, 1);
+                s_rc_load_ms += qpc_ms() - l0;
+            }
+            if (p->ps) {
                 p->state = 2;
+                p->used = 1;
+                s_rc_loaded++;
                 return p->ps;
             }
             p->state = 1;
@@ -1255,6 +1390,10 @@ static ID3D11PixelShader *rc_program(const CbRc *r)
         }
         if (!memcmp(p->key, k, sizeof k)) {
             s_rc_pending = st == 1;
+            if (st == 2 && !p->used) {
+                p->used = 1;
+                s_rc_first++;
+            }
             return st == 2 ? p->ps : NULL;
         }
     }
@@ -1359,6 +1498,215 @@ static void shader_cache_store(uint64_t key, uint32_t srclen, const char *path, 
         DeleteFileA(tmp);
 }
 
+#define SHADER_FLAGS (D3DCOMPILE_IEEE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL1)
+
+/* The disk cache's name for a shader: a hash of everything that decides its
+ * code. */
+static uint64_t shader_key(const char *src, size_t len, const char *entry, const char *target,
+                           const D3D_SHADER_MACRO *defs)
+{
+    const UINT flags = SHADER_FLAGS;
+    const D3D_SHADER_MACRO *m;
+    uint64_t key = fnv64(14695981039346656037ull, target, strlen(target) + 1);
+    key = fnv64(key, entry, strlen(entry) + 1);
+    key = fnv64(key, &flags, sizeof flags);
+    for (m = defs; m && m->Name; m++) {
+        key = fnv64(key, m->Name, strlen(m->Name) + 1);
+        key = fnv64(key, m->Definition ? m->Definition : "", m->Definition ? strlen(m->Definition) + 1 : 1);
+    }
+    return fnv64(key, src, len);
+}
+
+/* ---- shader precache (RECOMP_SHADER_PRECACHE, default on) -----------------
+ * A program first used in a session was taken from the disk cache on the
+ * render thread: the file read (a few ms, at times over 100 ms when the file
+ * is not in the system's cache) and the driver's own compile, which the
+ * first draw with a new shader waits for (up to ~60 ms), held the frame.
+ * New effects (a collision's sparks and dust) hitched the race that way.
+ * At start a background thread creates every vertex and pixel shader the
+ * disk cache holds, so the driver has compiled them before the title asks;
+ * the render thread then only looks them up. Until the thread has reached a
+ * shader, the old path takes it from disk. */
+#define PRECACHE_SLOTS 16384               /* open addressing, power of two */
+typedef struct {
+    uint64_t key;
+    uint32_t srclen;
+    int vertex;
+    IUnknown *obj;                         /* ID3D11VertexShader or ID3D11PixelShader */
+} PrecacheEntry;
+static PrecacheEntry *s_pc;
+static uint32_t s_pc_n;
+static SRWLOCK s_pc_lock = SRWLOCK_INIT;
+static HANDLE s_pc_thread;
+static volatile LONG s_pc_stop;
+
+/* The program type of a DXBC blob from its code chunk's version token:
+ * 0 pixel, 1 vertex, -1 anything else. */
+static int dxbc_kind(const uint8_t *b, size_t n)
+{
+    uint32_t chunks, i, off;
+
+    if (n < 32 || memcmp(b, "DXBC", 4))
+        return -1;
+    memcpy(&chunks, b + 28, 4);
+    for (i = 0; i < chunks && 32 + 4 * (size_t)i + 4 <= n; i++) {
+        memcpy(&off, b + 32 + 4 * i, 4);
+        if ((size_t)off + 12 <= n && (!memcmp(b + off, "SHDR", 4) || !memcmp(b + off, "SHEX", 4))) {
+            uint32_t ver;
+            memcpy(&ver, b + off + 8, 4);
+            ver >>= 16;
+            return ver == 0 ? 0 : ver == 1 ? 1 : -1;
+        }
+    }
+    return -1;
+}
+
+static void precache_put(uint64_t key, uint32_t srclen, int vertex, IUnknown *obj)
+{
+    uint32_t slot;
+
+    AcquireSRWLockExclusive(&s_pc_lock);
+    if (s_pc && s_pc_n < PRECACHE_SLOTS * 3 / 4) {
+        for (slot = (uint32_t)key & (PRECACHE_SLOTS - 1);; slot = (slot + 1) & (PRECACHE_SLOTS - 1))
+            if (!s_pc[slot].obj || s_pc[slot].key == key)
+                break;
+        if (!s_pc[slot].obj) {
+            s_pc[slot].key = key; s_pc[slot].srclen = srclen;
+            s_pc[slot].vertex = vertex; s_pc[slot].obj = obj;
+            s_pc_n++;
+            obj = NULL;
+        }
+    }
+    ReleaseSRWLockExclusive(&s_pc_lock);
+    if (obj)
+        IUnknown_Release(obj);
+}
+
+/* The precached shader for this key, with a reference for the caller. */
+static IUnknown *precache_get(uint64_t key, uint32_t srclen, int vertex)
+{
+    IUnknown *o = NULL;
+    uint32_t slot;
+
+    if (!s_pc)
+        return NULL;
+    AcquireSRWLockShared(&s_pc_lock);
+    for (slot = (uint32_t)key & (PRECACHE_SLOTS - 1); s_pc[slot].obj; slot = (slot + 1) & (PRECACHE_SLOTS - 1))
+        if (s_pc[slot].key == key) {
+            if (s_pc[slot].srclen == srclen && s_pc[slot].vertex == vertex) {
+                o = s_pc[slot].obj;
+                IUnknown_AddRef(o);
+            }
+            break;
+        }
+    ReleaseSRWLockShared(&s_pc_lock);
+    return o;
+}
+
+static DWORD WINAPI precache_thread(LPVOID unused)
+{
+    char pattern[MAX_PATH], path[MAX_PATH];
+    WIN32_FIND_DATAA fd;
+    HANDLE fh;
+    double t0 = qpc_ms();
+    uint32_t nps = 0, nvs = 0, bad = 0;
+    uint8_t *buf = NULL;
+    size_t cap = 0;
+
+    (void)unused;
+    host_thread_name(GetCurrentThread(), L"d3d11-shader-precache");
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    snprintf(pattern, sizeof pattern, "%s\\*.dxbc", s_shader_cache);
+    fh = FindFirstFileA(pattern, &fd);
+    if (fh == INVALID_HANDLE_VALUE)
+        return 0;
+    do {
+        HANDLE f;
+        DWORD size, got;
+        uint32_t head[4];
+        int kind;
+        IUnknown *obj = NULL;
+
+        if (s_pc_stop)
+            break;
+        snprintf(path, sizeof path, "%s\\%s", s_shader_cache, fd.cFileName);
+        f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                        FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+        if (f == INVALID_HANDLE_VALUE)
+            continue;
+        size = GetFileSize(f, NULL);
+        if (size > sizeof head && size < (16u << 20) && size > cap) {
+            free(buf);
+            cap = size;
+            buf = (uint8_t *)malloc(cap);
+        }
+        if (!buf || size <= sizeof head || size >= (16u << 20)
+            || !ReadFile(f, buf, size, &got, NULL) || got != size) {
+            CloseHandle(f);
+            bad++;
+            continue;
+        }
+        CloseHandle(f);
+        memcpy(head, buf, sizeof head);
+        if (head[0] != SHADER_CACHE_MAGIC) {
+            bad++;
+            continue;
+        }
+        kind = dxbc_kind(buf + sizeof head, size - sizeof head);
+        if (kind == 0) {
+            ID3D11PixelShader *ps = NULL;
+            if (SUCCEEDED(ID3D11Device_CreatePixelShader(s_dev, buf + sizeof head, size - sizeof head, NULL, &ps)))
+                obj = (IUnknown *)ps, nps++;
+        } else if (kind == 1) {
+            ID3D11VertexShader *vs = NULL;
+            if (SUCCEEDED(ID3D11Device_CreateVertexShader(s_dev, buf + sizeof head, size - sizeof head, NULL, &vs)))
+                obj = (IUnknown *)vs, nvs++;
+        }
+        if (obj)
+            precache_put((uint64_t)head[1] | (uint64_t)head[2] << 32, head[3], kind, obj);
+        else
+            bad++;
+    } while (FindNextFileA(fh, &fd));
+    FindClose(fh);
+    free(buf);
+    fprintf(stderr, "  [SHADER-PRECACHE] %u pixel and %u vertex shaders created from the disk cache"
+                    " in %.0f ms (%u skipped)\n", nps, nvs, qpc_ms() - t0, bad);
+    return 0;
+}
+
+static void precache_start(void)
+{
+    const char *e = getenv("RECOMP_SHADER_PRECACHE");
+
+    if (!s_shader_cache[0] || (e && *e == '0') || s_pc)
+        return;
+    if (!(s_pc = (PrecacheEntry *)calloc(PRECACHE_SLOTS, sizeof *s_pc)))
+        return;
+    s_pc_n = 0;
+    s_pc_stop = 0;
+    s_pc_thread = CreateThread(NULL, 0, precache_thread, NULL, 0, NULL);
+}
+
+static void precache_release(void)
+{
+    uint32_t i;
+
+    if (s_pc_thread) {
+        InterlockedExchange(&s_pc_stop, 1);
+        WaitForSingleObject(s_pc_thread, INFINITE);
+        CloseHandle(s_pc_thread);
+        s_pc_thread = NULL;
+    }
+    if (!s_pc)
+        return;
+    for (i = 0; i < PRECACHE_SLOTS; i++)
+        if (s_pc[i].obj)
+            IUnknown_Release(s_pc[i].obj);
+    free(s_pc);
+    s_pc = NULL;
+    s_pc_n = 0;
+}
+
 /* compile, or with cache_only just the disk cache's copy (NULL when it has
  * none): that costs a file read, so a caller that must not wait for the
  * compiler can still take a program it compiled in an earlier session. */
@@ -1366,7 +1714,7 @@ static ID3DBlob *compile_ex(const char *src, size_t len, const char *entry,
                             const char *target, const D3D_SHADER_MACRO *defs, int cache_only)
 {
     ID3DBlob *code = NULL, *err = NULL;
-    const UINT flags = D3DCOMPILE_IEEE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL1;
+    const UINT flags = SHADER_FLAGS;
     char path[MAX_PATH];
     uint64_t key = 0;
     HRESULT hr;
@@ -1374,15 +1722,7 @@ static ID3DBlob *compile_ex(const char *src, size_t len, const char *entry,
     if (cache_only && !s_shader_cache[0])
         return NULL;
     if (s_shader_cache[0]) {
-        const D3D_SHADER_MACRO *m;
-        key = fnv64(14695981039346656037ull, target, strlen(target) + 1);
-        key = fnv64(key, entry, strlen(entry) + 1);
-        key = fnv64(key, &flags, sizeof flags);
-        for (m = defs; m && m->Name; m++) {
-            key = fnv64(key, m->Name, strlen(m->Name) + 1);
-            key = fnv64(key, m->Definition ? m->Definition : "", m->Definition ? strlen(m->Definition) + 1 : 1);
-        }
-        key = fnv64(key, src, len);
+        key = shader_key(src, len, entry, target, defs);
         if ((code = shader_cache_load(key, (uint32_t)len, path)) != NULL || cache_only)
             return code;
     }
@@ -1641,6 +1981,8 @@ int nv2a_d3d11_init(int warp)
     if (xbox_IncidentOn())
         xbox_IncidentRegister(gpu_incident);
     shader_cache_init();
+    if (!warp)
+        precache_start();
     vs_worker_start(warp);
     if (!create_builtins()) {
         fprintf(stderr, "  [NV2A-D3D11] built-in shaders failed\n");
@@ -1810,6 +2152,7 @@ typedef struct {
     uint32_t draws, draws_frame;    /* draws into it during frame draws_frame */
     uint32_t pitch, swizzled, bpp, aa;   /* the guest surface's layout, for write-back */
     uint32_t dirty;                 /* drawn since the last write-back */
+    uint32_t unread;                /* STATS: draws since its image was last read */
     uint32_t pw, ph;                /* the texture: w, h at the internal resolution */
     uint32_t aax, aay;              /* the title's anti-aliasing the size allows for */
     ID3D11Texture2D *tex;
@@ -1819,6 +2162,28 @@ typedef struct {
 } Target;
 
 static Target s_color[MAX_TARGETS], s_depth[MAX_TARGETS];
+
+/* RECOMP_NV2A_D3D11_STATS: draws whose output nobody used. A colour target's
+ * draws count as read when a texture stage samples it, the window presents
+ * it or it is written back to guest memory; a colour clear of a target with
+ * draws not read since is that many draws discarded, kept per target. (A
+ * shadow pass's colour target counts here although its depth is used.) */
+static struct { uint32_t va, w, h, n; } s_disc[16];
+static uint64_t s_disc_total;
+
+static void disc_note(const Target *c)
+{
+    int i, k = -1;
+    s_disc_total += c->unread;
+    for (i = 0; i < 16; i++) {
+        if (s_disc[i].va == c->va && s_disc[i].w == c->w) { k = i; break; }
+        if (k < 0 && !s_disc[i].n) k = i;
+    }
+    if (k >= 0) {
+        s_disc[k].va = c->va; s_disc[k].w = c->w; s_disc[k].h = c->h;
+        s_disc[k].n += c->unread;
+    }
+}
 static uint32_t s_rt_samples;       /* draws that sampled a GPU-drawn surface */
 static int s_draw_rt;               /* the current draw's texture 0 is one (the flight recorder) */
 static int s_draw_rt1;              /* its texture 1 is one */
@@ -1854,6 +2219,8 @@ static volatile LONG s_dump_now;
 typedef struct {
     uint32_t frame, target, nidx, verts, vp, tex[4], blend, cmask, sp;
     uint32_t box;                   /* its DrawBox in s_dbox + 1, or 0 */
+    uint32_t va0, span0, stride0;   /* attribute 0's array: guest address, bytes, stride */
+    int32_t moff0;                  /* where it lies in the GPU mirror, or -1 (copied) */
     uint8_t prim, xf, state, fmt[4];
 } DrawRec;
 /* A draw whose texture 0 is a surface drawn on the GPU (a screen-space pass)
@@ -1905,6 +2272,7 @@ static void blit(ID3D11ShaderResourceView *src, ID3D11RenderTargetView *dst,
 
     if (!s_vs_blit || !s_ps_blit || !src || !dst)
         return;
+    s_same_ok = 0;
     vp.TopLeftX = x; vp.TopLeftY = y; vp.Width = w; vp.Height = h;
     vp.MinDepth = 0.0f; vp.MaxDepth = 1.0f;
     ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 1, &dst, NULL);
@@ -2251,6 +2619,7 @@ static void writeback_target(Target *r)
     if (!on || !r || !r->tex || r->depth || !r->dirty || r->bpp != 4 || r->aa)
         return;
     r->dirty = 0;
+    r->unread = 0;
     px = (uint32_t *)malloc((size_t)r->w * r->h * 4);
     if (!px)
         return;
@@ -3201,6 +3570,7 @@ static ID3D11ShaderResourceView *target_texture(const Nv2aGpuTexture *t,
         tscale[0] = (t->normalized ? (float)t->width : 1.0f) / (float)r->w;
         tscale[1] = (t->normalized ? (float)t->height : 1.0f) / (float)r->h;
         r->last_used = s_frame;
+        r->unread = 0;
         s_rt_samples++;
         s_tt_last = r;
         return r->srv;
@@ -3366,6 +3736,7 @@ static ID3D11ShaderResourceView *cube_get(const Nv2aGpuTexture *t)
                 break;
             }
         if (g) {
+            ((Target *)g)->unread = 0;       /* STATS: the face is read here */
             ID3D11DeviceContext_CopySubresourceRegion(s_ctx, (ID3D11Resource *)e->tex, f, 0, 0, 0,
                                                       (ID3D11Resource *)g->tex, 0, NULL);
         } else if (h != e->hash) {
@@ -3676,6 +4047,8 @@ static ID3D11VertexShader *s_plast_vs;
 /* What s_cb_consts holds (be_draw). */
 static float s_consts_last[192][4];
 static int s_consts_have;
+static uint32_t s_consts_gen, s_consts_gen_ok;  /* the generation s_consts_last holds */
+static double s_consts_gen_bad;                 /* verify: generation equal, data not */
 
 static DWORD WINAPI vs_worker(LPVOID unused)
 {
@@ -3843,9 +4216,14 @@ static ID3D11VertexShader *program_get(const Nv2aGpuTransform *xf)
     }
     /* A program compiled in an earlier session is made here, at once: its
      * draws are not dropped for the frames the worker would take. */
-    blob = s_vs_async && s_vsw_thread
+    vs = (ID3D11VertexShader *)precache_get(shader_key(src, pre + n + sizeof tail - 1, "vs_program",
+                                                       "vs_4_0", NULL),
+                                            (uint32_t)(pre + n + sizeof tail - 1), 1);
+    if (vs)
+        InterlockedIncrement((volatile LONG *)&s_precache_hits);
+    blob = !vs && s_vs_async && s_vsw_thread
            ? compile_ex(src, pre + n + sizeof tail - 1, "vs_program", "vs_4_0", NULL, 1) : NULL;
-    if (!blob && s_vs_async && s_vsw_thread) {
+    if (!vs && !blob && s_vs_async && s_vsw_thread) {
         size_t len = pre + n + sizeof tail - 1;
         char *copy = (char *)malloc(len);
         if (copy) {
@@ -3865,7 +4243,7 @@ static ID3D11VertexShader *program_get(const Nv2aGpuTransform *xf)
             return NULL;
         }
     }
-    if (!blob) {
+    if (!vs && !blob) {
         LARGE_INTEGER t0, t1, f;
         QueryPerformanceCounter(&t0);
         blob = compile(src, pre + n + sizeof tail - 1, "vs_program", "vs_4_0", NULL);
@@ -4134,12 +4512,18 @@ static void be_clear(const Nv2aGpuSurface *s, const Nv2aRenderState *rs,
     int color = (cl->flags & 0xF0) != 0, z = cl->flags & 1, st = (cl->flags & 2) != 0;
 
     (void)rs;
+    s_same_ok = 0;
     if (!ready())
         return;
     if (s_mid_src)
         mid_take();
     if (!bind_targets(s, &c, &d))
         return;
+    if (color && c->unread && stats_on() && cl->x0 == 0 && cl->y0 == 0
+        && cl->x1 + 1 >= c->w && cl->y1 + 1 >= c->h) {
+        disc_note(c);                       /* a whole-target clear over unread draws */
+        c->unread = 0;
+    }
     if (s_trace_left > 0)
         fprintf(stderr, "  [D3D11-CLEAR] f%u tgt %08X %ux%u flags %02X rect %u,%u-%u,%u argb %08X "
                         "| draws into it this frame %u\n", s_frame, c->va, c->w, c->h, cl->flags,
@@ -4724,11 +5108,369 @@ static int drec_alloc(void)
     return 0;
 }
 
+/* RECOMP_NV2A_D3D11_STATS: where be_draw spends its time, step by step
+ * (PROF_* below), and how many draws could join the one before them. */
+enum { PROF_XF, PROF_STATE, PROF_GEOM, PROF_FRAME, PROF_DIAG, PROF_TEX, PROF_BIND,
+       PROF_RC, PROF_DRAW, PROF_N };
+static const char *const s_prof_name[PROF_N] = {
+    "transform", "targets+state", "geometry", "frame consts", "diagnostics",
+    "texture+pix", "binds", "combiners", "Draw"
+};
+static int s_prof_on;
+static double s_prof[PROF_N], s_prof_t;
+#define PROF(k) do { if (s_prof_on) { double t_ = qpc_ms(); s_prof[k] += t_ - s_prof_t; \
+                                      s_prof_t = t_; } } while (0)
+
+/* Batching candidates: a draw whose register mirror (geometry methods left
+ * out), target and constants equal the previous draw's could be merged into
+ * it ("same"); one that differs only in the vertex constants could be with
+ * per-draw constants ("constants only"). */
+static uint32_t s_bk_regs[0x800];
+static float s_bk_consts[192][4];
+static const void *s_bk_target;
+static uint32_t s_bk_prim, s_bk_mode;
+static int s_bk_have;
+static double s_bk_same, s_bk_same_list, s_bk_consts_only, s_bk_drawn;
+
+static int bk_regs_equal(const uint32_t *regs)
+{
+    /* Word ranges compared: everything except no-ops and notifies
+     * (0x0100-0x013F), program and constant uploads (0x0B00-0x0BFF),
+     * vertex data, array offsets and begin/end (0x1500-0x1AFF; the array
+     * formats at 0x1760-0x179F are kept), semaphores (0x1D6C-0x1D77) and
+     * the constant load pointer (0x1EA4). */
+    static const uint16_t r[][2] = {
+        { 0x0000, 0x0100 }, { 0x0140, 0x0B00 }, { 0x0C00, 0x1500 }, { 0x1760, 0x17A0 },
+        { 0x1B00, 0x1D6C }, { 0x1D78, 0x1EA4 }, { 0x1EA8, 0x2000 }
+    };
+    int i, eq = 1;
+    for (i = 0; i < (int)(sizeof r / sizeof r[0]); i++) {
+        size_t w0 = r[i][0] / 4u, n = (size_t)(r[i][1] - r[i][0]) / 4u;
+        if (eq && memcmp(&s_bk_regs[w0], &regs[w0], n * 4u))
+            eq = 0;
+        memcpy(&s_bk_regs[w0], &regs[w0], n * 4u);
+    }
+    return eq;
+}
+
+static void bk_note(const Nv2aGpuDraw *d, const void *target)
+{
+    int regs_eq, consts_eq = 1;
+    if (!d->regs)
+        return;
+    regs_eq = bk_regs_equal(d->regs);
+    if (d->xf.mode == NV2A_GPU_XF_PROGRAM && d->xf.constants) {
+        consts_eq = !memcmp(s_bk_consts, d->xf.constants, sizeof s_bk_consts);
+        if (!consts_eq)
+            memcpy(s_bk_consts, d->xf.constants, sizeof s_bk_consts);
+    }
+    if (s_bk_have && regs_eq && target == s_bk_target && d->primitive == s_bk_prim
+        && d->xf.mode == s_bk_mode) {
+        if (consts_eq) {
+            s_bk_same++;
+            if (d->primitive == 5 || d->primitive == 8)     /* triangles, quads */
+                s_bk_same_list++;
+        } else {
+            s_bk_consts_only++;
+        }
+    }
+    s_bk_have = 1;
+    s_bk_target = target;
+    s_bk_prim = d->primitive;
+    s_bk_mode = d->xf.mode;
+    s_bk_drawn++;
+}
+
+/* The same-state path. A draw whose state_gen and surface equal those of the
+ * last draw that went through be_draw_body in full differs from it only in
+ * geometry (Nv2aGpuDraw.state_gen): the vertex program, constants, targets,
+ * fixed-function state, textures, samplers and combiners that draw left bound
+ * are still right, so only the vertices, indices and the draw call go out.
+ * Vertex programs that write constants and the fixed-function paths always
+ * go the full way, and so does every draw while a diagnosis that works per
+ * draw is on. A texture the CPU rewrites between two such draws is picked up
+ * at the next full draw. RECOMP_NV2A_D3D11_SAME_STATE=0 turns it off;
+ * =verify takes the full path always and counts in the STATS line the draws
+ * that would have been skipped, and those of them whose registers,
+ * constants or program did differ (which must be none). */
+static int s_same_mode = -1;            /* 0 off, 1 on, 2 verify */
+static uint32_t s_same_gen;
+static Nv2aGpuSurface s_same_surf;
+static Target *s_same_c;
+static double s_same_hits, s_same_bad;
+static uint32_t s_vf_regs[0x800], s_vf_prog[NV2A_GPU_PROGRAM_SLOTS][4];
+static float s_vf_consts[NV2A_GPU_CONSTANTS][4];
+
+static int same_diag_off(void)
+{
+    /* Diagnoses that look at or alter single draws need every draw. */
+    /* The flight recorder (incidents) is not one: be_draw_same records its
+     * draws too. With it here the fast path never ran in a normal session,
+     * where troubleshooting capture is on. */
+    return s_trace_left > 0 || s_mid_dir || s_mid_src || s_probe_left > 0;
+}
+
+/* verify: did anything but geometry change since the last full draw? The
+ * ranges compared are those the executor's state_method counts. */
+static int same_verify(const Nv2aGpuDraw *d, int note)
+{
+    static const uint16_t r[][2] = {
+        { 0x0000, 0x0100 }, { 0x0140, 0x0B00 }, { 0x0C00, 0x1500 }, { 0x1700, 0x1720 },
+        { 0x1760, 0x17C8 }, { 0x17CC, 0x17D0 }, { 0x17D4, 0x17FC }, { 0x181C, 0x1880 },
+        { 0x1B00, 0x1D6C }, { 0x1D74, 0x1E9C }, { 0x1EA0, 0x1EA4 }, { 0x1EA8, 0x2000 }
+    };
+    int i, bad = 0;
+    for (i = 0; i < (int)(sizeof r / sizeof r[0]); i++) {
+        size_t w0 = r[i][0] / 4u, n = (size_t)(r[i][1] - r[i][0]) / 4u;
+        if (note && memcmp(&s_vf_regs[w0], &d->regs[w0], n * 4u)) {
+            static int shown;
+            if (shown++ < 16) {
+                size_t k;
+                for (k = w0; k < w0 + n && s_vf_regs[k] == d->regs[k]; k++)
+                    ;
+                fprintf(stderr, "  [NV2A-D3D11] same-state verify: method %04X changed %08X -> %08X"
+                                " under one state_gen\n", (unsigned)(k * 4), s_vf_regs[k], d->regs[k]);
+            }
+            bad = 1;
+        }
+        memcpy(&s_vf_regs[w0], &d->regs[w0], n * 4u);
+    }
+    if (note && (memcmp(s_vf_consts, d->xf.constants, sizeof s_vf_consts)
+                 || memcmp(s_vf_prog, d->xf.program, sizeof s_vf_prog)))
+        bad = 1;
+    memcpy(s_vf_consts, d->xf.constants, sizeof s_vf_consts);
+    memcpy(s_vf_prog, d->xf.program, sizeof s_vf_prog);
+    return bad;
+}
+
+static void be_draw_same(const Nv2aGpuDraw *d)
+{
+    Target *c = s_same_c;
+    uint32_t nidx = 0;
+
+    if (!upload_geometry(d, &nidx)) {
+        if (nidx) s_dropped++;
+        return;
+    }
+    PROF(PROF_GEOM);
+    ID3D11DeviceContext_IASetPrimitiveTopology(s_ctx, s_draw_topo);
+    if (!bind_vertices())
+        return;
+    if (s_draw_indexed) {
+        /* The ring offset as the first index, not as the binding's offset:
+         * the binding then stays the same from draw to draw and the state
+         * filter drops it (it was sent for every draw). */
+        ID3D11DeviceContext_IASetIndexBuffer(s_ctx, s_ib, DXGI_FORMAT_R32_UINT, 0);
+        ID3D11DeviceContext_DrawIndexed(s_ctx, nidx, s_ib_at / 4u, 0);
+    } else {
+        ID3D11DeviceContext_Draw(s_ctx, nidx, 0);
+    }
+    s_draws++;
+    if (s_past_on > 0) {
+        /* The flight recorder: the full draw before this one with this
+         * draw's geometry (all else is the same state by definition). */
+        DrawRec *prev = &s_drec[(s_drec_pos + DREC_MAX - 1) % DREC_MAX];
+        DrawRec *e = &s_drec[s_drec_pos];
+        s_drec_pos = (s_drec_pos + 1) % DREC_MAX;
+        if (e != prev)
+            *e = *prev;
+        e->frame = s_frame; e->target = c->va; e->prim = (uint8_t)d->primitive;
+        e->nidx = nidx; e->verts = d->vertex_count;
+        e->va0 = d->attr[0].guest_va;
+        e->span0 = d->attr[0].span;
+        e->box = 0;
+    }
+    if (s_prof_on) {
+        PROF(PROF_DRAW);
+        if (stats_on())
+            bk_note(d, c);
+    }
+    if (c->draws_frame != s_frame) { c->draws_frame = s_frame; c->draws = 0; }
+    c->draws++;
+    c->dirty = 1;
+    if (stats_on())
+        c->unread++;
+}
+
+/* Spike diagnosis (RECOMP_NV2A_D3D11_SPIKES): what a draw made for the first
+ * time, from counters before and after it. A one-frame hitch on the GPU
+ * timeline or in be_draw that sits on such a draw is a creation or a driver
+ * compile at first use; one spread over plain draws is work. */
+enum { EV_RC_LOAD = 1, EV_RC_QUEUED = 2, EV_RC_FIRST = 4, EV_VS = 8, EV_STATE = 16,
+       EV_TEX = 32, EV_TARGET = 64 };
+typedef struct { uint32_t rcn, rcl, rcf, vs, st, tex, tgt; } EvSnap;
+static uint32_t s_dw_since, s_dw_force;
+static double s_slow_ms;               /* the flip's slowest draw on the CPU */
+static double s_slow_prof[PROF_N];     /* and its steps (PROF_*) */
+static uint32_t s_slow_draw, s_slow_ev;
+
+static void ev_snap(EvSnap *e)
+{
+    e->rcn = s_rcp_n; e->rcl = s_rc_loaded; e->rcf = s_rc_first;
+    e->vs = s_st.vs_compiled + (uint32_t)s_vsw_done;
+    e->st = (uint32_t)(s_nblend + s_ndss + s_nrast + s_nsamp);
+    e->tex = s_st.tex_decoded + s_st.tex_bc;
+    e->tgt = s_st.tgt_new[0] + s_st.tgt_new[1];
+}
+
+static uint32_t ev_since(const EvSnap *a)
+{
+    EvSnap b;
+    uint32_t ev = 0;
+    ev_snap(&b);
+    if (b.rcl != a->rcl) ev |= EV_RC_LOAD;
+    if (b.rcn - a->rcn > b.rcl - a->rcl) ev |= EV_RC_QUEUED;
+    if (b.rcf != a->rcf) ev |= EV_RC_FIRST;
+    if (b.vs != a->vs) ev |= EV_VS;
+    if (b.st != a->st) ev |= EV_STATE;
+    if (b.tex != a->tex) ev |= EV_TEX;
+    if (b.tgt != a->tgt) ev |= EV_TARGET;
+    return ev;
+}
+
+static void dw_ev_str(uint32_t ev, char *b, size_t n)
+{
+    static const char *names[] = { "program from disk cache", "program queued",
+                                   "first draw with a compiled program", "vertex program",
+                                   "state object", "texture", "target" };
+    size_t at = 0;
+    int i, any = 0;
+    b[0] = 0;
+    for (i = 0; i < 7 && at + 4 < n; i++)
+        if (ev & (1u << i)) {
+            int w = snprintf(b + at, n - at, "%s%s", any ? ", " : " (", names[i]);
+            if (w < 0 || (size_t)w >= n - at) break;
+            at += (size_t)w;
+            any = 1;
+        }
+    if (any && at + 2 <= n) { b[at++] = ')'; b[at] = 0; }
+}
+
+/* A timestamp before this draw when the window is full or the last draw
+ * made something (so that draw ends its own window). */
+static void dw_note_before(void)
+{
+    uint32_t i = s_ft_cur % FRAME_TIMER_N, n;
+    D3D11_QUERY_DESC qd;
+
+    if (s_ft[i].open != 1 || s_ft[i].ndw >= DW_MAX
+        || (s_ft[i].ndw && !s_dw_force && s_dw_since < DW_STEP))
+        return;
+    n = s_ft[i].ndw;
+    if (!s_ft[i].dw[n]) {
+        ZeroMemory(&qd, sizeof qd);
+        qd.Query = D3D11_QUERY_TIMESTAMP;
+        if (FAILED(ID3D11Device_CreateQuery(s_dev, &qd, &s_ft[i].dw[n])))
+            return;
+    }
+    if (n && s_ft[i].dws[n - 1])
+        ID3D11DeviceContext_End(s_ctx, (ID3D11Asynchronous *)s_ft[i].dws[n - 1]);
+    if (!s_ft[i].dws[n]) {
+        ZeroMemory(&qd, sizeof qd);
+        qd.Query = D3D11_QUERY_PIPELINE_STATISTICS;
+        if (FAILED(ID3D11Device_CreateQuery(s_dev, &qd, &s_ft[i].dws[n])))
+            s_ft[i].dws[n] = NULL;
+    }
+    ID3D11DeviceContext_End(s_ctx, (ID3D11Asynchronous *)s_ft[i].dw[n]);
+    if (s_ft[i].dws[n])
+        ID3D11DeviceContext_Begin(s_ctx, (ID3D11Asynchronous *)s_ft[i].dws[n]);
+    s_ft[i].dw_draw[n] = s_st.draws - s_ft[i].draw0;
+    s_ft[i].dw_ev[n] = 0;
+    s_ft[i].ndw = n + 1;
+    s_dw_since = 0;
+    s_dw_force = 0;
+}
+
+static void be_draw_body(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d);
+static void be_draw_inner(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d);
+
 static void be_draw(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
 {
-    double t0 = qpc_ms();
-    be_draw_body(s, d);
-    s_st.draw_ms += qpc_ms() - t0;
+    EvSnap e0;
+    uint32_t ev, i, at;
+    double t0, p0[PROF_N];
+
+    if (s_spike_on != 1) {
+        be_draw_inner(s, d);
+        return;
+    }
+    dw_note_before();
+    i = s_ft_cur % FRAME_TIMER_N;
+    at = s_st.draws - s_ft[i].draw0;
+    if (at < DW_DRAWS) {
+        s_ft[i].rec[at].prim = d->primitive;
+        s_ft[i].rec[at].idx = d->index_count;
+        s_ft[i].rec[at].verts = d->vertex_count;
+        s_ft[i].rec[at].tex0 = d->tex[0].enabled ? d->tex[0].offset : 0;
+        s_ft[i].rec[at].tex0wh = d->tex[0].width << 16 | (d->tex[0].height & 0xFFFF);
+        s_ft[i].rec[at].blend = d->state ? (d->state->blend_enable ? 0x80000000u : 0)
+                                           | (d->state->blend_src & 0xFFFF) << 15
+                                           | (d->state->blend_dst & 0x7FFF) : 0;
+    }
+    ev_snap(&e0);
+    memcpy(p0, s_prof, sizeof p0);
+    t0 = qpc_ms();
+    be_draw_inner(s, d);
+    t0 = qpc_ms() - t0;
+    ev = ev_since(&e0);
+    i = s_ft_cur % FRAME_TIMER_N;
+    if (ev) {
+        if (s_ft[i].open == 1 && s_ft[i].ndw)
+            s_ft[i].dw_ev[s_ft[i].ndw - 1] |= ev;
+        s_dw_force = 1;
+    }
+    s_dw_since++;
+    if (t0 > s_slow_ms) {
+        s_slow_ms = t0;
+        s_slow_draw = at;
+        s_slow_ev = ev;
+        for (i = 0; i < PROF_N; i++)
+            s_slow_prof[i] = s_prof[i] - p0[i];
+    }
+}
+
+static void be_draw_inner(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
+{
+    /* draw_ms feeds the always-on [PERF] and [SPIKE] lines. */
+    double t0;
+    int same;
+    s_prof_on = stats_on() || s_spike_on == 1;
+    /* draw_ms (the [PERF] line's be_draw): two clock reads a draw, ~5% of
+     * the submit thread in a race. Only while someone reads it: the
+     * graphics lines of the run log, or the spike and stats diagnoses. */
+    s_time_on = s_prof_on || recomp_log_on(RECOMP_LOG_GRAPHICS);
+    t0 = s_time_on ? qpc_ms() : 0.0;
+    s_prof_t = t0;
+    if (s_same_mode < 0) {
+        const char *e = getenv("RECOMP_NV2A_D3D11_SAME_STATE");
+        s_same_mode = !e ? 1 : strcmp(e, "verify") == 0 ? 2 : atoi(e) != 0;
+        if (getenv("RECOMP_NV2A_D3D11_PROBE_TEX") || getenv("RECOMP_NV2A_D3D11_SKIP_TEX"))
+            s_same_mode = 0;
+    }
+    same = s_same_mode && s_same_ok && d->state_gen && d->state_gen == s_same_gen
+           && d->xf.mode == NV2A_GPU_XF_PROGRAM && !d->xf.program_writes_constants
+           && d->regs && d->xf.constants && d->xf.program
+           && !memcmp(s, &s_same_surf, sizeof *s) && !same_diag_off();
+    if (s_same_mode == 2 && d->regs && d->xf.constants && d->xf.program) {
+        if (same_verify(d, same) && same)
+            s_same_bad++;
+        if (same)
+            s_same_hits++;
+        same = 0;
+    }
+    if (same) {
+        s_same_hits++;
+        be_draw_same(d);
+    } else {
+        s_same_ok = 0;
+        be_draw_body(s, d);
+        if (s_same_ok) {
+            s_same_gen = d->state_gen;
+            s_same_surf = *s;
+        }
+    }
+    if (s_time_on)
+        s_st.draw_ms += qpc_ms() - t0;
 }
 
 static void be_draw_body(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
@@ -4759,18 +5501,28 @@ static void be_draw_body(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
         }
         /* 3 KB a draw, and a title sets most of them once a frame: sent
          * only when different from what the buffer holds. */
-        if (!s_consts_have || memcmp(s_consts_last, d->xf.constants, sizeof s_consts_last)) {
+        int same_gen = s_consts_have && d->xf.constants_gen_ok && s_consts_gen_ok
+                       && d->xf.constants_gen == s_consts_gen;
+        if (same_gen && s_same_mode == 2
+                && memcmp(s_consts_last, d->xf.constants, sizeof s_consts_last))
+            s_consts_gen_bad++;        /* verify: a generation that missed a change */
+        if (!same_gen && (!s_consts_have
+                          || memcmp(s_consts_last, d->xf.constants, sizeof s_consts_last))) {
             memcpy(s_consts_last, d->xf.constants, sizeof s_consts_last);
             s_consts_have = 1;
             upload(s_cb_consts, d->xf.constants, 192 * 16);
             s_st.const_up++;
         }
+        s_consts_gen = d->xf.constants_gen;
+        s_consts_gen_ok = d->xf.constants_gen_ok;
     } else {
         vs = s_vs_ffp;
         ffp_constants(d);
     }
+    PROF(PROF_XF);
     if (!bind_targets(s, &c, &dt) || !draw_state(d->state, s))
         return;
+    PROF(PROF_STATE);
     x1 = s->clip_x + s->clip_w < c->w ? s->clip_x + s->clip_w : c->w;
     y1 = s->clip_y + s->clip_h < c->h ? s->clip_y + s->clip_h : c->h;
     if (s->clip_x >= x1 || s->clip_y >= y1)
@@ -4779,7 +5531,9 @@ static void be_draw_body(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
         if (nidx) s_dropped++;
         return;
     }
+    PROF(PROF_GEOM);
     frame_constants(s, c);
+    PROF(PROF_FRAME);
     /* The frame after a dump: the textures of the scene and the HUD over it,
      * whether or not the draw trace still runs. */
     if (s_mid_dir && c->w >= 640)
@@ -4804,6 +5558,14 @@ static void be_draw_body(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
         e->cmask = r->color_mask;
         e->sp = d->combiner ? d->combiner->stage_program : 0;
         e->box = 0;
+        e->va0 = d->attr[0].guest_va;
+        e->span0 = d->attr[0].span;
+        e->stride0 = d->attr[0].stride;
+        {
+            size_t pa, pb, po;
+            e->moff0 = d->attr[0].guest_va && d->attr[0].data && s_mirror_state == 1
+                       && guest_dirty_page_range(d->attr[0].data, 1, &pa, &pb, &po) ? 1 : -1;
+        }
         s_drec_cur = e;
     }
     if (s_trace_left > 0) {
@@ -4903,6 +5665,7 @@ static void be_draw_body(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
         s_zdiag_min = cmin; s_zdiag_max = cmax;
     }
 
+    PROF(PROF_DIAG);
     memset(&pc, 0, sizeof pc);
     /* Only screen-sized linear surfaces can be the back buffer: a title also
      * renders reflections and shadow maps (swizzled or small) after its HUD,
@@ -4937,24 +5700,31 @@ static void be_draw_body(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
         pc.alpha[3] = opaque == 4 ? (d->state->depth_test_enable ? 2u : 0u) : (uint32_t)opaque;
     }
     upload(s_cb_pix, &pc, sizeof pc);
+    PROF(PROF_TEX);
 
     set_scissor_guest(s->clip_x, s->clip_y, x1, y1);
     ID3D11DeviceContext_IASetPrimitiveTopology(s_ctx, s_draw_topo);
     if (!bind_vertices())
         return;
     if (s_draw_indexed)
-        ID3D11DeviceContext_IASetIndexBuffer(s_ctx, s_ib, DXGI_FORMAT_R32_UINT, s_ib_at);
+        ID3D11DeviceContext_IASetIndexBuffer(s_ctx, s_ib, DXGI_FORMAT_R32_UINT, 0);
     cbs[0] = s_cb_frame; cbs[1] = s_cb_consts; cbs[2] = s_cb_ffp; cbs[3] = s_cb_pix;
     ID3D11DeviceContext_VSSetShader(s_ctx, vs, NULL, 0);
     ID3D11DeviceContext_VSSetConstantBuffers(s_ctx, 0, 4, cbs);
-    ID3D11DeviceContext_PSSetShader(s_ctx, srv ? (s_wdepth ? s_ps_tex_w : s_ps_tex)
-                                              : (s_wdepth ? s_ps_plain_w : s_ps_plain), NULL, 0);
     ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 0, 4, cbs);
-    if (srv) {
-        ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 1, &srv);
-        ID3D11DeviceContext_PSSetSamplers(s_ctx, 0, 1, &smp);
+    PROF(PROF_BIND);
+    /* The combiner path first: when it runs it binds its own pixel shader,
+     * textures 0-11 and samplers 0-3, so the phase A ones are bound only
+     * without it. Bound both ways, the two pixel shaders took turns on every
+     * draw and the state filter could drop neither. */
+    if (!rc_setup(d, c, srv, smp, pc.tscale)) {
+        ID3D11DeviceContext_PSSetShader(s_ctx, srv ? (s_wdepth ? s_ps_tex_w : s_ps_tex)
+                                                  : (s_wdepth ? s_ps_plain_w : s_ps_plain), NULL, 0);
+        if (srv) {
+            ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 1, &srv);
+            ID3D11DeviceContext_PSSetSamplers(s_ctx, 0, 1, &smp);
+        }
     }
-    rc_setup(d, c, srv, smp, pc.tscale);
     if (s_drec_cur) {
         /* RECOMP_NV2A_D3D11_DREC_ALL=<n> (diagnosis, costly): every draw of at
          * least n vertices (1: all) gets its output range too (drec_alloc). */
@@ -4971,14 +5741,24 @@ static void be_draw_body(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     }
     if (s_rc_pending)
         return;                 /* its combiner program is being compiled */
+    PROF(PROF_RC);
     if (s_draw_indexed)
-        ID3D11DeviceContext_DrawIndexed(s_ctx, nidx, 0, 0);
+        ID3D11DeviceContext_DrawIndexed(s_ctx, nidx, s_ib_at / 4u, 0);  /* see be_draw_same */
     else
         ID3D11DeviceContext_Draw(s_ctx, nidx, 0);
     s_draws++;
+    s_same_ok = 1;
+    s_same_c = c;
+    if (s_prof_on) {
+        PROF(PROF_DRAW);
+        if (stats_on())
+            bk_note(d, c);
+    }
     if (c->draws_frame != s_frame) { c->draws_frame = s_frame; c->draws = 0; }
     c->draws++;
     c->dirty = 1;
+    if (stats_on())
+        c->unread++;
     if (s_past_on > 0 && (mid_fb() ? c->w == 640 && c->h == 480 : c->w >= 1280)
         && mid_due(c->draws)) {
         /* RECOMP_NV2A_D3D11_MID_TEX=1 (diagnosis): the surface the draw
@@ -5050,6 +5830,7 @@ int nv2a_d3d11_read_surface(uint32_t color_va, uint32_t x, uint32_t y,
 
     if (!s_dev)
         return 0;
+    s_same_ok = 0;
     for (i = 0; i < MAX_TARGETS; i++)
         if (s_color[i].tex && s_color[i].va == color_va) { t = &s_color[i]; break; }
     if (!t || !w || !h || x + w > t->w || y + h > t->h)
@@ -5708,6 +6489,74 @@ static void past_record(Target *t)
 }
 
 /* On the executor's thread (the device's), from dump_targets. */
+/* An incident's check of the GPU mirror (mirror_range): every page it holds
+ * as current -- uploaded at the page's present write generation -- read back
+ * and compared with guest memory. A page that differs is one whose write the
+ * tracking missed: the GPU draws vertices the title has since replaced.
+ * mirror_check.txt lists them (guest address, dwords changed, the first). */
+static void mirror_check(const char *dir)
+{
+    D3D11_BUFFER_DESC bd;
+    D3D11_MAPPED_SUBRESOURCE m;
+    ID3D11Buffer *st = NULL;
+    char path[600];
+    FILE *f;
+    size_t i, pages, current = 0, stale = 0;
+
+    if (s_mirror_state != 1 || !s_mirror || !s_mirror_gen)
+        return;
+    snprintf(path, sizeof path, "%s\\mirror_check.txt", dir);
+    if (!(f = fopen(path, "w")))
+        return;
+    ZeroMemory(&bd, sizeof bd);
+    bd.ByteWidth = (UINT)MIRROR_BYTES;
+    bd.Usage = D3D11_USAGE_STAGING;
+    bd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (FAILED(ID3D11Device_CreateBuffer(s_dev, &bd, NULL, &st))) {
+        fprintf(f, "no staging buffer for the read-back\n");
+        fclose(f);
+        return;
+    }
+    ID3D11DeviceContext_CopyResource(s_ctx, (ID3D11Resource *)st, (ID3D11Resource *)s_mirror);
+    if (FAILED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)st, 0, D3D11_MAP_READ, 0, &m))) {
+        fprintf(f, "read-back failed\n");
+        fclose(f);
+        ID3D11Buffer_Release(st);
+        return;
+    }
+    fprintf(f, "# GPU mirror against guest memory: pages held as current that differ\n"
+               "# guest address, dwords that differ, first difference: offset mirror -> guest\n");
+    pages = MIRROR_BYTES / 4096u;
+    for (i = 0; i < pages; i++) {
+        uint32_t gen = guest_dirty_page_gen(i);
+        const uint32_t *o, *g;
+        unsigned k, diff = 0, first = 0;
+        if (s_mirror_gen[i] != gen + 1u)
+            continue;
+        current++;
+        o = (const uint32_t *)((const uint8_t *)m.pData + i * 4096u);
+        g = (const uint32_t *)(guest_dirty_base() + i * 4096u);
+        if (!memcmp(o, g, 4096))
+            continue;
+        for (k = 0; k < 1024; k++)
+            if (o[k] != g[k] && !diff++)
+                first = k;
+        /* A write that lands while this runs moves the generation: not a miss. */
+        if (guest_dirty_page_gen(i) != gen)
+            continue;
+        stale++;
+        fprintf(f, "%08zX %u dwords, first +0x%03X %08X -> %08X; watched %u writable %u gen %u\n",
+                0x80000000u + i * 4096u, diff, first * 4, o[first], g[first],
+                guest_dirty_page_state(i) & 1u, (guest_dirty_page_state(i) >> 1) & 1u, gen);
+    }
+    fprintf(f, "# %zu pages current, %zu stale\n", current, stale);
+    fclose(f);
+    ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)st, 0);
+    ID3D11Buffer_Release(st);
+    fprintf(stderr, "  [NV2A-D3D11] GPU mirror check: %zu pages current, %zu stale (mirror_check.txt)\n",
+            current, stale);
+}
+
 static void past_write(const char *dir)
 {
     static ID3D11Texture2D *st;
@@ -5716,6 +6565,7 @@ static void past_write(const char *dir)
     FILE *f;
     int k;
 
+    mirror_check(dir);
     if (!s_past_n)
         return;
     if (!st) {
@@ -5830,6 +6680,9 @@ static void past_write(const char *dir)
                     e->state & 1, (e->state >> 1) & 1, (e->state >> 2) & 1, (e->state >> 3) & 1,
                     (e->state >> 4) & 1, (e->state >> 5) & 1, e->blend >> 16, e->blend & 0xFFFF,
                     e->cmask, e->sp);
+            if (e->va0)
+                fprintf(f, "   pos array %08X..%08X stride %u (%s)\n", e->va0, e->va0 + e->span0,
+                        e->stride0, e->moff0 >= 0 ? "GPU mirror" : "copied");
             if (b)
                 fprintf(f, "   out x %.1f..%.1f y %.1f..%.1f w %g..%g t0 %g..%g, %g..%g d0a %.3f..%.3f"
                            " behind %u\n",
@@ -6045,6 +6898,8 @@ static void spike_log(void)
     static double tw0, th0, td0, tc0, tu0, tm0, tp0;
     static uint64_t f0;
     static uint64_t hash0, mir0;
+    static uint32_t rl0, rf0, ph0;
+    static double rlms0;
     extern double g_nv2a_pb_busy_ms;
     double now, ms;
 
@@ -6074,8 +6929,29 @@ static void spike_log(void)
                     s_st.t_decode - td0, s_st.t_create - tc0, s_st.t_upload - tu0,
                     s_st.t_map - tm0, s_st.t_map_max, s_st.t_map_line, s_st.t_present - tp0,
                     (unsigned long long)(guest_dirty_faults() - f0));
+        if (avg > 0.0 && ms > avg * 2.0 && ms > 8.0 && frames > 30) {
+            char evs[160];
+            dw_ev_str(s_slow_ev, evs, sizeof evs);
+            fprintf(stderr, "  [SPIKE-DRAW] flip %u: slowest draw #%u %.1f ms on the CPU%s;"
+                            " programs from the disk cache %u (%.1f ms with misses),"
+                            " first draws with a worker's program %u, shaders from the precache %u\n",
+                    s_frame, s_slow_draw, s_slow_ms, evs, s_rc_loaded - rl0,
+                    s_rc_load_ms - rlms0, s_rc_first - rf0, s_precache_hits - ph0);
+            if (s_slow_ms >= 5.0) {
+                /* Its steps over 1 ms (be_draw's PROF_* split). */
+                int k;
+                fprintf(stderr, "  [SPIKE-DRAW] flip %u: draw #%u steps:", s_frame, s_slow_draw);
+                for (k = 0; k < PROF_N; k++)
+                    if (s_slow_prof[k] >= 1.0)
+                        fprintf(stderr, " %s %.1f ms", s_prof_name[k], s_slow_prof[k]);
+                fprintf(stderr, "\n");
+            }
+        }
         avg = avg > 0.0 ? avg * 0.95 + ms * 0.05 : ms;
     }
+    s_slow_ms = 0.0;
+    s_slow_draw = s_slow_ev = 0;
+    rl0 = s_rc_loaded; rf0 = s_rc_first; rlms0 = s_rc_load_ms; ph0 = s_precache_hits;
     {
         /* [PERF]: where the frame time went, per second while the rate is
          * under RECOMP_PERF_LOW fps (default 140), otherwise every 10 s:
@@ -6234,6 +7110,68 @@ static void be_flip_body(const Nv2aGpuSurface *front)
             fprintf(stderr, "  [NV2A-D3D11] vertex bytes copied per flip: %.2f MB with no guest address"
                             " (inline), %.2f MB outside the mirrored window\n",
                     s_st.vb_inline / n / 1048576.0, s_st.vb_outside / n / 1048576.0);
+            {
+                /* be_draw step by step (the timing itself adds a little to
+                 * each), and the batching candidates (bk_note). */
+                char line[512];
+                int i, len = 0;
+                double tot = 0.0;
+                for (i = 0; i < PROF_N; i++)
+                    tot += s_prof[i];
+                for (i = 0; i < PROF_N; i++)
+                    len += snprintf(line + len, sizeof line - (size_t)len, " %s %.3f", s_prof_name[i],
+                                    s_prof[i] / n);
+                fprintf(stderr, "  [NV2A-D3D11] be_draw per flip, ms:%s (sum %.2f, %.2f us a draw)\n", line,
+                        tot / n, s_bk_drawn ? tot * 1000.0 / s_bk_drawn : 0.0);
+                fprintf(stderr, "  [NV2A-D3D11] batching per flip: %.0f draws, %.0f same as the previous"
+                                " (%.0f of them triangle or quad lists), %.0f differ only in vertex constants;"
+                                " same-state path %.0f%s (%.0f differed); constant generation misses %.0f\n",
+                        s_bk_drawn / n, s_bk_same / n, s_bk_same_list / n, s_bk_consts_only / n,
+                        s_same_hits / n, s_same_mode == 2 ? " would be taken" : " taken", s_same_bad / n,
+                        s_consts_gen_bad);
+                s_same_hits = s_same_bad = 0.0;
+                memset(s_prof, 0, sizeof s_prof);
+                s_bk_drawn = s_bk_same = s_bk_same_list = s_bk_consts_only = 0.0;
+            }
+            {
+                /* Work nobody used: draws cleared away unread (s_disc), and
+                 * register methods that wrote the value already there. */
+                extern uint64_t g_nv2a_pb_methods, g_nv2a_pb_same;
+                extern uint32_t g_nv2a_pb_same_by[0x800];
+                static uint64_t m0, s0;
+                char top[512];
+                int i, j, len = 0;
+                fprintf(stderr, "  [NV2A-D3D11] unused work per flip: %.0f draws cleared unread;", s_disc_total / n);
+                for (i = 0; i < 16; i++)
+                    if (s_disc[i].n)
+                        fprintf(stderr, " %08X %ux%u %.0f", s_disc[i].va, s_disc[i].w, s_disc[i].h,
+                                s_disc[i].n / n);
+                fprintf(stderr, "; never read since drawn:");
+                for (i = 0; i < MAX_TARGETS; i++)
+                    if (s_color[i].tex && s_color[i].unread > 1000)
+                        fprintf(stderr, " %08X %ux%u (%u draws)", s_color[i].va, s_color[i].w,
+                                s_color[i].h, s_color[i].unread);
+                fprintf(stderr, "\n");
+                top[0] = 0;
+                for (j = 0; j < 10; j++) {           /* the ten most repeated methods */
+                    uint32_t best = 0, bk = 0;
+                    for (i = 0; i < 0x800; i++)
+                        if (g_nv2a_pb_same_by[i] > best) { best = g_nv2a_pb_same_by[i]; bk = (uint32_t)i; }
+                    if (!best)
+                        break;
+                    len += snprintf(top + len, sizeof top - (size_t)len, " %04X:%.0f", bk * 4, best / n);
+                    g_nv2a_pb_same_by[bk] = 0;
+                    if (len >= (int)sizeof top - 16)
+                        break;
+                }
+                fprintf(stderr, "  [NV2A-D3D11] methods per flip: %.0f, %.0f of them wrote the value already"
+                                " held; most repeated:%s\n", (g_nv2a_pb_methods - m0) / n,
+                        (g_nv2a_pb_same - s0) / n, top);
+                memset(g_nv2a_pb_same_by, 0, sizeof g_nv2a_pb_same_by);
+                m0 = g_nv2a_pb_methods; s0 = g_nv2a_pb_same;
+                s_disc_total = 0;
+                memset(s_disc, 0, sizeof s_disc);
+            }
             stats_memory(n);
             busy0 = g_nv2a_pb_busy_ms;
             faults0 = guest_dirty_faults();
@@ -6291,6 +7229,7 @@ static void be_flip_body(const Nv2aGpuSurface *front)
         int i;
         for (i = 0; i < MAX_TARGETS; i++)
             if (s_color[i].tex && s_color[i].va == va) {
+                s_color[i].unread = 0;
                 if (present_target(&s_color[i], w / sx, h / sy))
                     return;
                 break;
@@ -6787,10 +7726,12 @@ void nv2a_d3d11_shutdown(void)
     s_nprog = 0;
     s_plast_vs = NULL;
     s_consts_have = 0;
+    s_consts_gen_ok = 0;
     for (i = 0; i < CB_SHADOWS; i++)
         free(s_cbs[i].data);
     memset(s_cbs, 0, sizeof s_cbs);
     rc_programs_release();
+    precache_release();
 #define REL(arr, n) do { for (i = 0; i < n; i++) IUnknown_Release((IUnknown *)arr[i].o); n = 0; } while (0)
     REL(s_blend, s_nblend); REL(s_dss, s_ndss); REL(s_rast, s_nrast); REL(s_samp, s_nsamp);
 #undef REL

@@ -663,6 +663,35 @@ int mcpx_apu_gp_running(void)
     return gp_enabled() && s_gp.running;
 }
 
+/* Whether the modelled GP owns its doorbell: once its program is in P memory,
+ * whether or not it is out of reset yet. The driver loads the program, puts
+ * its first command in the doorbell and only then releases GPRST, and the GP
+ * reads the command when it starts -- as on the hardware, where nothing else
+ * answers it. The acknowledgement stub (apu_dsp.c, for a GP that is not
+ * modelled) answered in that gap whenever the driver got there first, and the
+ * GP never saw its first command: it then idled at 100 instructions a frame
+ * and the output lost its effects (seen once the driver's register writes
+ * stopped faulting and it ran that much faster). */
+int mcpx_apu_gp_released(void)
+{
+    const uint32_t *pmem;
+    uint8_t *base;
+    int i;
+
+    if (!gp_enabled())
+        return 0;
+    if (s_gp.running)
+        return 1;
+    base = (uint8_t *)xbox_GetMemoryOffset();
+    if (!base)
+        return 0;
+    pmem = (const uint32_t *)(base + GP_WINDOW + NV_PAPU_GPPMEM);
+    for (i = 0; i < 8; i++)
+        if (pmem[i])
+            return 1;                    /* a program is loaded */
+    return 0;
+}
+
 /* ---- the GP beside the VP ----------------------------------------------- */
 
 /* On the MCPX the GP is its own DSP: it works through one frame's bins while

@@ -3242,6 +3242,7 @@ static void kernel_vblank_count(long long now)
         fflush(stderr);
         xbox_IrqReport();
         xbox_GuestCpuReport();
+        xbox_FaultCensusReport();
         gap_min = 1e9;
         gap_max = 0;
         last_ms = now;
@@ -4613,6 +4614,32 @@ static void bridge_RtlInitAnsiString(void)
     g_eax = 0;
 }
 
+/* The last two components of the host file behind a handle ("Audio\x.xwb"),
+ * for the slow-I/O lines: enough to tell which asset a stall waited for,
+ * without the host's folders. "?" when Windows cannot name it. */
+static void bridge_handle_name(HANDLE h, char *out, size_t n)
+{
+#ifdef _WIN32
+    wchar_t w[MAX_PATH];
+    DWORD len = (h && h != INVALID_HANDLE_VALUE)
+              ? GetFinalPathNameByHandleW(h, w, MAX_PATH, 0) : 0;
+    const wchar_t *p = w;
+    int seps = 0;
+
+    if (!len || len >= MAX_PATH) {
+        snprintf(out, n, "?");
+        return;
+    }
+    for (p = w + len; p > w; p--)
+        if (p[-1] == L'\\' && ++seps == 2)
+            break;
+    snprintf(out, n, "%ls", p);
+#else
+    (void)h;
+    snprintf(out, n, "?");
+#endif
+}
+
 /* ── NtCreateFile (ordinal 190, 9 args = 36 bytes) ─────── */
 static void bridge_NtCreateFile(void)
 {
@@ -4640,8 +4667,16 @@ static void bridge_NtCreateFile(void)
     dt = xbox_HostNowNs() - t0;
     if (dt > 15000000ull) {
         static volatile LONG slow;
-        if (xbox_trace_line(&slow, "[FILE] slow open"))
-            fprintf(stderr, "  [FILE] the open above took %.1f ms\n", dt / 1e6);
+        if (InterlockedIncrement(&slow) <= 256 || xbox_io_trace()) {
+            char name[160];
+            if (g_eax == 0 && handle_va)
+                bridge_handle_name(bridge_resolve_handle(BRIDGE_MEM32(handle_va)),
+                                   name, sizeof(name));
+            else
+                snprintf(name, sizeof(name), "status 0x%08X", g_eax);
+            fprintf(stderr, "  [FILE] open of %s took %.1f ms (caller 0x%08X)\n",
+                    name, dt / 1e6, g_xbox_kernel_caller);
+        }
     }
 
     /* FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT. Neither set
@@ -5444,6 +5479,7 @@ static void bridge_NtReadFile(void)
      * its own cursor and moves the pointer itself once the read completes
      * would advance twice and skip every other chunk. */
     {
+        uint64_t r0 = xbox_HostNowNs(), rdt;
         int keep_pos = poff && bridge_async_io_enabled() &&
                        bridge_handle_is_async(STACK_ARG(0));
         XBOX_FILE_POSITION_INFORMATION pos;
@@ -5456,6 +5492,23 @@ static void bridge_NtReadFile(void)
         if (keep_pos)
             xbox_NtSetInformationFile(handle, &pios, &pos, sizeof pos,
                                       XboxFilePositionInformation);
+        /* A read the host took long over held the calling guest thread for
+         * that long: on the main thread that is a frame that long (a cold
+         * hard disk, another program's I/O on the same disk). Which file,
+         * where and how long, so a stall can be pinned on a read. */
+        rdt = xbox_HostNowNs() - r0;
+        if (rdt > 30000000ull) {
+            /* Its own budget, larger than xbox_trace_line's: loading makes
+             * a few slow reads, and the one that matters can come hours in. */
+            static volatile LONG slow_reads;
+            if (InterlockedIncrement(&slow_reads) <= 256 || xbox_io_trace()) {
+                char name[160];
+                bridge_handle_name(handle, name, sizeof(name));
+                fprintf(stderr, "  [FILE] read of %u bytes at %lld from %s took %.1f ms (caller 0x%08X)\n",
+                        length, poff ? (long long)off.QuadPart : -1LL, name,
+                        rdt / 1e6, g_xbox_kernel_caller);
+            }
+        }
     }
 
     /* What a read actually delivered. A decoder that rejects its input cannot
@@ -11607,10 +11660,46 @@ static void kernel_thunk_dispatch(void)
     uint32_t ordinal = slot >= 0 && slot < XBOX_KERNEL_THUNK_TABLE_SIZE
                      ? g_slot_ordinals[slot] : 0;
     int held = xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, ordinal);
+    /* Timed below: every call but the waits and sleeps, which take long by
+     * design, and the critical sections and IRQL changes, which a title makes
+     * thousands of times a frame (a race: ~4000) and which wait when they
+     * block. Two clock reads on each of those cost ~0.1-0.2 ms a frame. */
+    int timed;
+    uint64_t t0 = 0, dt;
+    switch (ordinal) {
+    case 99: case 158: case 159: case 223: case 230:
+    case 233: case 234: case 235: case 238: case 258:
+    case 160: case 161: case 277: case 294: case 306:
+        timed = 0;
+        break;
+    default:
+        timed = 1;
+        t0 = xbox_HostNowNs();
+        break;
+    }
     /* What a state snapshot reports this thread is waiting in. */
     xbox_SnapshotKernelEnter(ordinal);
     kernel_thunk_dispatch_body();
     xbox_SnapshotKernelLeave();
+    /* A kernel call that is not a wait or a sleep and still took long: the
+     * title's thread stood still for it, on the main thread a frame that
+     * long, and neither the guest CPU's turns nor its waits count it. The
+     * file reads and opens name their file themselves (bridge_NtReadFile,
+     * bridge_NtCreateFile). */
+    dt = timed ? xbox_HostNowNs() - t0 : 0;
+    if (dt > 50000000ull) {
+        switch (ordinal) {
+        case 0:
+            break;
+        default: {
+            static volatile LONG slow_calls;
+            if (InterlockedIncrement(&slow_calls) <= 256 || xbox_io_trace())
+                fprintf(stderr, "  [KERNEL] ordinal %u from 0x%08X took %.1f ms on guest thread %lu\n",
+                        ordinal, g_xbox_kernel_caller, dt / 1e6,
+                        (unsigned long)GetCurrentThreadId());
+        }
+        }
+    }
     if (held)
         xbox_GuestCpuAcquire();
 }

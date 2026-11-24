@@ -578,6 +578,7 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_
 /* Wait for the frame the GP is still working on and put it in the period
  * (nothing when none is pending); before a period is handed on. */
 void mcpx_apu_dsp_flush(MCPXAPUState *d);
+unsigned mcpx_apu_dsp_slots_take(void);
 void mcpx_apu_dsp_ack_poll(MCPXAPUState *d);
 void mcpx_apu_dsp_gprst_write(uint32_t val);
 int64_t mcpx_apu_dsp_gprst(void);

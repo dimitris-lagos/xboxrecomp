@@ -303,7 +303,7 @@ void mcpx_apu_dsp_ack_poll(MCPXAPUState *d)
         return;
     dsp_bootstrap_one(d, "GP", NV_PAPU_GPSADDR, 0xFE830000u);
     dsp_bootstrap_one(d, "EP", NV_PAPU_EPSADDR, 0xFE850000u);
-    if (s_dsp_ack_auto && !mcpx_apu_gp_running()) {
+    if (s_dsp_ack_auto && !mcpx_apu_gp_released()) {
         uint32_t *slot = dsp_ack_auto_slot(d);
         if (slot && *slot) {
             static int shown;
@@ -410,9 +410,22 @@ static void mcpx_apu_bin_stats(float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME]
 static void dsp_mixdown(MCPXAPUState *d,
                         float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME], int off);
 
+/* Which of the period's eight slices the DSP stage wrote since the period
+ * was last handed over (mcpx_apu_dsp_slots_take). A slice nobody wrote goes
+ * to the device as digital zero. */
+static unsigned s_slots_written;
+
+unsigned mcpx_apu_dsp_slots_take(void)
+{
+    unsigned m = s_slots_written;
+    s_slots_written = 0;
+    return m;
+}
+
 /* The GP's front pair for the frame at `off`, into the period. */
 static void gp_out_write(MCPXAPUState *d, float gp_out[2][NUM_SAMPLES_PER_FRAME], int off)
 {
+    s_slots_written |= 1u << (off / NUM_SAMPLES_PER_FRAME);
     for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
         float l = gp_out[0][i], r = gp_out[1][i];
         l = l > 1.0f ? 1.0f : l < -1.0f ? -1.0f : l;
@@ -473,6 +486,7 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
 static void dsp_mixdown(MCPXAPUState *d,
                         float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME], int off)
 {
+    s_slots_written |= 1u << (off / NUM_SAMPLES_PER_FRAME);
     /* Bypass DSP: take mixbin 0 (front-left) and mixbin 1 (front-right)
      * and write them directly to the monitor frame buffer as the final
      * EP output.

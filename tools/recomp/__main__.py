@@ -272,6 +272,14 @@ def main():
                         help="JSON list of addresses to emit an entry trace "
                              "for (RECOMP_TRACE_ENTER). For bring-up: shows "
                              "which call in an init chain is not returning")
+    parser.add_argument("--mmio-functions", metavar="FILE",
+                        help="JSON list of function addresses whose memory "
+                             "accesses go through device-aware accessors "
+                             "(MEMIO*, recomp_types.h): an access to a device "
+                             "register reaches the runtime's device dispatch "
+                             "directly instead of faulting on a trapped page. "
+                             "For functions that drive hardware registers at "
+                             "a high rate; see tools/recomp/mmio_access.py")
     parser.add_argument("--force-return", metavar="ADDR=VALUE",
                         action="append", default=[],
                         help="Make a function hand its callers a constant "
@@ -381,6 +389,7 @@ def main():
         abi_json_path=data_files.get("abi"),
         output_dir=args.output_dir,
         trace_functions=_load_addrs(args.trace_functions),
+        mmio_functions=_load_addrs(args.mmio_functions),
         force_returns=_parse_force_returns(args.force_return),
         coalesce_json_paths=args.coalesce_functions,
         protected_function_starts=protected_function_starts,

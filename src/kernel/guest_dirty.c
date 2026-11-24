@@ -17,6 +17,19 @@ static SRWLOCK s_lock = SRWLOCK_INIT;
 static PVOID s_veh;
 static volatile LONG64 s_faults;
 
+/* RECOMP_DIRTY_TRACE=<lo>-<hi> (diagnosis, guest addresses in the tracked
+ * window, hex): every protect, fault and touch of a page in the range, with
+ * the thread, to find a write that reached a watched page without a fault. */
+static size_t s_tr_lo = (size_t)-1, s_tr_hi;
+
+static void trace(const char *what, size_t a, size_t b)
+{
+    if (s_tr_lo == (size_t)-1 || b < s_tr_lo || a > s_tr_hi)
+        return;
+    fprintf(stderr, "  [DIRTY] %s pages %zX..%zX (guest +0x%08zX) thread %lu gen %ld\n", what, a, b,
+            a * GD_PAGE, GetCurrentThreadId(), (long)s_gen[a]);
+}
+
 /* The pages [*a, *b] that [p, p + n) covers, in whichever view it lies. */
 static int page_range(const void *p, size_t n, size_t *a, size_t *b)
 {
@@ -41,11 +54,18 @@ static int page_range(const void *p, size_t n, size_t *a, size_t *b)
 static void set_prot(size_t first, size_t count, DWORD prot)
 {
     DWORD old;
+    static unsigned failed;
 
-    VirtualProtect(s_view + first * GD_PAGE, count * GD_PAGE, prot, &old);
+    if (!VirtualProtect(s_view + first * GD_PAGE, count * GD_PAGE, prot, &old) && failed++ < 20)
+        fprintf(stderr, "  [DIRTY] VirtualProtect(%s) of pages %zX..%zX failed (error %lu)\n",
+                prot == PAGE_READONLY ? "read-only" : "writable", first, first + count - 1,
+                GetLastError());
     if (s_alias_view && first < s_alias_pages) {
         size_t c = count < s_alias_pages - first ? count : s_alias_pages - first;
-        VirtualProtect(s_alias_view + first * GD_PAGE, c * GD_PAGE, prot, &old);
+        if (!VirtualProtect(s_alias_view + first * GD_PAGE, c * GD_PAGE, prot, &old) && failed++ < 20)
+            fprintf(stderr, "  [DIRTY] VirtualProtect(%s) of alias pages %zX..%zX failed (error %lu)\n",
+                    prot == PAGE_READONLY ? "read-only" : "writable", first, first + c - 1,
+                    GetLastError());
     }
 }
 
@@ -69,6 +89,7 @@ static void mark_written(size_t a, size_t b)
         set_prot(i, j - i, PAGE_READWRITE);
         i = j;
     }
+    trace("written", a, b);
 }
 
 static LONG CALLBACK on_fault(EXCEPTION_POINTERS *x)
@@ -98,6 +119,8 @@ static LONG CALLBACK on_fault(EXCEPTION_POINTERS *x)
         end = a + run - 1;
         if (end >= s_pages)
             end = s_pages - 1;
+        if (s_tr_lo != (size_t)-1 && a >= s_tr_lo && a <= s_tr_hi)
+            fprintf(stderr, "  [DIRTY] fault at host code %p\n", r->ExceptionAddress);
         mark_written(a, end);
         last = end;
         s_faults++;
@@ -136,6 +159,14 @@ int guest_dirty_init(void *host, size_t bytes, void *alias, size_t alias_bytes)
     s_alias_pages = alias ? alias_bytes / GD_PAGE : 0;
     if (s_alias_pages > s_pages)
         s_alias_pages = s_pages;
+    {
+        const char *t = getenv("RECOMP_DIRTY_TRACE");
+        unsigned long lo, hi;
+        if (t && sscanf(t, "%lx-%lx", &lo, &hi) == 2 && hi >= lo) {
+            s_tr_lo = (lo & 0x0FFFFFFFul) / GD_PAGE;
+            s_tr_hi = (hi & 0x0FFFFFFFul) / GD_PAGE;
+        }
+    }
     s_veh = AddVectoredExceptionHandler(1, on_fault);
     if (!s_veh) {
         free((void *)s_gen); free(s_prot);
@@ -193,6 +224,7 @@ static void protect_pages(size_t a, size_t b)
         for (j = i; j <= b && !s_prot[j]; j++)
             s_prot[j] = 1;
         set_prot(i, j - i, PAGE_READONLY);
+        trace("protected", i, j - 1);
     }
     ReleaseSRWLockExclusive(&s_lock);
 }
@@ -259,6 +291,7 @@ void guest_dirty_touch(void *p, size_t n)
     if (!page_range(p, n, &a, &b))
         return;
     AcquireSRWLockExclusive(&s_lock);
+    trace("touch", a, b);
     mark_written(a, b);
     ReleaseSRWLockExclusive(&s_lock);
 }

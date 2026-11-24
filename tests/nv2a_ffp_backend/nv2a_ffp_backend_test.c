@@ -40,6 +40,10 @@ void xbox_FramebufferWindowSet(uint32_t va, uint32_t pitch) { (void)va; (void)pi
 void xbox_FramebufferWindowSetAA(uint32_t sy) { (void)sy; }
 static uint32_t s_fence_va;                           /* the mirrored fence word, if any */
 uint32_t xbox_Nv2aFenceWordVa(void) { return s_fence_va; }
+
+static int s_sem_resolves;                            /* semaphore resolver calls */
+static uint32_t s_sem_answer;                         /* what it answers */
+static uint32_t sem_resolver(void) { s_sem_resolves++; return s_sem_answer; }
 int nv2a_pb_dma_walk(void) { return 1; }             /* RECOMP_PB_WALK=dma: 0x0310 is latched */
 void xbox_FramebufferWindowStart(void) {}
 void xbox_FramebufferWindowFrameStats(uint32_t draws) { (void)draws; }
@@ -421,6 +425,30 @@ int main(void)
     s_fence_va = 0;                                   /* no mirror: the marker as it is */
     nv2a_pb_exec_method(5, 0x0310, 0x11111111u);
     CHECK(s_pgraph_400b10 == 0x11111111u);
+
+    /* No target yet: the executor asks the resolver at the release itself,
+     * so a release walked before anyone handed the address over still lands
+     * (and the first answer is kept). */
+    s_sem_resolves = 0;
+    s_sem_answer = 0;
+    nv2a_pb_set_semaphore_resolver(sem_resolver);
+    m(0x1D70, 0x77);                                  /* not known yet: dropped */
+    CHECK(s_sem_resolves == 1);
+    s_sem_answer = 0x5000;
+    m(0x1D70, 0x4321);
+    {
+        uint32_t got;
+        memcpy(&got, s_mem + 0x5000, 4);
+        CHECK(got == 0x4321);
+    }
+    s_sem_answer = 0x6000;
+    m(0x1D70, 0x4322);
+    {
+        uint32_t got;
+        memcpy(&got, s_mem + 0x5000, 4);
+        CHECK(got == 0x4322 && s_sem_resolves == 2);
+    }
+    nv2a_pb_set_semaphore_resolver(NULL);
     nv2a_pb_set_semaphore_target(0x5000);
 
     /* The same vertices through the fixed function and through a program as

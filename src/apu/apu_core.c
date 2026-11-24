@@ -953,6 +953,20 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
 
     /* The GP may still be on the period's last frame (its own thread). */
     mcpx_apu_dsp_flush(d);
+    {
+        /* Slices of this period the DSP stage never wrote: they reach the
+         * device as digital zero. Counted always, a few lines a run. */
+        static unsigned lines, periods_short;
+        unsigned m = mcpx_apu_dsp_slots_take() & 0xFFu;
+        if (m && m != 0xFFu) {
+            periods_short++;
+            if (lines < 40) {
+                lines++;
+                fprintf(stderr, "[APU] period at frame %d: slices written 0x%02X (%u short periods so far)\n",
+                        d->ep_frame_div, m, periods_short);
+            }
+        }
+    }
     memcpy(period, d->monitor.frame_buf, sizeof(period));
     /* The VP monitor point accumulates into frame_buf, so the next period
      * has to start from silence. */
@@ -1211,6 +1225,14 @@ static void throttle(MCPXAPUState *d)
  * se_frame - Process one audio frame (VP -> GP -> EP pipeline)
  * ============================================================ */
 
+/* What the holds did since the last "[APU] frame time" line: stops that
+ * ended inside the hold, the longest of them, and the stops that outlasted
+ * it, whose frames went out as silence (light frames, one slice each). */
+static struct {
+    unsigned held, expired, light_after;
+    int64_t longest_us;
+} s_seq_stats;
+
 static void se_frame(MCPXAPUState *d)
 {
     mcpx_apu_update_dsp_preference(d);
@@ -1264,6 +1286,11 @@ static void se_frame(MCPXAPUState *d)
             fprintf(stderr, "[APU] frame time: voices %.0f us avg %.0f max, DSP stage %.0f avg"
                             " %.0f max; %u of %u frames over 667 us\n",
                     vp_sum / frames, vp_max, dsp_sum / frames, dsp_max, over, frames);
+            fprintf(stderr, "[APU] sequencer stops: %u held (longest %.1f ms), %u outlasted the"
+                            " hold, %u silent frames after them\n",
+                    s_seq_stats.held, s_seq_stats.longest_us / 1000.0,
+                    s_seq_stats.expired, s_seq_stats.light_after);
+            memset(&s_seq_stats, 0, sizeof s_seq_stats);
             vp_sum = dsp_sum = vp_max = dsp_max = 0.0;
             frames = over = 0;
         }
@@ -1306,16 +1333,27 @@ int mcpx_apu_frame_kind(MCPXAPUState *d, int64_t now_us)
         hold_on = !(e && e[0] == '0');
     }
     if (xcntmode == NV_PAPU_SECTL_XCNTMODE_OFF) {
-        if (!d->seq_ran || g_test_tone.active || !hold_on)
+        if (!d->seq_ran || g_test_tone.active || !hold_on) {
+            if (d->seq_off)
+                s_seq_stats.light_after++;
             return APU_FRAME_LIGHT;
+        }
         if (!d->seq_off) {
             d->seq_off = true;
             d->seq_off_us = now_us;
         }
         if (now_us - d->seq_off_us < APU_SEQ_HOLD_US)
             return APU_FRAME_HELD;
+        s_seq_stats.expired++;
+        s_seq_stats.light_after++;
         d->seq_ran = false;
         return APU_FRAME_LIGHT;
+    }
+    if (d->seq_off && d->seq_ran) {
+        int64_t len = now_us - d->seq_off_us;
+        s_seq_stats.held++;
+        if (len > s_seq_stats.longest_us)
+            s_seq_stats.longest_us = len;
     }
     d->seq_off = false;
     if (g_test_tone.active)
@@ -1521,7 +1559,18 @@ static void *mcpx_apu_frame_thread(void *arg)
         } else if (seq_held) {
             /* The sequencer is stopped for the moment (DirectSound's SSL
              * service routine; mcpx_apu_frame_kind): no frame, as for a
-             * trapped front end. The wait is below. */
+             * trapped front end. The wait is below.
+             *
+             * The GP worker may still be on the last rendered frame (it runs
+             * one frame behind, mcpx_apu_gp_submit). On the MCPX the GP
+             * stops with the sequencer, so its frame is finished and written
+             * into the period now, and nothing of the GP runs while the
+             * sequencer is stopped. With the worker left running across the
+             * hold, a title that stops the sequencer every 43 ms got bursts
+             * of noise in one channel; with the hold turned off instead,
+             * every frame inside a stop went out as a silent slice, and a
+             * race with many cars, whose stops last longer, clicked. */
+            mcpx_apu_dsp_flush(d);
         } else {
             /* Lightweight: just monitor frame (test tone + software mixer) */
             mcpx_apu_monitor_frame(d);

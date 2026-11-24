@@ -16,6 +16,7 @@
  */
 #include "launcher.h"
 #include "launcher_pad.h"
+#include "recomp_log.h"
 
 #include <windows.h>
 #include <commctrl.h>
@@ -34,6 +35,8 @@ typedef struct {
     int count, sel;
     HWND combo;
     int page;                /* the tab it is on: PAGE_VIDEO or PAGE_DIAG */
+    int log_off;             /* a log or capture: 1 + the entry that turns it off,
+                                which "All logging and captures" Off forces */
 } Setting;
 
 enum { PAGE_VIDEO, PAGE_PAD, PAGE_DIAG, PAGE_FILES, PAGE_COUNT };
@@ -68,14 +71,15 @@ static PathSetting s_paths[] = {
                         " language='*'\"")
 #endif
 
-enum { S_API, S_RES, S_ASPECT, S_DISPLAY, S_AA, S_ANISO, S_ATEST, S_SNAP, S_FPS, S_VSYNC, S_AUDIO,
-       S_RUN_LOG, S_OVERLAY, S_SPIKES, S_INCIDENT, S_SAMPLE, S_AUDIO_HOST, S_DEBUG_WIN, S_PIPELINE,
+enum { S_API, S_RES, S_ASPECT, S_DISPLAY, S_AA, S_ANISO, S_ATEST, S_SNAP, S_FPS, S_VSYNC, S_PRECACHE, S_AUDIO,
+       S_LOG_ALL, S_RUN_LOG, S_LOG_GFX, S_LOG_AUDIO, S_LOG_SYS, S_LOG_GAME, S_OVERLAY, S_SPIKES,
+       S_INCIDENT, S_SAMPLE, S_AUDIO_HOST, S_DEBUG_WIN, S_PIPELINE,
        S_COUNT };
 
 /* The pages' sections: a heading above the setting it names. */
 static const struct { int first; const char *title; } s_sections[] = {
     { S_API, "Display" }, { S_AA, "Image quality" }, { S_FPS, "Timing" },
-    { S_AUDIO, "Audio" }, { S_RUN_LOG, "Logging and profiling" }, { S_PIPELINE, "Experiments" },
+    { S_AUDIO, "Audio" }, { S_LOG_ALL, "Logging and profiling" }, { S_PIPELINE, "Experiments" },
 };
 #define SECTION_COUNT ((int)(sizeof s_sections / sizeof s_sections[0]))
 
@@ -111,14 +115,42 @@ static Setting s_set[S_COUNT] = {
     { "Frame rate", "framerate", { "30 FPS (original)", "Unlocked" },
       { "30", "unlocked" }, 2, 0, NULL },
     { "VSync", "vsync", { "On", "Off" }, { "on", "off" }, 2, 0, NULL },
+    /* RECOMP_SHADER_PRECACHE (nv2a_d3d11.c): at start every shader the disk
+     * cache holds is created on the GPU in the background, so an effect seen
+     * for the first time in a session (a collision's sparks) does not wait
+     * for a file read and the driver's compile mid-race. */
+    { "Shader precache", "shader_precache",
+      { "On (shaders loaded into GPU memory at start)", "Off (loaded when first used)" },
+      { "on", "off" }, 2, 0, NULL },
     { "Audio effects (DSP)", "audio_dsp", { "Off (plain mix)", "On - reverb (experimental)" },
       { "off", "on" }, 2, 0, NULL },
+    /* The master switch (apply): Off turns off every line of the run log
+     * (RECOMP_LOG=0, src/platform/recomp_log.h), so even a script that sends
+     * stderr to a file of its own gets nothing, and every log and capture
+     * below and of the title (the entries with log_off), and the captures
+     * the environment can ask for without a switch here: state snapshots
+     * (RECOMP_SNAPSHOT), frame dumps (RECOMP_NV2A_D3D11_DUMP), input records
+     * (RECOMP_INPUT_RECORD) and the audio dump (RECOMP_AUDIO_WAV). The
+     * switches below keep their choices for when it is On again. */
+    { "All logging and captures", "log_all",
+      { "On (as chosen below)", "Off (nothing is logged or captured)" }, { "on", "off" }, 2, 0, NULL,
+      PAGE_DIAG },
     /* RECOMP_RUN_LOG: the runtime's messages (stderr) to a file in the temp
      * folder, the previous runs' kept in RECOMP_RUN_LOG_KEEP (run_log_start).
      * Off, nothing is written to disk. A script that redirects stderr itself
-     * keeps its own file either way. */
+     * keeps its own file either way; the line switches below and the master
+     * switch decide what goes into it. */
     { "Run log file", "run_log", { "On (troubleshooting)", "Off" }, { "on", "off" }, 2, 0, NULL,
-      PAGE_DIAG },
+      PAGE_DIAG, 2 },
+    /* RECOMP_LOG_<kind> (recomp_log.h): the run log's lines by their tag. */
+    { "Graphics log lines", "log_graphics",
+      { "On (renderer, video, frame times)", "Off" }, { "on", "off" }, 2, 0, NULL, PAGE_DIAG, 2 },
+    { "Audio log lines", "log_audio",
+      { "On (APU, DirectSound, sound card)", "Off" }, { "on", "off" }, 2, 0, NULL, PAGE_DIAG, 2 },
+    { "System log lines", "log_system",
+      { "On (kernel, files, threads, input)", "Off" }, { "on", "off" }, 2, 0, NULL, PAGE_DIAG, 2 },
+    { "Game log lines", "log_game",
+      { "On (the title's own code)", "Off" }, { "on", "off" }, 2, 0, NULL, PAGE_DIAG, 2 },
     { "Performance overlay", "perf_overlay",
       { "Off", "On (frame time, VRAM, GPU, CPU, threads)" }, { "off", "on" }, 2, 0, NULL, PAGE_DIAG },
     /* Diagnosis: every frame over twice the average goes to the run log
@@ -126,21 +158,21 @@ static Setting s_set[S_COUNT] = {
      * frame time went (RECOMP_NV2A_D3D11_SPIKES). */
     { "Frame-time log", "spike_log",
       { "Off", "On (spikes and [PERF] lines in the run log)" }, { "off", "on" }, 2, 0, NULL,
-      PAGE_DIAG },
+      PAGE_DIAG, 1 },
     /* RECOMP_INCIDENT (recomp_incident.h): a crash, a stall, a lost GPU
      * device or F10 writes a folder of evidence (minidump, guest threads,
      * GPU targets, the last 30 s of audio) under RECOMP_INCIDENT_DIR. */
     { "Troubleshooting capture", "incidents",
-      { "On (crash, stall, GPU loss, F10)", "Off" }, { "on", "off" }, 2, 0, NULL, PAGE_DIAG },
+      { "On (crash, stall, GPU loss, F10)", "Off" }, { "on", "off" }, 2, 0, NULL, PAGE_DIAG, 2 },
     /* RECOMP_SAMPLE (host_sampler.h): samples every host thread every 2 ms
      * (RECOMP_SAMPLE_DELAY_S / _SECS / _STACK / _OUT choose when and what).
      * It suspends the threads it samples: 1-2 % of the frame while on. */
     { "Sampling profiler", "sampler",
-      { "Off", "On (costs 1-2 % while it samples)" }, { "off", "on" }, 2, 0, NULL, PAGE_DIAG },
+      { "Off", "On (costs 1-2 % while it samples)" }, { "off", "on" }, 2, 0, NULL, PAGE_DIAG, 1 },
     /* RECOMP_AUDIO_HOST: [AUDIO-HOST] lines, what the title mixed against
      * what the sound card played, and queue underruns. */
     { "Audio output log", "audio_host",
-      { "Off", "On (written to the run log)" }, { "off", "on" }, 2, 0, NULL, PAGE_DIAG },
+      { "Off", "On (written to the run log)" }, { "off", "on" }, 2, 0, NULL, PAGE_DIAG, 1 },
     /* RECOMP_DEBUG_WINDOW: a second window with the guest's threads and
      * the renderer's state. */
     { "Debug window", "debug_window", { "Off", "On" }, { "off", "on" }, 2, 0, NULL, PAGE_DIAG },
@@ -166,7 +198,8 @@ static Setting *setting_at(int i)
 }
 
 static int add_title_setting(int page, const char *label, const char *key, const char *env,
-                             const char *const *names, const char *const *values, int count)
+                             const char *const *names, const char *const *values, int count,
+                             int log_off)
 {
     Setting *s;
     int k;
@@ -184,6 +217,7 @@ static int add_title_setting(int page, const char *label, const char *key, const
     }
     s->count = count;
     s->page = page;
+    s->log_off = log_off;
     s_tset_env[s_tset_n++] = env;
     return 1;
 }
@@ -192,14 +226,20 @@ int recomp_launcher_add_title_setting(const char *label, const char *key, const 
                                       const char *const *names, const char *const *values,
                                       int count)
 {
-    return add_title_setting(PAGE_VIDEO, label, key, env, names, values, count);
+    return add_title_setting(PAGE_VIDEO, label, key, env, names, values, count, 0);
 }
 
 int recomp_launcher_add_title_diagnostic(const char *label, const char *key, const char *env,
                                          const char *const *names, const char *const *values,
                                          int count)
 {
-    return add_title_setting(PAGE_DIAG, label, key, env, names, values, count);
+    return add_title_setting(PAGE_DIAG, label, key, env, names, values, count, 0);
+}
+
+int recomp_launcher_add_title_log(const char *label, const char *key, const char *env,
+                                  const char *const *names, const char *const *values, int count)
+{
+    return add_title_setting(PAGE_DIAG, label, key, env, names, values, count, 1);
 }
 
 static char s_res_names[24][32], s_res_values[24][16];
@@ -298,6 +338,18 @@ static void load(void)
             if (i == S_PIPELINE && (e = getenv("RECOMP_PB_PIPELINE")) != NULL)
                 e = *e == 'a' ? "alt" : *e == '1' ? "1" : "0";
             if (i == S_RUN_LOG && (e = getenv("RECOMP_RUN_LOG")) != NULL)
+                e = *e == '0' ? "off" : "on";
+            if (i == S_PRECACHE && (e = getenv("RECOMP_SHADER_PRECACHE")) != NULL)
+                e = *e == '0' ? "off" : "on";
+            if (i == S_LOG_ALL && (e = getenv("RECOMP_LOG")) != NULL)
+                e = *e == '0' ? "off" : "on";
+            if (i == S_LOG_GFX && (e = getenv("RECOMP_LOG_GRAPHICS")) != NULL)
+                e = *e == '0' ? "off" : "on";
+            if (i == S_LOG_AUDIO && (e = getenv("RECOMP_LOG_AUDIO")) != NULL)
+                e = *e == '0' ? "off" : "on";
+            if (i == S_LOG_SYS && (e = getenv("RECOMP_LOG_SYSTEM")) != NULL)
+                e = *e == '0' ? "off" : "on";
+            if (i == S_LOG_GAME && (e = getenv("RECOMP_LOG_GAME")) != NULL)
                 e = *e == '0' ? "off" : "on";
             if (i == S_RES && !e) {
                 static char desk[16];
@@ -459,6 +511,26 @@ static void apply(void)
 {
     const char *res = s_set[S_RES].values[s_set[S_RES].sel];
     int unlocked = s_set[S_FPS].sel == 1;
+    int log_all = s_set[S_LOG_ALL].sel == 0;
+
+    if (!log_all) {
+        /* Every log and capture to its Off entry, for this run only: the
+         * ini (saved before this) keeps the choices for when it is On. */
+        int i;
+        for (i = 0; i < ALL_COUNT; i++)
+            if (setting_at(i)->log_off)
+                setting_at(i)->sel = setting_at(i)->log_off - 1;
+        _putenv_s("RECOMP_SNAPSHOT", "");
+        _putenv_s("RECOMP_NV2A_D3D11_DUMP", "");
+        _putenv_s("RECOMP_INPUT_RECORD", "");
+        _putenv_s("RECOMP_AUDIO_WAV", "");
+    }
+    _putenv_s("RECOMP_LOG", log_all ? "1" : "0");
+    _putenv_s("RECOMP_LOG_GRAPHICS", s_set[S_LOG_GFX].sel == 0 ? "1" : "0");
+    _putenv_s("RECOMP_LOG_AUDIO", s_set[S_LOG_AUDIO].sel == 0 ? "1" : "0");
+    _putenv_s("RECOMP_LOG_SYSTEM", s_set[S_LOG_SYS].sel == 0 ? "1" : "0");
+    _putenv_s("RECOMP_LOG_GAME", s_set[S_LOG_GAME].sel == 0 ? "1" : "0");
+    recomp_log_reload();
 
     _putenv_s("RECOMP_SETTINGS", s_ini);      /* the input layer reads [controller] */
     _putenv_s("RECOMP_NV2A_BACKEND", s_set[S_API].values[s_set[S_API].sel]);
@@ -470,6 +542,7 @@ static void apply(void)
     _putenv_s("RECOMP_NV2A_D3D11_ATEST_LOD", s_set[S_ATEST].values[s_set[S_ATEST].sel]);
     _putenv_s("RECOMP_NV2A_D3D11_QUAD_EDGE", s_set[S_SNAP].sel == 0 ? "1" : "0");
     _putenv_s("RECOMP_NV2A_D3D11_VSYNC", s_set[S_VSYNC].sel == 0 ? "1" : "0");
+    _putenv_s("RECOMP_SHADER_PRECACHE", s_set[S_PRECACHE].sel == 0 ? "1" : "0");
     _putenv_s("RECOMP_APU_GP", s_set[S_AUDIO].sel == 1 ? "1" : "0");
     _putenv_s("RECOMP_PERF_OVERLAY", s_set[S_OVERLAY].sel == 1 ? "1" : "0");
     _putenv_s("RECOMP_NV2A_D3D11_SPIKES", s_set[S_SPIKES].sel == 1 ? "1" : "0");
@@ -502,6 +575,17 @@ static void apply(void)
             s_set[S_DISPLAY].values[s_set[S_DISPLAY].sel], s_set[S_AA].values[s_set[S_AA].sel],
             s_set[S_ANISO].values[s_set[S_ANISO].sel], s_set[S_FPS].values[s_set[S_FPS].sel],
             s_set[S_VSYNC].values[s_set[S_VSYNC].sel], s_ini);
+}
+
+/* The logs and captures are greyed while "All logging and captures" is Off. */
+static void log_switches_enable(void)
+{
+    int i, on = (int)SendMessageA(s_set[S_LOG_ALL].combo, CB_GETCURSEL, 0, 0) == 0;
+    for (i = 0; i < ALL_COUNT; i++) {
+        Setting *s = setting_at(i);
+        if (s->log_off && s->combo && s->count > 1)
+            EnableWindow(s->combo, on);
+    }
 }
 
 #define ID_PLAY 100
@@ -676,6 +760,10 @@ static LRESULT CALLBACK launcher_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 launcher_pad_save(s_ini);
             }
             DestroyWindow(hwnd);
+            return 0;
+        }
+        if (HIWORD(wp) == CBN_SELCHANGE && (HWND)lp == s_set[S_LOG_ALL].combo) {
+            log_switches_enable();
             return 0;
         }
         if (LOWORD(wp) >= ID_BROWSE && LOWORD(wp) < ID_BROWSE + PATH_COUNT) {
@@ -937,6 +1025,7 @@ static int show(const char *title)
             y += rh * 2;
         }
     }
+    log_switches_enable();
     launcher_pad_create(hwnd, font, pad, top, page_w, dpi);
     show_page(0);
     {

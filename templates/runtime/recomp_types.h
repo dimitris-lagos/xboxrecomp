@@ -714,6 +714,62 @@ void recomp_trace_esp(const char *name, const char *tag);
 #define MEMF(addr)   (*(volatile float    *)XBOX_PTR(addr))
 #define MEMD(addr)   (*(volatile double   *)XBOX_PTR(addr))
 
+/* Device-aware accesses, for the functions the recompiler was told drive
+ * hardware registers (--mmio-functions, tools/recomp/mmio_access.py): reads
+ * MEMIOn(addr), writes MEMIOn_W(addr, value). Ordinary memory takes the plain
+ * pointer, as MEMn does. An address in the device window (0xFD000000 up) goes
+ * to the runtime's device dispatch, which serves the models it can reach
+ * directly and otherwise makes the plain access -- one that faults on a
+ * trapped register page exactly as MEMn would. A device register reached
+ * this way costs a call instead of a kernel trap and an exception dispatch. */
+#define RECOMP_MMIO_WINDOW 0xFD000000u
+uint64_t xbox_MmioRead(uint32_t va, int size);
+void     xbox_MmioWrite(uint32_t va, int size, uint64_t value);
+static inline uint8_t recomp_io_r8(uint32_t a)
+{ return a < RECOMP_MMIO_WINDOW ? MEM8(a) : (uint8_t)xbox_MmioRead(a, 1); }
+static inline uint16_t recomp_io_r16(uint32_t a)
+{ return a < RECOMP_MMIO_WINDOW ? MEM16(a) : (uint16_t)xbox_MmioRead(a, 2); }
+static inline uint32_t recomp_io_r32(uint32_t a)
+{ return a < RECOMP_MMIO_WINDOW ? MEM32(a) : (uint32_t)xbox_MmioRead(a, 4); }
+static inline uint64_t recomp_io_r64(uint32_t a)
+{ return a < RECOMP_MMIO_WINDOW ? *(volatile uint64_t *)XBOX_PTR(a) : xbox_MmioRead(a, 8); }
+static inline void recomp_io_w8(uint32_t a, uint8_t v)
+{ if (a < RECOMP_MMIO_WINDOW) MEM8(a) = v; else xbox_MmioWrite(a, 1, v); }
+static inline void recomp_io_w16(uint32_t a, uint16_t v)
+{ if (a < RECOMP_MMIO_WINDOW) MEM16(a) = v; else xbox_MmioWrite(a, 2, v); }
+static inline void recomp_io_w32(uint32_t a, uint32_t v)
+{ if (a < RECOMP_MMIO_WINDOW) MEM32(a) = v; else xbox_MmioWrite(a, 4, v); }
+static inline void recomp_io_w64(uint32_t a, uint64_t v)
+{ if (a < RECOMP_MMIO_WINDOW) *(volatile uint64_t *)XBOX_PTR(a) = v; else xbox_MmioWrite(a, 8, v); }
+static inline float recomp_io_rf(uint32_t a)
+{ uint32_t b = recomp_io_r32(a); float f; memcpy(&f, &b, 4); return f; }
+static inline double recomp_io_rd(uint32_t a)
+{ uint64_t b = recomp_io_r64(a); double d; memcpy(&d, &b, 8); return d; }
+static inline void recomp_io_wf(uint32_t a, float f)
+{ uint32_t b; memcpy(&b, &f, 4); recomp_io_w32(a, b); }
+static inline void recomp_io_wd(uint32_t a, double d)
+{ uint64_t b; memcpy(&b, &d, 8); recomp_io_w64(a, b); }
+#define MEMIO8(a)      recomp_io_r8((uint32_t)(a))
+#define MEMIO16(a)     recomp_io_r16((uint32_t)(a))
+#define MEMIO32(a)     recomp_io_r32((uint32_t)(a))
+#define MEMIO64(a)     recomp_io_r64((uint32_t)(a))
+#define SMEMIO8(a)     ((int8_t)recomp_io_r8((uint32_t)(a)))
+#define SMEMIO16(a)    ((int16_t)recomp_io_r16((uint32_t)(a)))
+#define SMEMIO32(a)    ((int32_t)recomp_io_r32((uint32_t)(a)))
+#define SMEMIO64(a)    ((int64_t)recomp_io_r64((uint32_t)(a)))
+#define MEMIOF(a)      recomp_io_rf((uint32_t)(a))
+#define MEMIOD(a)      recomp_io_rd((uint32_t)(a))
+#define MEMIO8_W(a, v)   recomp_io_w8((uint32_t)(a), (uint8_t)(v))
+#define MEMIO16_W(a, v)  recomp_io_w16((uint32_t)(a), (uint16_t)(v))
+#define MEMIO32_W(a, v)  recomp_io_w32((uint32_t)(a), (uint32_t)(v))
+#define MEMIO64_W(a, v)  recomp_io_w64((uint32_t)(a), (uint64_t)(v))
+#define SMEMIO8_W(a, v)  recomp_io_w8((uint32_t)(a), (uint8_t)(int8_t)(v))
+#define SMEMIO16_W(a, v) recomp_io_w16((uint32_t)(a), (uint16_t)(int16_t)(v))
+#define SMEMIO32_W(a, v) recomp_io_w32((uint32_t)(a), (uint32_t)(int32_t)(v))
+#define SMEMIO64_W(a, v) recomp_io_w64((uint32_t)(a), (uint64_t)(int64_t)(v))
+#define MEMIOF_W(a, v)   recomp_io_wf((uint32_t)(a), (float)(v))
+#define MEMIOD_W(a, v)   recomp_io_wd((uint32_t)(a), (double)(v))
+
 /* ================================================================
  * x87 environment and state images: FNINIT, FNSTENV/FLDENV,
  * FNSAVE/FRSTOR, FXSAVE/FXRSTOR

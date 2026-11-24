@@ -139,7 +139,11 @@ typedef struct {
     uint32_t        program_start;
     const float   (*constants)[4];                      /* NV2A_GPU_CONSTANTS */
     uint32_t        program_writes_constants;           /* _CXT_WRITE_EN set */
-    const float    *composite;                          /* 16 floats, rows */
+    /* With constants_gen_ok, a number that changes whenever any constant
+     * does (nv2a_vsh_constant_generation): equal numbers, equal constants,
+     * so a back end need not compare the 3 KB. Without it, compare. */
+    uint32_t        constants_gen, constants_gen_ok;
+    const float    *composite;                         /* 16 floats, rows */
     float           viewport_offset[4];                 /* c[59] */
     uint32_t        color_attr, texcoord_attr;
     uint32_t        lighting;                           /* SET_LIGHTING_ENABLE
@@ -166,6 +170,10 @@ typedef struct {
                                          * written to every 3D-class method:
                                          * fog, lights, texgen, anything the
                                          * fields above do not decode yet */
+    /* Equal for two draws when no state method changed a value between them
+     * (only geometry did); 0 when unknown. A back end may then reuse what it
+     * set up for the earlier draw. */
+    uint32_t           state_gen;
 } Nv2aGpuDraw;
 
 /* What CLEAR_SURFACE asked for. flags are its bits (Z 0x1, stencil 0x2,

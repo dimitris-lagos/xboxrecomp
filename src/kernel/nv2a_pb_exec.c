@@ -386,7 +386,59 @@ static struct {
  * material colours, cull and clip state handed to a back end) is read from
  * here. */
 static uint32_t s_reg[0x2000 / 4];
-static int s_zminmax_seen;          /* SET_ZMIN_MAX_CONTROL arrived at least once */
+static int s_zminmax_seen;
+
+/* Raised at a draw when a register holds another value than at the draw
+ * before, except the methods that only carry a batch's geometry or move a
+ * load pointer: no-ops and notifies
+ * (0x0100-0x013F), program and constant words (0x0B00-0x0BFF; the vertex
+ * program unit tracks those, nv2a_vsh_generation), immediate attributes
+ * (0x1500-0x16FF), array offsets (0x1720-0x175F), report clears and gets,
+ * begin/end, indices and inline data (0x1800-0x181B, 0x1880-0x1AFF), the
+ * semaphore and the program and constant load pointers. Any method of
+ * another class raises it too. Two draws with the same Nv2aGpuDraw.state_gen
+ * differ only in geometry, which lets a back end skip the rest. */
+static uint32_t s_state_gen = 1;
+/* Registers written with a new value since the last draw, and what each held
+ * at that draw: a title that switches a state for one draw and back before
+ * the next (cull, a texture stage) leaves the draws after it equal. */
+static uint16_t s_dirty[0x800];
+static uint8_t s_dirty_on[0x800];
+static uint32_t s_ndirty, s_reg_drawn[0x800];
+
+static void state_dirty(uint32_t k)
+{
+    if (!s_dirty_on[k]) {
+        s_dirty_on[k] = 1;
+        s_dirty[s_ndirty++] = (uint16_t)k;
+    }
+}
+
+static uint32_t state_gen_at_draw(void)
+{
+    uint32_t i, changed = 0;
+    for (i = 0; i < s_ndirty; i++) {
+        uint32_t k = s_dirty[i];
+        if (s_reg[k] != s_reg_drawn[k]) {
+            s_reg_drawn[k] = s_reg[k];
+            changed = 1;
+        }
+        s_dirty_on[k] = 0;
+    }
+    s_ndirty = 0;
+    if (changed)
+        s_state_gen++;
+    return s_state_gen;
+}
+
+static int state_method(uint32_t m)
+{
+    return !((m >= 0x0100 && m < 0x0140) || (m >= 0x0B00 && m < 0x0C00)
+             || (m >= 0x1500 && m < 0x1700) || (m >= 0x1720 && m < 0x1760)
+             || m == 0x17C8 || m == 0x17D0 || m == 0x17FC
+             || (m >= 0x1800 && m < 0x181C) || (m >= 0x1880 && m < 0x1B00)
+             || m == 0x1D6C || m == 0x1D70 || m == 0x1E9C || m == 0x1EA4);
+}          /* SET_ZMIN_MAX_CONTROL arrived at least once */
 static float reg_f(uint32_t method)
 {
     float f;
@@ -396,7 +448,16 @@ static float reg_f(uint32_t method)
 
 /* Where BACK_END_WRITE_SEMAPHORE_RELEASE lands; see nv2a_backend.h. */
 static uint32_t s_sem_va;
+static uint32_t (*s_sem_resolve)(void);
 void nv2a_pb_set_semaphore_target(uint32_t guest_va) { s_sem_va = guest_va; }
+void nv2a_pb_set_semaphore_resolver(uint32_t (*resolve)(void)) { s_sem_resolve = resolve; }
+
+static uint32_t sem_va(void)
+{
+    if (!s_sem_va && s_sem_resolve)
+        s_sem_va = s_sem_resolve();
+    return s_sem_va;
+}
 
 /* Unhandled methods, ranked. The interesting output is not that something was
  * skipped but which things dominate, because that is the order to implement
@@ -846,6 +907,8 @@ static PlSnap *s_pl_prog, *s_pl_cons, *s_pl_regs; /* the decoder's latest snapsh
 static uint32_t s_reg_gen;                         /* raised by every register-mirror write */
 static volatile LONG64 s_pl_records, s_pl_waits_full, s_pl_snaps;
 static uint32_t s_pl_regs_gen = ~0u;
+/* nv2a_vsh_*_generation when the program and constant snapshots were taken */
+static uint32_t s_pl_prog_gen, s_pl_cons_gen;
 
 static void pl_snap_release(PlSnap *s)
 {
@@ -943,14 +1006,18 @@ static void pl_draw(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
         memcpy(r->composite, d->xf.composite, sizeof r->composite);
         r->d.xf.composite = r->composite;
     }
-    r->prog = d->xf.program ? pl_snap(&s_pl_prog, d->xf.program, NV2A_GPU_PROGRAM_SLOTS * 16u,
-                                      s_pl_prog && memcmp(s_pl_prog->data, d->xf.program,
-                                                          NV2A_GPU_PROGRAM_SLOTS * 16u) != 0)
-                            : NULL;
-    r->cons = d->xf.constants ? pl_snap(&s_pl_cons, d->xf.constants, NV2A_GPU_CONSTANTS * 16u,
-                                        s_pl_cons && memcmp(s_pl_cons->data, d->xf.constants,
-                                                            NV2A_GPU_CONSTANTS * 16u) != 0)
-                              : NULL;
+    {
+        /* A new copy when the store changed since the last one, by its
+         * generation (every write that changes a value raises it), not by
+         * a 2-3 KB compare on every draw. */
+        uint32_t pg = nv2a_vsh_program_generation(), cg = nv2a_vsh_constant_generation();
+        r->prog = d->xf.program ? pl_snap(&s_pl_prog, d->xf.program, NV2A_GPU_PROGRAM_SLOTS * 16u,
+                                          pg != s_pl_prog_gen) : NULL;
+        r->cons = d->xf.constants ? pl_snap(&s_pl_cons, d->xf.constants, NV2A_GPU_CONSTANTS * 16u,
+                                            cg != s_pl_cons_gen) : NULL;
+        s_pl_prog_gen = pg;
+        s_pl_cons_gen = cg;
+    }
     r->regs = d->regs ? pl_snap(&s_pl_regs, d->regs, sizeof s_reg, s_pl_regs_gen != s_reg_gen) : NULL;
     s_pl_regs_gen = s_reg_gen;
     if (r->prog) r->d.xf.program = (const uint32_t (*)[4])r->prog->data;
@@ -1256,6 +1323,8 @@ static uint32_t tex_face_stride(const Texture *t);
 static uint32_t tex_face_stride_raw(const Texture *t);
 static int sample_tex(const Texture *t, uint32_t face_offset,
                       uint32_t u, uint32_t v, uint32_t *argb);
+static uint32_t expand(uint32_t v, uint32_t bits);
+static uint32_t linear_twin(uint32_t fmt);
 
 int nv2a_gpu_decode_texture(const Nv2aGpuTexture *tex, uint32_t *argb_out)
 {
@@ -4663,6 +4732,8 @@ static void gpu_draw_batch(void)
     d->xf.program_start = nv2a_vsh_start_slot();
     d->xf.constants     = nv2a_vsh_constants();
     d->xf.program_writes_constants = nv2a_vsh_cxt_write();
+    d->xf.constants_gen = nv2a_vsh_constant_generation();
+    d->xf.constants_gen_ok = 1;
     d->xf.composite     = s_gpu.composite;
     memcpy(d->xf.viewport_offset, nv2a_vsh_constant(59), sizeof d->xf.viewport_offset);
     d->xf.color_attr    = (uint32_t)(color_attr() - s_gpu.attr);
@@ -4682,6 +4753,9 @@ static void gpu_draw_batch(void)
     current_render_state(&rs);
     d->state = &rs;
     d->regs  = s_reg;
+    d->state_gen = state_gen_at_draw() + nv2a_vsh_generation();
+    if (!d->state_gen)
+        d->state_gen = 1;               /* 0 means unknown to a back end */
 
     if (mode == NV2A_GPU_XF_PROGRAM) {
         s_gpu.batches_program++;
@@ -5456,8 +5530,9 @@ int nv2a_pb_exec_bulk(uint32_t subch, uint32_t method, const uint32_t *p,
     default:
         return 0;
     }
+    /* Draw data, not state: no new register snapshot for it (see the
+     * trigger methods in nv2a_pb_exec_method). */
     s_reg[method / 4] = p[n - 1];
-    s_reg_gen++;
     return 1;
 }
 
@@ -5482,8 +5557,10 @@ int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param)
     }
     if (!on || !s_exec_inited)
         return 0;
-    s_reg[(method & 0x1FFCu) / 4] = param;
-    s_reg_gen++;
+    if (s_reg[(method & 0x1FFCu) / 4] != param) {
+        s_reg[(method & 0x1FFCu) / 4] = param;
+        s_reg_gen++;
+    }
     nv2a_vsh_constant_word(param);
     return 1;
 }
@@ -5521,12 +5598,20 @@ int nv2a_pb_exec_run(uint32_t method, const uint32_t *p, uint32_t n)
     return 1;
 }
 
+int g_nv2a_pb_same_stats = -1;          /* -1 unknown, then RECOMP_NV2A_D3D11_STATS > 0 */
+uint64_t g_nv2a_pb_methods, g_nv2a_pb_same;
+uint32_t g_nv2a_pb_same_by[0x800];
+
 void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
 {
+    if (g_nv2a_pb_same_stats < 0) {
+        const char *e = getenv("RECOMP_NV2A_D3D11_STATS");
+        g_nv2a_pb_same_stats = e && atoi(e) > 0;
+    }
     /* BACK_END_WRITE_SEMAPHORE_RELEASE. The title's pointer already names the
      * semaphore word; SET_SEMAPHORE_OFFSET is not added (in X-Men Legends it
      * held 0xFF000000 at times, which put the write outside guest memory). */
-    if (subch == 0 && method == 0x1D70 && s_sem_va) {
+    if (subch == 0 && method == 0x1D70 && sem_va()) {
         uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
         if (pl_active()) {             /* after the batches before it are drawn */
             pl_op(PL_SEM, s_sem_va, param, 0, NULL);
@@ -5544,6 +5629,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         s_reg[0x0360 / 4] = s_reg[0x036C / 4] = 0xFFu;         /* MASK, FUNC_MASK */
         s_reg[0x0370 / 4] = s_reg[0x0374 / 4] = s_reg[0x0378 / 4] = 0x1E00u;
         s_reg_gen++;
+        s_state_gen++;
         s_gpu.color_mask = 0x01010101u;           /* all channels, as reset */
         {
             int i;
@@ -5554,10 +5640,45 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         s_gpu.max_x = s_gpu.max_y = -1e30f;
     }
     if (subch == 0) {                      /* the 3D class's register file */
-        s_reg[(method & 0x1FFCu) / 4] = param;
-        s_reg_gen++;
+        if (g_nv2a_pb_same_stats && !((method & 0x1FFCu) >= 0x1500u && (method & 0x1FFCu) < 0x1B00u)) {
+            /* RECOMP_NV2A_D3D11_STATS: state methods that write what the
+             * register already holds (the STATS line lists the most
+             * frequent). 0x1500-0x1AFF are left out: immediate vertex data
+             * and draw triggers, where the same value is a new vertex. */
+            uint32_t k = (method & 0x1FFCu) / 4;
+            g_nv2a_pb_methods++;
+            if (s_reg[k] == param) {
+                g_nv2a_pb_same++;
+                g_nv2a_pb_same_by[k]++;
+            }
+        }
+        if (s_reg[(method & 0x1FFCu) / 4] != param && state_method(method & 0x1FFCu)) {
+            state_dirty((method & 0x1FFCu) / 4);
+        }
+        /* The generation names the register file's contents (the draw
+         * records' snapshot, pl_snap): a write of the value already there
+         * leaves it as it was. Raised on every write, it made an 8 KB copy
+         * for nearly every draw. */
+        /* BEGIN_END (0x17FC) and the array and element triggers
+         * (0x1800-0x181C) start a draw rather than set state: they change
+         * on every draw, and the snapshot's readers take a draw's primitive
+         * and indices from the draw record, not from these words (the
+         * same-state check leaves them out for the same reason,
+         * nv2a_d3d11.c same_verify). They are stored, but do not make a new
+         * snapshot; the snapshot can hold an older value of these alone. */
+        if (s_reg[(method & 0x1FFCu) / 4] != param) {
+            uint32_t m = method & 0x1FFCu;
+            s_reg[m / 4] = param;
+            if (m != 0x17FCu && (m < 0x1800u || m > 0x181Cu))
+                s_reg_gen++;
+        }
         if ((method & 0x1FFCu) == 0x1D78)
             s_zminmax_seen = 1;
+    } else {
+        /* Another class (a blit, a clear) may change what draws read; the
+         * kick marker (subchannel 5, 0x0310) only latches a fence. */
+        if (!(subch == 5 && method == 0x0310))
+            s_state_gen++;
     }
     /* Bring-up: the first parameters each surface method carries. A wrong
      * pitch or clip is indistinguishable from a method never arriving unless
@@ -5624,7 +5745,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
 
         if (!r)
             return;
-        if (!s_sem_va) {
+        if (!sem_va()) {
             uint32_t va = xbox_Nv2aFenceWordVa();
 
             if (va) {

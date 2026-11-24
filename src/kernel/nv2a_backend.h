@@ -148,4 +148,12 @@ int nv2a_backend_decode_texture(const Nv2aTexture *tex, uint32_t *argb_out);
  * the semaphore context DMA object through RAMIN. */
 void nv2a_pb_set_semaphore_target(uint32_t guest_va);
 
+/* The same, asked for by the executor itself: while no target is set, each
+ * release (and each kick latch) calls `resolve` on the executor's thread and
+ * keeps the first non-zero answer. A title creates its device and submits its
+ * first releases at once; a target handed over later from another thread can
+ * arrive after them, and a dropped release leaves the title's next fence
+ * wait waiting for good. */
+void nv2a_pb_set_semaphore_resolver(uint32_t (*resolve)(void));
+
 #endif /* NV2A_BACKEND_H */

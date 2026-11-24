@@ -445,13 +445,16 @@ static void write_file(const char *dir, LONG seq, const char *reason, uint64_t n
     fprintf(f, "{\n  \"format\": \"xboxrecomp-snapshot-1\",\n");
     fprintf(f, "  \"seq\": %ld,\n  \"reason\": \"%s\",\n", (long)seq, tag);
     fprintf(f, "  \"uptime_ms\": %llu,\n", (unsigned long long)(now - s_start_ms));
-    fprintf(f, "  \"host_stacks\": %s,\n",
+    {
+        /* Chosen outside the call: fprintf may be a macro (recomp_log_gate.h),
+         * and a directive inside a macro's arguments does not compile. */
 #ifdef SNAP_HOST_STACKS
-            "true"
+        const char *host_stacks = "true";
 #else
-            "false"
+        const char *host_stacks = "false";
 #endif
-            );
+        fprintf(f, "  \"host_stacks\": %s,\n", host_stacks);
+    }
     fprintf(f, "  \"module_base\": \"0x%llX\",\n", (unsigned long long)base);
     fprintf(f, "  \"frames\": %lu,\n", recomp_snapshot_frames());
     fprintf(f, "  \"ms_since_frame\": %llu,\n", (unsigned long long)(now - s_last_frame_ms));

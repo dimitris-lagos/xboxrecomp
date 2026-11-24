@@ -36,6 +36,13 @@
 
 static uint32_t s_program[NV2A_VSH_SLOTS][4];
 static float    s_const[NV2A_VSH_CONSTANTS][4];
+/* Raised whenever the program, its start, the constant-write switch or a
+ * constant changes value (nv2a_vsh_generation). */
+static uint32_t s_gen;
+/* The same, split: program memory and the constant store alone. A draw
+ * record snapshots each only when its own generation moved
+ * (nv2a_pb_exec.c pl_draw), instead of comparing 2-3 KB per draw. */
+static uint32_t s_prog_gen, s_const_gen;
 static uint32_t s_load_slot, s_load_word, s_start_slot;
 static uint32_t s_const_load, s_const_word;
 static uint32_t s_cxt_write;
@@ -67,6 +74,10 @@ void nv2a_vsh_set_load_slot(uint32_t slot)
 void nv2a_vsh_program_word(uint32_t word)
 {
     if (s_load_slot < NV2A_VSH_SLOTS) {
+        if (s_program[s_load_slot][s_load_word] != word) {
+            s_gen++;
+            s_prog_gen++;
+        }
         s_program[s_load_slot][s_load_word] = word;
         s_program_revision++;
     }
@@ -81,9 +92,19 @@ void nv2a_vsh_set_start_slot(uint32_t slot)
     if (s_start_slot != slot) {
         s_start_slot = slot;
         s_program_revision++;
+        s_gen++;
     }
 }
-void nv2a_vsh_set_cxt_write(uint32_t enable) { s_cxt_write = enable; }
+void nv2a_vsh_set_cxt_write(uint32_t enable)
+{
+    if (s_cxt_write != enable)
+        s_gen++;
+    s_cxt_write = enable;
+}
+
+uint32_t nv2a_vsh_generation(void) { return s_gen; }
+uint32_t nv2a_vsh_program_generation(void) { return s_prog_gen; }
+uint32_t nv2a_vsh_constant_generation(void) { return s_const_gen; }
 
 void nv2a_vsh_set_constant_load(uint32_t index)
 {
@@ -95,9 +116,13 @@ void nv2a_vsh_set_constant_load(uint32_t index)
 
 void nv2a_vsh_constant_word(uint32_t word)
 {
-    if (s_const_load < NV2A_VSH_CONSTANTS)
+    if (s_const_load < NV2A_VSH_CONSTANTS) {
+        if (memcmp(&s_const[s_const_load][s_const_word], &word, 4)) {
+            s_gen++;
+            s_const_gen++;
+        }
         memcpy(&s_const[s_const_load][s_const_word], &word, 4);
-    else if (vsh_dump_enabled()) {
+    } else if (vsh_dump_enabled()) {
         static int warned;
         if (warned++ < 8)
             fprintf(stderr, "  [VSH] constant write DROPPED (c[%u] >= %u)\n",
@@ -119,13 +144,22 @@ void nv2a_vsh_constant_word(uint32_t word)
 
 void nv2a_vsh_set_constant(uint32_t index, const float v[4])
 {
-    if (index < NV2A_VSH_CONSTANTS)
+    if (index < NV2A_VSH_CONSTANTS) {
+        if (memcmp(s_const[index], v, sizeof s_const[index])) {
+            s_gen++;
+            s_const_gen++;
+        }
         memcpy(s_const[index], v, sizeof s_const[index]);
+    }
 }
 
 void nv2a_vsh_set_instruction(uint32_t slot, const uint32_t words[4])
 {
     if (slot < NV2A_VSH_SLOTS) {
+        if (memcmp(s_program[slot], words, sizeof s_program[slot])) {
+            s_gen++;
+            s_prog_gen++;
+        }
         memcpy(s_program[slot], words, sizeof s_program[slot]);
         s_program_revision++;
     }
@@ -216,8 +250,13 @@ const float *nv2a_vsh_constant(uint32_t index)
 
 void nv2a_vsh_constant_component(uint32_t index, uint32_t comp, uint32_t word)
 {
-    if (index < NV2A_VSH_CONSTANTS && comp < 4)
+    if (index < NV2A_VSH_CONSTANTS && comp < 4) {
+        if (memcmp(&s_const[index][comp], &word, 4)) {
+            s_gen++;
+            s_const_gen++;
+        }
         memcpy(&s_const[index][comp], &word, 4);
+    }
 }
 
 /* ---- execution ----------------------------------------------------------- */
@@ -586,8 +625,11 @@ static int vsh_run_decoded(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *ou
         if (d->omask) {
             const vec4 *src = d->from_ilu ? &ires : &mres;
             if (!d->to_o) {                               /* to c[] */
-                if (s_cxt_write && d->oaddr < NV2A_VSH_CONSTANTS)
+                if (s_cxt_write && d->oaddr < NV2A_VSH_CONSTANTS) {
                     write_masked(s_const[d->oaddr], src, d->omask);
+                    s_gen++;
+                    s_const_gen++;
+                }
             } else if (d->oaddr == 0) {
                 write_masked(regs[12].v, src, d->omask);
             } else if (d->oaddr < 13) {
@@ -709,8 +751,11 @@ static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out
         if (omask) {
             const vec4 *src = field(ins, 3, 2, 1) ? &ires : &mres;
             if (!field(ins, 3, 11, 1)) {                  /* to c[] */
-                if (s_cxt_write && oaddr < NV2A_VSH_CONSTANTS)
+                if (s_cxt_write && oaddr < NV2A_VSH_CONSTANTS) {
                     write_masked(s_const[oaddr], src, omask);
+                    s_gen++;
+                    s_const_gen++;
+                }
             } else if (oaddr == 0) {
                 write_masked(opos.v, src, omask);
             } else if (oaddr < 13) {

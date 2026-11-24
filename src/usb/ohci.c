@@ -1471,6 +1471,24 @@ static void ohci_write_split(void *dev, uint32_t off, uint64_t val, int size)
 }
 #endif
 
+int xbox_OhciDirectAccess(uint32_t xbox_va, int size, int is_write, uint64_t *val)
+{
+#if defined(OHCI_TRAP_POSIX) || defined(OHCI_TRAP_WIN32)
+    OhciController *hc = hc_for(xbox_va);
+
+    if (!hc)
+        return 0;
+    if (is_write)
+        ohci_write_split(hc, xbox_va - hc->base, *val, size);
+    else
+        *val = ohci_read_split(hc, xbox_va - hc->base, size);
+    return 1;
+#else
+    (void)xbox_va; (void)size; (void)is_write; (void)val;
+    return 0;
+#endif
+}
+
 int xbox_OhciHandleMmio(void *ctx, uint32_t xbox_va)
 {
 #if defined(OHCI_TRAP_POSIX)

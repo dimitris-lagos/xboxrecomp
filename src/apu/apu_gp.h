@@ -14,6 +14,9 @@ int mcpx_apu_gp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PE
 
 /* The GP program runs: it answers the loader's commands itself. */
 int mcpx_apu_gp_running(void);
+/* 1 when the modelled GP owns its doorbell: its program is loaded, whether or
+ * not the driver has released it from reset yet (it reads the command then). */
+int mcpx_apu_gp_released(void);
 
 /* The same frame on the GP's own thread, as the hardware runs it beside the
  * VP: submit copies the bins and starts it, returning 0 when the GP is

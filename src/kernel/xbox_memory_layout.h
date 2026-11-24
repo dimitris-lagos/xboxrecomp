@@ -196,6 +196,14 @@ int xbox_Nv2aPgraphWaitAck(uint32_t timeout_ms);
 void xbox_Nv2aExecWake(void);
 /* Faults taken by the PFB register trap so far; -1 when it is not armed. */
 long xbox_Nv2aPfbTrapFaults(void);
+/* The [FAULTS] line: hardware exceptions since the last call, by kind, by
+ * the region an access violation pointed at and by the raising code. */
+void xbox_FaultCensusReport(void);
+/* Device-aware accesses from lifted code (recomp_types.h MEMIO*): a register
+ * of a model the runtime can reach directly (APU, OHCI) is served by a call;
+ * anything else is the plain access, faulting on a trapped page as before. */
+uint64_t xbox_MmioRead(uint32_t va, int size);
+void     xbox_MmioWrite(uint32_t va, int size, uint64_t value);
 /* XDK D3D's kickoff flush (0x100410 bit 16 set, then waited clear) in one
  * call: for a title that replaces the idiom, which costs three faults on the
  * trapped PFB page. spin_va names the title's spin loop (guest preemption). */

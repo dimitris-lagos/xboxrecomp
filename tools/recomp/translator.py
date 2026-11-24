@@ -27,6 +27,7 @@ from . import config as _config
 from .disasm import Disassembler
 from .function_split import split_function
 from .reg_cache import cache_function
+from .mmio_access import rewrite_mmio_accesses
 from .lifter import (Lifter, lift_basic_block, detect_seh_helpers,
                      _RESULT_SNAPSHOT_SETTERS, _as_addr_set,
                      detect_setjmp_helpers, _func_ident, _operand_width,
@@ -532,7 +533,8 @@ class FunctionTranslator:
     def __init__(self, xbe_data, func_db, label_db=None, classification_db=None,
                  abi_db=None, seh_prolog=None, seh_epilog=None,
                  setjmp_fn=None, longjmp_fn=None,
-                 trace_functions=None, force_returns=None, icall_sites=None):
+                 trace_functions=None, force_returns=None, icall_sites=None,
+                 mmio_functions=None):
         """
         xbe_data: bytes - raw XBE file contents
         icall_sites: dict - call-site VA -> [target VAs] a recorded run saw
@@ -550,6 +552,9 @@ class FunctionTranslator:
         self.classification_db = classification_db or {}
         self.abi_db = abi_db or {}
         self.trace_functions = set(trace_functions or ())
+        # --mmio-functions: functions whose memory accesses go through the
+        # device-aware accessors (mmio_access.py).
+        self.mmio_functions = set(mmio_functions or ())
         self.force_returns = dict(force_returns or {})
         self.disasm = Disassembler()
         self.lifter = Lifter(func_db=func_db, label_db=label_db, abi_db=abi_db,
@@ -3571,6 +3576,8 @@ class FunctionTranslator:
         lines.append(f"")
 
         code = "\n".join(lines)
+        if start in self.mmio_functions:
+            code = rewrite_mmio_accesses(code)
         # An entry variant is split once entry_stub has added its entry jump.
         if getattr(self, "_forced_leaders", None):
             return code
@@ -3622,7 +3629,8 @@ class BatchTranslator:
                  trace_functions=None, force_returns=None,
                  coalesce_json_paths=None, protected_function_starts=None,
                  icall_sites_json_path=None, back_edge_yield=False,
-                 entry_stubs=False, split_functions=0, reg_cache=False):
+                 entry_stubs=False, split_functions=0, reg_cache=False,
+                 mmio_functions=None):
         """back_edge_yield: RECOMP_BACK_EDGE at every loop back edge
         (--back-edge-yield; off by default). entry_stubs: an unresolved
         target inside a function enters a copy of it (--entry-stubs).
@@ -3694,7 +3702,8 @@ class BatchTranslator:
             self.classification_db, self.abi_db,
             seh_prolog=0, seh_epilog=0,
             trace_functions=trace_functions,
-            force_returns=force_returns, icall_sites=self.icall_sites)
+            force_returns=force_returns, icall_sites=self.icall_sites,
+            mmio_functions=mmio_functions)
         self.translator.back_edge_yield = self.back_edge_yield
         self.translator.split_lines = self.split_functions
         self.translator.protected_function_starts = set(

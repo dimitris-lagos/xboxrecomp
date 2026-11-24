@@ -40,6 +40,13 @@ int recomp_launcher_add_title_diagnostic(const char *label, const char *key, con
                                          const char *const *names, const char *const *values,
                                          int count);
 
+/* The same for a log or a capture of the title's own: its first entry must
+ * be the one that turns it off, which "All logging and captures" Off chooses
+ * for the run (the saved choice is kept). */
+int recomp_launcher_add_title_log(const char *label, const char *key, const char *env,
+                                  const char *const *names, const char *const *values,
+                                  int count);
+
 #ifdef __cplusplus
 }
 #endif

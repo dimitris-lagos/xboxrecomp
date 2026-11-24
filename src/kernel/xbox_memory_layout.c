@@ -849,6 +849,10 @@ static void ac97_arm_write_trap(void)
 
 #define MMIO_APU_BASE 0xFE800000u   /* what MemoryLayoutInit unmaps for the APU */
 #define MMIO_APU_END  0xFE880000u
+/* Of that, what is trapped once the APU is routed (g_apu_mmio_trapped): the
+ * registers and the VP. The GP and EP windows above are the DSPs' memories,
+ * plain RAM the DSP models read directly. */
+#define MMIO_APU_TRAP_BYTES 0x00030000u
 
 extern MCPXAPUState *g_apu_state;   /* apu_mmio_hook.c; NULL until audio is up */
 
@@ -929,6 +933,70 @@ int xbox_PosixMmioFault(void *ucv, uintptr_t fault)
     return 0;
 }
 #endif
+
+/* Device-aware accesses from lifted code (recomp_types.h MEMIO*, for the
+ * functions the recompiler was told drive hardware: --mmio-functions). The
+ * models a trapped access would reach -- the APU, the OHCI controllers -- are
+ * served by a call, with the accessors their fault handlers use; anything
+ * else is the plain access, which faults on a trapped page exactly as the
+ * lifted MEMn would. A trap costs a kernel round trip and an exception
+ * dispatch, over a microsecond; a title's audio library writing the APU's
+ * command FIFO made tens of thousands a second. */
+extern int apu_mmio_direct(uint32_t xbox_va, int size, int is_write, uint64_t *val);
+static int g_apu_mmio_trapped;          /* defined with the APU's unmapping below */
+#if defined(_WIN32)
+static volatile LONG64 s_mmio_direct;   /* the [FAULTS] line: accesses served by a call */
+#endif
+
+/* Only what a fault would have reached: an untrapped APU (RECOMP_AC97_READY
+ * unset) and the DSP memory windows are plain RAM, and the model drops
+ * writes there -- routing them to it lost the GP's program and data. */
+static int mmio_direct(uint32_t va, int size, int is_write, uint64_t *val)
+{
+    int ok = 0;
+    if (va >= MMIO_APU_BASE && va - MMIO_APU_BASE < MMIO_APU_TRAP_BYTES) {
+        if (g_apu_mmio_trapped)
+            ok = apu_mmio_direct(va, size, is_write, val);
+    }
+    else if (xbox_OhciOwnsAddress(va))
+        ok = xbox_OhciDirectAccess(va, size, is_write, val);
+#if defined(_WIN32)
+    if (ok)
+        InterlockedIncrement64(&s_mmio_direct);
+#endif
+    return ok;
+}
+
+uint64_t xbox_MmioRead(uint32_t va, int size)
+{
+    uint64_t v = 0;
+    uintptr_t p;
+
+    if (mmio_direct(va, size, 0, &v))
+        return v;
+    p = (uintptr_t)xbox_GetMemoryOffset() + va;
+    switch (size) {
+    case 1:  return *(volatile uint8_t *)p;
+    case 2:  return *(volatile uint16_t *)p;
+    case 4:  return *(volatile uint32_t *)p;
+    default: return *(volatile uint64_t *)p;
+    }
+}
+
+void xbox_MmioWrite(uint32_t va, int size, uint64_t value)
+{
+    uintptr_t p;
+
+    if (mmio_direct(va, size, 1, &value))
+        return;
+    p = (uintptr_t)xbox_GetMemoryOffset() + va;
+    switch (size) {
+    case 1:  *(volatile uint8_t *)p = (uint8_t)value; break;
+    case 2:  *(volatile uint16_t *)p = (uint16_t)value; break;
+    case 4:  *(volatile uint32_t *)p = (uint32_t)value; break;
+    default: *(volatile uint64_t *)p = value; break;
+    }
+}
 
 /*
  * Command words the DSP stub completes instantly. A bring-up probe, not a
@@ -2064,8 +2132,16 @@ static void nv2a_exec_idle(volatile uint32_t *regs, int worked, int held)
             || !InterlockedExchange(&s_exec_kicked, 0) || held)
         return;
     t0 = xbox_HostNowNs();
-    while (*put == s_exec_last_put && xbox_HostNowNs() - t0 < EXEC_KICK_PUT_WAIT_NS)
-        YieldProcessor();
+    {
+        /* The clock every 64 pauses, not every one: a read on each turn
+         * was ~3% of this thread in a race. */
+        unsigned spin = 0;
+        while (*put == s_exec_last_put) {
+            YieldProcessor();
+            if ((++spin & 63) == 0 && xbox_HostNowNs() - t0 >= EXEC_KICK_PUT_WAIT_NS)
+                break;
+        }
+    }
 }
 
 static DWORD WINAPI nv2a_ack_thread(LPVOID param)
@@ -3244,6 +3320,225 @@ volatile uint32_t g_icall_trace[16] = {0};
 volatile uint32_t g_icall_trace_idx = 0;
 volatile uint64_t g_icall_count = 0;
 
+/* ---- Exception census (always on) ---------------------------------------
+ *
+ * Every hardware exception costs a kernel trap and a user-mode dispatch:
+ * microseconds each. A profile shows that time only as samples at the
+ * dispatcher's entry, with nothing that says which access raised it, so the
+ * port counts them: by kind, by where an access violation pointed (the
+ * trapped device pages, guest memory, host memory), and by the code that
+ * raised it (the executable's RVA, the most frequent few). The [FAULTS] line
+ * (xbox_FaultCensusReport, with the 10 s vblank line) lists them; the trapped
+ * pages that a handler registered after this one serves (PFB, dirty pages)
+ * have counters of their own, printed on the same line.
+ *
+ * The handler only counts and passes the exception on. */
+#if defined(_WIN32)
+enum { FC_AV_READ, FC_AV_WRITE, FC_AV_EXEC, FC_STEP, FC_BREAK, FC_PRIV, FC_ILLEGAL,
+       FC_OTHER, FC_KINDS };
+static const char *const s_fc_kind[FC_KINDS] = {
+    "read", "write", "exec", "single-step", "breakpoint", "privileged", "illegal", "other"
+};
+enum { FC_R_APU, FC_R_NV2A, FC_R_OHCI, FC_R_GUEST, FC_R_HOST, FC_REGIONS };
+static const char *const s_fc_region[FC_REGIONS] = { "apu", "nv2a", "usb", "guest", "host" };
+#define FC_SITES 512
+static volatile LONG s_fc_kinds[FC_KINDS], s_fc_regions[FC_REGIONS];
+/* Three small tallies: the raising code (any module), the guest address an
+ * access violation named, and the raising thread. */
+typedef struct { volatile LONG64 key[FC_SITES]; volatile LONG n[FC_SITES]; } FcTally;
+static FcTally s_fc_sites, s_fc_targets, s_fc_threads;
+static volatile LONG s_fc_other_code;
+
+/* Open addressing; a full neighbourhood drops the key (totals stay right). */
+static void fc_note(FcTally *t, uint64_t key)
+{
+    unsigned h = (unsigned)((key >> 2) * 2654435761u) % FC_SITES, i;
+    if (!key)
+        return;
+    for (i = 0; i < 8; i++) {
+        unsigned k = (h + i) % FC_SITES;
+        if (!t->key[k])
+            InterlockedCompareExchange64(&t->key[k], (LONG64)key, 0);
+        if (t->key[k] == (LONG64)key) {
+            InterlockedIncrement(&t->n[k]);
+            return;
+        }
+    }
+}
+
+/* The four most frequent keys since the last call; the counts restart. */
+static int fc_top(FcTally *t, uint64_t key[4], long n[4])
+{
+    int i, j, have = 0;
+    for (j = 0; j < 4; j++) { key[j] = 0; n[j] = 0; }
+    for (i = 0; i < FC_SITES; i++) {
+        long c = InterlockedExchange(&t->n[i], 0);
+        if (!c)
+            continue;
+        for (j = 0; j < 4; j++)
+            if (c > n[j]) {
+                memmove(&key[j + 1], &key[j], (3 - (size_t)j) * sizeof key[0]);
+                memmove(&n[j + 1], &n[j], (3 - (size_t)j) * sizeof n[0]);
+                key[j] = (uint64_t)t->key[i];
+                n[j] = c;
+                break;
+            }
+    }
+    for (j = 0; j < 4; j++)
+        have += n[j] != 0;
+    /* Empty the table for the next period: keys that stayed from an earlier
+     * phase (the menus' USB sites) would otherwise fill it and turn away
+     * the keys of the next one. */
+    for (i = 0; i < FC_SITES; i++)
+        InterlockedExchange64(&t->key[i], 0);
+    return have;
+}
+static uintptr_t s_fc_exe_lo, s_fc_exe_hi;
+static PVOID s_fc_veh;
+
+static LONG CALLBACK fault_census_veh(PEXCEPTION_POINTERS ep)
+{
+    DWORD code = ep->ExceptionRecord->ExceptionCode;
+    uintptr_t rip = (uintptr_t)ep->ContextRecord->Rip;
+    int kind;
+
+    switch (code) {
+    case EXCEPTION_ACCESS_VIOLATION: {
+        ULONG_PTR how = ep->ExceptionRecord->ExceptionInformation[0];
+        uintptr_t fault = (uintptr_t)ep->ExceptionRecord->ExceptionInformation[1];
+        uint32_t va;
+        int region = FC_R_HOST;
+        kind = how == 1 ? FC_AV_WRITE : how == 8 ? FC_AV_EXEC : FC_AV_READ;
+        if (mmio_fault_va(fault, &va)) {
+            if (va >= MMIO_APU_BASE && va < MMIO_APU_END)
+                region = FC_R_APU;
+            else if (va >= 0xFD000000u && va < 0xFE000000u)
+                region = FC_R_NV2A;
+            else if (xbox_OhciOwnsAddress(va))
+                region = FC_R_OHCI;
+            else
+                region = FC_R_GUEST;
+        }
+        InterlockedIncrement(&s_fc_regions[region]);
+        if (region != FC_R_HOST)
+            fc_note(&s_fc_targets, (uint64_t)va | 1ull << 32);   /* 0 is "empty" */
+        break;
+    }
+    case EXCEPTION_SINGLE_STEP:          kind = FC_STEP; break;
+    case EXCEPTION_BREAKPOINT:           kind = FC_BREAK; break;
+    case EXCEPTION_PRIV_INSTRUCTION:     kind = FC_PRIV; break;
+    case EXCEPTION_ILLEGAL_INSTRUCTION:  kind = FC_ILLEGAL; break;
+    default:
+        /* Software exceptions (C++ throw, RaiseException, debug strings)
+         * are not traps; the last code is kept for the line. */
+        kind = FC_OTHER;
+        InterlockedExchange(&s_fc_other_code, (LONG)code);
+        break;
+    }
+    InterlockedIncrement(&s_fc_kinds[kind]);
+    fc_note(&s_fc_sites, rip);
+    fc_note(&s_fc_threads, GetCurrentThreadId());
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void fault_census_start(void)
+{
+    HMODULE exe = GetModuleHandleW(NULL);
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)exe;
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)((const char *)exe + dos->e_lfanew);
+
+    if (s_fc_veh)
+        return;
+    s_fc_exe_lo = (uintptr_t)exe;
+    s_fc_exe_hi = s_fc_exe_lo + nt->OptionalHeader.SizeOfImage;
+    s_fc_veh = AddVectoredExceptionHandler(1, fault_census_veh);
+}
+/* The [FAULTS] line: what was counted since the last one. */
+void xbox_FaultCensusReport(void)
+{
+    static long pfb_last;
+    static uint64_t dirty_last;
+    char line[1280];
+    int len = 0, i, j, total = 0;
+    long pfb = xbox_Nv2aPfbTrapFaults();
+    uint64_t dirty = guest_dirty_faults();
+    long long direct;
+    uint64_t key[4];
+    long n4[4];
+    int k;
+
+    for (i = 0; i < FC_KINDS; i++) {
+        LONG n = InterlockedExchange(&s_fc_kinds[i], 0);
+        total += n;
+        if (n)
+            len += snprintf(line + len, sizeof line - (size_t)len, " %s %ld", s_fc_kind[i], (long)n);
+        if (i == FC_OTHER && n)
+            len += snprintf(line + len, sizeof line - (size_t)len, " (last code 0x%08lX)",
+                            (unsigned long)s_fc_other_code);
+    }
+    len += snprintf(line + len, sizeof line - (size_t)len, ";");
+    for (i = 0; i < FC_REGIONS; i++) {
+        LONG n = InterlockedExchange(&s_fc_regions[i], 0);
+        if (n)
+            len += snprintf(line + len, sizeof line - (size_t)len, " %s %ld", s_fc_region[i], (long)n);
+    }
+    if ((k = fc_top(&s_fc_sites, key, n4)) > 0) {
+        /* exe+RVA for our code (map it with the linker map), else the
+         * module's file name and offset. */
+        len += snprintf(line + len, sizeof line - (size_t)len, "; most from:");
+        for (j = 0; j < k; j++) {
+            uintptr_t rip = (uintptr_t)key[j];
+            HMODULE m = NULL;
+            char name[MAX_PATH] = "?";
+            const char *base = name;
+            if (rip >= s_fc_exe_lo && rip < s_fc_exe_hi) {
+                len += snprintf(line + len, sizeof line - (size_t)len, " exe+%llX x%ld",
+                                (unsigned long long)(rip - s_fc_exe_lo), n4[j]);
+                continue;
+            }
+            if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                                   | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   (LPCSTR)rip, &m) && m
+                    && GetModuleFileNameA(m, name, sizeof name)) {
+                const char *s = strrchr(name, '\\');
+                base = s ? s + 1 : name;
+            }
+            len += snprintf(line + len, sizeof line - (size_t)len, " %s+%llX x%ld", base,
+                            (unsigned long long)(m ? rip - (uintptr_t)m : rip), n4[j]);
+        }
+    }
+    if ((k = fc_top(&s_fc_targets, key, n4)) > 0) {
+        len += snprintf(line + len, sizeof line - (size_t)len, "; most at:");
+        for (j = 0; j < k; j++)
+            len += snprintf(line + len, sizeof line - (size_t)len, " %08X x%ld",
+                            (unsigned)(key[j] & 0xFFFFFFFFu), n4[j]);
+    }
+    if ((k = fc_top(&s_fc_threads, key, n4)) > 0) {
+        len += snprintf(line + len, sizeof line - (size_t)len, "; threads:");
+        for (j = 0; j < k; j++)
+            len += snprintf(line + len, sizeof line - (size_t)len, " %llu x%ld",
+                            (unsigned long long)key[j], n4[j]);
+    }
+    /* First in the chain again: a handler added since (the title's own VEH,
+     * a trap armed later) would otherwise serve its exceptions unseen. */
+    if (s_fc_veh) {
+        RemoveVectoredExceptionHandler(s_fc_veh);
+        s_fc_veh = AddVectoredExceptionHandler(1, fault_census_veh);
+    }
+    direct = (long long)InterlockedExchange64(&s_mmio_direct, 0);
+    if (!total && !direct && pfb == pfb_last && dirty == dirty_last)
+        return;
+    fprintf(stderr, "  [FAULTS] since the last line: %d exceptions:%s; PFB trap faults %ld,"
+            " dirty-page write faults %llu; device registers served by a call"
+            " (no fault) %lld\n", total, len > 1 ? line : " none;",
+            pfb - pfb_last, (unsigned long long)(dirty - dirty_last), direct);
+    pfb_last = pfb;
+    dirty_last = dirty;
+}
+#else
+void xbox_FaultCensusReport(void) { }
+#endif
+
 static void xbox_heap_reset_base(void);
 
 BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
@@ -3252,6 +3547,9 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
     DWORD old_protect;
     const uint8_t *xbe = (const uint8_t *)xbe_data;
 
+#if defined(_WIN32)
+    fault_census_start();
+#endif
     if (g_memory_base) {
         fprintf(stderr, "xbox_MemoryLayoutInit: already initialized\n");
         return FALSE;
@@ -4045,7 +4343,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
                  * rep movsd, which the lifter lowers to a host memcpy, and
                  * that faulted at 0xFE830B78 with no way to resume. Plain
                  * memory keeps what the title writes. */
-                enum { APU_TRAP_BYTES = 0x00030000 };
+                enum { APU_TRAP_BYTES = MMIO_APU_TRAP_BYTES };
                 DWORD old_protect;
                 if (VirtualProtect((char *)g_mcpx_memory, APU_TRAP_BYTES,
                                    PAGE_NOACCESS, &old_protect))
@@ -5009,9 +5307,19 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
     contig_unlock();
 
     /* Freed pages keep any protection the title gave them (MmSetAddressProtect):
-     * make them writable before zeroing. Callers then apply what they asked for. */
+     * make them writable before zeroing. Callers then apply what they asked for.
+     *
+     * They may also still be watched by a GPU back end (guest_dirty.h): the
+     * last owner's vertices are mirrored on the GPU and the pages read-only
+     * until written. Opening them here behind the tracking's back left it
+     * believing they were still watched, so neither this zeroing nor the new
+     * owner's data ever faulted: the GPU went on drawing the old contents.
+     * Forza drew the previous car's vertices into the next one's model (a
+     * spike from the roof) after a race in another car. Counting them as
+     * written first unwatches them the way a fault would. */
     if (result) {
         DWORD old;
+        guest_dirty_touch((void *)((uintptr_t)result + g_memory_offset), (size_t)n * CONTIG_PAGE);
         VirtualProtect((void *)((uintptr_t)result + g_memory_offset),
                        (size_t)n * CONTIG_PAGE, PAGE_READWRITE, &old);
         memset((void *)((uintptr_t)result + g_memory_offset), 0,

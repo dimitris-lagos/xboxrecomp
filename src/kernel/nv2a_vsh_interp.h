@@ -69,5 +69,11 @@ const uint32_t (*nv2a_vsh_program_memory(void))[4];
 uint32_t nv2a_vsh_start_slot(void);
 const float (*nv2a_vsh_constants(void))[4];
 uint32_t nv2a_vsh_cxt_write(void);
+/* Changes whenever the program memory, its start slot, the constant-write
+ * switch or a constant takes a new value; equal readings mean none did. */
+uint32_t nv2a_vsh_generation(void);
+/* Raised only when program memory, or only when the constant store, changes. */
+uint32_t nv2a_vsh_program_generation(void);
+uint32_t nv2a_vsh_constant_generation(void);
 
 #endif
