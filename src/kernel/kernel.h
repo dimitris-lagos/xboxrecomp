@@ -983,6 +983,7 @@ int      xbox_Nv2aSwMethodEnabled(void);         /* RECOMP_NV2A_SWMETHOD */
 int      xbox_Nv2aSwMethodRaise(uint32_t subch, uint32_t method, uint32_t param,
                                 uint32_t timeout_ms);
 int      xbox_Nv2aSwMethodRaised(void);
+int      xbox_Nv2aSwMethodPending(void);         /* raised or being served */
 void     xbox_Nv2aSwMethodDelivering(int delivered);
 int      xbox_Nv2aSwMethodFault(void *context, uint32_t va);
 void     xbox_Nv2aSwTrapFill(uint32_t *page, uint32_t subch, uint32_t method,

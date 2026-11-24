@@ -222,6 +222,17 @@ int xbox_Nv2aSwMethodRaise(uint32_t subch, uint32_t method, uint32_t param,
     return 1;
 }
 
+/* Raised or being served: PMC_INTR_0's PGRAPH bit and the PGRAPH page belong
+ * to the trap until the handler's write-back ends it. A thread that keeps the
+ * interrupt registers clear (nv2a_ack_busy_bits) leaves them alone meanwhile;
+ * it did not need to while only the executor raised software methods and
+ * waited inside the raise, but the pipeline's submit thread raises them now
+ * with the decoder still running. */
+int xbox_Nv2aSwMethodPending(void)
+{
+    return InterlockedCompareExchange(&s_state, 0, 0) != SWM_IDLE;
+}
+
 int xbox_Nv2aSwMethodRaised(void)
 {
     return InterlockedCompareExchange(&s_state, 0, 0) == SWM_RAISED;
@@ -278,6 +289,7 @@ int xbox_Nv2aSwMethodRaise(uint32_t subch, uint32_t method, uint32_t param,
     return 0;
 }
 int xbox_Nv2aSwMethodRaised(void) { return 0; }
+int xbox_Nv2aSwMethodPending(void) { return 0; }
 void xbox_Nv2aSwMethodDelivering(int delivered) { (void)delivered; }
 int xbox_Nv2aSwMethodFault(void *context, uint32_t va)
 {

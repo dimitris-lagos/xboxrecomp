@@ -963,6 +963,60 @@ static uint8_t *pl_alloc(uint32_t bytes)
     }
 }
 
+/* The [PIPE] line (pipe_report, every 10 s from the decoder): what makes the
+ * title wait on the executor. A semaphore the title's fence waits for is
+ * written when the submit thread reaches its record, so its latency -- queued
+ * by the decoder to written by the submit thread -- is the structural part of
+ * D3D's BlockOnTime. A software method other than the swap drains the whole
+ * pipeline and then waits for the title's interrupt handler: each one makes
+ * decode and submit run one after the other. */
+static volatile LONG64 s_ps_sem_n, s_ps_sem_us, s_ps_sem_max_us;   /* submit thread */
+static volatile LONG64 s_ps_sub_sleeps;                             /* submit thread */
+static uint64_t s_ps_swm_n, s_ps_drain_us, s_ps_raise_us;           /* decoder */
+static uint32_t s_ps_swm_by[32];                                    /* decoder: by method number */
+
+static void pipe_report(void)
+{
+    static uint64_t last;
+    static uint64_t rec0, full0;
+    uint64_t now = xbox_HostNowNs(), rec, full, sem_n, sem_us, swm;
+    char by[160];
+    int i, len = 0;
+
+    if (!last) {
+        last = now;
+        return;
+    }
+    if (now - last < 10000000000ull)
+        return;
+    rec = (uint64_t)s_pl_records;
+    full = (uint64_t)s_pl_waits_full;
+    sem_n = (uint64_t)InterlockedExchange64(&s_ps_sem_n, 0);
+    sem_us = (uint64_t)InterlockedExchange64(&s_ps_sem_us, 0);
+    swm = s_ps_swm_n;
+    by[0] = 0;
+    for (i = 0; i < 32; i++)
+        if (s_ps_swm_by[i]) {
+            len += snprintf(by + len, sizeof by - (size_t)len, " %d:%u", i, s_ps_swm_by[i]);
+            s_ps_swm_by[i] = 0;
+            if (len >= (int)sizeof by - 12)
+                break;
+        }
+    fprintf(stderr, "  [PIPE] 10 s: %llu records, %llu ring-full waits; semaphores %llu,"
+            " queued to written avg %.2f ms (max %.2f ms); software methods %llu (by number:%s),"
+            " drain %.1f ms + handler %.1f ms in all; submit slept %lld times\n",
+            (unsigned long long)(rec - rec0), (unsigned long long)(full - full0),
+            (unsigned long long)sem_n, sem_n ? sem_us / 1000.0 / (double)sem_n : 0.0,
+            (double)InterlockedExchange64(&s_ps_sem_max_us, 0) / 1000.0,
+            (unsigned long long)swm, by[0] ? by : " none",
+            s_ps_drain_us / 1000.0, s_ps_raise_us / 1000.0,
+            (long long)InterlockedExchange64(&s_ps_sub_sleeps, 0));
+    rec0 = rec;
+    full0 = full;
+    s_ps_swm_n = s_ps_drain_us = s_ps_raise_us = 0;
+    last = now;
+}
+
 static void pl_publish(uint32_t bytes)
 {
     s_pl_wr += bytes;
@@ -1052,6 +1106,7 @@ static void pl_clear(const Nv2aGpuSurface *s, const Nv2aRenderState *rs, const N
 
 static void pl_flip(const Nv2aGpuSurface *front)
 {
+    pipe_report();
     uint32_t bytes = pl_round(sizeof(PlFlip));
     PlFlip *r = (PlFlip *)pl_alloc(bytes);
     r->h.type = PL_FLIP;
@@ -1086,6 +1141,7 @@ static DWORD WINAPI pl_submit_thread(LPVOID unused)
                 wr = (uint64_t)InterlockedCompareExchange64(&s_pl_wr_pub, 0, 0);
             }
             if (rd == wr) {
+                InterlockedIncrement64(&s_ps_sub_sleeps);
                 InterlockedExchange(&s_pl_sub_sleeping, 1);
                 MemoryBarrier();
                 if ((uint64_t)InterlockedCompareExchange64(&s_pl_wr_pub, 0, 0) == rd)
@@ -1115,7 +1171,12 @@ static DWORD WINAPI pl_submit_thread(LPVOID unused)
                 break;
             case PL_SEM: {
                 PlOp *r = (PlOp *)h;
+                LONG64 us = (LONG64)(uint32_t)((uint32_t)(xbox_HostNowNs() / 1000u) - r->c);
                 *(volatile uint32_t *)((uint8_t *)xbox_GetMemoryOffset() + r->a) = r->b;
+                InterlockedIncrement64(&s_ps_sem_n);
+                InterlockedExchangeAdd64(&s_ps_sem_us, us);
+                if (us > s_ps_sem_max_us)
+                    InterlockedExchange64(&s_ps_sem_max_us, us);
                 break;
             }
             case PL_LATCH: {
@@ -5614,7 +5675,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
     if (subch == 0 && method == 0x1D70 && sem_va()) {
         uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
         if (pl_active()) {             /* after the batches before it are drawn */
-            pl_op(PL_SEM, s_sem_va, param, 0, NULL);
+            /* c: the time it was queued, in microseconds (pipe_report). */
+            pl_op(PL_SEM, s_sem_va, param, (uint32_t)(xbox_HostNowNs() / 1000u), NULL);
             return;
         }
         *(volatile uint32_t *)(mem + s_sem_va) = param;
@@ -5955,9 +6017,15 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             /* The FIFO stops here until the title's handler has run, and the
              * handler may rewrite what follows: with the pipeline every record
              * before it is played first, then the decoder raises it itself. */
+            uint64_t t0 = xbox_HostNowNs(), t1;
             if (pl_active())
                 pl_drain();
+            t1 = xbox_HostNowNs();
             xbox_Nv2aSwMethodRaise(subch, method, param, 1000);
+            s_ps_swm_n++;
+            s_ps_swm_by[param & 0x1Fu]++;
+            s_ps_drain_us += (t1 - t0) / 1000u;
+            s_ps_raise_us += (xbox_HostNowNs() - t1) / 1000u;
             return;
         }
         if (param && xbox_Nv2aPgraphRaise((subch << 16) | method, param))

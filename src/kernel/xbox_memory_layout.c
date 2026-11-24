@@ -1580,6 +1580,16 @@ static void nv2a_ack_busy_bits(int flip_held)
             if (NV2A_ACK[i].offset == NV2A_ACK_PMC_INTR_0)
                 mask &= ~NV2A_ACK_PMC_INTR_PGRAPH;
         }
+        /* A software method in flight (nv2a_swmethod.c) owns PMC_INTR_0's
+         * PGRAPH bit and the PGRAPH page, PGRAPH_INTR included, until its
+         * handler acknowledges it. Cleared here, the handler would find no
+         * interrupt of its own and the title's fence wait would never end. */
+        if (xbox_Nv2aSwMethodPending()) {
+            if (NV2A_ACK[i].offset == 0x400100u)              /* PGRAPH_INTR */
+                continue;
+            if (NV2A_ACK[i].offset == NV2A_ACK_PMC_INTR_0)
+                mask &= ~(1u << 12);                           /* PGRAPH */
+        }
         /* Interlocked: the vblank-ack thread and the guest change other
          * bits of the same word meanwhile. */
         if (v & mask)
