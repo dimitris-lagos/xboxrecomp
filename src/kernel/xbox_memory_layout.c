@@ -953,7 +953,16 @@ static volatile LONG64 s_mmio_direct;   /* the [FAULTS] line: accesses served by
  * writes there -- routing them to it lost the GP's program and data. */
 static int mmio_direct(uint32_t va, int size, int is_write, uint64_t *val)
 {
+    /* RECOMP_MMIO_DIRECT=0 (A/B, diagnosis): every access takes the plain
+     * path and faults as it did before, to compare the CPU cost. */
+    static int on = -1;
     int ok = 0;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_MMIO_DIRECT");
+        on = !(e && e[0] == '0');
+    }
+    if (!on)
+        return 0;
     if (va >= MMIO_APU_BASE && va - MMIO_APU_BASE < MMIO_APU_TRAP_BYTES) {
         if (g_apu_mmio_trapped)
             ok = apu_mmio_direct(va, size, is_write, val);
