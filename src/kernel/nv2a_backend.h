@@ -156,4 +156,15 @@ void nv2a_pb_set_semaphore_target(uint32_t guest_va);
  * wait waiting for good. */
 void nv2a_pb_set_semaphore_resolver(uint32_t (*resolve)(void));
 
+/* A fence wait without spinning: when the walker has already reached a
+ * release of `target` or later (wrapping order, as fence times count), wait
+ * until the semaphore word holds it, sleeping between writes. The GPU
+ * reaching it then needs nothing more from the title. Returns 1 once the
+ * word is at or past `target`, 0 when no such release has been walked yet or
+ * `timeout_ms` passed: the caller then waits its own way (a title's own fence
+ * wait also kicks off unsent work, which this does not). */
+int nv2a_pb_semaphore_wait(uint32_t target, unsigned timeout_ms);
+/* Whether the walker has reached a release of `target` or later. */
+int nv2a_pb_semaphore_walked(uint32_t target);
+
 #endif /* NV2A_BACKEND_H */

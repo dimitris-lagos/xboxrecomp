@@ -257,6 +257,9 @@ const volatile uint8_t *xbox_PhysRamNameMap(void);
 /* Whether physical byte `pa` lies in a live heap block the title named:
  * the page map refined to the block (see xbox_PhysRamNamedAt). */
 int xbox_PhysRamNamedAt(uint32_t pa);
+/* Whether any byte of the 4 KB page holding `pa` was named (the page map
+ * alone): 0 means xbox_PhysRamNamedAt is 0 for the whole page. */
+int xbox_PhysRamPageNamed(uint32_t pa);
 uint32_t xbox_ContiguousInUseBytes(void);
 
 int xbox_Nv2aMirrorFence(uint32_t device_ptr_va,

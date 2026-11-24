@@ -105,6 +105,9 @@ static inline void qemu_thread_join(QemuThread *t) {
 extern uint8_t *g_apu_ram_ptr; /* Set at init to point at Xbox 64MB RAM */
 /* Where a physical address the title handed the APU lives. See apu_core.c. */
 uint8_t *mcpx_apu_phys(uint64_t addr);
+/* The host address of a whole 4 KB physical page, or NULL when its bytes do
+ * not all resolve alike (then go byte by byte through mcpx_apu_phys). */
+uint8_t *mcpx_apu_phys_page(uint32_t pa);
 /* Which case of mcpx_apu_phys resolved an address, for trace lines. */
 const char *mcpx_apu_phys_class(uint64_t addr);
 

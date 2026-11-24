@@ -2139,12 +2139,18 @@ static void nv2a_exec_kicked(void)
     }
 }
 
+/* For the [EXEC-IDLE] line (xbox_FaultCensusReport): how the executor
+ * thread spent its idle passes. Written by that thread only. */
+static volatile LONG64 s_ei_yields, s_ei_waits, s_ei_timeouts, s_ei_kicks,
+                       s_ei_spin_ns, s_ei_spin_max_ns, s_ei_spin_gaveup;
+
 static void nv2a_exec_idle(volatile uint32_t *regs, int worked, int held)
 {
     volatile uint32_t *put = (volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT);
-    uint64_t t0;
+    uint64_t t0, dt;
 
     if (worked || !s_pfb_page || (!held && *put != s_exec_last_put)) {
+        s_ei_yields++;
         Sleep(0);
         return;
     }
@@ -2152,9 +2158,14 @@ static void nv2a_exec_idle(volatile uint32_t *regs, int worked, int held)
         Sleep(0);
         return;
     }
-    if (WaitForSingleObject(s_exec_wake, EXEC_IDLE_WAIT_MS) != WAIT_OBJECT_0
-            || !InterlockedExchange(&s_exec_kicked, 0) || held)
+    s_ei_waits++;
+    if (WaitForSingleObject(s_exec_wake, EXEC_IDLE_WAIT_MS) != WAIT_OBJECT_0) {
+        s_ei_timeouts++;
         return;
+    }
+    if (!InterlockedExchange(&s_exec_kicked, 0) || held)
+        return;
+    s_ei_kicks++;
     t0 = xbox_HostNowNs();
     {
         /* The clock every 64 pauses, not every one: a read on each turn
@@ -2162,10 +2173,16 @@ static void nv2a_exec_idle(volatile uint32_t *regs, int worked, int held)
         unsigned spin = 0;
         while (*put == s_exec_last_put) {
             YieldProcessor();
-            if ((++spin & 63) == 0 && xbox_HostNowNs() - t0 >= EXEC_KICK_PUT_WAIT_NS)
+            if ((++spin & 63) == 0 && xbox_HostNowNs() - t0 >= EXEC_KICK_PUT_WAIT_NS) {
+                s_ei_spin_gaveup++;
                 break;
+            }
         }
     }
+    dt = xbox_HostNowNs() - t0;
+    s_ei_spin_ns += (LONG64)dt;
+    if ((LONG64)dt > s_ei_spin_max_ns)
+        s_ei_spin_max_ns = (LONG64)dt;
 }
 
 static DWORD WINAPI nv2a_ack_thread(LPVOID param)
@@ -3550,6 +3567,17 @@ void xbox_FaultCensusReport(void)
         s_fc_veh = AddVectoredExceptionHandler(1, fault_census_veh);
     }
     direct = (long long)InterlockedExchange64(&s_mmio_direct, 0);
+    {
+        long long y = InterlockedExchange64(&s_ei_yields, 0), w = InterlockedExchange64(&s_ei_waits, 0),
+                  to = InterlockedExchange64(&s_ei_timeouts, 0), kk = InterlockedExchange64(&s_ei_kicks, 0),
+                  sp = InterlockedExchange64(&s_ei_spin_ns, 0), mx = InterlockedExchange64(&s_ei_spin_max_ns, 0),
+                  g = InterlockedExchange64(&s_ei_spin_gaveup, 0);
+        if (w || y)
+            fprintf(stderr, "  [EXEC-IDLE] since the last line: %lld passes after work (Sleep 0), %lld waits"
+                    " (%lld timed out), %lld woken by a kickoff: waited for DMA_PUT %.1f ms in all,"
+                    " avg %.1f us, max %.1f us, %lld gave up\n", y, w, to, kk, (double)sp / 1e6,
+                    kk ? (double)sp / 1e3 / (double)kk : 0.0, (double)mx / 1e3, g);
+    }
     if (!total && !direct && pfb == pfb_last && dirty == dirty_last)
         return;
     fprintf(stderr, "  [FAULTS] since the last line: %d exceptions:%s; PFB trap faults %ld,"
@@ -5579,6 +5607,11 @@ void xbox_PhysNoteRamName(uint32_t va)
  * opening scene. Here a named page only counts for the bytes inside a live
  * block that was named. Bytes the heap table does not place in a block keep
  * the page's answer, as before. */
+int xbox_PhysRamPageNamed(uint32_t pa)
+{
+    return pa < XBOX_CONTIG_SIZE && g_phys_ram_named[pa / CONTIG_PAGE];
+}
+
 int xbox_PhysRamNamedAt(uint32_t pa)
 {
     /* The APU asks for every voice fetch and GP DMA block. Each thread keeps

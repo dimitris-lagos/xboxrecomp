@@ -159,6 +159,28 @@ uint8_t *mcpx_apu_phys(uint64_t addr)
     return g_apu_ram_ptr + (a & 0x03FFFFFFu);
 }
 
+/* mcpx_apu_phys for a whole 4 KB page at once: the host address of the
+ * page's first byte when every byte of the page resolves the same way (then
+ * byte i of the page is that pointer + i), or NULL when it does not: a page
+ * with named heap bytes (named at byte precision) or one the image's or the
+ * contiguous arena's bounds cut. Every case above is a constant offset or a
+ * mask of the high bits, so a page that takes one case throughout is linear. */
+uint8_t *mcpx_apu_phys_page(uint32_t pa)
+{
+    uint32_t a = pa & 0x0FFFF000u, e = a + 0x1000u;
+    if (xbox_PhysRamPageNamed(a))
+        return NULL;
+    if (a < g_xbox_image_hi && e > g_xbox_image_lo
+            && !(a >= g_xbox_image_lo && e <= g_xbox_image_hi))
+        return NULL;
+    {
+        uint32_t c = xbox_ContiguousAllocatedBytes(), m = apu_mapped_ram();
+        if ((c > a && c < e) || (m > a && m < e))
+            return NULL;
+    }
+    return mcpx_apu_phys(a);
+}
+
 /* Which of the cases above resolved an address, for the RECOMP_APU_TRACE
  * per-voice line and the doorbell line: "named" (a heap page
  * MmGetPhysicalAddress named: its mirror alias, or one the record holds), "win" (a page the contiguous allocator handed

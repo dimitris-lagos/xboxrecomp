@@ -83,6 +83,7 @@ typedef struct {
     unsigned frames, instructions, dma_blocks, dma_bad;
     unsigned fail[6];          /* bad blocks by cause: desc, interleave, dsp, fifo, scratch, link */
     double run_us;             /* host time in the core, total */
+    double dma_us;             /* of which in DMA blocks */
     float bin_peak[8], out_peak; /* since the last levels line */
     unsigned bin_clipped, out_full;
     uint32_t limited, overflowed;  /* the core's counts at the last line */
@@ -119,6 +120,55 @@ static int scratch_addr(uint32_t sge_reg, uint32_t max_reg, uint32_t off, uint32
     return 1;
 }
 
+/* Host address of byte `off` of a scratch or FIFO buffer, for a DMA block's
+ * run of words. Resolved word by word, each word read its page's table entry
+ * and resolved two physical addresses (the entry, then the byte); a block
+ * stays on one or two pages, so
+ * the entry and the page's host address are kept for the next word. Only
+ * within one block, so nothing the title changes between blocks is missed.
+ * RECOMP_APU_GP_DMA_PAGE=0 resolves every word as before (A/B). */
+typedef struct {
+    uint32_t sge_reg, page_i, page;    /* the table entry last read */
+    uint32_t phys_pg;                  /* the physical page last resolved */
+    uint8_t *host_pg;                  /* its host address, NULL: byte by byte */
+    int have_entry, have_pg;
+} GpDmaPages;
+
+static int gp_dma_page_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_APU_GP_DMA_PAGE");
+        on = !(e && e[0] == '0');
+    }
+    return on;
+}
+
+static int scratch_addr(uint32_t sge_reg, uint32_t max_reg, uint32_t off, uint32_t *phys);
+
+static uint8_t *gp_dma_host(GpDmaPages *c, uint32_t sge_reg, uint32_t max_reg, uint32_t off)
+{
+    uint32_t page_i = off / TARGET_PAGE_SIZE, phys;
+    if (!gp_dma_page_on())
+        return scratch_addr(sge_reg, max_reg, off, &phys) ? mcpx_apu_phys(phys) : NULL;
+    if (!c->have_entry || c->sge_reg != sge_reg || c->page_i != page_i) {
+        if (!scratch_addr(sge_reg, max_reg, page_i * TARGET_PAGE_SIZE, &c->page)) {
+            c->have_entry = 0;
+            return NULL;
+        }
+        c->sge_reg = sge_reg;
+        c->page_i = page_i;
+        c->have_entry = 1;
+    }
+    phys = c->page + off % TARGET_PAGE_SIZE;
+    if (!c->have_pg || c->phys_pg != (phys >> 12)) {
+        c->phys_pg = phys >> 12;
+        c->host_pg = mcpx_apu_phys_page(phys & ~0xFFFu);
+        c->have_pg = 1;
+    }
+    return c->host_pg ? c->host_pg + (phys & 0xFFFu) : mcpx_apu_phys(phys);
+}
+
 static uint32_t *dsp_word(uint32_t addr)
 {
     if (addr < 0x1800) {
@@ -141,6 +191,8 @@ static uint32_t *dsp_word(uint32_t addr)
 static int gp_dma_block(uint32_t desc)
 {
     uint32_t w[7], i, ctl, count, dsp, off, base, size, buf, fmt, item, dir;
+    GpDmaPages pages = { 0 };
+    uint8_t *h;
     for (i = 0; i < 7; i++) {
         uint32_t *p = dsp_word(desc + i);
         if (!p)
@@ -164,7 +216,7 @@ static int gp_dma_block(uint32_t desc)
     if (ctl & 1)                          /* interleave: not used by the loader */
         return s_gp.fail[1]++, 0;
     for (i = 0; i < count; i++) {
-        uint32_t *p = dsp_word(dsp + i), phys, v;
+        uint32_t *p = dsp_word(dsp + i), v;
         uint32_t boff = buf == 0xE ? base + (off + i * item) % size : base + off + i * item;
         if (!p)
             return s_gp.fail[2]++, 0;
@@ -177,12 +229,12 @@ static int gp_dma_block(uint32_t desc)
                 return s_gp.fail[3]++, 0;
             if (fc < fb || fc >= fe)
                 fc = fb;
-            if (scratch_addr(NV_PAPU_GPFADDR, NV_PAPU_GPFMAXSGE, fc, &phys)) {
+            if ((h = gp_dma_host(&pages, NV_PAPU_GPFADDR, NV_PAPU_GPFMAXSGE, fc)) != NULL) {
                 v = *p & 0xFFFFFF;
                 if (item == 2)
-                    stw_le_phys(address_space_memory, phys, (uint16_t)(v >> 8));
+                    *(uint16_t *)h = (uint16_t)(v >> 8);
                 else
-                    stl_le_phys(address_space_memory, phys, v);
+                    *(uint32_t *)h = v;
             }
             fc += item;
             if (fc >= fe)
@@ -190,19 +242,19 @@ static int gp_dma_block(uint32_t desc)
             d->regs[r + 8] = fc;
             continue;
         }
-        if (buf < 0xE || !scratch_addr(NV_PAPU_GPSADDR, NV_PAPU_GPSMAXSGE, boff, &phys))
+        if (buf < 0xE || !(h = gp_dma_host(&pages, NV_PAPU_GPSADDR, NV_PAPU_GPSMAXSGE, boff)))
             return s_gp.fail[4]++, 0;
         if (dir) {
             v = *p & 0xFFFFFF;
             if (item == 2)
-                stw_le_phys(address_space_memory, phys, (uint16_t)(v >> 8));
+                *(uint16_t *)h = (uint16_t)(v >> 8);
             else
-                stl_le_phys(address_space_memory, phys, v);
+                *(uint32_t *)h = v;
         } else if (item == 2) {
-            v = lduw_le_phys(address_space_memory, phys);
+            v = *(uint16_t *)h;
             *p = ((uint32_t)(int32_t)(int16_t)v << 8) & 0xFFFFFF;
         } else {
-            *p = ldl_le_phys(address_space_memory, phys) & 0xFFFFFF;
+            *p = *(uint32_t *)h & 0xFFFFFF;
         }
         if (dsp >= 0x2800 && !dir)
             dsp56k_invalidate_code(s_gp.core, dsp + i - 0x2800, 1);
@@ -435,8 +487,14 @@ static void gp_write_raw(int space, uint32_t addr, uint32_t v)
         case PER_DMA_CTL:
             switch (v & 7) {
             case 1: s_gp.dma_status |= DMA_RUNNING;
-                    if (!(s_gp.dma_status & DMA_FROZEN))
+                    if (!(s_gp.dma_status & DMA_FROZEN)) {
+                        LARGE_INTEGER t0, t1, f;
+                        QueryPerformanceCounter(&t0);
                         gp_dma_run();
+                        QueryPerformanceCounter(&t1);
+                        QueryPerformanceFrequency(&f);
+                        s_gp.dma_us += (double)(t1.QuadPart - t0.QuadPart) * 1e6 / (double)f.QuadPart;
+                    }
                     break;
             case 2: s_gp.dma_status &= ~DMA_RUNNING; break;
             case 3: s_gp.dma_status |= DMA_FROZEN; break;
@@ -647,9 +705,10 @@ int mcpx_apu_gp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PE
                 d->regs[NV_PAPU_GPSMAXSGE], n);
     }
     if ((s_gp.frames & 0x3FFF) == 1)
-        fprintf(stderr, "[APU-GP] frame %u: %u instructions/frame avg (%.1f us), %u DMA blocks,"
+        fprintf(stderr, "[APU-GP] frame %u: %u instructions/frame avg (%.1f us, DMA %.1f us), %u DMA blocks,"
                         " %u bad (desc %u, interleave %u, dsp %u, fifo %u, scratch %u, link %u), %s\n",
                 s_gp.frames, s_gp.instructions / s_gp.frames, s_gp.run_us / s_gp.frames,
+                s_gp.dma_us / s_gp.frames,
                 s_gp.dma_blocks, s_gp.dma_bad,
                 s_gp.fail[0], s_gp.fail[1], s_gp.fail[2], s_gp.fail[3], s_gp.fail[4],
                 s_gp.fail[5], s_gp.halted ? "halts" : "NO HALT");

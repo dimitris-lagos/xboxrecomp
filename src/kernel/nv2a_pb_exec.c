@@ -459,6 +459,76 @@ static uint32_t sem_va(void)
     return s_sem_va;
 }
 
+/* nv2a_pb_semaphore_wait: the last release value the walker reached, and a
+ * waiter's flag so a release only signals when someone sleeps on it. */
+static volatile long s_sem_walked, s_sem_walked_any, s_sem_waiting;
+/* For the [PIPE] line: the waits, those that ran out, their time. */
+static volatile long long s_fw_n, s_fw_timeouts, s_fw_us, s_fw_max_us;
+#if defined(_WIN32)
+static HANDLE s_sem_event;                 /* auto reset */
+#endif
+
+static void sem_written(void)
+{
+#if defined(_WIN32)
+    MemoryBarrier();                       /* the word before the flag */
+    if (s_sem_waiting && s_sem_event)
+        SetEvent(s_sem_event);
+#endif
+}
+
+int nv2a_pb_semaphore_walked(uint32_t target)
+{
+    return s_sem_va && s_sem_walked_any && (int32_t)((uint32_t)s_sem_walked - target) >= 0;
+}
+
+int nv2a_pb_semaphore_wait(uint32_t target, unsigned timeout_ms)
+{
+#if defined(_WIN32)
+    volatile uint32_t *word;
+    uint64_t end;
+    int ok = 0;
+
+    if (!nv2a_pb_semaphore_walked(target))
+        return 0;
+    if (!s_sem_event) {
+        HANDLE e = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (!e)
+            return 0;
+        if (InterlockedCompareExchangePointer((PVOID volatile *)&s_sem_event, e, NULL))
+            CloseHandle(e);
+    }
+    word = (volatile uint32_t *)((uint8_t *)xbox_GetMemoryOffset() + s_sem_va);
+    end = xbox_HostNowNs() + (uint64_t)timeout_ms * 1000000u;
+    InterlockedExchange(&s_sem_waiting, 1);    /* the flag before the word */
+    for (;;) {
+        uint64_t now;
+        if ((int32_t)(*word - target) >= 0) {
+            ok = 1;
+            break;
+        }
+        now = xbox_HostNowNs();
+        if (now >= end)
+            break;
+        WaitForSingleObject(s_sem_event, (DWORD)((end - now) / 1000000u) + 1);
+    }
+    InterlockedExchange(&s_sem_waiting, 0);
+    {
+        long long us = (long long)((xbox_HostNowNs() - (end - (uint64_t)timeout_ms * 1000000u)) / 1000u);
+        InterlockedIncrement64(&s_fw_n);
+        if (!ok)
+            InterlockedIncrement64(&s_fw_timeouts);
+        InterlockedExchangeAdd64(&s_fw_us, us);
+        if (us > s_fw_max_us)
+            InterlockedExchange64(&s_fw_max_us, us);
+    }
+    return ok;
+#else
+    (void)target; (void)timeout_ms;
+    return 0;
+#endif
+}
+
 /* Unhandled methods, ranked. The interesting output is not that something was
  * skipped but which things dominate, because that is the order to implement
  * them in. */
@@ -1011,6 +1081,13 @@ static void pipe_report(void)
             (unsigned long long)swm, by[0] ? by : " none",
             s_ps_drain_us / 1000.0, s_ps_raise_us / 1000.0,
             (long long)InterlockedExchange64(&s_ps_sub_sleeps, 0));
+    {
+        long long n = InterlockedExchange64(&s_fw_n, 0), to = InterlockedExchange64(&s_fw_timeouts, 0),
+                  us = InterlockedExchange64(&s_fw_us, 0), mx = InterlockedExchange64(&s_fw_max_us, 0);
+        if (n)
+            fprintf(stderr, "  [PIPE] fence waits slept: %lld (%lld past their limit), %.1f ms in all,"
+                    " longest %.2f ms\n", n, to, us / 1000.0, mx / 1000.0);
+    }
     rec0 = rec;
     full0 = full;
     s_ps_swm_n = s_ps_drain_us = s_ps_raise_us = 0;
@@ -1173,6 +1250,7 @@ static DWORD WINAPI pl_submit_thread(LPVOID unused)
                 PlOp *r = (PlOp *)h;
                 LONG64 us = (LONG64)(uint32_t)((uint32_t)(xbox_HostNowNs() / 1000u) - r->c);
                 *(volatile uint32_t *)((uint8_t *)xbox_GetMemoryOffset() + r->a) = r->b;
+                sem_written();
                 InterlockedIncrement64(&s_ps_sem_n);
                 InterlockedExchangeAdd64(&s_ps_sem_us, us);
                 if (us > s_ps_sem_max_us)
@@ -5674,12 +5752,15 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
      * held 0xFF000000 at times, which put the write outside guest memory). */
     if (subch == 0 && method == 0x1D70 && sem_va()) {
         uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
+        s_sem_walked = (long)param;
+        s_sem_walked_any = 1;
         if (pl_active()) {             /* after the batches before it are drawn */
             /* c: the time it was queued, in microseconds (pipe_report). */
             pl_op(PL_SEM, s_sem_va, param, (uint32_t)(xbox_HostNowNs() / 1000u), NULL);
             return;
         }
         *(volatile uint32_t *)(mem + s_sem_va) = param;
+        sem_written();
         return;
     }
     if (!s_exec_inited) {
