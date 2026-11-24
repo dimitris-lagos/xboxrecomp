@@ -233,6 +233,28 @@ int xbox_Nv2aSwMethodPending(void)
     return InterlockedCompareExchange(&s_state, 0, 0) != SWM_IDLE;
 }
 
+/* For a thread that writes the interrupt registers (nv2a_ack_busy_bits): 1
+ * when no software method is in flight, and none can be raised until
+ * xbox_Nv2aSwMethodIntrUnlock -- the raise protects the PGRAPH page under the
+ * same lock. A check without it left a window between "not pending" and the
+ * write, and a write into the page the raise had just trapped crashed (its
+ * `lock and` is not an instruction the trap decodes). 0 means one is in
+ * flight; nothing is held then. */
+int xbox_Nv2aSwMethodIntrLock(void)
+{
+    AcquireSRWLockShared(&s_lock);
+    if (InterlockedCompareExchange(&s_state, 0, 0) != SWM_IDLE) {
+        ReleaseSRWLockShared(&s_lock);
+        return 0;
+    }
+    return 1;
+}
+
+void xbox_Nv2aSwMethodIntrUnlock(void)
+{
+    ReleaseSRWLockShared(&s_lock);
+}
+
 int xbox_Nv2aSwMethodRaised(void)
 {
     return InterlockedCompareExchange(&s_state, 0, 0) == SWM_RAISED;
@@ -290,6 +312,8 @@ int xbox_Nv2aSwMethodRaise(uint32_t subch, uint32_t method, uint32_t param,
 }
 int xbox_Nv2aSwMethodRaised(void) { return 0; }
 int xbox_Nv2aSwMethodPending(void) { return 0; }
+int xbox_Nv2aSwMethodIntrLock(void) { return 1; }
+void xbox_Nv2aSwMethodIntrUnlock(void) { }
 void xbox_Nv2aSwMethodDelivering(int delivered) { (void)delivered; }
 int xbox_Nv2aSwMethodFault(void *context, uint32_t va)
 {

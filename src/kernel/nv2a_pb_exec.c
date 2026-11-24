@@ -6017,6 +6017,10 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             /* The FIFO stops here until the title's handler has run, and the
              * handler may rewrite what follows: with the pipeline every record
              * before it is played first, then the decoder raises it itself. */
+            /* Raising the fence wait (method 5) from the submit thread instead,
+             * with the decoder going on, was measured on a race replay
+             * (2026-11-24): fps and audio level, 4.5 % more CPU (3.30 against
+             * 3.16 cores). The drain is where the decoder sleeps. */
             uint64_t t0 = xbox_HostNowNs(), t1;
             if (pl_active())
                 pl_drain();

@@ -1533,9 +1533,16 @@ static void nv2a_ack_busy_bits(int flip_held)
 {
     volatile uint32_t *regs = (volatile uint32_t *)g_nv2a_memory;
     int held = -1;  /* xbox_VblankAckHeld(), asked for at most once */
+    int own_intr;
 
     if (!regs)
         return;
+    /* A software method in flight (nv2a_swmethod.c) owns PMC_INTR_0's
+     * PGRAPH bit and the PGRAPH page, PGRAPH_INTR included, until its
+     * handler acknowledges it: cleared here, the handler finds no interrupt
+     * of its own and the title's fence wait never ends. Held for the whole
+     * pass, so no raise can trap the page between this check and a write. */
+    own_intr = xbox_Nv2aSwMethodIntrLock();
     for (size_t i = 0; i < sizeof(NV2A_ACK) / sizeof(NV2A_ACK[0]); i++) {
         volatile uint32_t *r =
             (volatile uint32_t *)((char *)regs + NV2A_ACK[i].offset);
@@ -1580,11 +1587,7 @@ static void nv2a_ack_busy_bits(int flip_held)
             if (NV2A_ACK[i].offset == NV2A_ACK_PMC_INTR_0)
                 mask &= ~NV2A_ACK_PMC_INTR_PGRAPH;
         }
-        /* A software method in flight (nv2a_swmethod.c) owns PMC_INTR_0's
-         * PGRAPH bit and the PGRAPH page, PGRAPH_INTR included, until its
-         * handler acknowledges it. Cleared here, the handler would find no
-         * interrupt of its own and the title's fence wait would never end. */
-        if (xbox_Nv2aSwMethodPending()) {
+        if (!own_intr) {
             if (NV2A_ACK[i].offset == 0x400100u)              /* PGRAPH_INTR */
                 continue;
             if (NV2A_ACK[i].offset == NV2A_ACK_PMC_INTR_0)
@@ -1595,6 +1598,8 @@ static void nv2a_ack_busy_bits(int flip_held)
         if (v & mask)
             InterlockedAnd((volatile LONG *)r, (LONG)~mask);
     }
+    if (own_intr)
+        xbox_Nv2aSwMethodIntrUnlock();
 }
 
 void xbox_Nv2aAckBusyBits(void)
