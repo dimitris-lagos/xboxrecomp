@@ -31,6 +31,14 @@ void mcpx_apu_mmio_write(MCPXAPUState *d, uint64_t addr, uint64_t val, unsigned 
  * set, non-empty and not starting with '0'. */
 int apu_env_on(const char *name);
 
+/* The GP's effects program compiled ahead of time for this title (a
+ * Dsp56kCompiled, see dsp56k.h), run in place of the interpreter where its
+ * code matches GP P memory. Call before the title starts its audio; NULL
+ * interprets everything. RECOMP_APU_GP_AOT=0 ignores it (for an A/B). A
+ * build without the GP model ignores it too. */
+struct Dsp56k;
+void mcpx_apu_gp_set_compiled(int (*fn)(struct Dsp56k *d, int max));
+
 /* Play a 440Hz test tone through the APU pipeline to verify audio output.
  * Directly programs a voice without going through DirectSound. */
 void mcpx_apu_play_test_tone(MCPXAPUState *d);

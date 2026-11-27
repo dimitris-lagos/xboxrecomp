@@ -2111,3 +2111,11 @@ static void mixer_render(int16_t frame_buf[][2], int num_samples)
     }
     LeaveCriticalSection(&g_mixer_cs);
 }
+
+#ifndef APU_HAVE_GP
+/* No GP model in this build: nothing to run compiled code on. */
+void mcpx_apu_gp_set_compiled(int (*fn)(struct Dsp56k *d, int max))
+{
+    (void)fn;
+}
+#endif

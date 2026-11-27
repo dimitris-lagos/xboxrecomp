@@ -158,7 +158,8 @@ typedef struct {
 
 /* One-word parallel instructions that make up most of an effects program,
  * which step() runs directly (see fast_kind). */
-enum { FAST_NONE, FAST_MOVE_MEM, FAST_MOVE_REG, FAST_ALU };
+enum { FAST_NONE, FAST_MOVE_MEM, FAST_MOVE_REG, FAST_MOVE_IMM, FAST_UPDATE,
+       FAST_ALU, FAST_MOVERS };
 
 /* A move destination written after the Data ALU operation. */
 typedef struct {
@@ -200,6 +201,7 @@ struct Dsp56k {
     uint32_t prof_bus[3][2][256];   /* [space][write][addr & 0xFF] */
     uint32_t prof_irq_scans;        /* irq_pick passes over a pending, masked set */
     int stop_req;                   /* dsp56k_stop */
+    Dsp56kCompiled compiled;        /* dsp56k_set_compiled, or NULL */
 
     /* Current instruction. */
     uint32_t cur;            /* its address */
@@ -212,6 +214,25 @@ struct Dsp56k {
 };
 
 static void exec_one(Dsp56k *d, uint32_t addr);
+
+/* exec_op and fast_exec: inlined where code compiled ahead of time calls
+ * them with constant opcodes (see dsp56k_set_compiled). */
+#if defined(_MSC_VER)
+#define DSP56K_INLINE __forceinline
+#elif defined(__GNUC__)
+#define DSP56K_INLINE inline __attribute__((always_inline))
+#else
+#define DSP56K_INLINE inline
+#endif
+
+/* The functions an instruction's work goes through: inlined, and so made
+ * specific to the opcode, in code compiled ahead of time; ordinary calls in
+ * the interpreter, which runs them with opcodes known only at run time. */
+#ifdef DSP56K_INTERNALS_ONLY
+#define DSP56K_HOT DSP56K_INLINE
+#else
+#define DSP56K_HOT
+#endif
 
 /* ------------------------------------------------------------------ */
 /* Small helpers                                                       */
@@ -261,7 +282,7 @@ static uint32_t rev24(uint32_t v)
 /* Memory                                                              */
 /* ------------------------------------------------------------------ */
 
-static uint32_t mread(Dsp56k *d, int space, uint32_t addr)
+static DSP56K_HOT uint32_t mread(Dsp56k *d, int space, uint32_t addr)
 {
     addr &= M24;
     if (addr < d->size[space])
@@ -273,7 +294,7 @@ static uint32_t mread(Dsp56k *d, int space, uint32_t addr)
     return 0;
 }
 
-static void mwrite(Dsp56k *d, int space, uint32_t addr, uint32_t v)
+static DSP56K_HOT void mwrite(Dsp56k *d, int space, uint32_t addr, uint32_t v)
 {
     addr &= M24;
     v &= M24;
@@ -346,7 +367,7 @@ static inline uint32_t tos_l(const Dsp56k *d) { return d->ssl[d->sp & 0xF]; }
 /* ------------------------------------------------------------------ */
 
 /* r +/- n under modifier m (Table 4-2). */
-static uint32_t agu_add(uint32_t r, uint32_t m, uint32_t n, int sub)
+static DSP56K_HOT uint32_t agu_add(uint32_t r, uint32_t m, uint32_t n, int sub)
 {
     uint32_t m16 = m & 0xFFFF;
     r &= M24;
@@ -390,7 +411,7 @@ static inline uint32_t agu_step(Dsp56k *d, int rn, uint32_t n, int sub)
 
 /* Effective address of MMMRRR modes 0-5 and 7 (Table 12-13), updating Rn.
  * Mode 6 (absolute / immediate) is the caller's. */
-static uint32_t ea_addr(Dsp56k *d, int mmm, int rrr)
+static DSP56K_HOT uint32_t ea_addr(Dsp56k *d, int mmm, int rrr)
 {
     uint32_t r = d->r[rrr];
     switch (mmm) {
@@ -415,19 +436,30 @@ static inline int ea_is_imm(int mmm, int rrr) { return mmm == 6 && rrr == 4; }
 /* E, U, N, Z of a 56-bit result (Table 5-1; E and U follow the scaling
  * mode). manual: the U equation prints "bit 47 xor bit 46" but the text
  * says U is set when the two bits are equal; the text is used. */
-static void ccr_eunz(Dsp56k *d, uint64_t r)
+static inline uint32_t eunz_bits(uint32_t sr, uint64_t r)
 {
-    int sm = scaling(d);
-    int top = sm == 1 ? 48 : sm == 2 ? 46 : 47;
+    int sm = (int)((sr >> 10) & 3);
+    int top = sm == 1 ? 48 : sm == 2 ? 46 : 47;   /* 3 (reserved): as 0 */
     int64_t t = sx56(r) >> top;
-    flag(d, SR_E, !(t == 0 || t == -1));
-    flag(d, SR_U, !(((r >> top) ^ (r >> (top - 1))) & 1));
-    flag(d, SR_N, (r >> 55) & 1);
-    flag(d, SR_Z, (r & M56) == 0);
+    uint32_t f = 0;
+    if ((uint64_t)(t + 1) > 1)                      /* t is neither 0 nor -1 */
+        f |= SR_E;
+    if (!(((r >> top) ^ (r >> (top - 1))) & 1))
+        f |= SR_U;
+    if ((r >> 55) & 1)
+        f |= SR_N;
+    if ((r & M56) == 0)
+        f |= SR_Z;
+    return f;
+}
+
+static DSP56K_HOT void ccr_eunz(Dsp56k *d, uint64_t r)
+{
+    d->sr = (d->sr & ~(SR_E | SR_U | SR_N | SR_Z)) | eunz_bits(d->sr, r);
 }
 
 /* N, Z, V of a logical result in bits 47..24. */
-static void ccr_logic(Dsp56k *d, uint32_t v1)
+static DSP56K_HOT void ccr_logic(Dsp56k *d, uint32_t v1)
 {
     flag(d, SR_N, (v1 >> 23) & 1);
     flag(d, SR_Z, (v1 & M24) == 0);
@@ -446,11 +478,12 @@ static inline void set_v(Dsp56k *d, int v)
 /* Store an arithmetic result: arithmetic saturation (SR.SM, Table 3-1)
  * when allowed, then E U N Z V (L with V) and, when c >= 0, C. A rounded
  * positive saturation constant has its LSP cleared (section 3.2.3). */
-static void acc_result(Dsp56k *d, int ab, uint64_t r, int v, int c,
+static DSP56K_HOT void acc_result(Dsp56k *d, int ab, uint64_t r, int v, int c,
                        int sat_ok, int rounded)
 {
+    uint32_t sr = d->sr, clear = SR_E | SR_U | SR_N | SR_Z | SR_V, set;
     r &= M56;
-    if (sat_ok && (d->sr & SR_SM)) {
+    if (sat_ok && (sr & SR_SM)) {
         int e7 = (int)(r >> 55) & 1, e0 = (int)(r >> 48) & 1;
         int m23 = (int)(r >> 47) & 1;
         int code = (e7 << 2) | (e0 << 1) | m23;
@@ -460,18 +493,26 @@ static void acc_result(Dsp56k *d, int ab, uint64_t r, int v, int c,
             v = 1;
         }
     }
+    /* As ccr_eunz, set_v and flag(SR_C) would leave SR, in one write. */
     d->acc[ab] = r;
-    ccr_eunz(d, r);
-    set_v(d, v);
-    if (c >= 0)
-        flag(d, SR_C, c);
+    set = eunz_bits(sr, r);
+    if (v) {
+        set |= SR_V | SR_L;
+        d->overflowed++;
+    }
+    if (c >= 0) {
+        clear |= SR_C;
+        if (c)
+            set |= SR_C;
+    }
+    d->sr = (sr & ~clear) | set;
 }
 
 /* S bit: data growth of the accumulator read to a bus (Table 5-1; the
  * table is printed twice with S1/S0 swapped; the SR bit 11-10 table is
  * used: no scaling 46^45, scale down 47^46, scale up 45^44). manual: the
  * equation ORs both accumulators; only the one actually read is used. */
-static void sbit(Dsp56k *d, uint64_t v)
+static DSP56K_HOT void sbit(Dsp56k *d, uint64_t v)
 {
     int sm = scaling(d);
     int b = sm == 1 ? 46 : sm == 2 ? 44 : 45;
@@ -480,7 +521,7 @@ static void sbit(Dsp56k *d, uint64_t v)
 }
 
 /* The accumulator as seen through the shifter (scaling mode). */
-static int64_t acc_scaled(Dsp56k *d, int ab)
+static DSP56K_HOT int64_t acc_scaled(Dsp56k *d, int ab)
 {
     int64_t s = sx56(d->acc[ab]);
     int sm = scaling(d);
@@ -493,7 +534,7 @@ static int64_t acc_scaled(Dsp56k *d, int ab)
 }
 
 /* A or B read as a 24-bit word over XDB/YDB: scaled, then limited. */
-static uint32_t acc_bus24(Dsp56k *d, int ab)
+static DSP56K_HOT uint32_t acc_bus24(Dsp56k *d, int ab)
 {
     int64_t s = acc_scaled(d, ab);
     if (s > 0x7FFFFFFFFFFFll) {
@@ -532,7 +573,7 @@ static void acc_bus48(Dsp56k *d, int ab, uint32_t *hi, uint32_t *lo)
 /* Round a 56-bit value at the scaling-mode position (bit 23, 24 scaled
  * down, 22 scaled up): convergent (RM = 0) or two's complement (RM = 1).
  * Sets *ovf on a positive overflow out of bit 55. */
-static uint64_t round56(Dsp56k *d, uint64_t v, int *ovf)
+static DSP56K_HOT uint64_t round56(Dsp56k *d, uint64_t v, int *ovf)
 {
     int sm = scaling(d);
     int pos = sm == 1 ? 24 : sm == 2 ? 22 : 23;
@@ -567,7 +608,7 @@ static int reg5c_to6(int c5)
     return -1;
 }
 
-static uint32_t reg_read(Dsp56k *d, int c)
+static DSP56K_HOT uint32_t reg_read(Dsp56k *d, int c)
 {
     uint32_t v;
     switch (c) {
@@ -605,7 +646,7 @@ static uint32_t reg_read(Dsp56k *d, int c)
     }
 }
 
-static void reg_write(Dsp56k *d, int c, uint32_t v)
+static DSP56K_HOT void reg_write(Dsp56k *d, int c, uint32_t v)
 {
     v &= M24;
     switch (c) {
@@ -688,7 +729,7 @@ static const uint8_t jjj_word[4] = {0, 2, 1, 3};
 
 static inline uint64_t xr_word(const Dsp56k *d, int i) { return word56(d->xr[i]); }
 
-static void op_add(Dsp56k *d, int ab, uint64_t s, int cin)
+static DSP56K_HOT void op_add(Dsp56k *d, int ab, uint64_t s, int cin)
 {
     uint64_t a = d->acc[ab];
     uint64_t sum = a + (s & M56) + (uint64_t)cin;
@@ -698,7 +739,7 @@ static void op_add(Dsp56k *d, int ab, uint64_t s, int cin)
 }
 
 /* a - s - bin; stores into ab unless ab < 0 (compare: flags only). */
-static void op_sub(Dsp56k *d, int ab, uint64_t a, uint64_t s, int bin)
+static DSP56K_HOT void op_sub(Dsp56k *d, int ab, uint64_t a, uint64_t s, int bin)
 {
     uint64_t r;
     int v, c;
@@ -727,7 +768,7 @@ static int64_t mul_su(uint32_t a, uint32_t b) { return (int64_t)sx24(a) * (int64
 static int64_t mul_uu(uint32_t a, uint32_t b) { return (int64_t)((uint64_t)(a & M24) * (b & M24) * 2); }
 
 /* D = (accumulate ? base : 0) +/- p, optionally rounded. */
-static void op_mac(Dsp56k *d, int ab, uint64_t base, int64_t p, int neg,
+static DSP56K_HOT void op_mac(Dsp56k *d, int ab, uint64_t base, int64_t p, int neg,
                    int round, int sat_ok)
 {
     uint64_t pv = (uint64_t)(neg ? -p : p) & M56;
@@ -740,7 +781,7 @@ static void op_mac(Dsp56k *d, int ab, uint64_t base, int64_t p, int neg,
 
 /* Shift left by n (0..56): C = last bit out (0 for n = 0), V = bit 55
  * changed at any time. update_c: whether C is written. */
-static void op_asl(Dsp56k *d, int ab, uint64_t a, int n, int update_c, int sat_ok)
+static DSP56K_HOT void op_asl(Dsp56k *d, int ab, uint64_t a, int n, int update_c, int sat_ok)
 {
     uint64_t r;
     int c = 0, v = 0;
@@ -757,7 +798,7 @@ static void op_asl(Dsp56k *d, int ab, uint64_t a, int n, int update_c, int sat_o
     acc_result(d, ab, r, v, update_c ? c : -1, sat_ok, 0);
 }
 
-static void op_asr(Dsp56k *d, int ab, uint64_t a, int n, int update_c, int sat_ok)
+static DSP56K_HOT void op_asr(Dsp56k *d, int ab, uint64_t a, int n, int update_c, int sat_ok)
 {
     uint64_t r;
     int c = 0;
@@ -777,14 +818,14 @@ static inline uint32_t acc1(const Dsp56k *d, int ab)
     return (uint32_t)(d->acc[ab] >> 24) & M24;
 }
 
-static void set_acc1(Dsp56k *d, int ab, uint32_t v)
+static DSP56K_HOT void set_acc1(Dsp56k *d, int ab, uint32_t v)
 {
     d->acc[ab] = (d->acc[ab] & ~((uint64_t)M24 << 24)) | ((uint64_t)(v & M24) << 24);
     ccr_logic(d, v);
 }
 
 /* Logical shifts of bits 47..24 by n. */
-static void op_lsl(Dsp56k *d, int ab, int n)
+static DSP56K_HOT void op_lsl(Dsp56k *d, int ab, int n)
 {
     uint32_t v = acc1(d, ab);
     int c = 0;
@@ -795,7 +836,7 @@ static void op_lsl(Dsp56k *d, int ab, int n)
     flag(d, SR_C, c);
 }
 
-static void op_lsr(Dsp56k *d, int ab, int n)
+static DSP56K_HOT void op_lsr(Dsp56k *d, int ab, int n)
 {
     uint32_t v = acc1(d, ab);
     int c = 0;
@@ -814,7 +855,7 @@ static int alu_valid(uint32_t op)
     return !(op == 0x04 || op == 0x08 || op == 0x0C);
 }
 
-static void alu_exec(Dsp56k *d, uint32_t op)
+static DSP56K_HOT void alu_exec(Dsp56k *d, uint32_t op)
 {
     int ab = (op >> 3) & 1, other = ab ^ 1;
     int jjj = (op >> 4) & 7, kkk = op & 7;
@@ -1328,6 +1369,7 @@ static int classify(uint32_t w, int *len)
     }
 }
 
+#ifndef DSP56K_INTERNALS_ONLY
 int dsp56k_decode(uint32_t opcode, int *words, const char **form)
 {
     int len, op = classify(opcode & M24, &len);
@@ -1337,6 +1379,7 @@ int dsp56k_decode(uint32_t opcode, int *words, const char **form)
         *form = op_names[op];
     return op != OP_BAD;
 }
+#endif
 
 /* ------------------------------------------------------------------ */
 /* Flow of control                                                     */
@@ -1957,45 +2000,37 @@ static void exec_alu_imm(Dsp56k *d, int op, uint32_t w)
     }
 }
 
-/* Which instructions step() may run without exec_one: one word long,
- * parallel, and either a single move with no Data ALU operation (not an
- * immediate or absolute address, which take a second word) or a Data ALU
- * operation with no move. They do exactly what exec_parallel does for them. */
+/* Which instructions step() may run without exec_one: one word long, and
+ * either a parallel instruction whose move is X:/Y: (not an immediate or
+ * absolute address, which take a second word), R, I or U, or none, with or
+ * without a Data ALU operation; or MOVE X/Y:(Rn+xxx). They do exactly what
+ * exec_parallel and exec_one do for them. None of them reaches a register
+ * beyond the five-bit codes (X0..N7). */
 static int fast_kind(int op, uint32_t w, int len)
 {
     if (len != 1)
         return FAST_NONE;
-    if (op == OP_PX && !(w & 0xFF) && !((w & 0x4000) && ((w >> 11) & 7) == 6))
+    if (op == OP_PX && !((w & 0x4000) && ((w >> 11) & 7) == 6))
         return FAST_MOVE_MEM;
-    if (op == OP_PR && !(w & 0xFF))
+    if (op == OP_PR)
         return FAST_MOVE_REG;
+    if (op == OP_PI)
+        return FAST_MOVE_IMM;
+    if (op == OP_PU)
+        return FAST_UPDATE;
     if (op == OP_PNONE && (w & 0xFF))
         return FAST_ALU;
+    if (op == OP_MOVERS)
+        return FAST_MOVERS;
     return FAST_NONE;
 }
 
-static void exec_one(Dsp56k *d, uint32_t addr)
+/* Run the instruction at addr whose opcode word w classify() made op, of
+ * len words. Code compiled ahead of time calls it with constants, so that
+ * only the case of op is left. */
+static DSP56K_INLINE void exec_op(Dsp56k *d, uint32_t addr, uint32_t w, int op, int len)
 {
-    uint32_t w, mid, lo, hi, v, a;
-    int op, len;
-
-    addr &= M24;
-    if (addr < d->size[DSP56K_SPACE_P]) {
-        DecodeEntry *e = &d->cache[addr];
-        w = d->mem[DSP56K_SPACE_P][addr] & M24;
-        if (!e->valid || e->word != w) {
-            e->op = (uint8_t)classify(w, &len);
-            e->len = (uint8_t)len;
-            e->word = w;
-            e->fast = (uint8_t)fast_kind(e->op, w, len);
-            e->valid = 1;
-        }
-        op = e->op;
-        len = e->len;
-    } else {
-        w = pread(d, addr);
-        op = classify(w, &len);
-    }
+    uint32_t mid, lo, hi, v, a;
 
     d->cur = addr;
     d->npc = (addr + (uint32_t)len) & M24;
@@ -2405,6 +2440,31 @@ static void exec_one(Dsp56k *d, uint32_t addr)
     }
 }
 
+static void exec_one(Dsp56k *d, uint32_t addr)
+{
+    uint32_t w;
+    int op, len;
+
+    addr &= M24;
+    if (addr < d->size[DSP56K_SPACE_P]) {
+        DecodeEntry *e = &d->cache[addr];
+        w = d->mem[DSP56K_SPACE_P][addr] & M24;
+        if (!e->valid || e->word != w) {
+            e->op = (uint8_t)classify(w, &len);
+            e->len = (uint8_t)len;
+            e->word = w;
+            e->fast = (uint8_t)fast_kind(e->op, w, len);
+            e->valid = 1;
+        }
+        op = e->op;
+        len = e->len;
+    } else {
+        w = pread(d, addr);
+        op = classify(w, &len);
+    }
+    exec_op(d, addr, w, op, len);
+}
+
 /* ------------------------------------------------------------------ */
 /* Run loop                                                            */
 /* ------------------------------------------------------------------ */
@@ -2451,6 +2511,110 @@ static int take_irq(Dsp56k *d, int idx)
     return n + d->extra;
 }
 
+/* Run a one-word instruction that fast_kind() accepted, as exec_one and
+ * exec_parallel would run it. None of them can change the flow of control,
+ * SR, LA or LC: their register codes are five-bit (X0..N7), and they have no
+ * extension word. */
+static DSP56K_INLINE void fast_exec(Dsp56k *d, int kind, uint32_t w)
+{
+    /* As in exec_parallel: the move reads its source (and updates the
+     * address register), the Data ALU operates, then the destination is
+     * written. */
+    uint32_t alu = w & 0xFF;
+    switch (kind) {
+    case FAST_MOVE_MEM: {
+        uint32_t mmm = (w >> 11) & 7, rrr = (w >> 8) & 7, addr;
+        int reg = (int)(((w >> 17) & 0x18) | ((w >> 16) & 7));
+        int space = (w >> 19) & 1;
+        if (!(w & 0x4000)) {
+            addr = (w >> 8) & 0x3F;
+        } else if (mmm <= 4 && (d->m[rrr] & 0xFFFF) == 0xFFFF) {
+            /* Linear (Rn)-Nn, (Rn)+Nn, (Rn)-, (Rn)+, (Rn): as
+             * ea_addr and agu_add compute them. */
+            static const int8_t sign[5] = { -1, 1, -1, 1, 0 };
+            uint32_t step_by = mmm <= 1 ? d->n[rrr] & M24 : 1;
+            addr = d->r[rrr] & M24;
+            if (mmm < 4)
+                d->r[rrr] = (sign[mmm] < 0 ? addr - step_by : addr + step_by) & M24;
+        } else {
+            addr = ea_addr(d, (int)mmm, (int)rrr);
+        }
+        if (w & 0x8000) {
+            uint32_t v = addr < d->size[space] ? d->mem[space][addr] & M24
+                                               : mread(d, space, addr);
+            if (alu)
+                alu_exec(d, alu);
+            if (reg >= RC_X0 && reg <= RC_Y1)
+                d->xr[reg - RC_X0] = v;
+            else
+                reg_write(d, reg, v);
+        } else {
+            uint32_t v = reg_read(d, reg);
+            if (alu)
+                alu_exec(d, alu);
+            mwrite(d, space, addr, v);
+        }
+        break;
+    }
+    case FAST_MOVE_REG: {
+        uint32_t v = reg_read(d, (int)((w >> 13) & 0x1F));
+        if (alu)
+            alu_exec(d, alu);
+        reg_write(d, (int)((w >> 8) & 0x1F), v);
+        break;
+    }
+    case FAST_MOVE_IMM: {
+        int dd = (int)((w >> 16) & 0x1F);
+        uint32_t imm = (w >> 8) & 0xFF;
+        if ((dd >= RC_X0 && dd <= RC_Y1) || dd == RC_A || dd == RC_B)
+            imm <<= 16;
+        if (alu)
+            alu_exec(d, alu);
+        reg_write(d, dd, imm);
+        break;
+    }
+    case FAST_UPDATE: {
+        uint32_t rrr = (w >> 8) & 7;
+        d->r[rrr] = enc4_update(d, (int)((w >> 11) & 3), (int)rrr);
+        if (alu)
+            alu_exec(d, alu);
+        break;
+    }
+    case FAST_ALU:
+        alu_exec(d, alu);
+        break;
+    default: {                               /* FAST_MOVERS */
+        uint32_t lo = w & 0xFF, a;
+        int32_t disp = (int32_t)(((w >> 11) & 0x3F) << 1 | ((lo >> 6) & 1));
+        int space = (lo >> 5) & 1, reg = (int)(lo & 0xF);
+        if (disp & 0x40)
+            disp -= 0x80;
+        a = (d->r[(w >> 8) & 7] + (uint32_t)disp) & M24;
+        if (lo & 0x10)
+            reg_write(d, reg, mread(d, space, a));
+        else
+            mwrite(d, space, a, reg_read(d, reg));
+        break;
+    }
+    }
+}
+
+/* The end of a hardware loop after the instruction whose last word is at
+ * LA: the next address. */
+static DSP56K_HOT uint32_t loop_end(Dsp56k *d, uint32_t npc)
+{
+    if (d->sr & SR_FV) {
+        d->lc = (d->lc - 1) & M24;
+        return tos_h(d);
+    }
+    if (d->lc == 1) {
+        loop_exit(d);
+        return npc;
+    }
+    d->lc = (d->lc - 1) & M24;
+    return tos_h(d);
+}
+
 static int step(Dsp56k *d)
 {
     uint32_t pc = d->pc;
@@ -2461,62 +2625,61 @@ static int step(Dsp56k *d)
         const DecodeEntry *e = &d->cache[pc];
         uint32_t w = d->mem[DSP56K_SPACE_P][pc] & M24;
         if (e->fast && e->valid && e->word == w) {
-            /* As exec_one and exec_parallel would run it. */
             d->cur = pc;
             d->npc = (pc + 1) & M24;
             d->flow = 0;
-            if (e->fast == FAST_MOVE_MEM) {
-                uint32_t mmm = (w >> 11) & 7, rrr = (w >> 8) & 7, addr;
-                int reg = (int)(((w >> 17) & 0x18) | ((w >> 16) & 7));
-                int space = (w >> 19) & 1;
-                if (!(w & 0x4000)) {
-                    addr = (w >> 8) & 0x3F;
-                } else if (mmm <= 4 && (d->m[rrr] & 0xFFFF) == 0xFFFF) {
-                    /* Linear (Rn)-Nn, (Rn)+Nn, (Rn)-, (Rn)+, (Rn): as
-                     * ea_addr and agu_add compute them. */
-                    static const int8_t sign[5] = { -1, 1, -1, 1, 0 };
-                    uint32_t step_by = mmm <= 1 ? d->n[rrr] & M24 : 1;
-                    addr = d->r[rrr] & M24;
-                    if (mmm < 4)
-                        d->r[rrr] = (sign[mmm] < 0 ? addr - step_by : addr + step_by) & M24;
-                } else {
-                    addr = ea_addr(d, (int)mmm, (int)rrr);
-                }
-                if (w & 0x8000) {
-                    uint32_t v = addr < d->size[space] ? d->mem[space][addr] & M24
-                                                       : mread(d, space, addr);
-                    if (reg >= RC_X0 && reg <= RC_Y1)
-                        d->xr[reg - RC_X0] = v;
-                    else
-                        reg_write(d, reg, v);
-                } else {
-                    mwrite(d, space, addr, reg_read(d, reg));
-                }
-            } else if (e->fast == FAST_MOVE_REG) {
-                reg_write(d, (int)((w >> 8) & 0x1F), reg_read(d, (int)((w >> 13) & 0x1F)));
-            } else {
-                alu_exec(d, w & 0xFF);
-            }
-            goto loop_end;
+            fast_exec(d, e->fast, w);
+            goto done;
         }
     }
     exec_one(d, pc);
-loop_end:
+done:
     /* End of a hardware loop: the instruction whose last word is at LA. */
-    if ((d->sr & SR_LF) && !d->flow && ((d->npc - 1) & M24) == d->la) {
-        if (d->sr & SR_FV) {
-            d->lc = (d->lc - 1) & M24;
-            d->npc = tos_h(d);
-        } else if (d->lc == 1) {
-            loop_exit(d);
-        } else {
-            d->lc = (d->lc - 1) & M24;
-            d->npc = tos_h(d);
-        }
-    }
+    if ((d->sr & SR_LF) && !d->flow && ((d->npc - 1) & M24) == d->la)
+        d->npc = loop_end(d, d->npc);
     d->pc = d->npc;
     return 1 + d->extra;
 }
+
+/* A run of fast_kind() instructions without step()'s bookkeeping: they
+ * leave d->cur/npc/flow/extra alone (nothing reads them before the next
+ * exec_one sets them), and since they cannot change SR, LA or LC, the loop
+ * end address is read once per loop event. Returns the instructions run;
+ * stops at the first other instruction (not run), at max, or when one of
+ * them raised an interrupt or a stop through the bus. */
+static int run_fast(Dsp56k *d, int max)
+{
+    const uint32_t psize = d->size[DSP56K_SPACE_P];
+    const uint32_t *pmem = d->mem[DSP56K_SPACE_P];
+    const DecodeEntry *cache = d->cache;
+    uint32_t pc = d->pc;
+    uint32_t la = (d->sr & SR_LF) ? d->la : 0xFFFFFFFFu;
+    int irq0 = d->irq_pending, n = 0;
+
+    while (n < max && pc < psize) {
+        const DecodeEntry *e = &cache[pc];
+        uint32_t w = pmem[pc] & M24;
+        if (!(e->fast && e->valid && e->word == w))
+            break;
+        fast_exec(d, e->fast, w);
+        n++;
+        if (pc == la) {
+            pc = loop_end(d, (pc + 1) & M24);
+            la = (d->sr & SR_LF) ? d->la : 0xFFFFFFFFu;
+        } else {
+            pc = (pc + 1) & M24;
+        }
+        if (d->irq_pending != irq0 || d->stop_req)
+            break;
+    }
+    d->pc = pc;
+    return n;
+}
+
+/* Everything from here on is the public API. Code compiled ahead of time
+ * for a P image includes this file with DSP56K_INTERNALS_ONLY defined, to
+ * reach the static functions above (see dsp56k_set_compiled). */
+#ifndef DSP56K_INTERNALS_ONLY
 
 int dsp56k_run(Dsp56k *d, int max_instructions)
 {
@@ -2532,6 +2695,16 @@ int dsp56k_run(Dsp56k *d, int max_instructions)
         }
         if (d->waiting)
             break;
+        if (!d->prof_pc) {
+            int k = d->compiled ? d->compiled(d, max_instructions - n) : 0;
+            if (!k)
+                k = run_fast(d, max_instructions - n);
+            n += k;
+            if (d->stop_req || d->waiting)
+                break;
+            if (k && (d->irq_pending || n >= max_instructions))
+                continue;   /* an interrupt to look at, or done */
+        }
         n += step(d);
         if (d->waiting || d->stop_req)
             break;
@@ -2867,3 +3040,10 @@ void dsp56k_set_reg(Dsp56k *d, int reg, uint32_t v)
         break;
     }
 }
+
+void dsp56k_set_compiled(Dsp56k *d, Dsp56kCompiled fn)
+{
+    d->compiled = fn;
+}
+
+#endif /* DSP56K_INTERNALS_ONLY */

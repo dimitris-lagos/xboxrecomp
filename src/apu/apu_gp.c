@@ -91,6 +91,17 @@ typedef struct {
 
 static GpState s_gp;
 
+/* mcpx_apu_gp_set_compiled; applied when the core is made. */
+static Dsp56kCompiled s_compiled;
+
+void mcpx_apu_gp_set_compiled(int (*fn)(struct Dsp56k *d, int max))
+{
+    const char *e = getenv("RECOMP_APU_GP_AOT");
+    s_compiled = (e && *e == '0') ? NULL : fn;
+    if (s_gp.core)
+        dsp56k_set_compiled(s_gp.core, s_compiled);
+}
+
 static int gp_enabled(void)
 {
     static int on = -1;
@@ -533,6 +544,8 @@ static int gp_create(MCPXAPUState *d)
     bus.read = gp_read;
     bus.write = gp_write;
     s_gp.core = dsp56k_create(&cfg, &bus);
+    if (s_gp.core && s_compiled)
+        dsp56k_set_compiled(s_gp.core, s_compiled);
     /* RECOMP_APU_GP_PROFILE=1 (diagnosis): with the frame line, the busiest
      * P addresses and bus registers of the effects program. */
     if (s_gp.core && apu_env_on("RECOMP_APU_GP_PROFILE"))

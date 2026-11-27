@@ -131,6 +131,18 @@ void dsp56k_invalidate_code(Dsp56k *d, uint32_t p_addr, uint32_t words);
  * (see dsp56k_waiting). */
 int dsp56k_run(Dsp56k *d, int max_instructions);
 
+/* Code compiled ahead of time for a known P image (a tool turns the image
+ * into C that includes dsp56k.c with DSP56K_INTERNALS_ONLY defined and runs
+ * the same instruction functions with constant opcodes). dsp56k_run calls
+ * it between interrupts; it runs from the current PC for at most `max`
+ * instructions and returns how many it ran, 0 when it has no code for that
+ * PC. It must give exactly what the interpreter gives: it checks each P word
+ * against memory before running it and leaves to the interpreter any word
+ * that changed, an interrupt that arrives, a stop and a WAIT. NULL (the
+ * default) interprets everything. */
+typedef int (*Dsp56kCompiled)(Dsp56k *d, int max);
+void dsp56k_set_compiled(Dsp56k *d, Dsp56kCompiled fn);
+
 /* Request an interrupt whose two-word vector is at VBA + vector_addr
  * (an even offset, $00-$FE). level is the interrupt priority level 0-3
  * (3 is not maskable; 0-2 are taken when level >= SR I1:I0). The request is
