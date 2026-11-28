@@ -5,9 +5,10 @@
  *   auto, 0  today's path, unchanged and bit-exact: our VP, the GP running
  *            the title's DSP program, XAudio2. The default; OpenAL is not
  *            even loaded, whatever the host has.
- *   fx       "approximate effects" (phase 2): our VP mix stays, the GP is
- *            skipped and the reverb is OpenAL EFX -- on the card with a
- *            hardware OpenAL device, in software (OpenAL Soft) otherwise.
+ *   fx       "approximate effects": our VP mix stays, the GP is skipped,
+ *            the reverb is OpenAL EFX -- on the card with a hardware OpenAL
+ *            device, in software (OpenAL Soft) otherwise -- and the output
+ *            goes through OpenAL.
  *   hw       "card mixing" (phase 3): voices on the card's OpenAL sources,
  *            as many as it has, the rest mixed by our VP into one stream,
  *            the reverb on EFX. Without a hardware device it falls back to
@@ -37,32 +38,33 @@
  * descriptors in guest memory, as the title programs them. Nothing hooks the
  * title's DirectSound.
  *
- * fx (phase 2) replaces the DSP stage, not the voices:
- *   - apu_core.c se_frame: mcpx_apu_vp_frame fills the 32 mixbins as today;
- *     mcpx_apu_dsp_frame (apu_dsp.c) is where the GP runs (apu_gp.c) or the
- *     speaker mixdown folds the bins. fx takes that place: the speaker bins
- *     fold to the front pair as dsp_mixdown does, and the reverb send bins
- *     (the I3DL2 send, bin 10, and the 3D voices' room sends) go, as a
- *     stream, to an OpenAL source whose only output is an EFX auxiliary
- *     effect slot holding an EAX reverb (dry gain 0, wet through the slot).
- *     The dry front pair keeps going to XAudio2 -- or, on XP, which has no
- *     XAudio2 2.8, to a second OpenAL stream on the same device so dry and
- *     wet share one clock.
- *   - which program: the GP's P memory after DownloadEffectsImage, hashed;
- *     fx only takes the stock XDK effects image it knows (I3DL2 reverb,
- *     crosstalk, mixer). Anything else keeps the GP.
- *   - the reverb parameters: DirectSound computes the I3DL2 listener's
- *     DSP parameters on the CPU and writes them into the reverb effect's
- *     state in GP X memory (the image descriptor's per-effect state offset;
- *     Forza's loader puts its state at X:$80). fx reads that state block
- *     when it changes (a hash of the block) and maps it back to I3DL2
- *     (room, room HF, decay time and HF ratio, reflections and their delay,
- *     reverb and its delay, diffusion, density), then I3DL2 to EFX EAX
- *     reverb, whose parameters are a superset. The inverse of DirectSound's
- *     calculation is to be derived from captures of known presets
- *     (RECOMP_APU_GP_MEMDUMP) and from the title's own code only.
- *   - the crosstalk effect (bins 6-9) becomes a plain fold to the front
- *     pair; its cancellation is not reproduced.
+ * fx (phase 2, this build) replaces the DSP stage, not the voices; the GP
+ * never runs (apu_fx.c: the image and the mapping; apu_fx_stage.c: the
+ * runtime; the device part below):
+ *   - the loader: with the GP off, its commands are answered here, doing
+ *     what the loader's own DSP code does with X and Y memory (code load
+ *     clears them, state loads copy from the scratch). DirectSound needs
+ *     that: it reads the effects' state back through the GP window
+ *     (GetEffectData) to compute the reverb.
+ *   - which program: at the image download (loader command 3) the effect
+ *     list DirectSound leaves in the scratch is read and every effect's kind
+ *     told by a hash of its code; only images made of the XDK effects fx
+ *     knows, routed in the shapes it models, are taken. Anything else gives
+ *     the GP back before the command is answered: the GP takes it, and
+ *     today's DSP stage runs (one [APU-FX] line says why).
+ *   - the fold: mcpx_apu_dsp_frame's place. Dry front pair = bins 0/1 plus
+ *     the 3D front bins 6/7 at the crosstalk effect's measured level (-3 dB;
+ *     its filters are not reproduced); the reverb send = the bin the reverbs
+ *     read (bin 10, the I3DL2 send, through the image's splitter).
+ *   - the reverb parameters: CommitI3DL2Listener writes DirectSound's
+ *     calculation into the reverb's state; fx hashes those words, and on a
+ *     change turns them back into I3DL2 values (the inverses are in
+ *     apu_fx.h) and those into EFX reverb values.
+ *   - the output: the whole of it through OpenAL, the dry pair and the
+ *     reverb send as two streams fed in step on one device (one clock, dry
+ *     and wet aligned), behind the xa2_* contract so the APU's pacing is
+ *     unchanged. XAudio2 is not used in fx, and is loaded at run time
+ *     anyway (apu_xaudio2.c), so the program starts where it does not exist.
  *
  * hw (phase 3) replaces the voices' data path, per voice:
  *   - apu_vp.c voice_process: after the envelopes and the pitch, the VP
@@ -122,6 +124,7 @@
 #include <string.h>
 
 #include "apu.h"
+#include "apu_fx.h"
 #include "apu_hwmix.h"
 #include "apu_regs.h"
 
@@ -172,6 +175,59 @@ typedef struct ALCcontext_ ALCcontext;
 #define ALC_ALL_DEVICES_SPECIFIER   0x1013
 #define ALC_MAX_AUXILIARY_SENDS     0x20003     /* ALC_EXT_EFX */
 
+#define AL_STOPPED              0x1014
+#define AL_INITIAL              0x1011
+#define AL_BUFFERS_QUEUED       0x1015
+#define AL_FORMAT_MONO16        0x1101
+#define AL_FORMAT_MONO_FLOAT32  0x10010     /* AL_EXT_FLOAT32 */
+
+/* EFX (ALC_EXT_EFX), from the Effects Extension Guide */
+#define AL_DIRECT_FILTER                0x20005
+#define AL_AUXILIARY_SEND_FILTER        0x20006
+#define AL_EFFECT_TYPE                  0x8001
+#define AL_EFFECT_REVERB                0x0001
+#define AL_EFFECT_EAXREVERB             0x8000
+#define AL_FILTER_TYPE                  0x8001
+#define AL_FILTER_LOWPASS               0x0001
+#define AL_LOWPASS_GAIN                 0x0001
+#define AL_LOWPASS_GAINHF               0x0002
+#define AL_EFFECTSLOT_EFFECT            0x0001
+#define AL_EFFECTSLOT_GAIN              0x0002
+#define AL_EFFECTSLOT_AUXILIARY_SEND_AUTO 0x0003
+#define AL_EFFECTSLOT_NULL              0
+#define AL_FILTER_NULL                  0
+/* AL_REVERB_* */
+#define AL_REVERB_DENSITY               0x0001
+#define AL_REVERB_DIFFUSION             0x0002
+#define AL_REVERB_GAIN                  0x0003
+#define AL_REVERB_GAINHF                0x0004
+#define AL_REVERB_DECAY_TIME            0x0005
+#define AL_REVERB_DECAY_HFRATIO         0x0006
+#define AL_REVERB_REFLECTIONS_GAIN      0x0007
+#define AL_REVERB_REFLECTIONS_DELAY     0x0008
+#define AL_REVERB_LATE_REVERB_GAIN      0x0009
+#define AL_REVERB_LATE_REVERB_DELAY     0x000A
+#define AL_REVERB_AIR_ABSORPTION_GAINHF 0x000B
+#define AL_REVERB_ROOM_ROLLOFF_FACTOR   0x000C
+#define AL_REVERB_DECAY_HFLIMIT         0x000D
+/* AL_EAXREVERB_* */
+#define AL_EAXREVERB_DENSITY            0x0001
+#define AL_EAXREVERB_DIFFUSION          0x0002
+#define AL_EAXREVERB_GAIN               0x0003
+#define AL_EAXREVERB_GAINHF             0x0004
+#define AL_EAXREVERB_GAINLF             0x0005
+#define AL_EAXREVERB_DECAY_TIME         0x0006
+#define AL_EAXREVERB_DECAY_HFRATIO      0x0007
+#define AL_EAXREVERB_DECAY_LFRATIO      0x0008
+#define AL_EAXREVERB_REFLECTIONS_GAIN   0x0009
+#define AL_EAXREVERB_REFLECTIONS_DELAY  0x000A
+#define AL_EAXREVERB_LATE_REVERB_GAIN   0x000C
+#define AL_EAXREVERB_LATE_REVERB_DELAY  0x000D
+#define AL_EAXREVERB_AIR_ABSORPTION_GAINHF 0x0013
+#define AL_EAXREVERB_HFREFERENCE        0x0014
+#define AL_EAXREVERB_ROOM_ROLLOFF_FACTOR 0x0016
+#define AL_EAXREVERB_DECAY_HFLIMIT      0x0017
+
 static struct {
     HMODULE lib;
     ALCdevice  *(__cdecl *alcOpenDevice)(const char *);
@@ -198,6 +254,24 @@ static struct {
     void        (__cdecl *alGenBuffers)(ALsizei, ALuint *);
     void        (__cdecl *alDeleteBuffers)(ALsizei, const ALuint *);
     void        (__cdecl *alBufferData)(ALuint, ALenum, const void *, ALsizei, ALsizei);
+    void       *(__cdecl *alGetProcAddress)(const char *);
+    ALboolean   (__cdecl *alIsExtensionPresent)(const char *);
+    void        (__cdecl *alSourcePlayv)(ALsizei, const ALuint *);
+    void        (__cdecl *alSourceStopv)(ALsizei, const ALuint *);
+    void        (__cdecl *alSource3i)(ALuint, ALenum, ALint, ALint, ALint);
+    /* EFX, through alGetProcAddress (fx only) */
+    void        (__cdecl *alGenEffects)(ALsizei, ALuint *);
+    void        (__cdecl *alDeleteEffects)(ALsizei, const ALuint *);
+    void        (__cdecl *alEffecti)(ALuint, ALenum, ALint);
+    void        (__cdecl *alEffectf)(ALuint, ALenum, ALfloat);
+    void        (__cdecl *alGenFilters)(ALsizei, ALuint *);
+    void        (__cdecl *alDeleteFilters)(ALsizei, const ALuint *);
+    void        (__cdecl *alFilteri)(ALuint, ALenum, ALint);
+    void        (__cdecl *alFilterf)(ALuint, ALenum, ALfloat);
+    void        (__cdecl *alGenAuxiliaryEffectSlots)(ALsizei, ALuint *);
+    void        (__cdecl *alDeleteAuxiliaryEffectSlots)(ALsizei, const ALuint *);
+    void        (__cdecl *alAuxiliaryEffectSloti)(ALuint, ALenum, ALint);
+    void        (__cdecl *alAuxiliaryEffectSlotf)(ALuint, ALenum, ALfloat);
 } s_al;
 
 static int al_load(void)
@@ -231,6 +305,11 @@ static int al_load(void)
     AL_PROC(alGenBuffers);
     AL_PROC(alDeleteBuffers);
     AL_PROC(alBufferData);
+    AL_PROC(alGetProcAddress);
+    AL_PROC(alIsExtensionPresent);
+    AL_PROC(alSourcePlayv);
+    AL_PROC(alSourceStopv);
+    AL_PROC(alSource3i);
 #undef AL_PROC
     return 1;
 missing:
@@ -577,6 +656,414 @@ static void al_frame_end(void)
 static const ApuHwMixOps s_al_ops = { al_voice, al_frame_end };
 
 /* ============================================================
+ * fx: the reverb on EFX, and the output stream
+ *
+ * fx sends the whole output through OpenAL: the dry front pair as one
+ * streamed stereo source, the reverb send (apu_fx_wet_take) as one streamed
+ * mono source whose direct path is muted and whose auxiliary sends feed one
+ * or two effect slots holding the reverbs. Both are fed the same buffers in
+ * step and started together, so dry and wet share the device's clock, and
+ * the stream stands behind the xa2_* contract (xa2_set_backend): the APU's
+ * pacing reads this queue as it reads XAudio2's. XAudio2 is then not used at
+ * all, which is also what lets fx run where XAudio2 2.8 does not exist.
+ * ============================================================ */
+
+#define FXO_BUFS_MAX 8
+#define FXO_BUF_MAX  4096
+
+static struct {
+    int      on;           /* sources, slots and buffers made */
+    int      eax;          /* AL_EFFECT_EAXREVERB, else AL_EFFECT_REVERB */
+    int      wet_float;    /* AL_EXT_FLOAT32 for the send */
+    unsigned slots;
+    ALuint   src[2];       /* 0: dry stereo 16-bit; 1: reverb send, mono */
+    ALuint   buf[2][FXO_BUFS_MAX];
+    ALuint   freeb[2][FXO_BUFS_MAX];
+    int      nfree[2];
+    ALuint   slot[APU_FX_MAX_REVERBS], effect[APU_FX_MAX_REVERBS], mute;
+    int      nbufs, bsz, fill;
+    int16_t  dry[FXO_BUF_MAX][2];
+    float    wet[FXO_BUF_MAX], wet_in[FXO_BUF_MAX];
+    int16_t  wet16[FXO_BUF_MAX];
+    uint64_t retired;      /* dry samples of the buffers taken back */
+    unsigned underruns, written;
+    int      dry_spell;
+    ULONGLONG underrun_logged;
+    ApuFxDeviceStats st;
+} s_fx;
+
+static int efx_load(void)
+{
+#define EFX_PROC(name) \
+    if (!(*(void **)&s_al.name = s_al.alGetProcAddress(#name))) return 0
+    EFX_PROC(alGenEffects);
+    EFX_PROC(alDeleteEffects);
+    EFX_PROC(alEffecti);
+    EFX_PROC(alEffectf);
+    EFX_PROC(alGenFilters);
+    EFX_PROC(alDeleteFilters);
+    EFX_PROC(alFilteri);
+    EFX_PROC(alFilterf);
+    EFX_PROC(alGenAuxiliaryEffectSlots);
+    EFX_PROC(alDeleteAuxiliaryEffectSlots);
+    EFX_PROC(alAuxiliaryEffectSloti);
+    EFX_PROC(alAuxiliaryEffectSlotf);
+#undef EFX_PROC
+    return 1;
+}
+
+static void fx_set_effect(ALuint fx, const ApuFxEfx *e)
+{
+    if (s_fx.eax) {
+        s_al.alEffectf(fx, AL_EAXREVERB_DENSITY, e->density);
+        s_al.alEffectf(fx, AL_EAXREVERB_DIFFUSION, e->diffusion);
+        s_al.alEffectf(fx, AL_EAXREVERB_GAIN, e->gain);
+        s_al.alEffectf(fx, AL_EAXREVERB_GAINHF, e->gain_hf);
+        s_al.alEffectf(fx, AL_EAXREVERB_GAINLF, 1.0f);
+        s_al.alEffectf(fx, AL_EAXREVERB_DECAY_TIME, e->decay_time);
+        s_al.alEffectf(fx, AL_EAXREVERB_DECAY_HFRATIO, e->decay_hf_ratio);
+        s_al.alEffectf(fx, AL_EAXREVERB_DECAY_LFRATIO, 1.0f);
+        s_al.alEffectf(fx, AL_EAXREVERB_REFLECTIONS_GAIN, e->reflections_gain);
+        s_al.alEffectf(fx, AL_EAXREVERB_REFLECTIONS_DELAY, e->reflections_delay);
+        s_al.alEffectf(fx, AL_EAXREVERB_LATE_REVERB_GAIN, e->late_gain);
+        s_al.alEffectf(fx, AL_EAXREVERB_LATE_REVERB_DELAY, e->late_delay);
+        s_al.alEffectf(fx, AL_EAXREVERB_AIR_ABSORPTION_GAINHF, 1.0f);
+        s_al.alEffectf(fx, AL_EAXREVERB_HFREFERENCE, e->hf_reference);
+        s_al.alEffectf(fx, AL_EAXREVERB_ROOM_ROLLOFF_FACTOR, 0.0f);
+        s_al.alEffecti(fx, AL_EAXREVERB_DECAY_HFLIMIT, e->decay_hf_limit ? AL_TRUE : AL_FALSE);
+    } else {
+        /* The standard reverb has no HF reference (it is 5000 Hz there). */
+        s_al.alEffectf(fx, AL_REVERB_DENSITY, e->density);
+        s_al.alEffectf(fx, AL_REVERB_DIFFUSION, e->diffusion);
+        s_al.alEffectf(fx, AL_REVERB_GAIN, e->gain);
+        s_al.alEffectf(fx, AL_REVERB_GAINHF, e->gain_hf);
+        s_al.alEffectf(fx, AL_REVERB_DECAY_TIME, e->decay_time);
+        s_al.alEffectf(fx, AL_REVERB_DECAY_HFRATIO, e->decay_hf_ratio);
+        s_al.alEffectf(fx, AL_REVERB_REFLECTIONS_GAIN, e->reflections_gain);
+        s_al.alEffectf(fx, AL_REVERB_REFLECTIONS_DELAY, e->reflections_delay);
+        s_al.alEffectf(fx, AL_REVERB_LATE_REVERB_GAIN, e->late_gain);
+        s_al.alEffectf(fx, AL_REVERB_LATE_REVERB_DELAY, e->late_delay);
+        s_al.alEffectf(fx, AL_REVERB_AIR_ABSORPTION_GAINHF, 1.0f);
+        s_al.alEffectf(fx, AL_REVERB_ROOM_ROLLOFF_FACTOR, 0.0f);
+        s_al.alEffecti(fx, AL_REVERB_DECAY_HFLIMIT, e->decay_hf_limit ? AL_TRUE : AL_FALSE);
+    }
+}
+
+void apu_fx_device_reverb(unsigned k, const ApuFxEfx *e, float gain)
+{
+    if (!s_fx.on || k >= s_fx.slots)
+        return;
+    if (e && gain > 0.0f) {
+        fx_set_effect(s_fx.effect[k], e);
+        /* A slot holds a copy of its effect: load it again after a change. */
+        s_al.alAuxiliaryEffectSloti(s_fx.slot[k], AL_EFFECTSLOT_EFFECT, (ALint)s_fx.effect[k]);
+        s_al.alAuxiliaryEffectSlotf(s_fx.slot[k], AL_EFFECTSLOT_GAIN, gain);
+    } else {
+        s_al.alAuxiliaryEffectSlotf(s_fx.slot[k], AL_EFFECTSLOT_GAIN, 0.0f);
+    }
+    s_al.alGetError();
+    s_fx.st.param_sets++;
+}
+
+void apu_fx_device_stats(ApuFxDeviceStats *s)
+{
+    *s = s_fx.st;
+    s_fx.st.buffers = s_fx.st.dropped = 0;
+    s_fx.st.underruns_dry = s_fx.st.underruns_wet = s_fx.st.param_sets = 0;
+}
+
+static int fx_env_int(const char *name, int def, int lo, int hi)
+{
+    const char *e = getenv(name);
+    int v = e && *e ? atoi(e) : def;
+    return v < lo ? lo : v > hi ? hi : v;
+}
+
+static void fx_close(void)
+{
+    if (s_fx.src[0] || s_fx.src[1]) {
+        s_al.alSourceStopv(2, s_fx.src);
+        s_al.alSourcei(s_fx.src[0], AL_BUFFER, 0);
+        s_al.alSourcei(s_fx.src[1], AL_BUFFER, 0);
+        s_al.alDeleteSources(2, s_fx.src);
+    }
+    if (s_fx.buf[0][0])
+        s_al.alDeleteBuffers(s_fx.nbufs, s_fx.buf[0]);
+    if (s_fx.buf[1][0])
+        s_al.alDeleteBuffers(s_fx.nbufs, s_fx.buf[1]);
+    if (s_al.alDeleteAuxiliaryEffectSlots && s_fx.slot[0]) {
+        for (unsigned k = 0; k < s_fx.slots; k++)
+            s_al.alAuxiliaryEffectSloti(s_fx.slot[k], AL_EFFECTSLOT_EFFECT, 0);
+        s_al.alDeleteAuxiliaryEffectSlots((ALsizei)s_fx.slots, s_fx.slot);
+    }
+    if (s_al.alDeleteEffects && s_fx.effect[0])
+        s_al.alDeleteEffects((ALsizei)s_fx.slots, s_fx.effect);
+    if (s_al.alDeleteFilters && s_fx.mute)
+        s_al.alDeleteFilters(1, &s_fx.mute);
+    if (s_al.alGetError)
+        s_al.alGetError();
+    memset(&s_fx, 0, sizeof(s_fx));
+}
+
+/* The sources, effect slots and buffers fx needs; 0 with the reason. */
+static int fx_open(ALint sends, char *why, unsigned n)
+{
+    memset(&s_fx, 0, sizeof(s_fx));
+    if (sends < 1)
+        return snprintf(why, n, "the device gives a source no auxiliary send"), 0;
+    if (!efx_load())
+        return snprintf(why, n, "the EFX entry points are missing"), 0;
+    s_al.alGetError();
+    s_fx.slots = sends >= 2 ? 2u : 1u;
+    s_al.alGenEffects((ALsizei)s_fx.slots, s_fx.effect);
+    if (s_al.alGetError() != AL_NO_ERROR) {
+        memset(s_fx.effect, 0, sizeof(s_fx.effect));
+        fx_close();
+        return snprintf(why, n, "no EFX effect objects"), 0;
+    }
+    s_fx.eax = 1;
+    for (unsigned k = 0; k < s_fx.slots; k++)
+        s_al.alEffecti(s_fx.effect[k], AL_EFFECT_TYPE, AL_EFFECT_EAXREVERB);
+    if (s_al.alGetError() != AL_NO_ERROR) {
+        s_fx.eax = 0;
+        for (unsigned k = 0; k < s_fx.slots; k++)
+            s_al.alEffecti(s_fx.effect[k], AL_EFFECT_TYPE, AL_EFFECT_REVERB);
+        if (s_al.alGetError() != AL_NO_ERROR) {
+            fx_close();
+            return snprintf(why, n, "the device has no reverb effect"), 0;
+        }
+    }
+    s_al.alGenAuxiliaryEffectSlots((ALsizei)s_fx.slots, s_fx.slot);
+    if (s_al.alGetError() != AL_NO_ERROR) {
+        memset(s_fx.slot, 0, sizeof(s_fx.slot));
+        fx_close();
+        return snprintf(why, n, "no auxiliary effect slots"), 0;
+    }
+    for (unsigned k = 0; k < s_fx.slots; k++) {
+        s_al.alAuxiliaryEffectSloti(s_fx.slot[k], AL_EFFECTSLOT_AUXILIARY_SEND_AUTO, AL_FALSE);
+        s_al.alAuxiliaryEffectSlotf(s_fx.slot[k], AL_EFFECTSLOT_GAIN, 0.0f);
+    }
+    s_al.alGenFilters(1, &s_fx.mute);
+    s_al.alFilteri(s_fx.mute, AL_FILTER_TYPE, AL_FILTER_LOWPASS);
+    s_al.alFilterf(s_fx.mute, AL_LOWPASS_GAIN, 0.0f);
+    s_al.alFilterf(s_fx.mute, AL_LOWPASS_GAINHF, 0.0f);
+    s_al.alGenSources(2, s_fx.src);
+    if (s_al.alGetError() != AL_NO_ERROR) {
+        memset(s_fx.src, 0, sizeof(s_fx.src));
+        fx_close();
+        return snprintf(why, n, "no lowpass filter or no two sources"), 0;
+    }
+    s_fx.bsz = fx_env_int("RECOMP_AUDIO_BUF_SAMPLES", 512, 128, FXO_BUF_MAX);
+    s_fx.nbufs = fx_env_int("RECOMP_AUDIO_BUF_COUNT", 6, 2, FXO_BUFS_MAX);
+    for (int k = 0; k < 2; k++) {
+        s_al.alGenBuffers(s_fx.nbufs, s_fx.buf[k]);
+        for (int i = 0; i < s_fx.nbufs; i++)
+            s_fx.freeb[k][i] = s_fx.buf[k][i];
+        s_fx.nfree[k] = s_fx.nbufs;
+        /* Unpanned and unattenuated: the listener's own. */
+        s_al.alSourcei(s_fx.src[k], AL_SOURCE_RELATIVE, AL_TRUE);
+        s_al.alSource3f(s_fx.src[k], AL_POSITION, 0.0f, 0.0f, 0.0f);
+        s_al.alSourcef(s_fx.src[k], AL_ROLLOFF_FACTOR, 0.0f);
+        s_al.alSourcef(s_fx.src[k], AL_GAIN, 1.0f);
+    }
+    /* The send: nothing on the direct path, everything into the slots. */
+    s_al.alSourcei(s_fx.src[1], AL_DIRECT_FILTER, (ALint)s_fx.mute);
+    for (unsigned k = 0; k < s_fx.slots; k++)
+        s_al.alSource3i(s_fx.src[1], AL_AUXILIARY_SEND_FILTER, (ALint)s_fx.slot[k],
+                        (ALint)k, AL_FILTER_NULL);
+    if (s_al.alGetError() != AL_NO_ERROR) {
+        fx_close();
+        return snprintf(why, n, "the buffers or the sends could not be set up"), 0;
+    }
+    s_fx.wet_float = s_al.alIsExtensionPresent("AL_EXT_FLOAT32") != 0;
+    s_fx.st.effect = s_fx.eax ? "EAX reverb" : "reverb";
+    s_fx.st.wet_format = s_fx.wet_float ? "float32" : "16-bit";
+    s_fx.on = 1;
+    return 1;
+}
+
+static void fxo_reclaim(int k)
+{
+    ALint p = 0;
+    s_al.alGetSourcei(s_fx.src[k], AL_BUFFERS_PROCESSED, &p);
+    while (p-- > 0) {
+        ALuint b = 0;
+        s_al.alSourceUnqueueBuffers(s_fx.src[k], 1, &b);
+        if (!b || s_fx.nfree[k] >= s_fx.nbufs)
+            break;
+        s_fx.freeb[k][s_fx.nfree[k]++] = b;
+        if (k == 0)
+            s_fx.retired += (uint64_t)s_fx.bsz;
+    }
+}
+
+static ALint fxo_state(int k)
+{
+    ALint st = AL_STOPPED;
+    s_al.alGetSourcei(s_fx.src[k], AL_SOURCE_STATE, &st);
+    return st;
+}
+
+static int fxo_init(void)
+{
+    if (!s_fx.on)
+        return 0;
+    fprintf(stderr, "[APU-HWMIX] output: OpenAL stream (dry stereo and reverb send,"
+                    " %d x %d-sample buffers, send %s, %s), XAudio2 not used\n",
+            s_fx.nbufs, s_fx.bsz, s_fx.st.wet_format, s_fx.st.effect);
+    return 1;
+}
+
+static void fxo_shutdown(void)
+{
+    /* The sources go with the device (apu_hwmix_backend_shutdown). */
+}
+
+static int fxo_is_active(void)
+{
+    return s_fx.on;
+}
+
+static int fxo_submit(const int16_t *samples, int num)
+{
+    int ok = 1, taken = num < FXO_BUF_MAX ? num : FXO_BUF_MAX, at = 0;
+
+    if (!s_fx.on)
+        return 0;
+    /* The send for exactly these samples (one EP period at a time). */
+    apu_fx_wet_take(s_fx.wet_in, taken);
+    while (num > 0) {
+        int k = s_fx.bsz - s_fx.fill;
+        ALuint b0, b1;
+        ALint s0, s1;
+
+        if (k > num)
+            k = num;
+        memcpy(s_fx.dry[s_fx.fill], samples, (size_t)k * 2 * sizeof(int16_t));
+        for (int i = 0; i < k; i++, at++)
+            s_fx.wet[s_fx.fill + i] = at < taken ? s_fx.wet_in[at] : 0.0f;
+        s_fx.fill += k;
+        samples += 2 * k;
+        num -= k;
+        if (s_fx.fill < s_fx.bsz)
+            break;
+        s_fx.fill = 0;
+
+        fxo_reclaim(0);
+        fxo_reclaim(1);
+        if (s_fx.nfree[0] == 0 || s_fx.nfree[1] == 0) {
+            ok = 0;
+            s_fx.st.dropped++;
+            continue;
+        }
+        b0 = s_fx.freeb[0][--s_fx.nfree[0]];
+        b1 = s_fx.freeb[1][--s_fx.nfree[1]];
+        s_al.alBufferData(b0, AL_FORMAT_STEREO16, s_fx.dry,
+                          s_fx.bsz * 2 * (ALsizei)sizeof(int16_t), 48000);
+        if (s_fx.wet_float) {
+            s_al.alBufferData(b1, AL_FORMAT_MONO_FLOAT32, s_fx.wet,
+                              s_fx.bsz * (ALsizei)sizeof(float), 48000);
+        } else {
+            for (int i = 0; i < s_fx.bsz; i++) {
+                float v = s_fx.wet[i];
+                v = v > 1.0f ? 1.0f : v < -1.0f ? -1.0f : v;
+                s_fx.wet16[i] = (int16_t)(v * 32767.0f);
+            }
+            s_al.alBufferData(b1, AL_FORMAT_MONO16, s_fx.wet16,
+                              s_fx.bsz * (ALsizei)sizeof(int16_t), 48000);
+        }
+        s_al.alSourceQueueBuffers(s_fx.src[0], 1, &b0);
+        s_al.alSourceQueueBuffers(s_fx.src[1], 1, &b1);
+        s_fx.st.buffers++;
+
+        s0 = fxo_state(0);
+        s1 = fxo_state(1);
+        if (s0 != AL_PLAYING) {
+            /* First start, or the stream ran dry: start both at once. */
+            if (s1 != AL_PLAYING)
+                s_al.alSourcePlayv(2, s_fx.src);
+            else
+                s_al.alSourcePlay(s_fx.src[0]);
+        } else if (s1 != AL_PLAYING) {
+            if (s_fx.written)
+                s_fx.st.underruns_wet++;
+            s_al.alSourcePlay(s_fx.src[1]);
+        }
+        s_fx.written++;
+        if (s_al.alGetError() != AL_NO_ERROR)
+            ok = 0;
+    }
+    return ok;
+}
+
+static int fxo_buffer_size(void)
+{
+    return s_fx.bsz;
+}
+
+static int fxo_buffer_count(void)
+{
+    return s_fx.nbufs;
+}
+
+/* As xa2_queued_samples: buffers not yet played plus what is staged; the
+ * stream stopping after audio started is one underrun per dry spell. */
+static int fxo_queued(void)
+{
+    ALint q = 0, p = 0;
+
+    if (!s_fx.on)
+        return 0;
+    s_al.alGetSourcei(s_fx.src[0], AL_BUFFERS_QUEUED, &q);
+    s_al.alGetSourcei(s_fx.src[0], AL_BUFFERS_PROCESSED, &p);
+    if (s_fx.written > 0 && fxo_state(0) != AL_PLAYING) {
+        if (!s_fx.dry_spell) {
+            ULONGLONG now = GetTickCount64();
+            s_fx.dry_spell = 1;
+            s_fx.underruns++;
+            s_fx.st.underruns_dry++;
+            if (now - s_fx.underrun_logged >= 1000) {
+                s_fx.underrun_logged = now;
+                fprintf(stderr, "[APU-HWMIX] OpenAL stream underrun x%u\n", s_fx.underruns);
+            }
+        }
+    } else {
+        s_fx.dry_spell = 0;
+    }
+    return (q > p ? q - p : 0) * s_fx.bsz + s_fx.fill;
+}
+
+static void fxo_expect_drain(void)
+{
+    s_fx.dry_spell = 1;
+}
+
+static unsigned fxo_underruns(void)
+{
+    return s_fx.underruns;
+}
+
+static uint64_t fxo_samples_played(void)
+{
+    ALint off = 0, p = 0;
+
+    if (!s_fx.on)
+        return 0;
+    if (fxo_state(0) == AL_PLAYING) {
+        s_al.alGetSourcei(s_fx.src[0], AL_SAMPLE_OFFSET, &off);
+        return s_fx.retired + (uint64_t)(off > 0 ? off : 0);
+    }
+    s_al.alGetSourcei(s_fx.src[0], AL_BUFFERS_PROCESSED, &p);
+    return s_fx.retired + (uint64_t)(p > 0 ? p : 0) * (uint64_t)s_fx.bsz;
+}
+
+static const Xa2Backend s_fxo_ops = {
+    fxo_init, fxo_shutdown, fxo_is_active, fxo_submit, fxo_buffer_size,
+    fxo_buffer_count, fxo_queued, fxo_expect_drain, fxo_underruns,
+    fxo_samples_played,
+};
+
+/* ============================================================
  * Device
  * ============================================================ */
 
@@ -614,10 +1101,10 @@ void apu_hwmix_backend_init(void)
 {
     const char *e = getenv("RECOMP_APU_HWMIX");
     ApuHwMixCaps caps = { 0, 0, 0, 0 };
-    /* fx arrives in phase 2. hw here is the phase 3 preview: unfiltered 2D
-     * PCM voices on bins 0/1 go to sources, everything else stays on
-     * today's path (VP, GP, XAudio2). */
-    ApuHwMixBuild build = { 0, 1, apu_env_on("RECOMP_APU_HWMIX_SOFT") };
+    /* fx: the reverb on EFX, no GP, the output on OpenAL. hw here is the
+     * phase 3 preview: unfiltered 2D PCM voices on bins 0/1 go to sources,
+     * everything else stays on today's path (VP, GP, XAudio2). */
+    ApuHwMixBuild build = { 1, 1, apu_env_on("RECOMP_APU_HWMIX_SOFT") };
     const char *name = "";
     char why[256];
     int unknown, vista = IsWindowsVistaOrGreater() ? 1 : 0;
@@ -639,8 +1126,10 @@ void apu_hwmix_backend_init(void)
         s_dev = al_open(vista);
     }
     if (s_dev) {
-        /* Stereo sources: every voice hw takes is played as one. */
-        static const ALint attrs[] = { ALC_STEREO_SOURCES, 64, ALC_MONO_SOURCES, 32, 0 };
+        /* Stereo sources: every voice hw takes is played as one. Two
+         * auxiliary sends: fx feeds up to two reverbs from one source. */
+        static const ALint attrs[] = { ALC_STEREO_SOURCES, 64, ALC_MONO_SOURCES, 32,
+                                       ALC_MAX_AUXILIARY_SENDS, 2, 0 };
         s_ctx = s_al.alcCreateContext(s_dev, attrs);
         if (!s_ctx)
             s_ctx = s_al.alcCreateContext(s_dev, NULL);
@@ -664,6 +1153,21 @@ void apu_hwmix_backend_init(void)
 
     path = apu_hwmix_choose(mode, &caps, &build, why, sizeof(why));
     fprintf(stderr, "[APU-HWMIX] %s\n", why);
+    if (path == APU_PATH_FX) {
+        char fx_why[160];
+        s_al.alDistanceModel(AL_NONE);
+        s_al.alGetError();
+        if (!fx_open(sends, fx_why, sizeof(fx_why))) {
+            fprintf(stderr, "[APU-HWMIX] fx: %s: today's path\n", fx_why);
+            apu_hwmix_backend_shutdown();
+            return;
+        }
+        /* The whole output through the stream (xa2_init picks it up), and
+         * the GP off until the effects image is judged (apu_fx_stage.c). */
+        xa2_set_backend(&s_fxo_ops);
+        apu_fx_stage_start(s_fx.slots);
+        return;
+    }
     if (path != APU_PATH_HW) {
         apu_hwmix_backend_shutdown();
         return;
@@ -683,6 +1187,11 @@ void apu_hwmix_backend_init(void)
 void apu_hwmix_backend_shutdown(void)
 {
     g_apu_hwmix = NULL;
+    if (s_fx.on) {
+        apu_fx_stage_stop();
+        xa2_set_backend(NULL);
+        fx_close();
+    }
     if (s_ctx) {
         for (unsigned v = 0; v < MCPX_HW_MAX_VOICES; v++)
             hv_release(&s_v[v], 0);
@@ -713,6 +1222,19 @@ void apu_hwmix_backend_init(void)
 void apu_hwmix_backend_shutdown(void)
 {
     g_apu_hwmix = NULL;
+}
+
+/* fx is never chosen here, so the stage never asks the device for these. */
+void apu_fx_device_reverb(unsigned slot, const ApuFxEfx *e, float gain)
+{
+    (void)slot;
+    (void)e;
+    (void)gain;
+}
+
+void apu_fx_device_stats(ApuFxDeviceStats *s)
+{
+    memset(s, 0, sizeof(*s));
 }
 
 #endif

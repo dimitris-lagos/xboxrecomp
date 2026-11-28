@@ -24,6 +24,7 @@
 
 #include "apu_state.h"
 #include "apu_gp.h"
+#include "apu_fx.h"
 #include "fpconv.h"
 #include "../kernel/xbox_memory_layout.h"   /* xbox_GetMemoryOffset */
 
@@ -297,8 +298,10 @@ void mcpx_apu_dsp_ack_poll(MCPXAPUState *d)
 {
     int i;
 
-    if (s_dsp_ack_count < 0)
+    if (s_dsp_ack_count < 0) {
         dsp_ack_init();
+        apu_fx_ack_mode(s_dsp_ack_auto);
+    }
     if (!d->ram_ptr)
         return;
     dsp_bootstrap_one(d, "GP", NV_PAPU_GPSADDR, 0xFE830000u);
@@ -308,10 +311,14 @@ void mcpx_apu_dsp_ack_poll(MCPXAPUState *d)
         if (slot && *slot) {
             static int shown;
             dsp_gp_dump(d);
-            if (shown++ < 3)
-                fprintf(stderr, "[APU] DSP doorbell (auto): command 0x%08X"
-                                " acknowledged\n", *slot);
-            *slot = 0;
+            /* RECOMP_APU_HWMIX=fx does the loader's work itself, or gives
+             * the GP back to take this command (apu_fx_stage.c). */
+            if (apu_fx_doorbell(d, *slot)) {
+                if (shown++ < 3)
+                    fprintf(stderr, "[APU] DSP doorbell (auto): command 0x%08X"
+                                    " acknowledged\n", *slot);
+                *slot = 0;
+            }
         }
     }
     for (i = 0; i < s_dsp_ack_count; i++) {
@@ -467,6 +474,11 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
      * while the VP mixes the next; mcpx_apu_monitor_frame flushes the last
      * frame of a period before handing the period to the device. */
     if (d->monitor.point != MCPX_APU_DEBUG_MON_VP) {
+        /* RECOMP_APU_HWMIX=fx: the image's fold and reverb send, no GP. */
+        if (apu_fx_frame(d, mixbins, (unsigned)(off / NUM_SAMPLES_PER_FRAME), gp_out)) {
+            gp_out_write(d, gp_out, off);
+            return;
+        }
         mcpx_apu_dsp_flush(d);
         if (mcpx_apu_gp_submit(d, mixbins)) {
             s_gp_pend.pending = 1;

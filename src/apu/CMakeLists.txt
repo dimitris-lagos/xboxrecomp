@@ -5,7 +5,8 @@
 # Global Processor (GP): Stub - effects bypass
 # Encode Processor (EP): Stub - direct mixbin passthrough
 # Host mixer (RECOMP_APU_HWMIX): voices on an OpenAL device, loaded at run
-# time (apu_openal.c); nothing to link.
+# time (apu_openal.c); nothing to link. fx (approximate effects) stands in
+# for the GP's effects image (apu_fx.c, apu_fx_stage.c).
 
 add_library(xbox_apu STATIC
     apu_core.c
@@ -17,6 +18,8 @@ add_library(xbox_apu STATIC
     apu_wav.c
     apu_hwmix.c
     apu_openal.c
+    apu_fx.c
+    apu_fx_stage.c
 )
 
 target_include_directories(xbox_apu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
