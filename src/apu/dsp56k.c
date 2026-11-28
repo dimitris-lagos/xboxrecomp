@@ -343,7 +343,7 @@ static void stack_error(Dsp56k *d)
  * the stack-error flag and SP[5] the underflow flag. A push onto a full
  * stack makes SP read $10, a pull from an empty one $3F; both raise the
  * stack error interrupt. */
-static void push(Dsp56k *d, uint32_t hi, uint32_t lo)
+static DSP56K_HOT void push(Dsp56k *d, uint32_t hi, uint32_t lo)
 {
     if ((d->sp & 0xF) == 0xF)
         stack_error(d);
@@ -352,7 +352,7 @@ static void push(Dsp56k *d, uint32_t hi, uint32_t lo)
     d->ssl[d->sp & 0xF] = lo & M24;
 }
 
-static void pull(Dsp56k *d)
+static DSP56K_HOT void pull(Dsp56k *d)
 {
     if ((d->sp & 0xF) == 0)
         stack_error(d);
@@ -436,7 +436,7 @@ static inline int ea_is_imm(int mmm, int rrr) { return mmm == 6 && rrr == 4; }
 /* E, U, N, Z of a 56-bit result (Table 5-1; E and U follow the scaling
  * mode). manual: the U equation prints "bit 47 xor bit 46" but the text
  * says U is set when the two bits are equal; the text is used. */
-static inline uint32_t eunz_bits(uint32_t sr, uint64_t r)
+static DSP56K_HOT uint32_t eunz_bits(uint32_t sr, uint64_t r)
 {
     int sm = (int)((sr >> 10) & 3);
     int top = sm == 1 ? 48 : sm == 2 ? 46 : 47;   /* 3 (reserved): as 0 */
@@ -695,7 +695,7 @@ static DSP56K_HOT void reg_write(Dsp56k *d, int c, uint32_t v)
 /* Condition codes (Table 12-17)                                       */
 /* ------------------------------------------------------------------ */
 
-static int cond(const Dsp56k *d, int cc)
+static DSP56K_HOT int cond(const Dsp56k *d, int cc)
 {
     uint32_t sr = d->sr;
     int c = (sr & SR_C) != 0, v = (sr & SR_V) != 0, z = (sr & SR_Z) != 0;
@@ -1984,7 +1984,7 @@ static void exec_mul(Dsp56k *d, int op, uint32_t w)
     }
 }
 
-static void exec_alu_imm(Dsp56k *d, int op, uint32_t w)
+static DSP56K_HOT void exec_alu_imm(Dsp56k *d, int op, uint32_t w)
 {
     uint32_t lo = w & 0xFF;
     int ab = (lo >> 3) & 1;
