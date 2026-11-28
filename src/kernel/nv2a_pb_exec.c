@@ -1331,7 +1331,9 @@ static DWORD WINAPI pl_submit_thread(LPVOID unused)
         uint64_t wr = (uint64_t)InterlockedCompareExchange64(&s_pl_wr_pub, 0, 0);
         if (rd == wr) {
             int spin;
-            for (spin = 0; spin < 4000 && rd == wr; spin++) {
+            /* With few cores the decoder needs this one: no spin. */
+            int spin_max = xbox_HostSpinAllowed() ? 4000 : 0;
+            for (spin = 0; spin < spin_max && rd == wr; spin++) {
                 YieldProcessor();
                 wr = (uint64_t)InterlockedCompareExchange64(&s_pl_wr_pub, 0, 0);
             }

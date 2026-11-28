@@ -9,6 +9,9 @@
  */
 #include "host_time.h"
 
+#include <stdio.h>
+#include <stdlib.h>
+
 #ifdef _WIN32
 #include <windows.h>
 /* Not xbox_winnt.h's XBOX_THREAD_LOCAL: that header is the POSIX build's
@@ -21,6 +24,7 @@
 #else
 #include <time.h>
 #include <pthread.h>
+#include <unistd.h>
 #ifdef __APPLE__
 #include <stdio.h>
 #include <mach/mach.h>
@@ -231,3 +235,41 @@ void xbox_HostTimerThreadInit(void)
     }
 #endif
 }
+
+int xbox_HostSpinAllowed(void)
+{
+    static volatile int allowed = -1;
+    if (allowed < 0) {
+        const char *e = getenv("RECOMP_HOST_SPIN");
+        int cpus = 1;
+        if (e && (e[0] == '0' || e[0] == '1')) {
+            allowed = e[0] == '1';
+            fprintf(stderr, "[HOST] spin waits %s (RECOMP_HOST_SPIN)\n", allowed ? "allowed" : "off");
+            return allowed;
+        }
+#ifdef _WIN32
+        {
+            DWORD_PTR proc = 0, sys = 0;
+            if (GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys) && proc) {
+                cpus = 0;
+                for (; proc; proc &= proc - 1)
+                    cpus++;
+            } else {
+                SYSTEM_INFO si;
+                GetSystemInfo(&si);
+                cpus = (int)si.dwNumberOfProcessors;
+            }
+        }
+#else
+        {
+            long n = sysconf(_SC_NPROCESSORS_ONLN);
+            cpus = n > 0 ? (int)n : 1;
+        }
+#endif
+        allowed = cpus >= 4;
+        fprintf(stderr, "[HOST] %d logical processors for this process: %s\n", cpus,
+                allowed ? "short spin waits allowed" : "no spin waits (yield instead)");
+    }
+    return allowed;
+}
+

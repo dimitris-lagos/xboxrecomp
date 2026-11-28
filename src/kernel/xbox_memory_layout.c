@@ -2166,6 +2166,11 @@ static void nv2a_exec_idle(volatile uint32_t *regs, int worked, int held)
     if (!InterlockedExchange(&s_exec_kicked, 0) || held)
         return;
     s_ei_kicks++;
+    if (!xbox_HostSpinAllowed()) {
+        /* Few cores: the guest thread that writes DMA_PUT needs this one. */
+        SwitchToThread();
+        return;
+    }
     t0 = xbox_HostNowNs();
     {
         /* The clock every 64 pauses, not every one: a read on each turn

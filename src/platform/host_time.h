@@ -44,6 +44,15 @@ void xbox_HostTimerThreadInit(void);
 void xbox_HostTimerSleepNs(uint64_t ns);
 void xbox_HostTimerWake(void);
 
+/* Whether a thread may spin (pause in a loop) for an event that another
+ * thread of ours is about to cause. Only with at least four logical
+ * processors for this process: with one, the thread that would end the wait
+ * cannot run while the spinner holds the core, so every spin runs to its
+ * limit; with two (one core and Hyper-Threading) the spinner takes the
+ * sibling's execution resources. Callers that may not spin yield the core
+ * instead. RECOMP_HOST_SPIN=1 or 0 overrides (default auto). Decided once. */
+int xbox_HostSpinAllowed(void);
+
 #ifdef __cplusplus
 }
 #endif
