@@ -1110,22 +1110,64 @@ static uint32_t pl_round(uint32_t n)
 
 static void pl_draw(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
 {
-    uint32_t bytes = pl_round(sizeof(PlDraw)), a, ib = d->index_count * 4u, inl[NV2A_GPU_ATTRS];
+    uint32_t bytes = pl_round(sizeof(PlDraw)), a, b, ib = d->index_count * 4u, nr = 0;
+    /* The bytes each inline array covers. The attributes of an interleaved
+     * stream lie in the same bytes: ranges that overlap or touch share one
+     * copy (copying each attribute's range on its own copied the stream once
+     * per attribute). */
+    struct { const uint8_t *lo, *hi; uint32_t off; } rg[NV2A_GPU_ATTRS];
+    uint8_t in_rg[NV2A_GPU_ATTRS];
     PlDraw *r;
     uint8_t *p;
 
     for (a = 0; a < NV2A_GPU_ATTRS; a++) {
         const Nv2aGpuAttr *t = &d->attr[a];
-        inl[a] = 0;
-        if (t->data && !t->guest_va) {
-            uint32_t n = d->vertex_count ? (d->vertex_count - 1) * t->stride + nv2a_gpu_attr_bytes(t->type, t->size) : 0;
-            if (t->span && n > t->span)
-                n = t->span;
-            inl[a] = n;
-            bytes += pl_round(n);
+        const uint8_t *lo, *hi;
+        uint32_t n;
+        in_rg[a] = 0xFF;
+        if (!t->data || t->guest_va)
+            continue;
+        n = d->vertex_count ? (d->vertex_count - 1) * t->stride + nv2a_gpu_attr_bytes(t->type, t->size) : 0;
+        if (t->span && n > t->span)
+            n = t->span;
+        if (!n)
+            continue;
+        lo = t->data;
+        hi = t->data + n;
+        for (b = 0; b < nr; b++)
+            if (lo <= rg[b].hi && hi >= rg[b].lo) {
+                if (lo < rg[b].lo) rg[b].lo = lo;
+                if (hi > rg[b].hi) rg[b].hi = hi;
+                break;
+            }
+        if (b == nr) {
+            rg[nr].lo = lo;
+            rg[nr].hi = hi;
+            nr++;
         }
+        in_rg[a] = (uint8_t)b;
+    }
+    /* A range grown later can now reach an earlier one: merge until none
+     * touch (at most NV2A_GPU_ATTRS ranges). */
+    for (b = 0; b < nr; b++) {
+        uint32_t c;
+        for (c = b + 1; c < nr; c++)
+            if (rg[c].lo <= rg[b].hi && rg[c].hi >= rg[b].lo) {
+                if (rg[c].lo < rg[b].lo) rg[b].lo = rg[c].lo;
+                if (rg[c].hi > rg[b].hi) rg[b].hi = rg[c].hi;
+                for (a = 0; a < NV2A_GPU_ATTRS; a++)
+                    if (in_rg[a] == c) in_rg[a] = (uint8_t)b;
+                    else if (in_rg[a] != 0xFF && in_rg[a] > c) in_rg[a]--;
+                memmove(&rg[c], &rg[c + 1], (nr - c - 1) * sizeof rg[0]);
+                nr--;
+                c = b;          /* look again from the start */
+            }
     }
     bytes += pl_round(ib);
+    for (b = 0; b < nr; b++) {          /* offsets after the indices */
+        rg[b].off = bytes - pl_round(sizeof(PlDraw)) - pl_round(ib);
+        bytes += pl_round((uint32_t)(rg[b].hi - rg[b].lo));
+    }
     r = (PlDraw *)pl_alloc(bytes);
     r->h.type = PL_DRAW;
     r->h.bytes = bytes;
@@ -1160,12 +1202,11 @@ static void pl_draw(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
         r->d.indices = (const uint32_t *)p;
         p += pl_round(ib);
     }
+    for (b = 0; b < nr; b++)            /* p is past the indices here */
+        memcpy(p + rg[b].off, rg[b].lo, (size_t)(rg[b].hi - rg[b].lo));
     for (a = 0; a < NV2A_GPU_ATTRS; a++)
-        if (inl[a]) {
-            memcpy(p, d->attr[a].data, inl[a]);
-            r->d.attr[a].data = p;
-            p += pl_round(inl[a]);
-        }
+        if (in_rg[a] != 0xFF)
+            r->d.attr[a].data = p + rg[in_rg[a]].off + (d->attr[a].data - rg[in_rg[a]].lo);
     pl_publish(bytes);
 }
 
