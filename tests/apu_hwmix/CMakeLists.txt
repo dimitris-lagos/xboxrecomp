@@ -3,7 +3,8 @@ project(apu_hwmix_test C)
 set(CMAKE_C_STANDARD 11)
 # The device-independent half of the host mixer is self-contained: no sound
 # card, no OpenAL, no runtime.
-add_executable(apu_hwmix_test test_main.c ../../src/apu/apu_hwmix.c)
+add_executable(apu_hwmix_test test_main.c test_fx.c ../../src/apu/apu_hwmix.c
+               ../../src/apu/apu_fx.c)
 target_include_directories(apu_hwmix_test PRIVATE ../../src/apu)
 if(MSVC)
     target_compile_options(apu_hwmix_test PRIVATE /W4)

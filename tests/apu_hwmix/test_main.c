@@ -20,6 +20,8 @@
 
 static int s_failures;
 
+int apu_fx_tests(void);   /* test_fx.c */
+
 #define CHECK(cond, ...) do { if (!(cond)) { \
     fprintf(stderr, "FAIL line %d: ", __LINE__); \
     fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); s_failures++; } } while (0)
@@ -343,6 +345,7 @@ int main(void)
     levels_and_rates();
     source_positions_step_like_the_vp();
     ring_fills_and_reports_positions();
+    s_failures += apu_fx_tests();
 
     if (s_failures) {
         fprintf(stderr, "%d check(s) failed\n", s_failures);
@@ -351,6 +354,8 @@ int main(void)
     puts("PASS: RECOMP_APU_HWMIX auto/0 stay on today's path, fx and hw fall back "
          "as planned and say why; hardware OpenAL devices are told apart; the hw preview takes unfiltered 2D PCM voices on bins 0/1 and "
          "names why it leaves the rest; levels, rates and pitch convert; the ring "
-         "follows loops and ends and reports the play position as CBO.");
+         "follows loops and ends and reports the play position as CBO; fx reads "
+         "the loader commands, the effect list, the routing and the I3DL2 reverb "
+         "back from synthetic state and maps it to EFX.");
     return 0;
 }
