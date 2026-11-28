@@ -136,8 +136,11 @@ int apu_fx_parse_image(const ApuFxScratch *s, const ApuFxCmd *load,
             return WHY("effect %u's code or state is not in the GP window", i);
         p = (e[0] - GP_WINDOW_P) / 4;
         cw = e[1] / 4;
+        /* Only the body has to be in the image: the last program's two-word
+         * tail (load the next state) is a one-word return there, so its
+         * length runs one word past the image's end. */
         if (p < APU_FX_CODE_P || cw < 3 ||
-            p + cw > APU_FX_CODE_P + load->code_words)
+            p + cw - 2 > APU_FX_CODE_P + load->code_words)
             return WHY("effect %u's code (P:$%04X, %u words) is outside the image", i, p, cw);
         f->code_p = p;
         f->code_words = cw;

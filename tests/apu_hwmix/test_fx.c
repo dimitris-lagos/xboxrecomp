@@ -100,36 +100,42 @@ static void loader_commands(void)
 
 static void effect_list(void)
 {
-    ApuFxCmd load = { 0, 12, 0, 6, 3 };
+    /* The image as a title downloads it: a head that loads the first state
+     * (P:$171, two words), then the programs back to back; each ends with a
+     * two-word tail that loads the next state, except the last, whose tail
+     * is a one-word return. Its length still counts two tail words, so it
+     * runs one word past the image (11 words, P:$171-$17B). */
+    ApuFxCmd load = { 0, 11, 0, 6, 3 };
     ApuFxImage img;
     char why[200];
-    uint32_t desc = 0x818 + (12 + 6) * 4, body[3] = { 0x0AF080, 0x123456, 0x00000C };
+    uint32_t desc = 0x818 + (11 + 6) * 4, body[3] = { 0x0AF080, 0x123456, 0x00000C };
     int ok;
 
     memset(s_scr, 0, sizeof(s_scr));
-    /* Two instances of one 5-word program at P:$172 and P:$177: three body
-     * words, then a two-word tail that differs (load the next state / a
-     * return). */
+    put(0x818, 0x65F400);
+    put(0x81C, 0x000080);
+    /* Two instances of one 5-word program at P:$173 and P:$178. */
     for (uint32_t e = 0; e < 2; e++) {
-        uint32_t p = 0x172 + e * 5, at = 0x818 + (p - 0x171) * 4;
+        uint32_t p = 0x173 + e * 5, at = 0x818 + (p - 0x171) * 4;
         for (uint32_t k = 0; k < 3; k++)
             put(at + k * 4, body[k]);
         put(at + 12, e ? 0x00000C : 0x65F400);
-        put(at + 16, e ? 0x00C000 : 0x000083);
+        if (!e)
+            put(at + 16, 0x000083);
     }
     put(desc, 2);
     put(desc + 4, 0x1000);
     for (uint32_t e = 0; e < 2; e++) {
         uint32_t ent = desc + 8 + e * 32;
-        put(ent + 0, WIN_P + (0x172 + e * 5) * 4);
+        put(ent + 0, WIN_P + (0x173 + e * 5) * 4);
         put(ent + 4, 5 * 4);
         put(ent + 8, WIN_X + (0x80 + e * 3) * 4);
         put(ent + 12, 3 * 4);
     }
     ok = apu_fx_parse_image(&s_scratch, &load, &img, why, sizeof(why));
-    CHECK(ok, "parse: %s", why);
+    CHECK(ok, "parse (last tail one word short): %s", why);
     CHECK(img.count == 2 && img.fx[0].x == 0x80 && img.fx[1].x == 0x83 &&
-          img.fx[0].words == 3 && img.fx[1].code_p == 0x177 && img.fx[1].code_words == 5,
+          img.fx[0].words == 3 && img.fx[1].code_p == 0x178 && img.fx[1].code_words == 5,
           "layout read");
     CHECK(img.fx[0].hash == apu_fx_hash(body, 3), "hash over the body, tail left out");
     CHECK(img.fx[0].hash == img.fx[1].hash, "two instances, one hash");
@@ -147,7 +153,11 @@ static void effect_list(void)
     put(desc + 8, WIN_P + 0x170 * 4);
     CHECK(!apu_fx_parse_image(&s_scratch, &load, &img, why, sizeof(why)),
           "code before the image");
-    put(desc + 8, WIN_P + 0x172 * 4);
+    put(desc + 8, WIN_P + 0x173 * 4);
+    put(desc + 32 + 8, WIN_P + 0x17A * 4);
+    CHECK(!apu_fx_parse_image(&s_scratch, &load, &img, why, sizeof(why)),
+          "a body past the image's end");
+    put(desc + 32 + 8, WIN_P + 0x178 * 4);
     put(desc + 16, 0x01000000);
     CHECK(!apu_fx_parse_image(&s_scratch, &load, &img, why, sizeof(why)),
           "state outside the window: %s", why);
