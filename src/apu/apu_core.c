@@ -23,6 +23,7 @@
 #include "apu.h"
 #include "apu_xaudio2.h"
 #include "apu_wav.h"
+#include "apu_hwmix.h"
 #include "fpconv.h"
 #include "../kernel/xbox_memory_layout.h"   /* XBOX_WORKER_STACK_TOP */
 #if defined(__APPLE__)
@@ -607,6 +608,10 @@ void mcpx_apu_monitor_init(MCPXAPUState *d, Error **errp)
     if (xbox_IncidentOn() && apu_wav_ring_enable(30))
         xbox_IncidentRegister(apu_incident);
 
+    /* RECOMP_APU_HWMIX: voices on the sound card's mixer (apu_openal.c).
+     * Unset, this does nothing. */
+    apu_hwmix_backend_init();
+
     /* Try XAudio2 first (lower latency) */
     if (xa2_init()) {
         /* Pacing marks in samples (xa2_pacing_marks): high is all the
@@ -661,6 +666,7 @@ void mcpx_apu_monitor_init(MCPXAPUState *d, Error **errp)
 void mcpx_apu_monitor_finalize(MCPXAPUState *d)
 {
     (void)d;
+    apu_hwmix_backend_shutdown();
     apu_wav_close();
     if (xa2_is_active()) {
         xa2_shutdown();

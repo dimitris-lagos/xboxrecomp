@@ -18,6 +18,8 @@ Audio output uses Windows `waveOut` at 48kHz stereo 16-bit.
 | `apu_core.c` | 762 | MMIO handlers, frame thread, waveOut output, test tone |
 | `apu_vp.c` | 1,247 | Voice Processor — decode, resample, mix, envelopes, HRTF |
 | `apu_dsp.c` | 90 | GP/EP stubs (mixbin 0/1 passthrough) |
+| `apu_hwmix.c/.h` | | Output on OpenAL: switch, device and voice selection, ring (no device) |
+| `apu_openal.c` | | Output on OpenAL: run-time loader, devices, sources (`RECOMP_APU_HWMIX`) |
 | `apu_mmio_hook.c` | 253 | VEH x86-64 instruction decoder for 0xFE800000+ MMIO |
 | `apu_shim.h` | 431 | QEMU compatibility (threads, atomics, clocks → Win32) |
 | `apu_debug.h` | 104 | Debug logging macros |
@@ -122,6 +124,34 @@ APUMixerVoice *apu_mixer_get_voice(int slot);       // Configure voice params
 void apu_mixer_play(int slot, int looping);          // Start playback
 void apu_mixer_stop(int slot);                       // Stop playback
 ```
+
+## Output on OpenAL (`RECOMP_APU_HWMIX`)
+
+For machines where the default path costs too much CPU, the APU's output can
+go through OpenAL instead (`apu_openal.c`, with the device-independent parts
+in `apu_hwmix.c`). `OpenAL32.dll` is loaded at run time; nothing is linked.
+
+| Value | Path |
+|-------|------|
+| `auto` (default), `0` | Today's path, unchanged: VP, GP (the title's DSP program), XAudio2. OpenAL is not loaded. |
+| `fx` | Approximate effects (phase 2): the VP mix stays, the GP is skipped and the reverb runs on OpenAL EFX. |
+| `hw` | Card mixing (phase 3): voices on the card's OpenAL sources, the rest mixed by the VP; reverb on EFX. Falls back to `fx` without a hardware OpenAL device. |
+
+Every fallback (no `OpenAL32.dll`, no device, no EFX, not built yet) ends
+in today's path, and one `[APU-HWMIX]` line says which path and why.
+Hardware devices are Creative's native ones (named after the card: X-Fi,
+Audigy, SB Live!) and, before Vista only, `Generic Hardware` (DirectSound3D
+on the card). `RECOMP_APU_HWMIX_DEVICE=<name>` opens a device by the name
+the log lists. The source of truth stays the APU registers and the voice
+descriptors in guest memory; nothing hooks the title's DirectSound. The
+design note at the top of `apu_openal.c` says where `fx` and `hw` plug into
+`apu_vp.c`, `apu_dsp.c`/`apu_gp.c` and the output.
+
+This build has the switch, the loader and device detection, and a preview
+of `hw` for unfiltered 2D PCM voices on the front pair (with
+`RECOMP_APU_HWMIX_SOFT=1` also on a software device, for development only).
+`tests/apu_hwmix` checks the switch, the device names, the voice selection
+and conversions and the ring that feeds a source, without a sound card.
 
 ## MMIO Hook
 

@@ -23,6 +23,7 @@
 #include "apu_state.h"
 #include "apu.h"
 #include "fpconv.h"
+#include "apu_hwmix.h"
 
 /* #define DEBUG_MCPX */
 
@@ -1621,6 +1622,113 @@ done:
  * Voice processing (main per-voice function)
  * ============================================================ */
 
+/* A voice's eight mixbins and their target volumes. A 3D voice's first
+ * four bins are the HRTF submixes, whatever its descriptor says. */
+static void voice_get_routing(MCPXAPUState *d, uint16_t v, int bin[8],
+                              uint16_t vol[8])
+{
+    bin[0] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN_V0BIN);
+    bin[1] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN_V1BIN);
+    bin[2] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN_V2BIN);
+    bin[3] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN_V3BIN);
+    bin[4] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN_V4BIN);
+    bin[5] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN_V5BIN);
+    bin[6] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT, NV_PAVS_VOICE_CFG_FMT_V6BIN);
+    bin[7] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT, NV_PAVS_VOICE_CFG_FMT_V7BIN);
+
+    if (v < MCPX_HW_MAX_3D_VOICES) {
+        bin[0] = d->vp.hrtf_submix[0];
+        bin[1] = d->vp.hrtf_submix[1];
+        bin[2] = d->vp.hrtf_submix[2];
+        bin[3] = d->vp.hrtf_submix[3];
+    }
+
+    vol[0] = (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLA, NV_PAVS_VOICE_TAR_VOLA_VOLUME0);
+    vol[1] = (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLA, NV_PAVS_VOICE_TAR_VOLA_VOLUME1);
+    vol[2] = (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLB, NV_PAVS_VOICE_TAR_VOLB_VOLUME2);
+    vol[3] = (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLB, NV_PAVS_VOICE_TAR_VOLB_VOLUME3);
+    vol[4] = (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLC, NV_PAVS_VOICE_TAR_VOLC_VOLUME4);
+    vol[5] = (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLC, NV_PAVS_VOICE_TAR_VOLC_VOLUME5);
+    vol[6] = (uint16_t)(voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLC, NV_PAVS_VOICE_TAR_VOLC_VOLUME6_B11_8) << 8);
+    vol[6] |= (uint16_t)(voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLB, NV_PAVS_VOICE_TAR_VOLB_VOLUME6_B7_4) << 4);
+    vol[6] |= (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLA, NV_PAVS_VOICE_TAR_VOLA_VOLUME6_B3_0);
+    vol[7] = (uint16_t)(voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLC, NV_PAVS_VOICE_TAR_VOLC_VOLUME7_B11_8) << 8);
+    vol[7] |= (uint16_t)(voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLB, NV_PAVS_VOICE_TAR_VOLB_VOLUME7_B7_4) << 4);
+    vol[7] |= (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLA, NV_PAVS_VOICE_TAR_VOLA_VOLUME7_B3_0);
+}
+
+/* ============================================================
+ * Voices on the host mixer (RECOMP_APU_HWMIX, apu_hwmix.h)
+ *
+ * NULL unless the switch chose a back end: then a voice it takes is not
+ * rendered here; the VP still steps its envelopes and pitch, and stores
+ * the play offset and the end the back end reports.
+ * ============================================================ */
+
+const ApuHwMixOps *g_apu_hwmix;
+static uint8_t s_hw_owned[MCPX_HW_MAX_VOICES];
+
+static void vp_hw_read(void *ctx, uint32_t linear, void *dst, uint32_t len)
+{
+    MCPXAPUState *d = (MCPXAPUState *)ctx;
+    uint8_t *out = (uint8_t *)dst;
+
+    while (len) {
+        uint32_t room = TARGET_PAGE_SIZE - linear % TARGET_PAGE_SIZE;
+        uint32_t n = len < room ? len : room;
+        hwaddr a = get_data_ptr(d->regs[NV_PAPU_VPSGEADDR], 0xFFFFFFFF, linear);
+        memcpy(out, mcpx_apu_phys(a), n);
+        out += n;
+        linear += n;
+        len -= n;
+    }
+}
+
+static bool vp_hw_voice(MCPXAPUState *d, uint16_t v, float rate, float ea)
+{
+    ApuHwVoiceIn in;
+    ApuHwVoiceIo io = { d, vp_hw_read };
+    int bin[8];
+    uint32_t cbo = 0;
+    bool ended = false;
+
+    memset(&in, 0, sizeof(in));
+    in.voice = v;
+    in.fmt = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT, 0xFFFFFFFF);
+    in.misc = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_MISC, 0xFFFFFFFF);
+    voice_get_routing(d, v, bin, in.vol);
+    for (int b = 0; b < 8; b++)
+        in.bin[b] = (uint8_t)bin[b];
+    in.submix_headroom = d->vp.submix_headroom;
+    in.ea = ea;
+    in.rate = rate;
+    in.cbo = voice_get_mask(d, v, NV_PAVS_VOICE_PAR_OFFSET, NV_PAVS_VOICE_PAR_OFFSET_CBO);
+    in.lbo = voice_get_mask(d, v, NV_PAVS_VOICE_CUR_PSH_SAMPLE,
+                            NV_PAVS_VOICE_CUR_PSH_SAMPLE_LBO);
+    in.ebo = voice_get_mask(d, v, NV_PAVS_VOICE_PAR_NEXT, NV_PAVS_VOICE_PAR_NEXT_EBO);
+    in.muted = voice_should_mute(v) || d->monitor.point == MCPX_APU_DEBUG_MON_VP;
+
+    /* voice_reset_filters (VOICE_ON) clears gain_valid: a new start. */
+    if (!g_apu_hwmix->voice(&in,
+                            voice_get_mask(d, v, NV_PAVS_VOICE_CUR_PSL_START,
+                                           NV_PAVS_VOICE_CUR_PSL_START_BA),
+                            !d->vp.filters[v].gain_valid, &io, &cbo, &ended)) {
+        if (s_hw_owned[v]) {
+            /* Back on the software mix: from the play offset, with fresh
+             * resampler and gain state. */
+            s_hw_owned[v] = 0;
+            voice_reset_filters(d, v);
+        }
+        return false;
+    }
+    s_hw_owned[v] = 1;
+    d->vp.filters[v].gain_valid = true;
+    voice_set_mask(d, v, NV_PAVS_VOICE_PAR_OFFSET, NV_PAVS_VOICE_PAR_OFFSET_CBO, cbo);
+    if (ended)
+        voice_off(d, v);
+    return true;
+}
+
 /* The per-voice low-pass filter over the last ~11 s, for the periodic line:
  * a resonant setting rings past full scale and is clamped before the voice's
  * volume, which distorts the voice while the bins stay low. APU thread only. */
@@ -1682,6 +1790,9 @@ static void voice_process(MCPXAPUState *d,
     if (ea_value < 0.0f) ea_value = 0.0f;
     if (ea_value > 1.0f) ea_value = 1.0f;
 
+    if (g_apu_hwmix && vp_hw_voice(d, v, rate, ea_value))
+        return;
+
     float samples[NUM_SAMPLES_PER_FRAME][2];
     memset(samples, 0, sizeof(samples));
 
@@ -1729,37 +1840,9 @@ static void voice_process(MCPXAPUState *d,
                                 NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
     if (!active) return;
 
-    /* Get volume bins */
     int bin[8];
-    bin[0] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN_V0BIN);
-    bin[1] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN_V1BIN);
-    bin[2] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN_V2BIN);
-    bin[3] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN_V3BIN);
-    bin[4] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN_V4BIN);
-    bin[5] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN_V5BIN);
-    bin[6] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT, NV_PAVS_VOICE_CFG_FMT_V6BIN);
-    bin[7] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT, NV_PAVS_VOICE_CFG_FMT_V7BIN);
-
-    if (v < MCPX_HW_MAX_3D_VOICES) {
-        bin[0] = d->vp.hrtf_submix[0];
-        bin[1] = d->vp.hrtf_submix[1];
-        bin[2] = d->vp.hrtf_submix[2];
-        bin[3] = d->vp.hrtf_submix[3];
-    }
-
     uint16_t vol[8];
-    vol[0] = (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLA, NV_PAVS_VOICE_TAR_VOLA_VOLUME0);
-    vol[1] = (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLA, NV_PAVS_VOICE_TAR_VOLA_VOLUME1);
-    vol[2] = (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLB, NV_PAVS_VOICE_TAR_VOLB_VOLUME2);
-    vol[3] = (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLB, NV_PAVS_VOICE_TAR_VOLB_VOLUME3);
-    vol[4] = (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLC, NV_PAVS_VOICE_TAR_VOLC_VOLUME4);
-    vol[5] = (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLC, NV_PAVS_VOICE_TAR_VOLC_VOLUME5);
-    vol[6] = (uint16_t)(voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLC, NV_PAVS_VOICE_TAR_VOLC_VOLUME6_B11_8) << 8);
-    vol[6] |= (uint16_t)(voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLB, NV_PAVS_VOICE_TAR_VOLB_VOLUME6_B7_4) << 4);
-    vol[6] |= (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLA, NV_PAVS_VOICE_TAR_VOLA_VOLUME6_B3_0);
-    vol[7] = (uint16_t)(voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLC, NV_PAVS_VOICE_TAR_VOLC_VOLUME7_B11_8) << 8);
-    vol[7] |= (uint16_t)(voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLB, NV_PAVS_VOICE_TAR_VOLB_VOLUME7_B7_4) << 4);
-    vol[7] |= (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLA, NV_PAVS_VOICE_TAR_VOLA_VOLUME7_B3_0);
+    voice_get_routing(d, v, bin, vol);
 
     for (int i = 0; i < 8; i++) {
         dbg->bin[i] = (uint8_t)bin[i];
@@ -2136,6 +2219,8 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
         }
     }
 
+    if (g_apu_hwmix)
+        g_apu_hwmix->frame_end();
     vp_trace_positions(d);
     vp_stat_report();
     if (s_flt.in_frame > s_flt.most_in_frame) s_flt.most_in_frame = s_flt.in_frame;
@@ -2207,6 +2292,7 @@ void mcpx_apu_vp_finalize(MCPXAPUState *d)
     s_ring_on = -1;
     s_ring_logged = 0;
     s_ring_frames = s_ring_secs = 0;
+    memset(s_hw_owned, 0, sizeof(s_hw_owned));
 }
 
 void mcpx_apu_vp_reset(MCPXAPUState *d)

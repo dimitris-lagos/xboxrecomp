@@ -4,6 +4,8 @@
 # Voice Processor (VP): ADPCM/PCM decode, sample mixing, envelopes, filters
 # Global Processor (GP): Stub - effects bypass
 # Encode Processor (EP): Stub - direct mixbin passthrough
+# Host mixer (RECOMP_APU_HWMIX): voices on an OpenAL device, loaded at run
+# time (apu_openal.c); nothing to link.
 
 add_library(xbox_apu STATIC
     apu_core.c
@@ -13,6 +15,8 @@ add_library(xbox_apu STATIC
     apu_xaudio2.c
     apu_sdl2.c
     apu_wav.c
+    apu_hwmix.c
+    apu_openal.c
 )
 
 target_include_directories(xbox_apu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

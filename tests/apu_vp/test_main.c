@@ -34,6 +34,8 @@
  *     whole response fell 3 dB with none and 11 dB at +17 dB.
  *   - voice_fields_*: voice_set_mask was a plain read-modify-write, so the
  *     frame thread's envelope write could put back a VOICE_OFF's active bit.
+ *   - hwmix_*: a voice the host mixer (RECOMP_APU_HWMIX) takes must not be
+ *     rendered into the bins too, and must take its offset and end from it.
  *
  * Run with: ctest --test-dir <build> */
 #include "../../src/apu/apu_vp.c"
@@ -734,6 +736,112 @@ static void voice_fields_survive_concurrent_writes(void)
           lo, hi, FIELD_RACE_N & 0xFFFF);
 }
 
+/* RECOMP_APU_HWMIX: a voice the host mixer takes is not rendered into the
+ * bins; the VP stores the play offset the back end reports and turns the
+ * voice off at the end it reports. A voice it gives back is rendered. */
+static struct {
+    int calls, take, end;
+    ApuHwVoiceIn in;
+    uint32_t ba;
+    bool restart;
+} s_hw;
+
+static int fake_hw_voice(const ApuHwVoiceIn *in, uint32_t ba, bool restart,
+                         const ApuHwVoiceIo *io, uint32_t *cbo, bool *ended)
+{
+    int16_t first;
+    s_hw.calls++;
+    s_hw.in = *in;
+    s_hw.ba = ba;
+    s_hw.restart = restart;
+    io->read(io->ctx, ba, &first, 2);
+    CHECK(first == 0x2000, "the back end read %d at BA, expected 0x2000", first);
+    if (!s_hw.take)
+        return 0;
+    *cbo = 7;
+    *ended = s_hw.end != 0;
+    return 1;
+}
+
+static void fake_hw_frame_end(void) {}
+
+static const ApuHwMixOps s_fake_hw = { fake_hw_voice, fake_hw_frame_end };
+
+static void hwmix_voice_leaves_the_software_mix(void)
+{
+    static MCPXAPUState d;
+    static float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
+    const uint16_t v = 100;
+    uint32_t sge[2] = { DATA_BASE, 0 };
+    float sum;
+
+    memset(s_ram, 0, RAM_SIZE);
+    memset(&d, 0, sizeof(d));
+    memset(&s_hw, 0, sizeof(s_hw));
+    d.regs[NV_PAPU_VPVADDR] = VOICE_BASE;
+    d.regs[NV_PAPU_VPSGEADDR] = SGE_BASE;
+    memcpy(s_ram + SGE_BASE, sge, sizeof(sge));
+    for (int i = 0; i < 256; i++) {
+        int16_t x = 0x2000;
+        memcpy(s_ram + DATA_BASE + 2 * i, &x, 2);
+    }
+    /* Mono 16-bit PCM, one sample per block, looping over 256 frames. */
+    set_voice_reg(v, NV_PAVS_VOICE_CFG_FMT,
+                  (NV_PAVS_VOICE_CFG_FMT_CONTAINER_SIZE_B16 << 30) |
+                  (NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S16 << 28) |
+                  NV_PAVS_VOICE_CFG_FMT_LOOP);
+    set_voice_reg(v, NV_PAVS_VOICE_PAR_STATE, NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
+    set_voice_reg(v, NV_PAVS_VOICE_PAR_NEXT, 255);                /* EBO */
+    set_voice_reg(v, NV_PAVS_VOICE_CFG_VBIN, 1u << 5);            /* V0 -> 0, V1 -> 1 */
+    set_voice_reg(v, NV_PAVS_VOICE_TAR_VOLA,
+                  0xFFFFFFFFu & ~(NV_PAVS_VOICE_TAR_VOLA_VOLUME0 |
+                                  NV_PAVS_VOICE_TAR_VOLA_VOLUME1));
+    set_voice_reg(v, NV_PAVS_VOICE_TAR_VOLB, 0xFFFFFFFFu);
+    set_voice_reg(v, NV_PAVS_VOICE_TAR_VOLC, 0xFFFFFFFFu);
+
+    g_apu_hwmix = &s_fake_hw;
+    s_hw.take = 1;
+    voice_process(&d, mixbins, d.vp.sample_buf, v, 0);
+    CHECK(s_hw.calls == 1, "the back end was asked %d times, expected once", s_hw.calls);
+    CHECK(s_hw.restart, "the first frame after VOICE_ON is not a restart");
+    CHECK(s_hw.ba == 0, "BA %u, expected 0", s_hw.ba);
+    CHECK(s_hw.in.ebo == 255 && s_hw.in.cbo == 0 && s_hw.in.voice == v,
+          "voice %u cbo %u ebo %u", s_hw.in.voice, s_hw.in.cbo, s_hw.in.ebo);
+    CHECK(s_hw.in.bin[0] == 0 && s_hw.in.bin[1] == 1 && s_hw.in.vol[0] == 0 &&
+          s_hw.in.vol[1] == 0 && s_hw.in.vol[2] == 0xFFF,
+          "routing bins %u/%u vols %u/%u/%u", s_hw.in.bin[0], s_hw.in.bin[1],
+          s_hw.in.vol[0], s_hw.in.vol[1], s_hw.in.vol[2]);
+    CHECK(fabsf(s_hw.in.rate - 1.0f) < 1e-6f && s_hw.in.ea == 1.0f,
+          "rate %f ea %f", s_hw.in.rate, s_hw.in.ea);
+    sum = 0.0f;
+    for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++)
+        sum += fabsf(mixbins[0][i]) + fabsf(mixbins[1][i]);
+    CHECK(sum == 0.0f, "a voice on the host mixer was also mixed in software (%f)", sum);
+    CHECK(voice_get_mask(&d, v, NV_PAVS_VOICE_PAR_OFFSET, NV_PAVS_VOICE_PAR_OFFSET_CBO) == 7,
+          "CBO is not the back end's play offset");
+
+    voice_process(&d, mixbins, d.vp.sample_buf, v, 0);
+    CHECK(!s_hw.restart, "a playing voice was reported as restarted");
+
+    /* The back end reports the end: the voice goes off as at its own end. */
+    s_hw.end = 1;
+    voice_process(&d, mixbins, d.vp.sample_buf, v, 0);
+    CHECK(!voice_get_mask(&d, v, NV_PAVS_VOICE_PAR_STATE,
+                          NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE),
+          "the voice is still active after the back end reported its end");
+
+    /* Given back: rendered in software again, from the stored offset. */
+    set_voice_reg(v, NV_PAVS_VOICE_PAR_STATE, NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
+    s_hw.take = 0;
+    s_hw.end = 0;
+    voice_process(&d, mixbins, d.vp.sample_buf, v, 0);
+    sum = 0.0f;
+    for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++)
+        sum += mixbins[0][i];
+    CHECK(sum > 0.0f, "a voice the back end gave back was not mixed in software");
+    g_apu_hwmix = NULL;
+}
+
 int main(void)
 {
     s_ram = (uint8_t *)calloc(1, RAM_SIZE);
@@ -754,6 +862,7 @@ int main(void)
     peq_band_follows_the_documented_fields();
     dls2_lowpass_keeps_its_passband();
     voice_fields_survive_concurrent_writes();
+    hwmix_voice_leaves_the_software_mix();
 
     free(s_ram);
     if (s_failures) {
@@ -771,6 +880,6 @@ int main(void)
          "methods wait while the front end is trapped; "
          "a self-linked idle voice is cut out of its list; "
          "the parametric EQ follows its documented centre, gain and width; "
-         "the DLS2 lowpass keeps 0 dB below its cutoff and its resonance at it; voice fields survive concurrent writes.");
+         "the DLS2 lowpass keeps 0 dB below its cutoff and its resonance at it; voice fields survive concurrent writes; a voice on the host mixer leaves the software mix.");
     return 0;
 }
