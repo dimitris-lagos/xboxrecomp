@@ -20,8 +20,47 @@
 #include <windows.h>
 #include <xaudio2.h>
 
-#pragma comment(lib, "xaudio2.lib")
 #pragma comment(lib, "ole32.lib")
+
+/* XAudio2 2.8 comes with Windows 8 and later. It is loaded when it is first
+ * needed, not linked, so the program also starts where it is missing
+ * (Windows XP and 7, where RECOMP_APU_HWMIX=fx can send the output through
+ * OpenAL instead): xaudio2_8.dll, as linked before, else xaudio2_9.dll. */
+#if !defined(XAudio2Create)          /* tests/xaudio2 puts a fake in */
+typedef HRESULT (__stdcall *Xa2CreateFn)(IXAudio2 **, UINT32, XAUDIO2_PROCESSOR);
+
+static HRESULT xa2_create(IXAudio2 **out, UINT32 flags, XAUDIO2_PROCESSOR proc)
+{
+    static HMODULE lib;
+    static Xa2CreateFn create;
+
+    if (!create) {
+        if (!lib)
+            lib = LoadLibraryA("xaudio2_8.dll");
+        if (!lib)
+            lib = LoadLibraryA("xaudio2_9.dll");
+        if (!lib) {
+            fprintf(stderr, "[XA2] no xaudio2_8.dll or xaudio2_9.dll (XAudio2 needs"
+                            " Windows 8 or later)\n");
+            return E_FAIL;
+        }
+        create = (Xa2CreateFn)(void *)GetProcAddress(lib, "XAudio2Create");
+        if (!create)
+            return E_FAIL;
+    }
+    return create(out, flags, proc);
+}
+#define XAudio2Create xa2_create
+#endif
+
+/* Another device behind this contract (xa2_set_backend): every xa2_*
+ * function hands over to it while it is set. */
+static const Xa2Backend *g_xa2_alt;
+
+void xa2_set_backend(const Xa2Backend *b)
+{
+    g_xa2_alt = b;
+}
 
 #define XA2_SAMPLE_RATE   48000
 #define XA2_CHANNELS      2
@@ -84,6 +123,7 @@ int xa2_init(void)
     int com_initialized;
     WAVEFORMATEX wfx = { 0 };
 
+    if (g_xa2_alt) return g_xa2_alt->init();
     if (g_xa2_initialized) return 1;
 
     g_xa2_buf_samples = xa2_env_int("RECOMP_AUDIO_BUF_SAMPLES",
@@ -152,6 +192,10 @@ fail:
 
 void xa2_shutdown(void)
 {
+    if (g_xa2_alt) {
+        g_xa2_alt->shutdown();
+        return;
+    }
     if (g_xa2_source) {
         IXAudio2SourceVoice_Stop(g_xa2_source, 0, XAUDIO2_COMMIT_NOW);
         IXAudio2SourceVoice_FlushSourceBuffers(g_xa2_source);
@@ -174,6 +218,7 @@ void xa2_shutdown(void)
 
 int xa2_is_active(void)
 {
+    if (g_xa2_alt) return g_xa2_alt->is_active();
     return g_xa2_initialized;
 }
 
@@ -190,6 +235,7 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
     int idx, n, ok = 1;
     HRESULT hr;
 
+    if (g_xa2_alt) return g_xa2_alt->submit(samples, num_samples);
     if (!g_xa2_initialized || !g_xa2_source) return 0;
 
     while (num_samples > 0) {
@@ -223,11 +269,13 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
 
 int xa2_get_buffer_size(void)
 {
+    if (g_xa2_alt) return g_xa2_alt->buffer_size();
     return XA2_BUF_SAMPLES;
 }
 
 int xa2_get_buffer_count(void)
 {
+    if (g_xa2_alt) return g_xa2_alt->buffer_count();
     return XA2_NUM_BUFS;
 }
 
@@ -240,6 +288,7 @@ int xa2_queued_samples(void)
 {
     XAUDIO2_VOICE_STATE state;
 
+    if (g_xa2_alt) return g_xa2_alt->queued();
     if (!g_xa2_initialized || !g_xa2_source) return 0;
     IXAudio2SourceVoice_GetState(g_xa2_source, &state,
                                  XAUDIO2_VOICE_NOSAMPLESPLAYED);
@@ -263,11 +312,16 @@ int xa2_queued_samples(void)
  * buffers queued again clears it, so later dry spells count as before. */
 void xa2_expect_drain(void)
 {
+    if (g_xa2_alt) {
+        g_xa2_alt->expect_drain();
+        return;
+    }
     g_xa2_dry = 1;
 }
 
 unsigned xa2_underruns(void)
 {
+    if (g_xa2_alt) return g_xa2_alt->underruns();
     return g_xa2_underruns;
 }
 
@@ -275,6 +329,7 @@ uint64_t xa2_samples_played(void)
 {
     XAUDIO2_VOICE_STATE state;
 
+    if (g_xa2_alt) return g_xa2_alt->samples_played();
     if (!g_xa2_initialized || !g_xa2_source) return 0;
     IXAudio2SourceVoice_GetState(g_xa2_source, &state, 0);
     return state.SamplesPlayed;

@@ -68,4 +68,24 @@ unsigned xa2_underruns(void);
  * cannot see). */
 uint64_t xa2_samples_played(void);
 
+/* Another output behind the same contract, on Windows: while one is set
+ * (before xa2_init), every xa2_* function above hands over to it. The
+ * OpenAL output of RECOMP_APU_HWMIX=fx (apu_openal.c) is one. NULL: XAudio2. */
+typedef struct Xa2Backend {
+    int      (*init)(void);
+    void     (*shutdown)(void);
+    int      (*is_active)(void);
+    int      (*submit)(const int16_t *samples, int num_samples);
+    int      (*buffer_size)(void);
+    int      (*buffer_count)(void);
+    int      (*queued)(void);
+    void     (*expect_drain)(void);
+    unsigned (*underruns)(void);
+    uint64_t (*samples_played)(void);
+} Xa2Backend;
+
+#if defined(_WIN32)
+void xa2_set_backend(const Xa2Backend *b);
+#endif
+
 #endif /* APU_XAUDIO2_H */
