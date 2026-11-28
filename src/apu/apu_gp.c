@@ -80,7 +80,8 @@ typedef struct {
     uint32_t periph[128];
     uint32_t ists, dma_next, dma_start, dma_status, dma_config;
     int halted, running;
-    unsigned frames, instructions, dma_blocks, dma_bad;
+    unsigned frames, dma_blocks, dma_bad;
+    uint64_t instructions;      /* 32 bits wrap after ~190 000 frames */
     unsigned fail[6];          /* bad blocks by cause: desc, interleave, dsp, fifo, scratch, link */
     double run_us;             /* host time in the core, total */
     double dma_us;             /* of which in DMA blocks */
@@ -720,7 +721,7 @@ int mcpx_apu_gp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PE
     if ((s_gp.frames & 0x3FFF) == 1)
         fprintf(stderr, "[APU-GP] frame %u: %u instructions/frame avg (%.1f us, DMA %.1f us), %u DMA blocks,"
                         " %u bad (desc %u, interleave %u, dsp %u, fifo %u, scratch %u, link %u), %s\n",
-                s_gp.frames, s_gp.instructions / s_gp.frames, s_gp.run_us / s_gp.frames,
+                s_gp.frames, (unsigned)(s_gp.instructions / s_gp.frames), s_gp.run_us / s_gp.frames,
                 s_gp.dma_us / s_gp.frames,
                 s_gp.dma_blocks, s_gp.dma_bad,
                 s_gp.fail[0], s_gp.fail[1], s_gp.fail[2], s_gp.fail[3], s_gp.fail[4],
