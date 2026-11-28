@@ -1803,17 +1803,79 @@ static void upload(ID3D11Buffer *b, const void *data, size_t bytes)
     }
 }
 
-/* Time spent in be_draw, for RECOMP_NV2A_D3D11_STATS. */
+/* The back end's clock, in milliseconds: the per-draw and per-Map timings of
+ * the [PERF] and [SPIKE] lines read it about a dozen times a draw. On a CPU
+ * with an invariant time-stamp counter it reads the TSC (about 8 ns here,
+ * against 19 ns for QueryPerformanceCounter), scaled by a rate measured
+ * against QueryPerformanceCounter over the first half second and continuing
+ * from its value then; elsewhere, and until then, QueryPerformanceCounter.
+ * RECOMP_NV2A_D3D11_QPC=1 keeps QueryPerformanceCounter. */
+#if defined(_M_X64) || defined(__x86_64__)
+#define QPC_HAVE_TSC 1
+#if defined(_MSC_VER)
+#include <intrin.h>
+#else
+#include <x86intrin.h>
+#endif
+#endif
+
 static double qpc_ms(void)
 {
     static double f;
     LARGE_INTEGER t;
+#ifdef QPC_HAVE_TSC
+    /* 0 not decided, 1 calibrating, 2 TSC, 3 QueryPerformanceCounter */
+    static volatile LONG mode;
+    static uint64_t tsc0, tsc_base;
+    static double q0_ms, base_ms, tsc_ms;
+    if (mode == 2)
+        return base_ms + (double)(__rdtsc() - tsc_base) * tsc_ms;
+#endif
     if (!f) {
         LARGE_INTEGER q;
         QueryPerformanceFrequency(&q);
         f = 1000.0 / (double)q.QuadPart;
     }
     QueryPerformanceCounter(&t);
+#ifdef QPC_HAVE_TSC
+    if (mode == 0) {
+        const char *e = getenv("RECOMP_NV2A_D3D11_QPC");
+        int r[4] = { 0, 0, 0, 0 };
+#if defined(_MSC_VER)
+        __cpuid(r, (int)0x80000000);
+        if ((unsigned)r[0] >= 0x80000007u)
+            __cpuid(r, (int)0x80000007);
+        else
+            r[3] = 0;
+#else
+        {
+            unsigned a, b, c, d;
+            __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0x80000000u), "c"(0));
+            d = 0;
+            if (a >= 0x80000007u)
+                __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0x80000007u), "c"(0));
+            r[3] = (int)d;
+        }
+#endif
+        if ((e && e[0] == '1') || !((r[3] >> 8) & 1)) {   /* no invariant TSC */
+            mode = 3;
+        } else {
+            tsc0 = __rdtsc();
+            q0_ms = (double)t.QuadPart * f;
+            mode = 1;
+        }
+    } else if (mode == 1) {
+        double now_ms = (double)t.QuadPart * f;
+        uint64_t now_tsc = __rdtsc();
+        if (now_ms - q0_ms >= 500.0 && now_tsc > tsc0) {
+            tsc_ms = (now_ms - q0_ms) / (double)(now_tsc - tsc0);
+            base_ms = now_ms;
+            tsc_base = now_tsc;
+            MemoryBarrier();
+            mode = 2;
+        }
+    }
+#endif
     return (double)t.QuadPart * f;
 }
 
