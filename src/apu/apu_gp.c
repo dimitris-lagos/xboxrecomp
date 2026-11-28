@@ -103,6 +103,15 @@ void mcpx_apu_gp_set_compiled(int (*fn)(struct Dsp56k *d, int max))
         dsp56k_set_compiled(s_gp.core, s_compiled);
 }
 
+/* RECOMP_APU_HWMIX=fx keeps the GP off (apu_fx_stage.c stands in for it)
+ * until it gives the GP back. */
+static volatile int s_gp_bypass;
+
+void mcpx_apu_gp_set_bypass(int on)
+{
+    s_gp_bypass = on != 0;
+}
+
 static int gp_enabled(void)
 {
     static int on = -1;
@@ -110,7 +119,7 @@ static int gp_enabled(void)
         const char *e = getenv("RECOMP_APU_GP");
         on = e && *e == '1';
     }
-    return on;
+    return on && !s_gp_bypass;
 }
 
 /* ---- scratch and FIFO memory ------------------------------------------- */

@@ -26,7 +26,12 @@ int mcpx_apu_gp_released(void);
 int mcpx_apu_gp_submit(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME]);
 int mcpx_apu_gp_collect(float out[2][NUM_SAMPLES_PER_FRAME]);
 
+/* Keep the GP off (1) or let it run as configured (0): RECOMP_APU_HWMIX=fx
+ * (apu_fx_stage.c), which stands in for the effects image. */
+void mcpx_apu_gp_set_bypass(int on);
+
 #ifndef APU_HAVE_GP
+#define mcpx_apu_gp_set_bypass(on) ((void)(on))
 static inline int mcpx_apu_gp_frame_stub(void) { return 0; }
 #define mcpx_apu_gp_frame(d, bins, out) ((void)(d), (void)(bins), (void)(out), mcpx_apu_gp_frame_stub())
 #define mcpx_apu_gp_running() 0
