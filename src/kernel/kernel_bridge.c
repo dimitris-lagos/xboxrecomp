@@ -2967,14 +2967,19 @@ static int kernel_call_isr(uint32_t vector)
  * vblank misses its deadlines on the long gaps. */
 static long long kernel_clock_ms(void)
 {
-    static LARGE_INTEGER freq;
+    static volatile double ms_per_tick;     /* set once, by whichever thread */
     LARGE_INTEGER now;
 
-    if (!freq.QuadPart && !QueryPerformanceFrequency(&freq))
-        return (long long)GetTickCount64();
+    if (!ms_per_tick) {
+        LARGE_INTEGER freq;
+        if (!QueryPerformanceFrequency(&freq) || !freq.QuadPart)
+            return (long long)GetTickCount64();
+        ms_per_tick = 1000.0 / (double)freq.QuadPart;
+    }
     QueryPerformanceCounter(&now);
-    return (long long)(now.QuadPart / freq.QuadPart) * 1000
-           + (long long)(now.QuadPart % freq.QuadPart) * 1000 / freq.QuadPart;
+    /* A multiply, not two 64-bit divisions: exact to well under a
+     * millisecond for centuries of uptime, and still never decreasing. */
+    return (long long)((double)now.QuadPart * ms_per_tick);
 }
 
 /* The vblank acknowledgement, done when the guest gives it.
