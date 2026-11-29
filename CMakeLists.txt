@@ -57,6 +57,13 @@ if(XBOXRECOMP_ADDR_MASK)
     add_compile_definitions(${_xbr_addr_mask_defs})
 endif()
 
+# A 32-bit executable is capped at 2 GB of address space unless linked /LARGEADDRESSAWARE;
+# on 64-bit Windows it then gets 4 GB, which the runtime needs to map Xbox RAM at a base address and the contiguous window at base + 0x80000000.
+if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 4)
+    add_link_options($<$<STREQUAL:$<TARGET_PROPERTY:TYPE>,EXECUTABLE>:/LARGEADDRESSAWARE)
+    set(_xbr_large_address_aware ON)
+endif()
+
 # ── Runtime Libraries ─────────────────────────────────────────
 
 # Platform: Win32/NT type vocabulary + POSIX implementation of generic
@@ -115,6 +122,11 @@ list(APPEND XBOXRECOMP_LIBS
     xbox_video
 )
 add_library(xboxrecomp INTERFACE)
+if(_xbr_large_address_aware)
+    # Reaches executables of projects that add_subdirectory() this root
+    # (directory-scoped link options above do not cross into their scope).
+    target_link_options(xboxrecomp INTERFACE /LARGEADDRESSAWARE)
+endif()
 if(RECOMP_PROFILE)
     target_compile_definitions(xboxrecomp INTERFACE RECOMP_PROFILE=1)
 endif()
