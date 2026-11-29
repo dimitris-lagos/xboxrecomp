@@ -569,6 +569,8 @@ uint32_t xbox_HeapAlloc(uint32_t size, uint32_t alignment);
  * Free a block from the Xbox heap. Currently a no-op (bump allocator).
  */
 void xbox_HeapFree(uint32_t xbox_va);
+/* The highest guest address the heap has handed out (its bump pointer). */
+uint32_t xbox_HeapHighWater(void);
 
 /**
  * Bytes remaining in the heap block containing this guest address, or 0 if the

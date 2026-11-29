@@ -37,6 +37,18 @@ static uint32_t s_top;          /* end of what the host let us reserve */
 static ptrdiff_t s_offset;      /* host address minus guest address */
 static SRWLOCK s_lock = SRWLOCK_INIT;
 
+#if defined(RECOMP_ADDR_MASK)
+/* guest_vmem_init_alias: pages are heap pages seen through a RAM mirror. */
+static int s_alias;
+static uint32_t s_ram;          /* the mirror stride */
+static uint32_t s_mirrors;      /* bit k: mirror k is mapped on the host */
+#define VMEM_HOST(va) ((void *)((uintptr_t)((uint32_t)(va) & (uint32_t)(RECOMP_ADDR_MASK)) \
+                                + (uintptr_t)s_offset))
+#else
+#define s_alias 0
+#define VMEM_HOST(va) ((void *)((uintptr_t)(va) + (uintptr_t)s_offset))
+#endif
+
 static uint32_t page_index(uint32_t va) { return (va - s_lo) / VMEM_PAGE; }
 
 int guest_vmem_active(void) { return s_pages != NULL; }
@@ -104,20 +116,55 @@ int guest_vmem_init(ptrdiff_t offset, uint64_t mirror_lo, uint64_t mirror_top)
     return 1;
 }
 
+#if defined(RECOMP_ADDR_MASK)
+int guest_vmem_init_alias(ptrdiff_t offset, uint32_t ram_size, uint32_t mirrors_mapped)
+{
+    if (s_pages || !getenv("RECOMP_EXT_VMA") || !ram_size || ram_size >= GUEST_VMEM_TOP)
+        return 0;
+    s_offset = offset;
+    s_mirror_lo = s_lo = ram_size;
+    s_top = GUEST_VMEM_TOP;
+    s_ram = ram_size;
+    s_mirrors = mirrors_mapped;
+    s_pages = calloc((s_top - s_lo) / VMEM_PAGE, sizeof s_pages[0]);
+    if (!s_pages) {
+        fprintf(stderr, "  Extended VMA: out of memory for the page table\n");
+        return 0;
+    }
+    s_alias = 1;
+    fprintf(stderr, "  Extended VMA: folded addresses, guest 0x%08X..0x%08X; small"
+                    " reservations are heap pages placed in a RAM mirror (mirrors mapped"
+                    " 0x%08X)\n", s_lo, s_top, mirrors_mapped);
+    return 1;
+}
+#endif
+
 void guest_vmem_shutdown(void)
 {
-    if (s_pages)
+    if (s_pages && !s_alias)
         VirtualFree((void *)((uintptr_t)s_lo + (uintptr_t)s_offset), 0, MEM_RELEASE);
     free(s_pages);
     s_pages = NULL;
+#if defined(RECOMP_ADDR_MASK)
+    s_alias = 0;
+#endif
 }
 
 /* Commits [start, end) of the host reservation. Zeroes the pages, as
  * VirtualAlloc does. */
 static int extvma_commit(uint32_t start, uint32_t end)
 {
-    void *host = (void *)((uintptr_t)start + (uintptr_t)s_offset);
+    void *host = VMEM_HOST(start);
 
+    if (s_alias) {
+        /* Heap pages: zero the ones not committed yet, keep the rest, as a
+         * commit over committed pages does. */
+        uint32_t va;
+        for (va = start; va < end; va += VMEM_PAGE)
+            if (s_pages[page_index(va)].state != MEM_COMMIT_FLAG)
+                memset(VMEM_HOST(va), 0, VMEM_PAGE);
+        return 1;
+    }
     if (!VirtualAlloc(host, (SIZE_T)(end - start), MEM_COMMIT, PAGE_READWRITE)) {
         fprintf(stderr, "guest_vmem: failed to commit %p (%u bytes, error %lu)\n",
                 host, end - start, GetLastError());
@@ -185,6 +232,11 @@ static int allocate_locked(uint32_t *base, uint32_t *size, uint32_t alloc_type,
     end = (uint32_t)end64;
 
     if (is_reserve) {
+        if (s_alias) {
+            /* The folded page belongs to the heap: nothing distinct to give. */
+            *status = STATUS_CONFLICTING_ADDRESSES;
+            return 1;
+        }
         if (!range_is_free(start, end)) {
             *status = STATUS_CONFLICTING_ADDRESSES;
             return 1;
@@ -226,6 +278,96 @@ static int allocate_locked(uint32_t *base, uint32_t *size, uint32_t alloc_type,
 #define MEM_TOP_DOWN_FLAG   0x100000u
 #define VMEM_GRANULE        0x10000u
 
+#if defined(RECOMP_ADDR_MASK)
+/* Folded addresses: the pages come from the heap and the address from a
+ * mirror (see guest_vmem_init_alias). k runs over the mirrors, top-down for
+ * MEM_TOP_DOWN; the first whose granules around k * s_ram + page are all
+ * unused wins, so the reservation is alone in its granules.
+ *
+ * A 64 KB granule of heap holds 16 pages but there are at most 15 mirrors
+ * (fewer where one failed to map), so the pages of one granule can run out
+ * of places. That page is kept aside and the next one tried, then a page on
+ * a granule of its own; the ones kept aside go back to the heap at the end.
+ * Failing here is not harmless: the bridge then packs the page into the heap
+ * at 4 KB, where it shares a granule -- the corruption this tracker exists to
+ * prevent. */
+#define ALIAS_TRIES 4
+static int alias_place_locked(uint32_t phys, uint32_t bytes, uint32_t alloc_type,
+                              uint32_t *va_out)
+{
+    uint32_t kmax = (s_top - 1) / s_ram, k, n, va;
+    int found = 0;
+
+    for (n = 1; n <= kmax && !found; n++) {
+        uint64_t lo, hi;
+        k = (alloc_type & MEM_TOP_DOWN_FLAG) ? kmax + 1 - n : n;
+        if (k >= 32 || !(s_mirrors >> k & 1u))
+            continue;
+        va = k * s_ram + phys;
+        lo = va & ~(uint64_t)(VMEM_GRANULE - 1);
+        hi = ((uint64_t)va + bytes + VMEM_GRANULE - 1) & ~(uint64_t)(VMEM_GRANULE - 1);
+        if (lo < s_lo || hi > s_top)
+            continue;
+        found = range_is_free((uint32_t)lo, (uint32_t)hi);
+        if (found)
+            *va_out = va;
+    }
+    return found;
+}
+
+static int alias_allocate_anywhere(uint32_t *base, uint32_t *size, uint32_t alloc_type,
+                                   uint32_t protect, uint32_t *status)
+{
+    uint32_t bytes = (*size + VMEM_PAGE - 1) & ~(VMEM_PAGE - 1);
+    uint32_t phys = 0, va = 0, p, aside[ALIAS_TRIES];
+    int commit = (alloc_type & MEM_COMMIT_FLAG) != 0, found = 0, tries = 0, i;
+
+    if (!bytes || bytes >= s_ram)
+        return 0;
+    while (!found && tries < ALIAS_TRIES) {
+        /* The last try: a page that starts a granule of its own. */
+        phys = xbox_HeapAlloc(bytes, tries == ALIAS_TRIES - 1 ? VMEM_GRANULE : VMEM_PAGE);
+        if (!phys)
+            break;
+        if (phys + bytes <= s_ram) {
+            AcquireSRWLockExclusive(&s_lock);
+            found = alias_place_locked(phys, bytes, alloc_type, &va);
+            if (!found)
+                ReleaseSRWLockExclusive(&s_lock);
+        }
+        if (!found)
+            aside[tries++] = phys;
+    }
+    if (found) {
+        for (p = page_index(va); p < page_index(va + bytes); ++p) {
+            s_pages[p].owner = va;
+            s_pages[p].state = (uint16_t)(commit ? MEM_COMMIT_FLAG : MEM_RESERVE_FLAG);
+            s_pages[p].reserve_protect = protect;
+            s_pages[p].protect = (uint16_t)(commit ? protect : 0);
+        }
+        if (commit)
+            memset(VMEM_HOST(va), 0, bytes);
+        ReleaseSRWLockExclusive(&s_lock);
+    }
+    for (i = 0; i < tries; i++)
+        xbox_HeapFree(aside[i]);
+    if (!found) {
+        static int warned;
+        if (!warned) {
+            warned = 1;
+            fprintf(stderr, "  Extended VMA: no mirror left for a %u-byte reservation after"
+                            " %d tries; it goes to the heap\n", bytes, tries);
+        }
+        *base = 0;
+        return 0;
+    }
+    *base = va;
+    *size = bytes;
+    *status = 0;
+    return 1;
+}
+#endif
+
 int guest_vmem_allocate_anywhere(uint32_t *base, uint32_t *size, uint32_t alloc_type,
                                  uint32_t protect, uint32_t *status)
 {
@@ -235,6 +377,10 @@ int guest_vmem_allocate_anywhere(uint32_t *base, uint32_t *size, uint32_t alloc_
 
     if (!s_pages || *base != 0 || !(alloc_type & MEM_RESERVE_FLAG) || !*size)
         return 0;
+#if defined(RECOMP_ADDR_MASK)
+    if (s_alias)
+        return alias_allocate_anywhere(base, size, alloc_type, protect, status);
+#endif
     need64 = ((uint64_t)*size + VMEM_GRANULE - 1) & ~(uint64_t)(VMEM_GRANULE - 1);
     lo = (s_lo + VMEM_GRANULE - 1) & ~(VMEM_GRANULE - 1);
     hi = s_top & ~(VMEM_GRANULE - 1);
@@ -332,8 +478,7 @@ static int free_locked(uint32_t *base, uint32_t *size, uint32_t free_type,
 
     for (p = page_index(start); p < page_index(end); ++p) {
         if (s_pages[p].state == MEM_COMMIT_FLAG)
-            memset((void *)((uintptr_t)s_lo + (uintptr_t)s_offset
-                            + (size_t)p * VMEM_PAGE), 0, VMEM_PAGE);
+            memset(VMEM_HOST(s_lo + p * VMEM_PAGE), 0, VMEM_PAGE);
         if (free_type == MEM_RELEASE_FLAG) {
             memset(&s_pages[p], 0, sizeof s_pages[p]);
         } else {
@@ -342,6 +487,11 @@ static int free_locked(uint32_t *base, uint32_t *size, uint32_t free_type,
         }
     }
 
+#if defined(RECOMP_ADDR_MASK)
+    /* Folded addresses: the pages were the heap's; give them back. */
+    if (s_alias && free_type == MEM_RELEASE_FLAG)
+        xbox_HeapFree(owner & (s_ram - 1));
+#endif
     *base = start;
     *size = end - start;
     *status = 0;
@@ -409,6 +559,12 @@ int guest_vmem_query(uint32_t address, uint32_t info[7])
     }
     ReleaseSRWLockExclusive(&s_lock);
 
+    /* Folded addresses: a page nobody reserved is a heap page seen again, not
+     * free address space; report it reserved, as the mirrors are. */
+    if (s_alias && !first.state) {
+        reserved_region(info, start, end);
+        return 1;
+    }
     info[0] = start;                                        /* BaseAddress */
     info[1] = first.owner;                                  /* AllocationBase */
     info[2] = first.reserve_protect;                        /* AllocationProtect */

@@ -32,6 +32,22 @@
  * the top of user space (a 128 MB map), where there is nothing above them to
  * track. Returns 1 when the tracker is live. */
 int guest_vmem_init(ptrdiff_t offset, uint64_t mirror_lo, uint64_t mirror_top);
+#if defined(RECOMP_ADDR_MASK)
+/* Folded guest addresses (recomp_types.h RECOMP_ADDR_MASK): lifted code
+ * reaches guest address a at host offset + (a & RECOMP_ADDR_MASK), so a page
+ * above RAM can only be distinct memory if its folded address is. In this
+ * mode the tracker covers [ram_size, GUEST_VMEM_TOP) with no host memory of
+ * its own: a small "anywhere" reservation takes its pages from the guest heap
+ * (RAM, as on the console) and is placed at k * ram_size + page, in a RAM
+ * mirror whose 64 KB granules are otherwise unused, so the folded address is
+ * the heap page and every granule still belongs to one reservation only.
+ * The reservation base is page-aligned, not granule-aligned. A fixed-address
+ * reservation above RAM is refused (its folded page is the heap's).
+ * mirrors_mapped: bit k set when mirror k (guest k * ram_size) is mapped in
+ * the host window, so host code that does not fold reaches the same bytes.
+ * Does nothing unless RECOMP_EXT_VMA is set. Returns 1 when live. */
+int guest_vmem_init_alias(ptrdiff_t offset, uint32_t ram_size, uint32_t mirrors_mapped);
+#endif
 void guest_vmem_shutdown(void);
 
 /* True once guest_vmem_init has succeeded. */

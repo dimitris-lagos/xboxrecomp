@@ -35,6 +35,28 @@ if(RECOMP_PROFILE)
     add_compile_definitions(RECOMP_PROFILE=1)
 endif()
 
+# Folded guest addresses (templates/runtime/recomp_types.h RECOMP_ADDR_MASK):
+# every lifted access becomes base + (address & 0x8FFFFFFF), so the RAM
+# mirrors fold into the low 256 MB and the tiled aperture onto the contiguous
+# window. The step towards a 32-bit host, which cannot hold a 4 GB guest
+# window. Off by default, and off changes nothing. Device registers must then
+# be reached through the MMIO accessors (--mmio-functions): folded, they land
+# in the unmapped 128 MB above the contiguous window and fault, instead of
+# writing into contiguous memory. XBOXRECOMP_ADDR_MASK_CHECK
+# counts what lifted code reaches above RAM and names device sites the list
+# misses. Like RECOMP_PROFILE, the define reaches the runtime through this
+# directory and the generated code through the xboxrecomp target.
+option(XBOXRECOMP_ADDR_MASK "Fold guest addresses with an AND mask (32-bit groundwork)" OFF)
+option(XBOXRECOMP_ADDR_MASK_CHECK "With XBOXRECOMP_ADDR_MASK: census of accesses above RAM" OFF)
+set(_xbr_addr_mask_defs)
+if(XBOXRECOMP_ADDR_MASK)
+    list(APPEND _xbr_addr_mask_defs RECOMP_ADDR_MASK=0x8FFFFFFFu)
+    if(XBOXRECOMP_ADDR_MASK_CHECK)
+        list(APPEND _xbr_addr_mask_defs RECOMP_ADDR_MASK_CHECK=1)
+    endif()
+    add_compile_definitions(${_xbr_addr_mask_defs})
+endif()
+
 # ── Runtime Libraries ─────────────────────────────────────────
 
 # Platform: Win32/NT type vocabulary + POSIX implementation of generic
@@ -95,6 +117,9 @@ list(APPEND XBOXRECOMP_LIBS
 add_library(xboxrecomp INTERFACE)
 if(RECOMP_PROFILE)
     target_compile_definitions(xboxrecomp INTERFACE RECOMP_PROFILE=1)
+endif()
+if(_xbr_addr_mask_defs)
+    target_compile_definitions(xboxrecomp INTERFACE ${_xbr_addr_mask_defs})
 endif()
 if(UNIX AND NOT APPLE)
     # The archives call each other both ways (the APU reaches the kernel's

@@ -81,7 +81,16 @@ void xbox_SetMapSize(size_t bytes)
 static HANDLE g_mapping_handle = NULL;
 
 /* Mirror view pointers for cleanup */
-static void *g_mirror_views[XBOX_NUM_MIRRORS] = {0};
+/* Folded addresses (RECOMP_ADDR_MASK) map the mirrors up to the contiguous
+ * window whatever the RAM size: 31 of them at 64 MB. */
+#if defined(RECOMP_ADDR_MASK)
+#define LAYOUT_MIRRORS_MAX 31
+#else
+#define LAYOUT_MIRRORS_MAX XBOX_NUM_MIRRORS
+#endif
+static void *g_mirror_views[LAYOUT_MIRRORS_MAX] = {0};
+/* Bit m: guest m * g_memory_size is a mapped mirror (bit 0: RAM itself). */
+static uint32_t g_mirrors_mapped;
 
 /* The base view and its 28 mirrors occupy one contiguous span. Reserving that
  * span up front is what makes the mirrors placeable at all: each one sits at
@@ -289,6 +298,11 @@ static void win_settle_placeholders(void)
  * differ from the stock one. */
 static uint64_t ext_vma_span(uint64_t mirror_top)
 {
+#if defined(RECOMP_ADDR_MASK)
+    /* Folded addresses: guest_vmem holds no host range of its own. */
+    (void)mirror_top;
+    return 0;
+#endif
     if (!getenv("RECOMP_EXT_VMA") || mirror_top >= GUEST_VMEM_TOP)
         return 0;
     return GUEST_VMEM_TOP - mirror_top;
@@ -311,6 +325,13 @@ static int layout_num_mirrors(size_t ram_size)
     uint64_t top = (uint64_t)XBOX_TOTAL_RAM * (1u + XBOX_NUM_MIRRORS);
     uint64_t n;
 
+#if defined(RECOMP_ADDR_MASK)
+    /* Folded addresses: every mirror below the contiguous window, so that a
+     * guest_vmem page placed in one is the same bytes folded or not. */
+    n = ram_size ? XBOX_CONTIG_BASE / ram_size : 0;
+    (void)top;
+    return n > 1 ? (int)(n - 1 < LAYOUT_MIRRORS_MAX ? n - 1 : LAYOUT_MIRRORS_MAX) : 0;
+#endif
     if (!getenv("RECOMP_EXT_VMA") || ram_size <= XBOX_TOTAL_RAM)
         return XBOX_NUM_MIRRORS;
     n = top / ram_size;
@@ -1006,6 +1027,82 @@ void xbox_MmioWrite(uint32_t va, int size, uint64_t value)
     default: *(volatile uint64_t *)p = value; break;
     }
 }
+
+#if defined(RECOMP_ADDR_MASK) && defined(_WIN32)
+#include "../platform/mmio_decode.h"
+/* Folded addresses: a device register reached by lifted code outside the
+ * MMIO function list folds to 0xFD000000 & mask (0x8D000000 up with
+ * 0x8FFFFFFF), above the contiguous window, where nothing is mapped. The
+ * access faults; this handler recovers the register's address (the fold only
+ * cleared bits 28-30, which are all set from 0xF0000000 up), services the
+ * instruction through xbox_MmioRead/Write and steps over it, as the device
+ * traps do. So a missing list entry costs a trap, not a crash or a write into
+ * contiguous memory, and each such site is named once. */
+static PVOID s_am_dev_veh;
+static volatile LONG s_am_unlisted;
+#define AM_UNLISTED_SITES 256
+static volatile LONG64 s_am_unlisted_site[AM_UNLISTED_SITES];
+
+static uint64_t am_dev_read(void *dev, uint32_t va, int size)
+{
+    (void)dev;
+    return xbox_MmioRead(va, size);
+}
+
+static void am_dev_write(void *dev, uint32_t va, uint64_t val, int size)
+{
+    (void)dev;
+    xbox_MmioWrite(va, size, val);
+}
+
+static LONG CALLBACK addr_mask_device_veh(PEXCEPTION_POINTERS ep)
+{
+    uintptr_t fault, lo = (uintptr_t)g_memory_offset + 0x80000000u + XBOX_CONTIG_SIZE;
+    uintptr_t hi = (uintptr_t)g_memory_offset + ((uint32_t)(RECOMP_ADDR_MASK)) + 1u;
+    uint32_t va;
+    unsigned i, h;
+
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION
+            || ep->ExceptionRecord->NumberParameters < 2)
+        return EXCEPTION_CONTINUE_SEARCH;
+    fault = (uintptr_t)ep->ExceptionRecord->ExceptionInformation[1];
+    if (fault < lo || fault >= hi)
+        return EXCEPTION_CONTINUE_SEARCH;
+    va = (uint32_t)(fault - (uintptr_t)g_memory_offset) | 0x70000000u;
+    if (va < 0xFD000000u)
+        return EXCEPTION_CONTINUE_SEARCH;
+    InterlockedIncrement(&s_am_unlisted);
+    h = (unsigned)((ep->ContextRecord->Rip >> 2) * 2654435761u) % AM_UNLISTED_SITES;
+    for (i = 0; i < 16; i++) {
+        unsigned k = (h + i) % AM_UNLISTED_SITES;
+        LONG64 rip = (LONG64)ep->ContextRecord->Rip;
+        if (s_am_unlisted_site[k] == rip)
+            break;
+        if (!s_am_unlisted_site[k]
+                && InterlockedCompareExchange64(&s_am_unlisted_site[k], rip, 0) == 0) {
+            fprintf(stderr, "  [ADDRMASK] device register outside the MMIO list: exe+%llX"
+                    " -> 0x%08X (served by a trap)\n",
+                    (unsigned long long)((uintptr_t)rip - (uintptr_t)GetModuleHandleW(NULL)), va);
+            break;
+        }
+    }
+    if (mmio_emulate(ep->ContextRecord, va, NULL, am_dev_read, am_dev_write))
+        return EXCEPTION_CONTINUE_EXECUTION;
+    fprintf(stderr, "  [ADDRMASK] device access at 0x%08X: instruction not decodable\n", va);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void addr_mask_veh_start(void)
+{
+    if (!s_am_dev_veh)
+        s_am_dev_veh = AddVectoredExceptionHandler(1, addr_mask_device_veh);
+}
+
+long xbox_AddrMaskUnlistedTraps(void)
+{
+    return s_am_unlisted;
+}
+#endif
 
 /*
  * Command words the DSP stub completes instantly. A bring-up probe, not a
@@ -3499,6 +3596,99 @@ static void fault_census_start(void)
     s_fc_exe_hi = s_fc_exe_lo + nt->OptionalHeader.SizeOfImage;
     s_fc_veh = AddVectoredExceptionHandler(1, fault_census_veh);
 }
+#if defined(RECOMP_ADDR_MASK) && defined(RECOMP_ADDR_MASK_CHECK)
+/* RECOMP_ADDR_MASK_CHECK: lifted code calls this for every address at or
+ * above 0x08000000 (recomp_types.h recomp_addr_mask_ptr). It counts the
+ * address by class, names the first access of each device site, and returns
+ * the pointer the folded build would use -- except for a device register,
+ * which gets the unfolded one, so the run stays correct while it lists what
+ * the MMIO function list still lacks. The [ADDRMASK] line comes with the
+ * [FAULTS] line. */
+enum { AM_MIRROR, AM_VMEM, AM_CONTIG, AM_TILED, AM_DEVICE, AM_OTHER, AM_CLASSES };
+static const char *const s_am_class[AM_CLASSES] = {
+    "ram-mirror", "vmem", "contiguous", "tiled", "device", "other"
+};
+static volatile LONG64 s_am_n[AM_CLASSES], s_am_total[AM_CLASSES];
+static FcTally s_am_sites[AM_CLASSES];
+#define AM_DEV_SITES 4096
+static volatile LONG64 s_am_dev_site[AM_DEV_SITES];
+static volatile LONG s_am_dev_sites;
+
+static void am_device_site(uintptr_t site, uint32_t va)
+{
+    unsigned h = (unsigned)((site >> 2) * 2654435761u) % AM_DEV_SITES, i;
+    for (i = 0; i < 64; i++) {
+        unsigned k = (h + i) % AM_DEV_SITES;
+        LONG64 was = s_am_dev_site[k];
+        if (was == (LONG64)site)
+            return;
+        if (!was && InterlockedCompareExchange64(&s_am_dev_site[k], (LONG64)site, 0) == 0) {
+            LONG n = InterlockedIncrement(&s_am_dev_sites);
+            fprintf(stderr, "  [ADDRMASK] device site #%ld: exe+%llX -> 0x%08X\n", (long)n,
+                    (unsigned long long)(site - s_fc_exe_lo), va);
+            return;
+        }
+        if (s_am_dev_site[k] == (LONG64)site)
+            return;
+    }
+}
+
+__declspec(noinline) uintptr_t recomp_addr_mask_note(uint32_t a)
+{
+    uintptr_t site = (uintptr_t)_ReturnAddress();
+    int c;
+
+    if (a >= 0xFD000000u)
+        c = AM_DEVICE;
+    else if (a >= XBOX_TILED_BASE)
+        c = a - XBOX_TILED_BASE < XBOX_CONTIG_SIZE ? AM_TILED : AM_OTHER;
+    else if (a >= XBOX_CONTIG_BASE)
+        c = a - XBOX_CONTIG_BASE < XBOX_CONTIG_SIZE ? AM_CONTIG : AM_OTHER;
+    else if (a >= g_memory_size)
+        c = guest_vmem_committed(a, 1) ? AM_VMEM : AM_MIRROR;
+    else
+        return (uintptr_t)a + g_memory_offset;      /* RAM: a mapped size above 128 MB */
+    InterlockedIncrement64(&s_am_n[c]);
+    fc_note(&s_am_sites[c], site);
+    if (c == AM_DEVICE) {
+        am_device_site(site, a);
+        return (uintptr_t)a + g_memory_offset;
+    }
+    return (uintptr_t)(a & (uint32_t)(RECOMP_ADDR_MASK)) + g_memory_offset;
+}
+
+static void addr_mask_report(void)
+{
+    char line[1024];
+    int len = 0, c, j, k;
+    uint64_t key[4];
+    long n4[4];
+    long long any = 0;
+
+    for (c = 0; c < AM_CLASSES; c++) {
+        long long n = (long long)InterlockedExchange64(&s_am_n[c], 0);
+        s_am_total[c] += n;
+        any += n;
+        len += snprintf(line + len, sizeof line - (size_t)len, "%s %s %lld",
+                        c ? "," : "", s_am_class[c], n);
+    }
+    for (c = 0; c < AM_CLASSES; c++) {
+        if ((k = fc_top(&s_am_sites[c], key, n4)) <= 0)
+            continue;
+        len += snprintf(line + len, sizeof line - (size_t)len, "; %s from:", s_am_class[c]);
+        for (j = 0; j < k && len < (int)sizeof line - 40; j++)
+            len += snprintf(line + len, sizeof line - (size_t)len, " exe+%llX x%ld",
+                            (unsigned long long)((uintptr_t)key[j] - s_fc_exe_lo), n4[j]);
+    }
+    fprintf(stderr, "  [ADDRMASK] since the last line:%s; device sites so far %ld;"
+            " heap high-water 0x%08X; run totals: mirror %lld vmem %lld contiguous %lld"
+            " tiled %lld device %lld other %lld%s\n", line, (long)s_am_dev_sites,
+            xbox_HeapHighWater(), s_am_total[AM_MIRROR], s_am_total[AM_VMEM],
+            s_am_total[AM_CONTIG], s_am_total[AM_TILED], s_am_total[AM_DEVICE],
+            s_am_total[AM_OTHER], any ? "" : " (nothing above RAM)");
+}
+#endif
+
 /* The [FAULTS] line: what was counted since the last one. */
 void xbox_FaultCensusReport(void)
 {
@@ -3513,6 +3703,18 @@ void xbox_FaultCensusReport(void)
     long n4[4];
     int k;
 
+#if defined(RECOMP_ADDR_MASK) && defined(RECOMP_ADDR_MASK_CHECK)
+    addr_mask_report();
+#endif
+#if defined(RECOMP_ADDR_MASK)
+    {
+        static long am_last;
+        long am = xbox_AddrMaskUnlistedTraps();
+        if (am != am_last)
+            fprintf(stderr, "  [ADDRMASK] device registers outside the MMIO list since the last line: %ld traps\n", am - am_last);
+        am_last = am;
+    }
+#endif
     for (i = 0; i < FC_KINDS; i++) {
         LONG n = InterlockedExchange(&s_fc_kinds[i], 0);
         total += n;
@@ -3624,6 +3826,34 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
      * at multiples of this, so growing it is what stops a title's
      * above-RAM allocations from aliasing low memory. */
     g_memory_size = g_xbox_map_size ? g_xbox_map_size : g_xbox_total_ram;
+#if defined(RECOMP_ADDR_MASK)
+    /* Folded addresses: RAM must be a power of two no larger than the mask's
+     * RAM half (the mirrors fold onto it), and the contiguous window no larger
+     * than its other half. A larger mapped size (a title that maps past RAM)
+     * cannot be folded this way. */
+    {
+        uint32_t half = ((uint32_t)(RECOMP_ADDR_MASK) & 0x7FFFFFFFu) + 1u;
+        if (!g_memory_size || g_memory_size > half
+                || (g_memory_size & (g_memory_size - 1)) || XBOX_CONTIG_SIZE > half) {
+            fprintf(stderr, "xbox_MemoryLayoutInit: folded addresses (RECOMP_ADDR_MASK"
+                    " 0x%08X) need RAM a power of two up to %u MB and the contiguous"
+                    " window up to %u MB; this run has %zu MB and %u MB\n",
+                    (unsigned)(RECOMP_ADDR_MASK), half >> 20, half >> 20,
+                    g_memory_size >> 20, (unsigned)(XBOX_CONTIG_SIZE >> 20));
+            return FALSE;
+        }
+#if defined(RECOMP_ADDR_MASK_CHECK)
+        const char *census = ", with the census (RECOMP_ADDR_MASK_CHECK)";
+#else
+        const char *census = "";
+#endif
+#if defined(_WIN32)
+        addr_mask_veh_start();
+#endif
+        fprintf(stderr, "  [ADDRMASK] folded guest addresses: base + (address & 0x%08X)%s\n",
+                (unsigned)(RECOMP_ADDR_MASK), census);
+    }
+#endif
 
     /*
      * Create a file mapping backed by the page file.
@@ -4571,6 +4801,8 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
                                                 (LPVOID)mirror_base);
             if (g_mirror_views[m]) {
                 mirrors_ok++;
+                if (m + 1 < 32)
+                    g_mirrors_mapped |= 1u << (m + 1);
             } else {
                 fprintf(stderr, "  Mirror %d: FAILED at %p (error %lu)\n",
                         m + 1, (void *)mirror_base, GetLastError());
@@ -4579,6 +4811,21 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
         fprintf(stderr, "  RAM mirror: %d/%d views mapped (covers %d MB)\n",
                 mirrors_ok, num_mirrors,
                 (int)((mirrors_ok + 1) * g_memory_size / (1024 * 1024)));
+#if defined(RECOMP_ADDR_MASK)
+        /* Folded addresses keep everything below the mask's RAM half as it
+         * is, so the mirrors inside it are part of RAM's folded image (with
+         * 128 MB, guest 0x08000000..0x0FFFFFFF). Without them a folded access
+         * there would miss; say so loudly rather than run wrong. */
+        {
+            uint32_t half = ((uint32_t)(RECOMP_ADDR_MASK) & 0x7FFFFFFFu) + 1u;
+            uint32_t m, need = (uint32_t)(half / g_memory_size);
+            for (m = 1; m < need && m < 32; m++)
+                if (!(g_mirrors_mapped >> m & 1u))
+                    fprintf(stderr, "  [ADDRMASK] WARNING: mirror %u (guest 0x%08X) is inside"
+                            " the folded RAM range but did not map; folded accesses there fault\n",
+                            m, (unsigned)(m * g_memory_size));
+        }
+#endif
     }
 
     /* Guest address space above the mirrors, for titles that ask for a specific
@@ -4607,7 +4854,12 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
                 VirtualFree((LPVOID)host, (SIZE_T)ext, MEM_RELEASE);
 #endif
         }
+#if defined(RECOMP_ADDR_MASK)
+        (void)mirror_top;
+        guest_vmem_init_alias(g_memory_offset, (uint32_t)g_memory_size, g_mirrors_mapped);
+#else
         guest_vmem_init(g_memory_offset, g_memory_size, mirror_top);
+#endif
     }
 
     /*
@@ -4727,7 +4979,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
 void xbox_ProtectMirrorsForDebug(void)
 {
     int n = 0;
-    for (int m = 0; m < XBOX_NUM_MIRRORS; m++) {
+    for (int m = 0; m < LAYOUT_MIRRORS_MAX; m++) {
         DWORD old;
         if (g_mirror_views[m] &&
             VirtualProtect(g_mirror_views[m], g_memory_size,
@@ -4762,7 +5014,7 @@ void xbox_MemoryLayoutShutdown(void)
         g_nv2a_memory = NULL;
     }
     /* Unmap mirror views first */
-    for (int m = 0; m < XBOX_NUM_MIRRORS; m++) {
+    for (int m = 0; m < LAYOUT_MIRRORS_MAX; m++) {
         if (g_mirror_views[m]) {
             UnmapViewOfFile(g_mirror_views[m]);
             g_mirror_views[m] = NULL;
@@ -4898,6 +5150,12 @@ ptrdiff_t xbox_GetMemoryOffset(void)
 /* Not a static initializer: the heap base is only known once the image is
  * loaded (xbox_heap_reset_base, from xbox_MemoryLayoutInit). */
 static uint32_t g_heap_next = 0;
+
+/* The heap's bump pointer: the highest guest address it has handed out. */
+uint32_t xbox_HeapHighWater(void)
+{
+    return g_heap_next;
+}
 
 static void xbox_heap_reset_base(void)
 {

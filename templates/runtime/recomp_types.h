@@ -697,7 +697,36 @@ void recomp_trace_esp(const char *name, const char *tag);
  * uintptr_t cast preserves the overflow bits, landing us 4GB+ past
  * our mapping and causing access violations.
  */
+#if !defined(RECOMP_ADDR_MASK)
 #define XBOX_PTR(addr) ((uintptr_t)(uint32_t)(addr) + g_xbox_mem_offset)
+#else
+/* RECOMP_ADDR_MASK (CMake XBOXRECOMP_ADDR_MASK): fold the guest address
+ * before adding the base, so the host needs only the folded range, not a
+ * 4 GB window -- the groundwork for a 32-bit host. With 0x8FFFFFFF the RAM
+ * wrap mirrors (below 0x80000000) fold into the low 256 MB (RAM and its first
+ * mirrors), and the contiguous window (0x80000000) and the tiled aperture
+ * (0xF0000000, its alias) fold onto the contiguous window. Every one of those
+ * already holds the same bytes as its folded address in the 64-bit window, so
+ * the fold changes nothing there. Device registers (0xFD000000 up) fold into
+ * the unmapped space above the contiguous window (0x8D000000 up) and fault:
+ * lifted code must reach them through MEMIOn (--mmio-functions).
+ * RECOMP_ADDR_MASK_CHECK counts what lifted code reaches
+ * above RAM by class, and serves a device address unfolded, naming the site,
+ * so a run lists the functions the MMIO list is missing. */
+#define RECOMP_GUEST_FOLD(addr) ((uint32_t)(addr) & (uint32_t)(RECOMP_ADDR_MASK))
+#if defined(RECOMP_ADDR_MASK_CHECK)
+uintptr_t recomp_addr_mask_note(uint32_t addr);
+static inline uintptr_t recomp_addr_mask_ptr(uint32_t a, uintptr_t base)
+{
+    if (a >= 0x08000000u)
+        return recomp_addr_mask_note(a);
+    return (uintptr_t)a + base;
+}
+#define XBOX_PTR(addr) recomp_addr_mask_ptr((uint32_t)(addr), (uintptr_t)g_xbox_mem_offset)
+#else
+#define XBOX_PTR(addr) ((uintptr_t)RECOMP_GUEST_FOLD(addr) + g_xbox_mem_offset)
+#endif
+#endif
 
 /** Read/write N bytes at a flat Xbox memory address. */
 #define MEM8(addr)   (*(volatile uint8_t  *)XBOX_PTR(addr))
@@ -2453,7 +2482,13 @@ void recomp_unimpl(const char *text, uint32_t va);
  * inline helpers above keep the global form they were defined with. */
 #if defined(RECOMP_GENERATED_CODE) && defined(RECOMP_REG_CACHE)
 #undef XBOX_PTR
+#if !defined(RECOMP_ADDR_MASK)
 #define XBOX_PTR(addr) ((uintptr_t)(uint32_t)(addr) + _rmb)
+#elif defined(RECOMP_ADDR_MASK_CHECK)
+#define XBOX_PTR(addr) recomp_addr_mask_ptr((uint32_t)(addr), _rmb)
+#else
+#define XBOX_PTR(addr) ((uintptr_t)RECOMP_GUEST_FOLD(addr) + _rmb)
+#endif
 #define RECOMP_MEMBASE_DECL const uintptr_t _rmb = (uintptr_t)g_xbox_mem_offset; (void)_rmb
 #endif
 
