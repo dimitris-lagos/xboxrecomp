@@ -893,6 +893,7 @@ static float voice_step_envelope(MCPXAPUState *d, uint16_t v, uint32_t reg_0,
 struct VpVoiceStat {
     uint32_t frames, zc;
     double   sq;
+    double   outsq[2];      /* what reached the speaker bins 0-9, left/right fed */
     float    last, ea, rate;
     uint32_t addr, fmt;
     uint16_t vol0, vol1;
@@ -1059,7 +1060,10 @@ static void vp_stat_report(void)
                     l1[0], g[0][0], g[0][1], g[0][2], g[0][3],
                     l1[1], g[1][0], g[1][1], g[1][2], g[1][3]);
         }
+        fprintf(stderr, "[APU-VSTAT]   v=%u out rms %.0f/%.0f (speaker bins, after volume and HRTF)\n",
+                v, sqrt(s->outsq[0] / s->frames) * 32768.0, sqrt(s->outsq[1] / s->frames) * 32768.0);
         s->frames = 0; s->zc = 0; s->sq = 0;
+        s->outsq[0] = s->outsq[1] = 0;
     }
 }
 
@@ -2052,6 +2056,15 @@ static void voice_process(MCPXAPUState *d,
         for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
             mixbins[bin[b]][i] +=
                 (g0 + step * (i + 1)) * samples[i][ch];
+        }
+        if (s_vstat_on > 0 && bin[b] <= 9) {
+            /* Speaker feeds (bins 0-9): even left, odd right. */
+            double e = 0;
+            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+                float y = (g0 + step * (i + 1)) * samples[i][ch];
+                e += (double)y * y;
+            }
+            s_vstat[v].outsq[bin[b] & 1] += e;
         }
     }
     d->vp.filters[v].gain_valid = true;
