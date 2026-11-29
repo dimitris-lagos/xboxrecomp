@@ -103,9 +103,16 @@ static int bridge_va_mapped(uint32_t va, uint32_t bytes)
         return 1;
     /* The tiled aperture: physical memory again, where titles keep textures
      * and read files straight into them. */
+#if defined(RECOMP_ADDR_MASK) && (UINTPTR_MAX == 0xFFFFFFFFu)
+    /* Allow access to the folded tiled aperture on 32-bit hosts. */
+    if (va >= XBOX_TILED_BASE
+        && end <= (uint64_t)XBOX_TILED_BASE + XBOX_CONTIG_SIZE)
+        return 1;
+#else
     if (va >= XBOX_TILED_BASE
         && end <= (uint64_t)XBOX_TILED_BASE + xbox_GetTiledApertureSize())
         return 1;
+#endif
     /* Committed pages above the RAM mirrors (RECOMP_EXT_VMA): memory a title
      * reserved there is as much its own as heap memory is. */
     return guest_vmem_committed(va, bytes);
