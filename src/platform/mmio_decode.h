@@ -33,10 +33,32 @@
 #if defined(_WIN32)
 #include <windows.h>
 
+/* The instruction pointer: CONTEXT exposes it as Rip on x86-64 and as Eip on
+ * 32-bit x86, so the decoder reads and advances it only through this macro. */
+#if defined(_M_IX86)
+#define MMIO_CTX_IP(c) ((c)->Eip)
+#else
+#define MMIO_CTX_IP(c) ((c)->Rip)
+#endif
+
 /* Service one register access. dev is passed straight back to the callbacks. */
 typedef uint64_t (*mmio_read_fn)(void *dev, uint32_t off, int size);
 typedef void     (*mmio_write_fn)(void *dev, uint32_t off, uint64_t val, int size);
 
+#if defined(_M_IX86)
+/* 32-bit x86: eight registers, fields are DWORD, so hand out a DWORD *
+ * rather than a uint64_t *; there are no registers 8..15. */
+static inline DWORD *mmio_ctx_reg(PCONTEXT c, int reg)
+{
+    switch (reg & 0xF) {
+    case 0:  return &c->Eax;   case 1:  return &c->Ecx;
+    case 2:  return &c->Edx;   case 3:  return &c->Ebx;
+    case 4:  return &c->Esp;   case 5:  return &c->Ebp;
+    case 6:  return &c->Esi;   case 7:  return &c->Edi;
+    default: return NULL;
+    }
+}
+#else
 static inline uint64_t *mmio_ctx_reg(PCONTEXT c, int reg)
 {
     switch (reg & 0xF) {
@@ -51,6 +73,7 @@ static inline uint64_t *mmio_ctx_reg(PCONTEXT c, int reg)
     default: return NULL;
     }
 }
+#endif
 
 static inline int mmio_modrm_len(const uint8_t *ip, int rex_b)
 {
@@ -111,7 +134,33 @@ static inline uint64_t mmio_alu(PCONTEXT ctx, int op, uint64_t a, uint64_t b,
 }
 
 /* A general register at an operand width. Without a REX prefix, byte
- * registers 4-7 are AH, CH, DH and BH -- bits 15:8 of registers 0-3. */
+ * registers 4-7 are AH, CH, DH and BH -- bits 15:8 of registers 0-3. On
+ * 32-bit x86 there is no REX, so that byte rule always applies at size 1. */
+#if defined(_M_IX86)
+static inline uint64_t mmio_get_reg(PCONTEXT c, int reg, int size, int has_rex)
+{
+    if (size == 1 && !has_rex && reg >= 4 && reg < 8)
+        return ((*mmio_ctx_reg(c, reg - 4) >> 8) & 0xFF);
+    return ((uint64_t)*mmio_ctx_reg(c, reg) & mmio_size_mask(size));
+}
+
+/* Write with 32-bit width rules: a 32-bit write replaces the register
+ * outright, an 8- or 16-bit write merges into what was there. */
+static inline void mmio_set_reg(PCONTEXT c, int reg, uint64_t v, int size,
+                                int has_rex)
+{
+    DWORD *d;
+    if (size == 1 && !has_rex && reg >= 4 && reg < 8) {
+        d  = mmio_ctx_reg(c, reg - 4);
+        *d = (DWORD)((*d & ~0xFF00u) | ((v & 0xFF) << 8));
+        return;
+    }
+    d = mmio_ctx_reg(c, reg);
+    if (size == 1)      *d = (DWORD)((*d & ~0xFFu)   | (v & 0xFF));
+    else if (size == 2) *d = (DWORD)((*d & ~0xFFFFu) | (v & 0xFFFF));
+    else                *d = (DWORD)(v & 0xFFFFFFFFu);
+}
+#else
 static inline uint64_t mmio_get_reg(PCONTEXT c, int reg, int size, int has_rex)
 {
     if (size == 1 && !has_rex && reg >= 4 && reg < 8)
@@ -136,6 +185,7 @@ static inline void mmio_set_reg(PCONTEXT c, int reg, uint64_t v, int size,
     else if (size == 4) *d = v & 0xFFFFFFFFULL;
     else                *d = v;
 }
+#endif
 
 /* The immediate of an instruction whose operand size is `size`: imm8 for byte
  * forms, imm16 under a 66 prefix, otherwise imm32 sign-extended (REX.W). */
@@ -162,7 +212,7 @@ static inline uint64_t mmio_imm(const uint8_t *p, int size, int *len)
 static inline int mmio_emulate(PCONTEXT ctx, uint32_t off, void *dev,
                                mmio_read_fn rd, mmio_write_fn wr)
 {
-    const uint8_t *ip = (const uint8_t *)ctx->Rip;
+    const uint8_t *ip = (const uint8_t *)MMIO_CTX_IP(ctx);
     int prefix = 0, has66 = 0, rex = 0, has_rex = 0;
     const uint8_t *op;
     int size, rex_w, rex_r, rex_b, mlen, reg, ilen, alu;
@@ -175,7 +225,11 @@ static inline int mmio_emulate(PCONTEXT ctx, uint32_t off, void *dev,
         uint8_t b = ip[prefix];
         if (b == 0x66)                   { has66 = 1; prefix++; }
         else if (b == 0xF2 || b == 0xF3) { prefix++; }
+#if !defined(_M_IX86)
+        /* 32-bit x86 has no REX prefixes: bytes 0x40-0x4F are the one-byte
+         * INC/DEC opcodes, so they must not be skipped as prefixes here. */
         else if (b >= 0x40 && b <= 0x4F) { rex = b; has_rex = 1; prefix++; }
+#endif
         else break;
     }
     rex_w = has_rex && (rex & 0x08);
@@ -207,7 +261,7 @@ static inline int mmio_emulate(PCONTEXT ctx, uint32_t off, void *dev,
             if (alu != MMIO_ALU_CMP)
                 wr(dev, off, v, size);
         }
-        ctx->Rip += prefix + 1 + mlen;
+        MMIO_CTX_IP(ctx) += prefix + 1 + mlen;
         return 1;
     }
 
@@ -217,7 +271,7 @@ static inline int mmio_emulate(PCONTEXT ctx, uint32_t off, void *dev,
         mlen = mmio_modrm_len(op + 1, rex_b);
         reg  = ((op[1] >> 3) & 7) | (rex_r ? 8 : 0);
         wr(dev, off, mmio_get_reg(ctx, reg, size, has_rex), size);
-        ctx->Rip += prefix + 1 + mlen;
+        MMIO_CTX_IP(ctx) += prefix + 1 + mlen;
         return 1;
 
     case 0xC6: case 0xC7:                            /* MOV r/m, imm         */
@@ -225,7 +279,7 @@ static inline int mmio_emulate(PCONTEXT ctx, uint32_t off, void *dev,
         mlen = mmio_modrm_len(op + 1, rex_b);
         imm  = mmio_imm(op + 1 + mlen, size, &ilen);
         wr(dev, off, imm & mmio_size_mask(size), size);
-        ctx->Rip += prefix + 1 + mlen + ilen;
+        MMIO_CTX_IP(ctx) += prefix + 1 + mlen + ilen;
         return 1;
 
     case 0x8A: case 0x8B:                            /* MOV r, r/m   (read)  */
@@ -233,7 +287,7 @@ static inline int mmio_emulate(PCONTEXT ctx, uint32_t off, void *dev,
         mlen = mmio_modrm_len(op + 1, rex_b);
         reg  = ((op[1] >> 3) & 7) | (rex_r ? 8 : 0);
         mmio_set_reg(ctx, reg, rd(dev, off, size), size, has_rex);
-        ctx->Rip += prefix + 1 + mlen;
+        MMIO_CTX_IP(ctx) += prefix + 1 + mlen;
         return 1;
 
     case 0x84: case 0x85:                            /* TEST r/m, r          */
@@ -242,7 +296,7 @@ static inline int mmio_emulate(PCONTEXT ctx, uint32_t off, void *dev,
         reg  = ((op[1] >> 3) & 7) | (rex_r ? 8 : 0);
         mmio_alu(ctx, MMIO_ALU_TEST, rd(dev, off, size),
                  mmio_get_reg(ctx, reg, size, has_rex), size);
-        ctx->Rip += prefix + 1 + mlen;
+        MMIO_CTX_IP(ctx) += prefix + 1 + mlen;
         return 1;
 
     case 0x80: case 0x81: case 0x83:                 /* group 1 r/m, imm     */
@@ -260,7 +314,7 @@ static inline int mmio_emulate(PCONTEXT ctx, uint32_t off, void *dev,
         v = mmio_alu(ctx, alu, rd(dev, off, size), imm, size);
         if (alu != MMIO_ALU_CMP)
             wr(dev, off, v, size);
-        ctx->Rip += prefix + 1 + mlen + ilen;
+        MMIO_CTX_IP(ctx) += prefix + 1 + mlen + ilen;
         return 1;
 
     case 0xF6: case 0xF7:                            /* TEST r/m, imm        */
@@ -270,7 +324,7 @@ static inline int mmio_emulate(PCONTEXT ctx, uint32_t off, void *dev,
         mlen = mmio_modrm_len(op + 1, rex_b);
         imm  = mmio_imm(op + 1 + mlen, size, &ilen);
         mmio_alu(ctx, MMIO_ALU_TEST, rd(dev, off, size), imm, size);
-        ctx->Rip += prefix + 1 + mlen + ilen;
+        MMIO_CTX_IP(ctx) += prefix + 1 + mlen + ilen;
         return 1;
 
     case 0x0F:
@@ -280,7 +334,7 @@ static inline int mmio_emulate(PCONTEXT ctx, uint32_t off, void *dev,
             reg   = ((op[2] >> 3) & 7) | (rex_r ? 8 : 0);
             mmio_set_reg(ctx, reg, rd(dev, off, s) & mmio_size_mask(s),
                          rex_w ? 8 : (has66 ? 2 : 4), 1);
-            ctx->Rip += prefix + 2 + mlen;
+            MMIO_CTX_IP(ctx) += prefix + 2 + mlen;
             return 1;
         }
         return 0;

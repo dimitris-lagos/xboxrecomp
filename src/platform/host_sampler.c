@@ -177,6 +177,7 @@ static void sampler_refresh_threads(void)
 }
 
 #ifdef _MSC_VER
+#if defined(_M_X64) || defined(_M_AMD64)
 /* The return addresses above a stopped thread's context, walked from a copy
  * of its registers after it runs again: unwinding while it is stopped could
  * wait on a lock it holds (the loader's function tables). Its stack may
@@ -203,6 +204,33 @@ static int sampler_unwind(CONTEXT *c, uint64_t *pc, int max)
     }
     return n;
 }
+#elif defined(_M_IX86)
+/* x86 has no unwind tables to consult, so the walk follows the EBP frame
+ * chain instead: each frame keeps the caller's frame pointer at [fp] and
+ * the return address at [fp + 4]. Only aligned, above-the-current reads
+ * are taken, and the SEH clause catches the rest -- a bad read just ends
+ * the walk, as above. */
+static int sampler_unwind(CONTEXT *c, uint64_t *pc, int max)
+{
+    int n = 0;
+    DWORD p = c->Eip, fp = c->Ebp;
+    __try {
+        while (n < max && p) {
+            DWORD next;
+            pc[n++] = p;
+            if (!fp || (fp & 3))
+                break;
+            next = ((DWORD *)fp)[0];
+            if (next <= fp)
+                break;
+            p = ((DWORD *)fp)[1];
+            fp = next;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return n;
+}
+#endif
 #endif
 
 static void sampler_write(DWORD seconds)
@@ -280,7 +308,11 @@ static DWORD WINAPI sampler_thread(LPVOID arg)
                 continue;                      /* ended */
             c.ContextFlags = s_thr[t].stack ? (CONTEXT_CONTROL | CONTEXT_INTEGER) : CONTEXT_CONTROL;
             if (GetThreadContext(s_thr[t].h, &c))
+#if defined(_M_X64) || defined(_M_AMD64)
                 addr = c.Rip;
+#elif defined(_M_IX86)
+                addr = c.Eip;
+#endif
             ResumeThread(s_thr[t].h);
             if (!addr)
                 continue;

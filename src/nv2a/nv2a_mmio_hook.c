@@ -86,7 +86,7 @@ static void nv2a_hook_wr(void *dev, uint32_t off, uint64_t v, int size)
 
 static bool decode_and_handle(PCONTEXT ctx, uint32_t mmio_offset, int is_write)
 {
-    const uint8_t *ip = (const uint8_t *)ctx->Rip;
+    const uint8_t *ip = (const uint8_t *)MMIO_CTX_IP(ctx);
     NV2AState *nv2a = nv2a_get_state();
 
     (void)is_write;
@@ -98,7 +98,7 @@ static bool decode_and_handle(PCONTEXT ctx, uint32_t mmio_offset, int is_write)
     g_mmio_decode_fail++;
     if (g_mmio_decode_fail <= 20) {
         fprintf(stderr, "[NV2A] MMIO decode fail at RIP=%p: %02X %02X %02X %02X %02X %02X\n",
-                (void*)ctx->Rip, ip[0], ip[1], ip[2], ip[3], ip[4], ip[5]);
+                (void*)MMIO_CTX_IP(ctx), ip[0], ip[1], ip[2], ip[3], ip[4], ip[5]);
         fflush(stderr);
     }
     return false;

@@ -1072,10 +1072,10 @@ static LONG CALLBACK addr_mask_device_veh(PEXCEPTION_POINTERS ep)
     if (va < 0xFD000000u)
         return EXCEPTION_CONTINUE_SEARCH;
     InterlockedIncrement(&s_am_unlisted);
-    h = (unsigned)((ep->ContextRecord->Rip >> 2) * 2654435761u) % AM_UNLISTED_SITES;
+    h = (unsigned)((MMIO_CTX_IP(ep->ContextRecord) >> 2) * 2654435761u) % AM_UNLISTED_SITES;
     for (i = 0; i < 16; i++) {
         unsigned k = (h + i) % AM_UNLISTED_SITES;
-        LONG64 rip = (LONG64)ep->ContextRecord->Rip;
+        LONG64 rip = (LONG64)MMIO_CTX_IP(ep->ContextRecord);
         if (s_am_unlisted_site[k] == rip)
             break;
         if (!s_am_unlisted_site[k]
@@ -3542,7 +3542,7 @@ static PVOID s_fc_veh;
 static LONG CALLBACK fault_census_veh(PEXCEPTION_POINTERS ep)
 {
     DWORD code = ep->ExceptionRecord->ExceptionCode;
-    uintptr_t rip = (uintptr_t)ep->ContextRecord->Rip;
+    uintptr_t rip = (uintptr_t)MMIO_CTX_IP(ep->ContextRecord);
     int kind;
 
     switch (code) {

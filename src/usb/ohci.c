@@ -1522,7 +1522,7 @@ int xbox_OhciHandleMmio(void *ctx, uint32_t xbox_va)
     ok = mmio_emulate((PCONTEXT)ctx, xbox_va - hc->base, hc,
                       ohci_read_split, ohci_write_split);
     if (!ok && hc->decode_fail++ < 20) {
-        const uint8_t *ip = (const uint8_t *)((PCONTEXT)ctx)->Rip;
+        const uint8_t *ip = (const uint8_t *)MMIO_CTX_IP((PCONTEXT)ctx);
         fprintf(stderr, "  [OHCI%d] undecoded access at +0x%03X: "
                         "%02X %02X %02X %02X %02X %02X\n",
                 hc->index, xbox_va - hc->base,
