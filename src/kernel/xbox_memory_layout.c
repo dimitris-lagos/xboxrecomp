@@ -355,6 +355,18 @@ static void *layout_map_view(HANDLE mapping, size_t size, void *addr)
     return MapViewOfFileEx(mapping, FILE_MAP_ALL_ACCESS, 0, 0, size, addr);
 }
 
+/* 1 when guest VA .. VA+size maps to a host address below the top of the host space
+ * (always on a 64-bit host; on a 32-bit host the top Xbox windows wrap). */
+static int layout_va_fits(uint32_t va, size_t size)
+{
+#if UINTPTR_MAX == 0xFFFFFFFFu
+    return (uint64_t)va + (uint64_t)size + (uint64_t)(uintptr_t)g_memory_offset <= (uint64_t)UINTPTR_MAX + 1;
+#else
+    (void)va; (void)size;
+    return 1;
+#endif
+}
+
 /* Commit zeroed read-write memory at a fixed host address. Same split as
  * layout_map_view. Replace the placeholder with a reservation, then commit it.
  * Two steps, because MEM_COMMIT together with MEM_REPLACE_PLACEHOLDER is not
@@ -4534,8 +4546,12 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
      * emulating NV2A. Nothing has needed that yet.
      */
     {
+        int nv2a_at_base = layout_va_fits(XBOX_NV2A_BASE, XBOX_NV2A_SIZE);
         uintptr_t nv2a_native = XBOX_NV2A_BASE + g_memory_offset;
-        g_nv2a_memory = layout_commit_at((LPVOID)nv2a_native, XBOX_NV2A_SIZE);
+        const char *nv2a_where = nv2a_at_base ? "" : " (32-bit host: not at base + VA)";
+        g_nv2a_memory = nv2a_at_base
+            ? layout_commit_at((LPVOID)nv2a_native, XBOX_NV2A_SIZE)
+            : VirtualAlloc(NULL, XBOX_NV2A_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         /* The pushbuffer survey rides on the same poll, so either
          * variable arms it. */
         s_nv2a_trace_kicks = getenv("RECOMP_NV2A_TRACE") != NULL;
@@ -4544,12 +4560,12 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
                     || getenv("RECOMP_PB_EXEC") != NULL;
         if (g_nv2a_memory) {
             fprintf(stderr, "  NV2A register aperture: %u MB at Xbox VA "
-                    "0x%08X (zeroed, no register semantics)\n",
-                    XBOX_NV2A_SIZE / (1024 * 1024), XBOX_NV2A_BASE);
+                    "0x%08X (zeroed, no register semantics)%s\n",
+                    XBOX_NV2A_SIZE / (1024 * 1024), XBOX_NV2A_BASE, nv2a_where);
         } else {
             fprintf(stderr, "  WARNING: NV2A aperture at 0x%08X failed "
-                    "(error %lu); D3D register access will fault\n",
-                    XBOX_NV2A_BASE, GetLastError());
+                    "(error %lu); D3D register access will fault%s\n",
+                    XBOX_NV2A_BASE, GetLastError(), nv2a_where);
         }
     }
 
@@ -4575,8 +4591,12 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
      * emulating the device.
      */
     {
+        int mcpx_at_base = layout_va_fits(XBOX_MCPX_BASE, XBOX_MCPX_SIZE);
         uintptr_t mcpx_native = XBOX_MCPX_BASE + g_memory_offset;
-        g_mcpx_memory = layout_commit_at((LPVOID)mcpx_native, XBOX_MCPX_SIZE);
+        const char *mcpx_where = mcpx_at_base ? "" : " (32-bit host: not at base + VA)";
+        g_mcpx_memory = mcpx_at_base
+            ? layout_commit_at((LPVOID)mcpx_native, XBOX_MCPX_SIZE)
+            : VirtualAlloc(NULL, XBOX_MCPX_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         g_mcpx_regs = g_mcpx_memory;
         if (g_mcpx_memory) {
             /* AC'97 codec ready.
@@ -4650,29 +4670,31 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
                         XBOX_MCPX_BASE + MCPX_AC97_CODEC_STATUS);
             }
             fprintf(stderr, "  MCPX device aperture: %u MB at Xbox VA "
-                    "0x%08X (APU/AC97/USB/NIC, zeroed)\n",
-                    XBOX_MCPX_SIZE / (1024 * 1024), XBOX_MCPX_BASE);
+                    "0x%08X (APU/AC97/USB/NIC, zeroed)%s\n",
+                    XBOX_MCPX_SIZE / (1024 * 1024), XBOX_MCPX_BASE, mcpx_where);
         } else {
             fprintf(stderr, "  WARNING: MCPX aperture at 0x%08X failed "
-                    "(error %lu); USB/audio register access will fault\n",
-                    XBOX_MCPX_BASE, GetLastError());
+                    "(error %lu); USB/audio register access will fault%s\n",
+                    XBOX_MCPX_BASE, GetLastError(), mcpx_where);
         }
     }
 
     /* Flash ROM aperture -- see XBOX_FLASH_BASE for why. */
     {
+        int flash_at_base = layout_va_fits(XBOX_FLASH_BASE, XBOX_FLASH_SIZE);
         uintptr_t flash_native = XBOX_FLASH_BASE + g_memory_offset;
-
-        g_flash_memory = layout_commit_at((LPVOID)flash_native,
-                                          XBOX_FLASH_SIZE);
+        const char *flash_where = flash_at_base ? "" : " (32-bit host: not at base + VA)";
+        g_flash_memory = flash_at_base
+            ? layout_commit_at((LPVOID)flash_native, XBOX_FLASH_SIZE)
+            : VirtualAlloc(NULL, XBOX_FLASH_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         if (g_flash_memory) {
             fprintf(stderr, "  Flash ROM aperture: %u MB at Xbox VA "
-                    "0x%08X (zeroed, not a real BIOS image)\n",
-                    XBOX_FLASH_SIZE / (1024 * 1024), XBOX_FLASH_BASE);
+                    "0x%08X (zeroed, not a real BIOS image)%s\n",
+                    XBOX_FLASH_SIZE / (1024 * 1024), XBOX_FLASH_BASE, flash_where);
         } else {
             fprintf(stderr, "  WARNING: flash aperture at 0x%08X failed "
-                    "(error %lu); a title reading flash will fault\n",
-                    XBOX_FLASH_BASE, GetLastError());
+                    "(error %lu); a title reading flash will fault%s\n",
+                    XBOX_FLASH_BASE, GetLastError(), flash_where);
         }
     }
 
@@ -4878,6 +4900,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
     {
         uintptr_t tiled_native = XBOX_TILED_BASE + g_memory_offset;
         size_t tiled_size = xbox_TiledApertureSize();
+
         /* A view of the CONTIGUOUS window, not of RAM.
          *
          * On hardware all three -- physical P, 0x80000000+P and 0xF0000000+P
@@ -4897,59 +4920,71 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
          * texture at 0x81C63000, and the sampler read zeros: 1.8 billion black
          * pixels rasterised, perfectly, from an empty texture.
          */
-        if (tiled_size > XBOX_CONTIG_SIZE)
-            tiled_size = XBOX_CONTIG_SIZE;
-        g_tiled_view = g_contig_mapping
-            ? layout_map_view(g_contig_mapping, tiled_size,
-                              (LPVOID)tiled_native)
-            : NULL;
-        g_tiled_size = g_tiled_view ? tiled_size : 0;
-        /* Write tracking for GPU back ends (guest_dirty.h) over the
-         * contiguous window and this alias of it. Nothing is protected
-         * until a back end watches a range. */
-        if (g_contig_memory == (void *)(uintptr_t)(XBOX_CONTIG_BASE + g_memory_offset))
-            guest_dirty_init(g_contig_memory, XBOX_CONTIG_SIZE, g_tiled_view, g_tiled_size);
-        if (g_tiled_view) {
-            /* Prove the alias rather than assert it. Everything the title
-             * renders goes through this window and is read back through the
-             * physical address, so if the two are not the same bytes the GPU
-             * sees empty buffers and the screen stays black -- with nothing
-             * anywhere to say why. One write and one read turns that into a
-             * startup line. Only when the contiguous window is where it
-             * should be: if it fell back or failed, reading it would fault. */
-            if (g_contig_memory !=
-                    (void *)(uintptr_t)(XBOX_CONTIG_BASE + g_memory_offset)) {
-                fprintf(stderr, "  WARNING: tiled aperture alias not checked:"
-                        " contiguous window is not mapped\n");
-            } else {
-                volatile uint32_t *via_tiled =
-                    (volatile uint32_t *)((uintptr_t)(XBOX_TILED_BASE + 0x1000)
-                                          + g_memory_offset);
-                volatile uint32_t *via_contig =
-                    (volatile uint32_t *)((uintptr_t)(XBOX_CONTIG_BASE + 0x1000)
-                                          + g_memory_offset);
-                uint32_t saved = *via_contig;
-
-                *via_tiled = 0xA5C30F17u;
-                if (*via_contig != 0xA5C30F17u)
-                    fprintf(stderr, "  WARNING: tiled aperture does NOT alias"
-                            " the contiguous window (wrote A5C30F17, read"
-                            " %08X) -- the GPU will sample empty textures\n",
-                            *via_contig);
-                else
-                    fprintf(stderr, "  Tiled aperture alias verified"
-                            " (tiled 0x%08X == contiguous 0x%08X)\n",
-                            XBOX_TILED_BASE, XBOX_CONTIG_BASE);
-                *via_contig = saved;
-            }
-            fprintf(stderr, "  Tiled aperture: %u MB at Xbox VA 0x%08X"
-                    " (aliases the contiguous window)\n",
-                    (unsigned)(g_memory_size / (1024 * 1024)),
-                    XBOX_TILED_BASE);
+        if (!layout_va_fits(XBOX_TILED_BASE, tiled_size)) {
+            /* On 32-bit host the top Xbox windows wrap around, so don't map
+             * the tiled aperture at base + VA. Fold it onto the contiguous
+             * window later. */
+            g_tiled_view = NULL;
+            g_tiled_size = 0;
+            if (g_contig_memory == (void *)(uintptr_t)(XBOX_CONTIG_BASE + g_memory_offset))
+                guest_dirty_init(g_contig_memory, XBOX_CONTIG_SIZE, NULL, 0);
+            fprintf(stderr, "  Tiled aperture: not mapped on a 32-bit host"
+                    " (folded onto the contiguous window)\n");
         } else {
-            fprintf(stderr, "  WARNING: tiled aperture at 0x%08X failed"
-                    " (error %lu); rendering writes will fault\n",
-                    XBOX_TILED_BASE, GetLastError());
+            if (tiled_size > XBOX_CONTIG_SIZE)
+                tiled_size = XBOX_CONTIG_SIZE;
+            g_tiled_view = g_contig_mapping
+                ? layout_map_view(g_contig_mapping, tiled_size,
+                                  (LPVOID)tiled_native)
+                : NULL;
+            g_tiled_size = g_tiled_view ? tiled_size : 0;
+            /* Write tracking for GPU back ends (guest_dirty.h) over the
+             * contiguous window and this alias of it. Nothing is protected
+             * until a back end watches a range. */
+            if (g_contig_memory == (void *)(uintptr_t)(XBOX_CONTIG_BASE + g_memory_offset))
+                guest_dirty_init(g_contig_memory, XBOX_CONTIG_SIZE, g_tiled_view, g_tiled_size);
+            if (g_tiled_view) {
+                /* Prove the alias rather than assert it. Everything the title
+                 * renders goes through this window and is read back through the
+                 * physical address, so if the two are not the same bytes the GPU
+                 * sees empty buffers and the screen stays black -- with nothing
+                 * anywhere to say why. One write and one read turns that into a
+                 * startup line. Only when the contiguous window is where it
+                 * should be: if it fell back or failed, reading it would fault. */
+                if (g_contig_memory !=
+                        (void *)(uintptr_t)(XBOX_CONTIG_BASE + g_memory_offset)) {
+                    fprintf(stderr, "  WARNING: tiled aperture alias not checked:"
+                            " contiguous window is not mapped\n");
+                } else {
+                    volatile uint32_t *via_tiled =
+                        (volatile uint32_t *)((uintptr_t)(XBOX_TILED_BASE + 0x1000)
+                                              + g_memory_offset);
+                    volatile uint32_t *via_contig =
+                        (volatile uint32_t *)((uintptr_t)(XBOX_CONTIG_BASE + 0x1000)
+                                              + g_memory_offset);
+                    uint32_t saved = *via_contig;
+
+                    *via_tiled = 0xA5C30F17u;
+                    if (*via_contig != 0xA5C30F17u)
+                        fprintf(stderr, "  WARNING: tiled aperture does NOT alias"
+                                " the contiguous window (wrote A5C30F17, read"
+                                " %08X) -- the GPU will sample empty textures\n",
+                                *via_contig);
+                    else
+                        fprintf(stderr, "  Tiled aperture alias verified"
+                                " (tiled 0x%08X == contiguous 0x%08X)\n",
+                                XBOX_TILED_BASE, XBOX_CONTIG_BASE);
+                    *via_contig = saved;
+                }
+                fprintf(stderr, "  Tiled aperture: %u MB at Xbox VA 0x%08X"
+                        " (aliases the contiguous window)\n",
+                        (unsigned)(g_memory_size / (1024 * 1024)),
+                        XBOX_TILED_BASE);
+            } else {
+                fprintf(stderr, "  WARNING: tiled aperture at 0x%08X failed"
+                        " (error %lu); rendering writes will fault\n",
+                        XBOX_TILED_BASE, GetLastError());
+            }
         }
     }
 
