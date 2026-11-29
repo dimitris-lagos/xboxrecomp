@@ -1009,6 +1009,34 @@ static int mmio_direct(uint32_t va, int size, int is_write, uint64_t *val)
     return ok;
 }
 
+/* Host pointer for a guest VA. On a 32-bit host the device apertures that did
+ * not fit at base + BASE live at their own pointers (g_nv2a_memory and
+ * friends); everything else folds with RECOMP_ADDR_MASK on such a host, or
+ * is base + va -- exactly what base + va was before on every 64-bit build. */
+uintptr_t xbox_GuestHostAddress(uint32_t va)
+{
+    uintptr_t base = (uintptr_t)g_memory_offset;
+
+    if (g_nv2a_memory && va >= XBOX_NV2A_BASE
+            && va - XBOX_NV2A_BASE < XBOX_NV2A_SIZE
+            && g_nv2a_memory != (void *)(base + XBOX_NV2A_BASE))
+        return (uintptr_t)g_nv2a_memory + (va - XBOX_NV2A_BASE);
+    if (g_mcpx_memory && va >= XBOX_MCPX_BASE
+            && va - XBOX_MCPX_BASE < XBOX_MCPX_SIZE
+            && g_mcpx_memory != (void *)(base + XBOX_MCPX_BASE))
+        return (uintptr_t)g_mcpx_memory + (va - XBOX_MCPX_BASE);
+    if (g_flash_memory && va >= XBOX_FLASH_BASE
+            && va - XBOX_FLASH_BASE < XBOX_FLASH_SIZE
+            && g_flash_memory != (void *)(base + XBOX_FLASH_BASE))
+        return (uintptr_t)g_flash_memory + (va - XBOX_FLASH_BASE);
+#if defined(RECOMP_ADDR_MASK)
+#if UINTPTR_MAX == 0xFFFFFFFFu
+    return base + (va & (uint32_t)RECOMP_ADDR_MASK);
+#endif
+#endif
+    return base + va;
+}
+
 uint64_t xbox_MmioRead(uint32_t va, int size)
 {
     uint64_t v = 0;
@@ -1016,7 +1044,7 @@ uint64_t xbox_MmioRead(uint32_t va, int size)
 
     if (mmio_direct(va, size, 0, &v))
         return v;
-    p = (uintptr_t)xbox_GetMemoryOffset() + va;
+    p = xbox_GuestHostAddress(va);
     switch (size) {
     case 1:  return *(volatile uint8_t *)p;
     case 2:  return *(volatile uint16_t *)p;
@@ -1031,7 +1059,7 @@ void xbox_MmioWrite(uint32_t va, int size, uint64_t value)
 
     if (mmio_direct(va, size, 1, &value))
         return;
-    p = (uintptr_t)xbox_GetMemoryOffset() + va;
+    p = xbox_GuestHostAddress(va);
     switch (size) {
     case 1:  *(volatile uint8_t *)p = (uint8_t)value; break;
     case 2:  *(volatile uint16_t *)p = (uint16_t)value; break;

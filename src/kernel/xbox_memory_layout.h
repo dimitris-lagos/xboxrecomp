@@ -204,6 +204,8 @@ void xbox_FaultCensusReport(void);
  * anything else is the plain access, faulting on a trapped page as before. */
 uint64_t xbox_MmioRead(uint32_t va, int size);
 void     xbox_MmioWrite(uint32_t va, int size, uint64_t value);
+/* Guest VA to host pointer: relocated device apertures on 32-bit hosts, fold under RECOMP_ADDR_MASK, else base + va. */
+uintptr_t xbox_GuestHostAddress(uint32_t va);
 /* XDK D3D's kickoff flush (0x100410 bit 16 set, then waited clear) in one
  * call: for a title that replaces the idiom, which costs three faults on the
  * trapped PFB page. spin_va names the title's spin loop (guest preemption). */
