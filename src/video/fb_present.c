@@ -622,6 +622,21 @@ static DWORD WINAPI fb_thread(LPVOID unused)
         if (fs && *fs && *fs != '0')
             fb_toggle_fullscreen(hwnd);
     }
+    {
+        /* Keep the display (and the machine) awake while the game's window
+         * is open, as games do: a player on a gamepad gives Windows no
+         * keyboard or mouse input, so the power plan would switch the
+         * monitor off mid-game, and with the display off Present is
+         * throttled to about 55 Hz. ES_CONTINUOUS holds for this thread,
+         * which lives as long as the window. RECOMP_KEEP_DISPLAY_ON=0
+         * leaves the power plan alone. */
+        const char *kd = getenv("RECOMP_KEEP_DISPLAY_ON");
+        if (!(kd && kd[0] == '0' && kd[1] == '\0')) {
+            SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+            fprintf(stderr, "  [FBWIN] display kept on while the window is open"
+                            " (RECOMP_KEEP_DISPLAY_ON=0: power plan decides)\n");
+        }
+    }
 
     memset(&bi, 0, sizeof(bi));
     bi.bmiHeader.biSize        = sizeof(bi.bmiHeader);
