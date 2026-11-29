@@ -72,6 +72,7 @@ static PathSetting s_paths[] = {
 #endif
 
 enum { S_API, S_RES, S_ASPECT, S_DISPLAY, S_AA, S_ANISO, S_ATEST, S_SNAP, S_FPS, S_VSYNC, S_PRECACHE, S_AUDIO,
+       S_AUDIO_MIX,
        S_LOG_ALL, S_RUN_LOG, S_LOG_GFX, S_LOG_AUDIO, S_LOG_SYS, S_LOG_GAME, S_OVERLAY, S_SPIKES,
        S_INCIDENT, S_SAMPLE, S_AUDIO_HOST, S_DEBUG_WIN, S_PIPELINE,
        S_COUNT };
@@ -124,6 +125,13 @@ static Setting s_set[S_COUNT] = {
       { "on", "off" }, 2, 0, NULL },
     { "Audio effects (DSP)", "audio_dsp", { "Off (plain mix)", "On - reverb (experimental)" },
       { "off", "on" }, 2, 0, NULL },
+    /* RECOMP_APU_HWMIX (apu_openal.c, apu_fx_stage.c): with the effects on,
+     * the Xbox's own DSP program (exact), or the reverb done by OpenAL EFX
+     * from the parameters the title gave the DSP (approximate, the DSP
+     * thread off). Needs an OpenAL32.dll with EFX; without one the DSP runs. */
+    { "Audio effects engine", "audio_mix",
+      { "Xbox DSP (exact)", "OpenAL EFX (approximate, less CPU)" },
+      { "auto", "fx" }, 2, 0, NULL },
     /* The master switch (apply): Off turns off every line of the run log
      * (RECOMP_LOG=0, src/platform/recomp_log.h), so even a script that sends
      * stderr to a file of its own gets nothing, and every log and capture
@@ -544,6 +552,7 @@ static void apply(void)
     _putenv_s("RECOMP_NV2A_D3D11_VSYNC", s_set[S_VSYNC].sel == 0 ? "1" : "0");
     _putenv_s("RECOMP_SHADER_PRECACHE", s_set[S_PRECACHE].sel == 0 ? "1" : "0");
     _putenv_s("RECOMP_APU_GP", s_set[S_AUDIO].sel == 1 ? "1" : "0");
+    _putenv_s("RECOMP_APU_HWMIX", s_set[S_AUDIO_MIX].values[s_set[S_AUDIO_MIX].sel]);
     _putenv_s("RECOMP_PERF_OVERLAY", s_set[S_OVERLAY].sel == 1 ? "1" : "0");
     _putenv_s("RECOMP_NV2A_D3D11_SPIKES", s_set[S_SPIKES].sel == 1 ? "1" : "0");
     _putenv_s("RECOMP_INCIDENT", s_set[S_INCIDENT].sel == 0 ? "1" : "0");

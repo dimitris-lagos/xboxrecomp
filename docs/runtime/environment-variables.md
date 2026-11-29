@@ -157,6 +157,7 @@ See the [APU](../../src/apu/README.md) and [DirectSound](../../src/audio/README.
 | `RECOMP_AUDIO_WAV_SECS=N` | unlimited | Caps the recording. | `apu_core.c` |
 | `RECOMP_MUTE=1` | off | Silences the device only; the mix, pacing and `RECOMP_AUDIO_WAV` carry on. | `apu_core.c` |
 | `RECOMP_APU_HRTF` | on | `0` turns HRTF for 3D voices off. | `apu_vp.c` |
+| `RECOMP_APU_HWMIX` | auto | `auto`/`0`: the Xbox DSP (GP) does the effects (exact). `fx`: the GP stays off and the reverb is done by OpenAL EFX from the parameters the title gave the DSP (approximate, less CPU; needs an `OpenAL32.dll` with `ALC_EXT_EFX`, else the GP runs). `hw`: voices on OpenAL sources (preview). Launcher: Audio effects engine. | `apu_openal.c`, `apu_fx_stage.c` |
 | `RECOMP_APU_MIXDOWN_ALL` | on | `0` limits the mixdown. | `apu_dsp.c` |
 | `RECOMP_APU_DSP_ACK` | auto | DSP doorbell acknowledgement: `auto` derives it, `0`/`off` disables, or a list of addresses. | `apu_dsp.c` |
 | `RECOMP_AUDIO_BUF_COUNT`, `RECOMP_AUDIO_BUF_SAMPLES` | 6 x 512 (XAudio2), 4 x 512 (SDL2) | Device buffer count (2-8) and size in samples (128-4096). | `apu_sdl2.c`, `apu_xaudio2.c` |
