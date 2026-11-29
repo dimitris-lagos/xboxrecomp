@@ -346,7 +346,122 @@ void host_sampler_start_from_env(void)
     }
 }
 
+#ifdef _MSC_VER
+/* "module+0xoffset" for a code address, or the bare address. */
+static void stacks_where(uint64_t pc, char *out, size_t n)
+{
+    HMODULE m = NULL;
+    char path[MAX_PATH];
+    const char *base;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCSTR)(uintptr_t)pc, &m) && m &&
+        GetModuleFileNameA(m, path, sizeof path)) {
+        base = strrchr(path, '\\');
+        base = base ? base + 1 : path;
+        snprintf(out, n, "%s+0x%llx", base, (unsigned long long)(pc - (uint64_t)(uintptr_t)m));
+    } else {
+        snprintf(out, n, "0x%llx", (unsigned long long)pc);
+    }
+}
+#endif
+
+void host_stacks_log(const char *tag, unsigned long focus_tid, int all)
+{
+#ifdef _MSC_VER
+#define STACKS_MAX_THREADS 256
+#define STACKS_DEPTH       24
+    static struct {
+        DWORD tid;
+        HANDLE h;
+        CONTEXT c;
+        int ok, n;
+        uint64_t pc[STACKS_DEPTH];
+        char name[64];
+    } t[STACKS_MAX_THREADS];
+    static volatile LONG busy;
+    typedef HRESULT (WINAPI *get_desc_fn)(HANDLE, PWSTR *);
+    get_desc_fn get_desc;
+    DWORD pid = GetCurrentProcessId(), self = GetCurrentThreadId();
+    HANDLE snap;
+    THREADENTRY32 te;
+    int nt = 0, i, k;
+
+    if (InterlockedExchange(&busy, 1))
+        return;                         /* one dump at a time */
+    get_desc = (get_desc_fn)(void (*)(void))
+        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetThreadDescription");
+    snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) {
+        InterlockedExchange(&busy, 0);
+        return;
+    }
+    te.dwSize = sizeof te;
+    if (Thread32First(snap, &te)) {
+        do {
+            if (te.th32OwnerProcessID == pid && te.th32ThreadID != self &&
+                (all || te.th32ThreadID == (DWORD)focus_tid) && nt < STACKS_MAX_THREADS) {
+                t[nt].tid = te.th32ThreadID;
+                t[nt].h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT |
+                                     THREAD_QUERY_LIMITED_INFORMATION, FALSE, te.th32ThreadID);
+                if (t[nt].h)
+                    nt++;
+            }
+            te.dwSize = sizeof te;
+        } while (Thread32Next(snap, &te));
+    }
+    CloseHandle(snap);
+    /* Names first: GetThreadDescription allocates, which must not happen
+     * while a thread that may hold the heap's lock is stopped. */
+    for (i = 0; i < nt; i++) {
+        PWSTR desc = NULL;
+        t[i].name[0] = 0;
+        if (get_desc && SUCCEEDED(get_desc(t[i].h, &desc)) && desc) {
+            WideCharToMultiByte(CP_UTF8, 0, desc, -1, t[i].name, sizeof t[i].name, NULL, NULL);
+            LocalFree(desc);
+        }
+    }
+    /* Registers: each thread stopped in turn, only to copy them. */
+    for (i = 0; i < nt; i++) {
+        t[i].ok = 0;
+        if (SuspendThread(t[i].h) == (DWORD)-1)
+            continue;
+        t[i].c.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+        t[i].ok = GetThreadContext(t[i].h, &t[i].c) ? 1 : 0;
+        ResumeThread(t[i].h);
+    }
+    /* The walks, from the copies (sampler_unwind): a thread blocked in a
+     * wait, which is what a stall shows, has not moved meanwhile. */
+    for (i = 0; i < nt; i++)
+        t[i].n = t[i].ok ? sampler_unwind(&t[i].c, t[i].pc, STACKS_DEPTH) : 0;
+    for (i = 0; i < nt; i++) {
+        char line[2048], where[96];
+        int len = snprintf(line, sizeof line, "  [STACKS] %s %s tid %lu:", tag,
+                           t[i].name[0] ? t[i].name : "-", (unsigned long)t[i].tid);
+        for (k = 0; k < t[i].n && len < (int)sizeof line - 100; k++) {
+            stacks_where(t[i].pc[k], where, sizeof where);
+            len += snprintf(line + len, sizeof line - (size_t)len, " %s", where);
+        }
+        if (!t[i].ok)
+            snprintf(line + len, sizeof line - (size_t)len, " (registers not read)");
+        fprintf(stderr, "%s\n", line);
+        CloseHandle(t[i].h);
+    }
+    fflush(stderr);
+    InterlockedExchange(&busy, 0);
+#undef STACKS_MAX_THREADS
+#undef STACKS_DEPTH
 #else
+    (void)tag; (void)focus_tid; (void)all;
+#endif
+}
+
+#else
+
+void host_stacks_log(const char *tag, unsigned long focus_tid, int all)
+{
+    (void)tag; (void)focus_tid; (void)all;
+}
 
 void host_sampler_start_from_env(void)
 {

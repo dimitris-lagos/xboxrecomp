@@ -41,6 +41,7 @@
 #include "platform/host_time.h"   /* xbox_HostNowNs */
 #include "platform/recomp_snapshot_hook.h"   /* recomp_snapshot_note_frame */
 #include "../platform/host_thread_name.h"
+#include "../platform/host_sampler.h"     /* host_stacks_log */
 #if !defined(_WIN32)
 #include <pthread.h>              /* the raster worker pool */
 #include <unistd.h>               /* sysconf(_SC_NPROCESSORS_ONLN) */
@@ -1422,6 +1423,110 @@ static DWORD WINAPI pl_submit_thread(LPVOID unused)
     }
 }
 
+/* The submit thread's watchdog (always on with the pipeline; RECOMP_PB_WATCH=0
+ * turns it off). A rare stall held one record in the submit thread for 0.4-4 s
+ * while the back end's own clocks (draws, Map, Present) showed nothing: the
+ * title waits on a fence behind it and the picture freezes. Ten times a
+ * second this thread compares the submit thread's published read position
+ * with the decoder's write position; when the submit thread has had work and
+ * not finished its record for STALL_MS, it logs the record's type and the
+ * call stacks of every thread in the process (where the submit thread waits,
+ * and what holds what it waits for), then the submit thread's stack again
+ * each second the stall lasts, and the stall's length when it ends. The hot
+ * paths are unchanged: the positions are the ones the ring already
+ * publishes. */
+#define PL_WATCH_STALL_MS 500u
+#define PL_WATCH_STALLS   20          /* stalls logged in a run */
+#define PL_WATCH_FULL     4           /* of them with every thread's stack */
+#define PL_WATCH_FRAME_MS 300u
+static DWORD s_pl_sub_tid;
+
+static const char *pl_type_name(uint32_t t)
+{
+    static const char *const n[] = { "?", "draw", "clear", "flip", "semaphore", "latch",
+                                     "software method", "wrap" };
+    return t < sizeof n / sizeof n[0] ? n[t] : "?";
+}
+
+static DWORD WINAPI pl_watch_thread(LPVOID unused)
+{
+    uint64_t last_rd = 0, since = 0, next = 0;
+    uint32_t type = 0, a = 0, b = 0;
+    int stalled = 0, logged = 0;
+    /* Frames: a hitch with the submit thread idle (the title or the decoder
+     * stopped producing) is logged too, when frames were coming at >= 50 a
+     * second and none came for FRAME_STALL_MS. */
+    unsigned long f_last = recomp_snapshot_frames(), f_win = f_last, f_rate = 0;
+    uint64_t f_since = xbox_HostNowNs(), f_win_at = f_since;
+    int f_stalled = 0, f_logged = 0;
+    (void)unused;
+    host_thread_name(GetCurrentThread(), L"nv2a-submit-watch");
+    for (;;) {
+        uint64_t rd, wr, now;
+        unsigned long f;
+        Sleep(100);
+        rd = (uint64_t)InterlockedCompareExchange64(&s_pl_rd_pub, 0, 0);
+        wr = (uint64_t)InterlockedCompareExchange64(&s_pl_wr_pub, 0, 0);
+        now = xbox_HostNowNs();
+        f = recomp_snapshot_frames();
+        if (f != f_last) {
+            if (f_stalled)
+                fprintf(stderr, "  [FRAME-STALL] ended: no frame for about %.0f ms\n", (now - f_since) / 1e6);
+            f_stalled = 0;
+            f_last = f;
+            f_since = now;
+        }
+        if (now - f_win_at >= 1000000000ull) {
+            f_rate = (unsigned long)((f - f_win) * 1000000000ull / (now - f_win_at));
+            f_win = f;
+            f_win_at = now;
+        }
+        if (!f_stalled && !stalled && f_rate >= 50 && now - f_since >= PL_WATCH_FRAME_MS * 1000000ull) {
+            f_stalled = 1;
+            f_rate = 0;             /* a new stall only after a second of frames again */
+            if (f_logged++ < PL_WATCH_STALLS) {
+                fprintf(stderr, "  [FRAME-STALL] no frame for %.0f ms; the submit thread is %s"
+                                " (%.1f KB queued); the stacks follow\n", (now - f_since) / 1e6,
+                        rd == wr ? "idle" : "busy", (wr - rd) / 1024.0);
+                host_stacks_log("frame-stall", 0, 1);
+            }
+        }
+        if (rd == wr || rd != last_rd) {
+            if (stalled)
+                fprintf(stderr, "  [SUBMIT-STALL] ended: the %s record held the submit thread"
+                                " about %.0f ms\n", pl_type_name(type), (now - since) / 1e6);
+            stalled = 0;
+            last_rd = rd;
+            since = now;
+            continue;
+        }
+        if (!stalled && now - since >= PL_WATCH_STALL_MS * 1000000ull) {
+            /* The record cannot be reused while the submit thread is on it:
+             * the decoder only writes behind the published read position. */
+            const PlHead *h = (const PlHead *)(s_pl_ring + rd % PL_RING_BYTES);
+            type = h->type;
+            a = b = 0;
+            if (type == PL_SEM || type == PL_LATCH || type == PL_SWM) {
+                a = ((const PlOp *)h)->a;
+                b = ((const PlOp *)h)->b;
+            }
+            stalled = 1;
+            if (logged++ >= PL_WATCH_STALLS)
+                continue;
+            fprintf(stderr, "  [SUBMIT-STALL] the submit thread has held one %s record"
+                            " (0x%08X 0x%08X) for %.0f ms with %.1f KB queued behind it;"
+                            " the stacks follow\n", pl_type_name(type), a, b, (now - since) / 1e6,
+                    (wr - rd) / 1024.0);
+            host_stacks_log("submit-stall", s_pl_sub_tid, logged <= PL_WATCH_FULL);
+            next = now + 1000000000ull;
+        } else if (stalled && logged <= PL_WATCH_STALLS && now >= next) {
+            fprintf(stderr, "  [SUBMIT-STALL] still held after %.0f ms\n", (now - since) / 1e6);
+            host_stacks_log("submit-stall", s_pl_sub_tid, 0);
+            next = now + 1000000000ull;
+        }
+    }
+}
+
 /* The pipeline in front of `real`, when RECOMP_PB_PIPELINE=1. */
 static const Nv2aGpuBackend *pl_wrap(const Nv2aGpuBackend *real)
 {
@@ -1442,13 +1547,18 @@ static const Nv2aGpuBackend *pl_wrap(const Nv2aGpuBackend *real)
             return real;
         }
         s_pl_real = real;
-        t = CreateThread(NULL, 0, pl_submit_thread, NULL, 0, NULL);
+        t = CreateThread(NULL, 0, pl_submit_thread, NULL, 0, &s_pl_sub_tid);
         if (!t) {
             s_pl_on = 0;
             return real;
         }
         SetThreadPriority(t, THREAD_PRIORITY_ABOVE_NORMAL);
         CloseHandle(t);
+        {
+            const char *w = getenv("RECOMP_PB_WATCH");
+            if (!(w && w[0] == '0') && (t = CreateThread(NULL, 0, pl_watch_thread, NULL, 0, NULL)) != NULL)
+                CloseHandle(t);
+        }
         fprintf(stderr, "  [PB-PIPE] on: the executor decodes, thread nv2a-submit drives the back end"
                         " (%u MB ring)\n", PL_RING_BYTES >> 20);
     }

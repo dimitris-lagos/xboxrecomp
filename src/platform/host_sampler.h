@@ -40,6 +40,16 @@ void host_sampler_start_from_env(void);
  * branch otherwise. */
 void host_sampler_mark(uint32_t tag);
 
+/* The call stacks of the process's threads, one "[STACKS] <tag>" line each
+ * on stderr: the thread `focus_tid` only, or every thread but the caller's
+ * when `all` is set. Frames are module+offset, innermost first (the
+ * executable's linker map names its own). Each thread is stopped only for
+ * the moment it takes to copy its registers; the walk runs from that copy.
+ * For a watchdog that has seen a thread stop making progress: slow (it
+ * enumerates, opens and names the threads), never for a hot path. Does
+ * nothing where stacks cannot be walked (not Windows x64 with MSVC). */
+void host_stacks_log(const char *tag, unsigned long focus_tid, int all);
+
 #ifdef __cplusplus
 }
 #endif
