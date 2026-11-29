@@ -541,7 +541,7 @@ static int gp_create(MCPXAPUState *d)
     if (!base)
         return 0;
     s_gp.apu = d;
-    s_gp.window = base + GP_WINDOW;
+    s_gp.window = (uint8_t *)XBOX_HOST_ADDR(GP_WINDOW);
     s_gp.mixbuf = (uint32_t *)(s_gp.window + NV_PAPU_GPMIXBUF);
     memset(&cfg, 0, sizeof cfg);
     cfg.x_size = GP_X_RAM;
@@ -767,7 +767,7 @@ int mcpx_apu_gp_released(void)
     base = (uint8_t *)xbox_GetMemoryOffset();
     if (!base)
         return 0;
-    pmem = (const uint32_t *)(base + GP_WINDOW + NV_PAPU_GPPMEM);
+    pmem = (const uint32_t *)XBOX_HOST_ADDR(GP_WINDOW + NV_PAPU_GPPMEM);
     for (i = 0; i < 8; i++)
         if (pmem[i])
             return 1;                    /* a program is loaded */

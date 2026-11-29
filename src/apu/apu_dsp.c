@@ -247,7 +247,7 @@ static void dsp_bootstrap_one(MCPXAPUState *d, const char *name,
 
     if (!sge || !base)
         return;
-    pmem = (uint32_t *)(base + window + NV_PAPU_GPPMEM);
+    pmem = (uint32_t *)XBOX_HOST_ADDR(window + NV_PAPU_GPPMEM);
     for (i = 0; i < 8; i++)
         if (pmem[i])
             return;                          /* loaded */
