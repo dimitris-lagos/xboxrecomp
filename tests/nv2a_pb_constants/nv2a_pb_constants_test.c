@@ -38,6 +38,12 @@ int xbox_Nv2aSwMethodRaise(uint32_t subch, uint32_t method, uint32_t param,
                            uint32_t timeout_ms)
 { (void)subch; (void)method; (void)param; (void)timeout_ms; return 0; }
 void recomp_snapshot_note_frame(void) {}
+unsigned long recomp_snapshot_frames(void) { return 0; }
+/* The pipeline's watchdog (host_sampler.c) and the spin rule (host_time.c):
+ * not linked here. */
+void host_stacks_log(const char *tag, unsigned long focus_tid, int all)
+{ (void)tag; (void)focus_tid; (void)all; }
+int xbox_HostSpinAllowed(void) { return 1; }
 void xbox_FramebufferWindowStart(void) {}
 void xbox_FramebufferWindowFrameStats(uint32_t draws) { (void)draws; }
 void xbox_FramebufferWindowPresent(uint32_t va, uint32_t pitch) { (void)va; (void)pitch; }

@@ -71,8 +71,13 @@ int xbox_Nv2aSwMethodRaise(uint32_t subch, uint32_t method, uint32_t param,
                            uint32_t timeout_ms)
 { (void)subch; (void)method; (void)param; (void)timeout_ms; return 0; }
 void recomp_snapshot_note_frame(void) {}
-/* The host sampler (host_sampler.c) marks frames for its profile: not linked here. */
+unsigned long recomp_snapshot_frames(void) { return 0; }
+/* The host sampler (host_sampler.c) marks frames for its profile and logs
+ * the pipeline watchdog's stacks; the spin rule (host_time.c): not linked here. */
 void host_sampler_mark(uint32_t tag) { (void)tag; }
+void host_stacks_log(const char *tag, unsigned long focus_tid, int all)
+{ (void)tag; (void)focus_tid; (void)all; }
+int xbox_HostSpinAllowed(void) { return 1; }
 /* Incidents (recomp_incident.c): off here, no collector runs. */
 int xbox_IncidentOn(void) { return 0; }
 void xbox_IncidentRegister(void (*fn)(const char *dir, const char *reason)) { (void)fn; }
