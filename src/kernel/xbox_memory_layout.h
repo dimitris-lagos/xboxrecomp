@@ -206,6 +206,14 @@ uint64_t xbox_MmioRead(uint32_t va, int size);
 void     xbox_MmioWrite(uint32_t va, int size, uint64_t value);
 /* Guest VA to host pointer: relocated device apertures on 32-bit hosts, fold under RECOMP_ADDR_MASK, else base + va. */
 uintptr_t xbox_GuestHostAddress(uint32_t va);
+/* The host address of a guest address: base + va, except on a 32-bit host with the
+ * address mask, where the top windows are elsewhere (xbox_GuestHostAddress). */
+extern ptrdiff_t g_xbox_mem_offset;
+#if defined(RECOMP_ADDR_MASK) && (UINTPTR_MAX == 0xFFFFFFFFu)
+#define XBOX_HOST_ADDR(va) xbox_GuestHostAddress((uint32_t)(va))
+#else
+#define XBOX_HOST_ADDR(va) ((uintptr_t)(uint32_t)(va) + (uintptr_t)g_xbox_mem_offset)
+#endif
 /* XDK D3D's kickoff flush (0x100410 bit 16 set, then waited clear) in one
  * call: for a title that replaces the idiom, which costs three faults on the
  * trapped PFB page. spin_va names the title's spin loop (guest preemption). */

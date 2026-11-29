@@ -60,7 +60,7 @@ endif()
 # A 32-bit executable is capped at 2 GB of address space unless linked /LARGEADDRESSAWARE;
 # on 64-bit Windows it then gets 4 GB, which the runtime needs to map Xbox RAM at a base address and the contiguous window at base + 0x80000000.
 if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 4)
-    add_link_options($<$<STREQUAL:$<TARGET_PROPERTY:TYPE>,EXECUTABLE>:/LARGEADDRESSAWARE)
+    add_link_options($<$<STREQUAL:$<TARGET_PROPERTY:TYPE>,EXECUTABLE>:/LARGEADDRESSAWARE>)
     set(_xbr_large_address_aware ON)
 endif()
 
