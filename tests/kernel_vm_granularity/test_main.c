@@ -233,8 +233,12 @@ int main(int argc, char **argv)
     /* 7. NT's rule for small reservations, when the tracker is on. */
     if (getenv("RECOMP_EXT_VMA")) {
         snprintf(d, sizeof d, "A 0x%08X B 0x%08X", a, b);
+#if !defined(RECOMP_ADDR_MASK)
         check((a & (GRANULE - 1)) == 0 && (b & (GRANULE - 1)) == 0,
               "RECOMP_EXT_VMA: page reservations start on a granule", d);
+#endif
+        /* With the address mask, small reservations are folded: page-aligned
+         * at k * RAM + P, and each lands in a granule of its own. */
         check(granule_of(a) != granule_of(b),
               "RECOMP_EXT_VMA: two page reservations never share one", d);
     }
