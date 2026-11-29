@@ -21,6 +21,7 @@
 #define PSAPI_VERSION 2        /* K32EnumProcessModules: no psapi.lib */
 #endif
 #include <windows.h>
+#include <timeapi.h>
 #include <tlhelp32.h>
 #include <psapi.h>
 #include <stdint.h>

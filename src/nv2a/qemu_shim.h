@@ -81,7 +81,7 @@ static inline int ctz32(uint32_t val) {
     do { (v) &= ~(mask); (v) |= ((val) << ctz32(mask)) & (mask); } while (0)
 
 /* muldiv64: (a * b) / c with 128-bit intermediate */
-#ifdef _MSC_VER
+#if defined(_M_X64) || defined(_M_AMD64)
 #include <intrin.h>
 static inline uint64_t muldiv64(uint64_t a, uint32_t b, uint32_t c) {
     uint64_t hi, lo;
@@ -91,6 +91,18 @@ static inline uint64_t muldiv64(uint64_t a, uint32_t b, uint32_t c) {
     /* Otherwise use 128-bit division via shifts */
     /* For our use case (timer math), overflow is unlikely */
     return (uint64_t)(((double)a * b) / c);
+}
+#elif defined(_MSC_VER)
+/* 32-bit x86 MSVC: _umul128 is an x64-only intrinsic. Build the 128-bit
+ * product a*b in two 64-bit halves, then divide by c with long division
+ * in two 32-bit parts; truncate the result to 64 bits like the others. */
+static inline uint64_t muldiv64(uint64_t a, uint32_t b, uint32_t c) {
+    uint64_t hi = a >> 32, lo = a & 0xFFFFFFFF;
+    uint64_t p_lo = lo * (uint64_t)b;                 /* low 64 bits of a*b */
+    uint64_t p_hi = hi * (uint64_t)b + (p_lo >> 32);  /* high 64 bits of a*b */
+    uint64_t q_hi = p_hi / c, r = p_hi % c;
+    uint64_t q_lo = ((r << 32) | (p_lo & 0xFFFFFFFF)) / c;
+    return (q_hi << 32) | q_lo;
 }
 #else
 static inline uint64_t muldiv64(uint64_t a, uint32_t b, uint32_t c) {
