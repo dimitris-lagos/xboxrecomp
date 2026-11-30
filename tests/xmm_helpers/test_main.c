@@ -120,6 +120,79 @@ static void comparex(const char *name, RecompXmm s, RecompXmm n) {
     }
 }
 
+#if defined(_M_IX86) || defined(_M_X64) || defined(__i386__) || defined(__x86_64__)
+/* recomp_sse_d2i pinned against literals: cvtsd2si/cvttsd2si give the
+ * integer-indefinite 0x80000000 for NaN, infinity and out-of-range
+ * rounded results, truncate is toward zero regardless of MXCSR, and the
+ * rounded forms follow the MXCSR RC bits. The expected values are the
+ * hardware's, written out -- no reference implementation, so the test
+ * verifies whichever host path the header took (SSE2 intrinsics on
+ * x64/SSE2 hosts, the explicit-MXCSR fallback on 32-bit x86 without
+ * SSE2, pinned on the same /arch:SSE build the runtime targets). */
+struct d2i_case {
+    double v;
+    int32_t exp[5];   /* truncate, nearest-even, floor, ceil, toward-zero */
+};
+static const struct d2i_case d2i_cases[] = {
+    {  2.5,           {    2,    2,    2,    3,    2 } },
+    {  3.5,           {    3,    4,    3,    4,    3 } },
+    { -2.5,           {   -2,   -2,   -3,   -2,   -2 } },
+    { -0.5,           {    0,    0,   -1,    0,    0 } },
+    {  1.7,           {    1,    2,    1,    2,    1 } },
+    { -1.7,           {   -1,   -2,   -2,   -1,   -1 } },
+    {  2147483647.0,  { 2147483647, 2147483647, 2147483647, 2147483647, 2147483647 } },
+    {  2147483648.0,  { INT32_MIN, INT32_MIN, INT32_MIN, INT32_MIN, INT32_MIN } },
+    { -2147483648.0,  { INT32_MIN, INT32_MIN, INT32_MIN, INT32_MIN, INT32_MIN } },
+    { -2147483649.0,  { INT32_MIN, INT32_MIN, INT32_MIN, INT32_MIN, INT32_MIN } },
+};
+static double d2i_nan(void) {
+    double d; uint64_t b = 0x7FF8000000000000ull;
+    memcpy(&d, &b, 8);
+    return d;
+}
+static int check_sse_d2i(void) {
+    int bad = 0;
+    unsigned k, m;
+    const unsigned rc[5] = { 0, 0, 1, 2, 3 };   /* MXCSR RC per column */
+    unsigned mxcsr0 = _mm_getcsr();
+    for (k = 0; k < sizeof d2i_cases / sizeof d2i_cases[0]; k++) {
+        double v = d2i_cases[k].v;
+        for (m = 0; m < 5; m++) {
+            int32_t got, want = d2i_cases[k].exp[m];
+            if (m == 0) {
+                got = recomp_sse_d2i(v, 1);     /* cvttsd2si ignores MXCSR */
+            } else {
+                _mm_setcsr((mxcsr0 & ~0x6000u) | (rc[m] << 13));
+                got = recomp_sse_d2i(v, 0);
+            }
+            if (got != want) {
+                bad++;
+                if (bad <= 10)
+                    printf("FAIL sse_d2i v=%g mode=%u: esperado %d, veio %d\n",
+                           v, m, want, got);
+            }
+        }
+    }
+    {
+        double v = d2i_nan();
+        for (m = 0; m < 5; m++) {
+            int32_t got;
+            if (m == 0) got = recomp_sse_d2i(v, 1);
+            else { _mm_setcsr((mxcsr0 & ~0x6000u) | (rc[m] << 13)); got = recomp_sse_d2i(v, 0); }
+            if (got != INT32_MIN) {
+                bad++;
+                if (bad <= 10)
+                    printf("FAIL sse_d2i v=NaN mode=%u: esperado %d, veio %d\n",
+                           m, INT32_MIN, got);
+            }
+        }
+    }
+    _mm_setcsr(mxcsr0);   /* restore the caller's MXCSR */
+    checks += 5 * (sizeof d2i_cases / sizeof d2i_cases[0] + 1);
+    return bad;
+}
+#endif
+
 #if defined(_M_X64) || defined(__x86_64__)
 
 /* -- independent scalar references: the loops the header had --------- */
@@ -350,6 +423,9 @@ int main(void) {
     failures += bad;
     bad = check_min_max_nan_rule();
     failures += bad;
+    /* cvtsd2si/cvttsd2si corners against the hardware's literals; also
+     * pins the header's explicit-MXCSR path on 32-bit x86. */
+    failures += check_sse_d2i();
 
     /* The full predicate switch: every code, random registers, plus the
      * 8..15 aliases that must fold to the same predicates. */
@@ -471,12 +547,23 @@ int main(void) {
     return failures ? 1 : 0;
 }
 
-#else /* x86-64 */
+#elif defined(_M_IX86) || defined(__i386__)
 int main(void) {
-    /* The header took the scalar fallback: there is no intrinsic path to
-     * compare against, and the scalar reference would be compared with
-     * itself. */
-    printf("skip: sem intrinsecos x86-64 neste host\n");
+    /* 32-bit x86 host: the vector helpers fall back to the header's
+     * scalar lane loops, and sweeping those against a copy of the same
+     * loops proves nothing -- the x86-64 main does the real pinning.
+     * The exception is recomp_sse_d2i: without SSE2 the header routes
+     * it through an explicit MXCSR fallback that the cvtsd2si literals
+     * above must pin, which is what a /arch:SSE build compiles. */
+    int bad = check_sse_d2i();
+    printf("%s: sse_d2i %ld comparacoes, %d divergencias\n",
+           bad ? "FALHOU" : "ok", checks, bad);
+    return bad ? 1 : 0;
+}
+#else
+int main(void) {
+    /* No x86 intrinsics on this host: skip. */
+    printf("skip: sem intrinsecos x86 neste host\n");
     return 77;
 }
-#endif /* x86-64 */
+#endif

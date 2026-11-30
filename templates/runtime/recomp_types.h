@@ -59,10 +59,20 @@
  * Nothing reported it because generated code is compiled with /w (see the game
  * CMakeLists) -- MSVC's C4013 was emitted and discarded. Same failure as the
  * missing stdlib.h in kernel_bridge.c, in a hotter path. */
+#if defined(_M_X64) || defined(__x86_64__) || defined(__SSE2__) \
+    || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#define RECOMP_HOST_SSE2 1
+#else
+#define RECOMP_HOST_SSE2 0
+#endif
+/* MSVC: _M_IX86_FP 2 = /arch:SSE2, its x86 default; 1 = /arch:SSE, Athlon XP; GCC/Clang: __SSE2__. */
+
 #include <math.h>
 #if defined(_M_IX86) || defined(_M_X64) || defined(__i386__) || defined(__x86_64__)
 #include <xmmintrin.h>
+#if RECOMP_HOST_SSE2
 #include <emmintrin.h>
+#endif
 #endif
 
 /* The x87 transcendentals (fsin, fcos, fptan, fpatan, fyl2x, fyl2xp1, f2xm1).
@@ -1965,9 +1975,40 @@ static inline RecompMmx MMX_FROM_PS(float lo, float hi, int truncate)
 }
 
 static inline int32_t recomp_sse_d2i(double v, int truncate) {
-#if defined(_M_IX86) || defined(_M_X64) || defined(__i386__) || defined(__x86_64__)
+#if RECOMP_HOST_SSE2
     return truncate ? _mm_cvttsd_si32(_mm_set_sd(v))
                     : _mm_cvtsd_si32(_mm_set_sd(v));
+#elif defined(_M_IX86) || defined(__i386__)
+    double rounded;
+    if (isnan(v)) {
+        return INT32_MIN;
+    }
+    if (truncate) {
+        rounded = trunc(v);
+    } else {
+        /* cvtsd2si obeys the MXCSR RC bits; without SSE2 the compiler routes
+         * nearbyint through the x87 control word, so round-to-nearest-even is
+         * done explicitly -- floor, then compare the fraction with 0.5, ties
+         * go to the even neighbour. */
+        unsigned int rc = (_mm_getcsr() >> 13) & 3u;
+        switch (rc) {
+        case 1: rounded = floor(v); break;
+        case 2: rounded = ceil(v);  break;
+        case 3: rounded = trunc(v); break;
+        default: {
+            double fl = floor(v);
+            double frac = v - fl;
+            if (frac < 0.5)      rounded = fl;
+            else if (frac > 0.5) rounded = fl + 1.0;
+            else rounded = (fl * 0.5 == floor(fl * 0.5)) ? fl : fl + 1.0;
+            break;
+        }
+        }
+    }
+    /* Out-of-range rounded values (and the NaN/infinity that reach this
+     * far) are the integer indefinite, matching cvtsd2si. */
+    return (rounded >= -2147483648.0 && rounded < 2147483648.0)
+        ? (int32_t)rounded : INT32_MIN;
 #else
     double rounded = truncate ? trunc(v) : nearbyint(v);
     return rounded >= -2147483648.0 && rounded < 2147483648.0

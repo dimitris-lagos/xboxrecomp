@@ -64,6 +64,31 @@ if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 4)
     set(_xbr_large_address_aware ON)
 endif()
 
+# 32-bit x86 instruction set. MSVC's x86 default is /arch:SSE2; /arch:SSE
+# drops the SSE2 intrinsics the runtime avoids on such a host (templates/
+# runtime/recomp_types.h RECOMP_HOST_SSE2) for CPUs with MMX + SSE1 only
+# (Athlon XP, Pentium III), /arch:IA32 is the no-SSE baseline. SSE2
+# (the default) changes nothing; SSE and IA32 apply /arch:SSE or
+# /arch:IA32 to the whole tree and, as an INTERFACE compile option on
+# xboxrecomp, to game projects that add_subdirectory() this root -- the
+# directory-scoped add_compile_options above does not cross into their
+# scope, the same reason the LARGEADDRESSAWARE option above is mirrored.
+# 64-bit builds (and non-MSVC) are untouched.
+set(XBOXRECOMP_X86_ARCH "SSE2" CACHE STRING
+    "32-bit x86 instruction set: SSE2 (default), SSE (Athlon XP, Pentium III) or IA32")
+if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 4)
+    if(XBOXRECOMP_X86_ARCH STREQUAL "SSE")
+        add_compile_options(/arch:SSE)
+        set(_xbr_x86_arch_opt /arch:SSE)
+    elseif(XBOXRECOMP_X86_ARCH STREQUAL "IA32")
+        add_compile_options(/arch:IA32)
+        set(_xbr_x86_arch_opt /arch:IA32)
+    elseif(NOT XBOXRECOMP_X86_ARCH STREQUAL "SSE2")
+        message(FATAL_ERROR
+            "XBOXRECOMP_X86_ARCH must be SSE2, SSE or IA32, got '${XBOXRECOMP_X86_ARCH}'")
+    endif()
+endif()
+
 # ── Runtime Libraries ─────────────────────────────────────────
 
 # Platform: Win32/NT type vocabulary + POSIX implementation of generic
@@ -126,6 +151,12 @@ if(_xbr_large_address_aware)
     # Reaches executables of projects that add_subdirectory() this root
     # (directory-scoped link options above do not cross into their scope).
     target_link_options(xboxrecomp INTERFACE /LARGEADDRESSAWARE)
+endif()
+if(_xbr_x86_arch_opt)
+    # Same reason: directory-scoped add_compile_options does not cross
+    # into a consuming game project's scope, so /arch:SSE (or /arch:IA32)
+    # must ride along as an INTERFACE compile option on xboxrecomp.
+    target_compile_options(xboxrecomp INTERFACE ${_xbr_x86_arch_opt})
 endif()
 if(RECOMP_PROFILE)
     target_compile_definitions(xboxrecomp INTERFACE RECOMP_PROFILE=1)
