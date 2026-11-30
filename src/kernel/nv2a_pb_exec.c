@@ -61,6 +61,15 @@
 #endif
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
+
+/* The host pointer of a guest address. base + va on a 64-bit host; on a
+ * 32-bit host with the address mask the windows above RAM are folded or
+ * relocated, so a plain sum would wrap (XBOX_HOST_ADDR). */
+static inline uint8_t *pb_host(uint32_t va)
+{
+    return (uint8_t *)XBOX_HOST_ADDR(va);
+}
+
 extern void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch);
 extern void xbox_FramebufferWindowSetAA(uint32_t sy);
 extern uint32_t xbox_Nv2aFenceWordVa(void);
@@ -516,7 +525,7 @@ int nv2a_pb_semaphore_wait(uint32_t target, unsigned timeout_ms)
         if (InterlockedCompareExchangePointer((PVOID volatile *)&s_sem_event, e, NULL))
             CloseHandle(e);
     }
-    word = (volatile uint32_t *)((uint8_t *)xbox_GetMemoryOffset() + s_sem_va);
+    word = (volatile uint32_t *)pb_host(s_sem_va);
     end = xbox_HostNowNs() + (uint64_t)timeout_ms * 1000000u;
     InterlockedExchange(&s_sem_waiting, 1);    /* the flag before the word */
     for (;;) {
@@ -714,7 +723,6 @@ static uint32_t attr_elem_bytes(const VertexAttr *a)
  * two paths read a vertex the same way. */
 static int fetch_attr(const VertexAttr *a, uint32_t index, float out[4])
 {
-    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
     const uint8_t *p;
 
     out[0] = out[1] = out[2] = 0.0f;
@@ -735,7 +743,7 @@ static int fetch_attr(const VertexAttr *a, uint32_t index, float out[4])
 
         if (!a->offset || !guest_span_ok(at, attr_elem_bytes(a)))
             return 0;
-        p = mem + at;
+        p = pb_host((uint32_t)at);
     }
     return nv2a_gpu_attr_decode(a->type, a->size, p, out);
 }
@@ -799,7 +807,6 @@ static int s_flip_dumping;
 static void dump_surface_bmp(void)
 {
     const char *prefix = getenv("RECOMP_FB_DUMP");
-    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
     int drawn = s_gpu.drawn_offset != 0;
     uint32_t offset = drawn ? s_gpu.drawn_offset : s_gpu.color_offset;
     uint32_t pitch = drawn ? s_gpu.drawn_pitch : s_gpu.pitch;
@@ -839,7 +846,7 @@ static void dump_surface_bmp(void)
 
     /* BMP rows run bottom-up. */
     for (y = h; y-- > 0; ) {
-        const uint8_t *row = mem + dma_resolve(offset)
+        const uint8_t *row = pb_host(dma_resolve(offset))
                            + (size_t)(cy + y) * pitch;
         for (x = 0; x < w; x++) {
             uint8_t bgr[3];
@@ -1394,7 +1401,7 @@ static DWORD WINAPI pl_submit_thread(LPVOID unused)
             case PL_SEM: {
                 PlOp *r = (PlOp *)h;
                 LONG64 us = (LONG64)(uint32_t)((uint32_t)(xbox_HostNowNs() / 1000u) - r->c);
-                *(volatile uint32_t *)((uint8_t *)xbox_GetMemoryOffset() + r->a) = r->b;
+                *(volatile uint32_t *)pb_host(r->a) = r->b;
                 sem_written();
                 InterlockedIncrement64(&s_ps_sem_n);
                 InterlockedExchangeAdd64(&s_ps_sem_us, us);
@@ -1739,8 +1746,7 @@ static int decode_fast(const Texture *t, uint32_t *out)
 {
     static uint32_t *dx, *dy, *dz;
     static uint32_t dn;
-    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
-    const uint8_t *base = mem + t->offset;
+    const uint8_t *base = pb_host(t->offset);
     uint32_t w = t->width, h = t->height, d = t->depth > 1 ? t->depth : 1;
     uint32_t fmt = t->color, x, y, z, swz;
 
@@ -1813,7 +1819,7 @@ static int decode_fast(const Texture *t, uint32_t *out)
             for (x = 0; x < w; x++) o[x] = ((const uint32_t *)row)[IDX(x)] | 0xFF000000u;
             break;
         case 0x0B: {
-            const uint32_t *pal = (const uint32_t *)(mem + t->palette);
+            const uint32_t *pal = (const uint32_t *)pb_host(t->palette);
             for (x = 0; x < w; x++) o[x] = pal[row[IDX(x)]];
             break;
         }
@@ -2054,7 +2060,6 @@ static void surface_swizzle_update(void)
 
 static void clear_surface(uint32_t param)
 {
-    uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
     uint32_t bpp = surface_bpp();
     uint32_t y, x;
 
@@ -2123,7 +2128,7 @@ static void clear_surface(uint32_t param)
          * its 128x128 shadow maps whole but draws them through a 124x124
          * clip, and samples them clamped -- the ring the clip leaves must be
          * the clear colour, or everything outside a shadow is dark. */
-        uint8_t *base = mem + s_gpu.color_base;
+        uint8_t *base = pb_host(s_gpu.color_base);
         uint32_t sw = 1u << ((s_gpu.format >> 16) & 0xF);
         uint32_t sh = 1u << ((s_gpu.format >> 24) & 0xF);
         uint32_t x0 = s_gpu.clip_x, x1 = s_gpu.clip_x + s_gpu.clip_w;
@@ -2147,7 +2152,7 @@ static void clear_surface(uint32_t param)
             }
     } else
     for (y = 0; y < s_gpu.clip_h; y++) {
-        uint8_t *row = mem + s_gpu.color_base
+        uint8_t *row = pb_host(s_gpu.color_base)
                      + (size_t)(s_gpu.clip_y + y) * s_gpu.pitch;
         if (bpp == 4) {
             uint32_t *p = (uint32_t *)row + s_gpu.clip_x;
@@ -2350,7 +2355,6 @@ static int zbuf_word(uint32_t addr, uint32_t x, uint32_t y, uint32_t *word);
 static int sample_tex(const Texture *t, uint32_t face_offset,
                       uint32_t u, uint32_t v, uint32_t *argb)
 {
-    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
     const uint8_t *p;
     uint32_t fmt, base = t->offset + face_offset;
 
@@ -2395,7 +2399,7 @@ static int sample_tex(const Texture *t, uint32_t face_offset,
          * Groups of four slices follow one another. */
         uint32_t d = t->depth > 1 ? t->depth : 1, z = t->slice < d ? t->slice : 0;
         uint32_t bd = d < 4 ? d : 4;
-        const uint8_t *blk = mem + base
+        const uint8_t *blk = pb_host(base)
             + ((((size_t)(z / bd) * bh + by) * bw + bx) * bd + z % bd) * bb;
         uintptr_t key = (uintptr_t)blk;
         size_t slot = ((key / bb) ^ (key >> 16)) & 4095;
@@ -2421,12 +2425,12 @@ static int sample_tex(const Texture *t, uint32_t face_offset,
          * casts to each format's own width, which makes that index a texel
          * index for every one of them. */
         fmt = linear_twin(fmt);
-        p = mem + base;
+        p = pb_host(base);
         u = t->depth > 1
           ? xbox_swizzle_offset_3d(u, v, t->slice, t->width, t->height, t->depth)
           : swizzle_offset(u, v, t->width, t->height);
     } else {
-        p = mem + base + (size_t)v * t->pitch;
+        p = pb_host(base) + (size_t)v * t->pitch;
     }
 
     switch (fmt) {
@@ -2445,7 +2449,7 @@ static int sample_tex(const Texture *t, uint32_t face_offset,
     case 0x0B:                                      /* SZ_I8_A8R8G8B8 */
         if (!t->palette)
             return 0;
-        *argb = ((const uint32_t *)(mem + t->palette))[p[u]];
+        *argb = ((const uint32_t *)pb_host(t->palette))[p[u]];
         return 1;
 
     /* 32-bit, other channel orders. The name gives the byte order from the
@@ -2657,7 +2661,8 @@ static int surface_begin_batch(const uint8_t *mem)
 
     if (surface_hits_image(base, (s_gpu.clip_y + s_gpu.clip_h) * s_gpu.pitch))
         return 0;
-    s_surface = (uint8_t *)mem + base;
+    (void)mem;
+    s_surface = pb_host(base);
     return 1;
 }
 
@@ -5072,7 +5077,7 @@ static void gpu_attr(uint32_t a, uint32_t first, uint32_t n, Nv2aGpuAttr *o)
         uint64_t len = (uint64_t)(n - 1) * at->stride + elem;
         if (!at->offset || !guest_span_ok(at0, (uint32_t)len) || len > 0xFFFFFFFFull)
             return;
-        o->data = (const uint8_t *)xbox_GetMemoryOffset() + at0;
+        o->data = pb_host((uint32_t)at0);
         o->span = (uint32_t)len;
         o->guest_va = (uint32_t)at0;
     }
@@ -5455,7 +5460,6 @@ static void draw_primitive(void)
                 /* Every attribute the batch has, not just position. If the
                  * other streams carry data and position does not, the problem
                  * is one buffer rather than the whole vertex path. */
-                const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
                 uint32_t a, k;
                 for (a = 0; a < NV_VERTEX_ATTRS; a++) {
                     const VertexAttr *at = &s_gpu.attr[a];
@@ -5463,7 +5467,7 @@ static void draw_primitive(void)
                     if (!at->offset || !at->size)
                         continue;
                     for (k = 0; k < 64; k++)
-                        if (mem[at->offset + k]) nz++;
+                        if (pb_host(at->offset + k)[0]) nz++;
                     fprintf(stderr, "  [GPU]   attr%-2u off 0x%08X type %u"
                                     " size %u stride %-3u  %u/64 bytes set\n",
                             a, at->offset, at->type, at->size, at->stride, nz);
@@ -5473,11 +5477,10 @@ static void draw_primitive(void)
                 /* Raw bytes at the array, in case the values read as zero:
                  * that looks the same whether the offset is wrong or the
                  * buffer genuinely has not been filled yet. */
-                const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
                 uint32_t k;
                 fprintf(stderr, "  [GPU]   bytes @0x%08X:", s_gpu.attr[0].offset);
                 for (k = 0; k < 32; k++)
-                    fprintf(stderr, " %02X", mem[s_gpu.attr[0].offset + k]);
+                    fprintf(stderr, " %02X", pb_host(s_gpu.attr[0].offset + k)[0]);
                 fprintf(stderr, "\n");
                 fprintf(stderr, "  [GPU]   indices:");
                 for (k = 0; k < s_gpu.idx_count && k < 8; k++)
@@ -6006,7 +6009,6 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
      * semaphore word; SET_SEMAPHORE_OFFSET is not added (in X-Men Legends it
      * held 0xFF000000 at times, which put the write outside guest memory). */
     if (subch == 0 && method == 0x1D70 && sem_va()) {
-        uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
         s_sem_walked = (long)param;
         s_sem_walked_any = 1;
         if (pl_active()) {             /* after the batches before it are drawn */
@@ -6014,7 +6016,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             pl_op(PL_SEM, s_sem_va, param, (uint32_t)(xbox_HostNowNs() / 1000u), NULL);
             return;
         }
-        *(volatile uint32_t *)(mem + s_sem_va) = param;
+        *(volatile uint32_t *)pb_host(s_sem_va) = param;
         sem_written();
         return;
     }
@@ -6155,8 +6157,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             uint32_t va = xbox_Nv2aFenceWordVa();
 
             if (va) {
-                uint32_t sem = *(volatile uint32_t *)
-                               ((uint8_t *)xbox_GetMemoryOffset() + va);
+                uint32_t sem = *(volatile uint32_t *)pb_host(va);
                 param = (param & ~0x7Cu) | ((sem & 0x1Fu) << 2);
             }
         }
@@ -6250,12 +6251,13 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          * 3 culls its world with these, so the race's main view drew only
          * the sky while the cube-map passes, which do not test, drew it all.
          * The report DMA object starts at physical 0 here, as D3D sets it. */
-        uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
+        uint8_t *mem;
         uint32_t at = dma_resolve(param & 0x00FFFFFFu);
         uint64_t stamp = (uint64_t)s_gpu.reports++ * 1000u;
-        memcpy(mem + at, &stamp, 8);
-        memcpy(mem + at + 8, &s_gpu.zpass_count, 4);
-        memset(mem + at + 12, 0, 4);
+        mem = pb_host(at);
+        memcpy(mem, &stamp, 8);
+        memcpy(mem + 8, &s_gpu.zpass_count, 4);
+        memset(mem + 12, 0, 4);
         break;
     }
     case NV097_SET_BLEND_COLOR:
@@ -6740,7 +6742,6 @@ static void find_nan_matrices(void)
 static void peek_addresses(void)
 {
     const char *spec = getenv("RECOMP_PEEK");
-    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
     char buf[256];
     char *tok, *ctx = NULL;
 
@@ -6754,7 +6755,7 @@ static void peek_addresses(void)
         float f;
         if (va < 0x1000u || va >= 0x04000000u)
             continue;
-        v = *(const uint32_t *)(mem + va);
+        v = *(const uint32_t *)pb_host(va);
         memcpy(&f, &v, 4);
         fprintf(stderr, "  [PEEK] 0x%08X = %08X  (%g)\n", va, v, f);
     }
@@ -6771,7 +6772,6 @@ static void peek_addresses(void)
 static void peek_chain(void)
 {
     const char *spec = getenv("RECOMP_PEEK_CHAIN");
-    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
     char buf[256], *tok, *ctx = NULL;
     uint32_t cur = 0;
     int step = 0;
@@ -6792,7 +6792,7 @@ static void peek_chain(void)
                                 " pointer -- chain ends\n", step, cur);
                 return;
             }
-            cur = *(const uint32_t *)(mem + cur) + off;
+            cur = *(const uint32_t *)pb_host(cur) + off;
             fprintf(stderr, "  [CHAIN] step %d: deref +0x%X -> 0x%08X\n",
                     step, off, cur);
         }
@@ -6800,7 +6800,7 @@ static void peek_chain(void)
     }
     if (cur >= 0x1000u && cur + 4 < 0x04000000u)
         fprintf(stderr, "  [CHAIN] final value at 0x%08X = 0x%08X\n",
-                cur, *(const uint32_t *)(mem + cur));
+                cur, *(const uint32_t *)pb_host(cur));
     fflush(stderr);
 }
 
