@@ -134,14 +134,12 @@ static volatile LONG s_served, s_timeouts;
 
 static uint32_t *pgraph_page(void)
 {
-    return (uint32_t *)((uintptr_t)(NV2A_REG_BASE + NV2A_PGRAPH_PAGE)
-                        + (uintptr_t)xbox_GetMemoryOffset());
+    return (uint32_t *)XBOX_HOST_ADDR(NV2A_REG_BASE + NV2A_PGRAPH_PAGE);
 }
 
 static volatile LONG *pmc_intr(void)
 {
-    return (volatile LONG *)((uintptr_t)(NV2A_REG_BASE + NV2A_PMC_INTR_0)
-                             + (uintptr_t)xbox_GetMemoryOffset());
+    return (volatile LONG *)XBOX_HOST_ADDR(NV2A_REG_BASE + NV2A_PMC_INTR_0);
 }
 
 int xbox_Nv2aSwMethodEnabled(void)

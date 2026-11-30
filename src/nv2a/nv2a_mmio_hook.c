@@ -18,6 +18,9 @@
 #define NV2A_PVIDEO_MMIO 0x8000u            /* PVIDEO's 4 KB register block */
 
 static ptrdiff_t g_mem_offset = 0;
+/* xbox_memory_layout.c: the host address of a guest address (the register
+ * aperture is elsewhere than base + VA on a 32-bit host). */
+extern uintptr_t xbox_GuestHostAddress(uint32_t va);
 static uint8_t *g_nv2a_ramin = NULL;
 
 /* Statistics */
@@ -140,8 +143,7 @@ void nv2a_hook_init(ptrdiff_t xbox_mem_offset)
      * this is done only once it has installed the hook. */
     {
         DWORD old_protect;
-        void *page = (void *)((uintptr_t)(NV2A_MMIO_BASE + NV2A_PVIDEO_MMIO) +
-                              g_mem_offset);
+        void *page = (void *)xbox_GuestHostAddress(NV2A_MMIO_BASE + NV2A_PVIDEO_MMIO);
         if (!VirtualProtect(page, 0x1000, PAGE_NOACCESS, &old_protect))
             fprintf(stderr, "[NV2A] PVIDEO registers not trapped (error %lu); "
                     "the video overlay will not show\n", GetLastError());

@@ -889,18 +889,10 @@ static void ac97_arm_write_trap(void)
 
 extern MCPXAPUState *g_apu_state;   /* apu_mmio_hook.c; NULL until audio is up */
 
-/* The guest VA a host fault address names. Only an address inside the 4 GB
- * guest window names one: truncating the offset to 32 bits would let a host
- * address far above it alias into a device range. */
+/* The guest VA a host fault address names (xbox_HostGuestVa). */
 static int mmio_fault_va(uintptr_t fault, uint32_t *va)
 {
-    uintptr_t base = (uintptr_t)xbox_GetMemoryOffset();
-    uint64_t rel = (uint64_t)fault - (uint64_t)base;
-
-    if (fault < base || rel >= 0x100000000ull)
-        return 0;
-    *va = (uint32_t)rel;
-    return 1;
+    return xbox_HostGuestVa(fault, va);
 }
 
 #if defined(_WIN32)
@@ -1035,6 +1027,36 @@ uintptr_t xbox_GuestHostAddress(uint32_t va)
 #endif
 #endif
     return base + va;
+}
+
+/* The reverse: the guest VA a host address names, for fault handlers. The
+ * relocated apertures first (a 32-bit host), then the window at base. */
+static int host_block_va(uintptr_t host, const void *block, uint32_t block_va,
+                         uint32_t size, uint32_t *va)
+{
+    if (!block || host < (uintptr_t)block || host - (uintptr_t)block >= size)
+        return 0;
+    *va = block_va + (uint32_t)(host - (uintptr_t)block);
+    return 1;
+}
+
+int xbox_HostGuestVa(uintptr_t host, uint32_t *va)
+{
+    uintptr_t base = (uintptr_t)g_memory_offset;
+    uint64_t rel;
+
+    if (host_block_va(host, g_nv2a_memory, XBOX_NV2A_BASE, XBOX_NV2A_SIZE, va)
+            || host_block_va(host, g_mcpx_memory, XBOX_MCPX_BASE, XBOX_MCPX_SIZE, va)
+            || host_block_va(host, g_flash_memory, XBOX_FLASH_BASE, XBOX_FLASH_SIZE, va))
+        return 1;
+    /* Only an address inside the 4 GB guest window names one: truncating the
+     * offset to 32 bits would let a host address far above it alias into a
+     * device range. */
+    rel = (uint64_t)host - (uint64_t)base;
+    if (host < base || rel >= 0x100000000ull)
+        return 0;
+    *va = (uint32_t)rel;
+    return 1;
 }
 
 uint64_t xbox_MmioRead(uint32_t va, int size)

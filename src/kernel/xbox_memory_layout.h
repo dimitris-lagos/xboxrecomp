@@ -206,6 +206,9 @@ uint64_t xbox_MmioRead(uint32_t va, int size);
 void     xbox_MmioWrite(uint32_t va, int size, uint64_t value);
 /* Guest VA to host pointer: relocated device apertures on 32-bit hosts, fold under RECOMP_ADDR_MASK, else base + va. */
 uintptr_t xbox_GuestHostAddress(uint32_t va);
+/* Host address to guest VA (the reverse, for fault handlers); 0 if the address
+ * is outside the guest window and the relocated apertures. */
+int xbox_HostGuestVa(uintptr_t host, uint32_t *va);
 /* The host address of a guest address: base + va, except on a 32-bit host with the
  * address mask, where the top windows are elsewhere (xbox_GuestHostAddress). */
 extern ptrdiff_t g_xbox_mem_offset;
