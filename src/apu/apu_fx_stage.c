@@ -24,7 +24,7 @@
 #include "apu_state.h"
 #include "apu_gp.h"
 #include "apu_fx.h"
-#include "../kernel/xbox_memory_layout.h"   /* xbox_GetMemoryOffset */
+#include "../kernel/xbox_memory_layout.h"   /* XBOX_HOST_ADDR */
 
 #include <math.h>
 #include <stdio.h>
@@ -124,8 +124,8 @@ static int scratch_read(void *ctx, uint32_t off, uint32_t *out)
 
 static uint32_t *gp_mem(uint32_t at)
 {
-    uint8_t *base = (uint8_t *)xbox_GetMemoryOffset();
-    return base ? (uint32_t *)(base + GP_WINDOW + at) : NULL;
+    /* XBOX_HOST_ADDR: on a 32-bit host the window is not at base + VA. */
+    return xbox_GetMemoryOffset() ? (uint32_t *)XBOX_HOST_ADDR(GP_WINDOW + at) : NULL;
 }
 
 /* ---- the loader's commands ---------------------------------------------- */
