@@ -570,7 +570,7 @@ int main(void)
         d.tex[0].width = 4;
         d.tex[0].height = 4;
         d.tex[0].color = 0x06;
-        d.tex[0].offset = 0;
+        d.tex[0].offset = 0x00100000;   /* not a target: decoded, not sampled from the GPU */
         d.tex[0].addr_u = 3;         /* CLAMP */
         d.tex[0].addr_v = 3;         /* CLAMP */
         d.tex[0].filter = 0;         /* point */
@@ -642,7 +642,7 @@ int main(void)
         d.tex[0].width = 4;
         d.tex[0].height = 4;
         d.tex[0].color = 0x06;
-        d.tex[0].offset = 0;
+        d.tex[0].offset = 0x00100000;   /* not a target: decoded, not sampled from the GPU */
         d.tex[0].addr_u = 3;         /* CLAMP */
         d.tex[0].addr_v = 3;         /* CLAMP */
         d.tex[0].filter = 0;         /* point */

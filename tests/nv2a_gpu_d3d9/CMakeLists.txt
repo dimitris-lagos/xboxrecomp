@@ -9,7 +9,7 @@ if(NOT WIN32)
 endif()
 add_executable(nv2a-gpu-d3d9-test nv2a_gpu_d3d9_test.c
     ../../src/video/nv2a_d3d9.c ../../src/video/nv2a_d3d9_verts.c
-    ../../src/kernel/nv2a_vsh_interp.c)
+    ../../src/kernel/nv2a_vsh_interp.c ../../src/kernel/nv2a_combiner.c)
 target_include_directories(nv2a-gpu-d3d9-test PRIVATE
     ../../src/kernel ../../src ../../src/video)
 target_compile_definitions(nv2a-gpu-d3d9-test PRIVATE _CRT_SECURE_NO_WARNINGS
