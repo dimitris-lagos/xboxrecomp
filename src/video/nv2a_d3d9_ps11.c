@@ -121,7 +121,7 @@ static int src_of(Ctx *c, uint32_t byte, int alpha_part, Src *s)
             else
                 v = c->rc->factor1[(flags & 0x100) ? c->stage : 0];
         } else if (reg == 3) {
-            v = 0xFF000000u;                    /* fog: none yet, (0, 0, 0, 1) */
+            v = 0x00000000u;                    /* fog: none yet -- factor (.a) 0 */
         }
         in[0] = (float)((v >> 16) & 0xFF) / 255.0f;
         in[1] = (float)((v >> 8) & 0xFF) / 255.0f;

@@ -15,7 +15,8 @@
  * the same stage would clobber, texture modes other than 2D/3D/cube/
  * pass-through. Pure C, no Direct3D headers.
  *
- * Fog: the combiners' fog register reads (0, 0, 0, 1) -- no fog -- until
+ * Fog: the combiners' fog register reads (0, 0, 0, 0): factor 0, no fog (the
+ * final combiner mixes fog.a * fog colour + (1 - fog.a) * colour) -- until
  * the fixed-function fog after the shader is wired.
  */
 #ifndef NV2A_D3D9_PS11_H

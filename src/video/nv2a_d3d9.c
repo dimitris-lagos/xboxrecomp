@@ -145,7 +145,8 @@ static uint8_t s_cached_valid[MAX_RENDER_STATES];   /* 1: s_cached_state holds t
 static Nv2aD3d9TexDecoder s_tex_decoder = NULL;
 
 /* Texture cache: 256 entries, keyed by offset/size/format/palette. */
-#define TEXCACHE_SIZE 256
+#define TEXCACHE_SIZE 4096                /* a power of two */
+#define TEXCACHE_PROBE 16
 typedef struct {
     uint32_t key_offset;
     uint32_t key_width;
@@ -522,26 +523,37 @@ static IDirect3DTexture9 *nv2a_d3d9_texcache_get(const Nv2aGpuTexture *tex)
         s_texcache_decode_failures++;
         return NULL;
     }
-    for (i = 0; i < TEXCACHE_SIZE; i++) {
-        D3D9TexCacheEntry *c = &s_texcache[i];
-        if (c->used && c->key_offset == tex->offset && c->key_width == tex->width
-            && c->key_height == tex->height && c->key_color == tex->color
-            && c->key_format_raw == tex->format_raw && c->key_palette == tex->palette) {
-            e = c;
-            break;
-        }
-    }
-    if (!e) {
-        for (i = 0; i < TEXCACHE_SIZE; i++) {
-            if (!s_texcache[i].used) {
-                victim = i;
+    /* Open addressing on the key: a handful of slots to look at per lookup
+     * (a scan of every entry cost more than the draws once the cache had to
+     * hold the textures of four stages). The least recently used of the
+     * probed slots makes room. */
+    {
+        uint32_t h = (tex->offset ^ (tex->width << 7) ^ (tex->height << 17) ^ tex->color * 2654435761u
+                      ^ tex->format_raw * 40503u ^ tex->palette) * 2654435761u;
+        int free_slot = -1;
+        for (i = 0; i < TEXCACHE_PROBE; i++) {
+            uint32_t k = (h + i) & (TEXCACHE_SIZE - 1);
+            D3D9TexCacheEntry *c = &s_texcache[k];
+            if (!c->used) {
+                if (free_slot < 0)
+                    free_slot = (int)k;
+                continue;
+            }
+            if (c->key_offset == tex->offset && c->key_width == tex->width
+                && c->key_height == tex->height && c->key_color == tex->color
+                && c->key_format_raw == tex->format_raw && c->key_palette == tex->palette) {
+                e = c;
                 break;
             }
-            if (s_texcache[i].last_use < oldest) {
-                oldest = s_texcache[i].last_use;
-                victim = i;
+            if (c->last_use < oldest) {
+                oldest = c->last_use;
+                victim = k;
             }
         }
+        if (!e && free_slot >= 0)
+            victim = (uint32_t)free_slot;
+    }
+    if (!e) {
         e = &s_texcache[victim];
         if (e->used) {
             s_texcache_evictions++;
@@ -1410,9 +1422,7 @@ static uint32_t d3d9_build_indices(const Nv2aGpuDraw *d, uint16_t **out16, uint3
  * A combiner program that nv2a_d3d9_ps11.c can translate runs as a pixel
  * shader (GeForce3/4 run ps_1_1), with texture stages 1-3 bound as the
  * program samples them; otherwise stage 0's fixed-function approximation
- * (d3d9_stage0_ops) stands in. Off by default while it is unfinished: the
- * combiner self-test matches the CPU evaluator on what it translates, but
- * Forza's race still draws dark with it; RECOMP_NV2A_D3D9_PS=1 turns it on. */
+ * (d3d9_stage0_ops) stands in. RECOMP_NV2A_D3D9_PS=0 keeps the latter. */
 typedef struct {
     Nv2aCombiner rc;
     uint32_t hash;
@@ -1449,7 +1459,7 @@ static D3D9PsEntry *d3d9_ps_get(const Nv2aCombiner *rc)
     if (s_ps_on < 0) {
         const char *v = getenv("RECOMP_NV2A_D3D9_PS");
         D3DCAPS9 caps;
-        s_ps_on = (v && v[0] == '1')
+        s_ps_on = !(v && v[0] == '0')
                   && SUCCEEDED(IDirect3DDevice9_GetDeviceCaps(s_device, &caps))
                   && caps.PixelShaderVersion >= D3DPS_VERSION(1, 1);
     }
@@ -1692,6 +1702,51 @@ static void nv2a_d3d9_draw_internal(const Nv2aGpuSurface *s, const Nv2aGpuDraw *
             IDirect3DDevice9_SetPixelShaderConstantF(s_device, 0, &pse->info.c[0][0],
                                                      pse->info.nconst);
             s_ps_draws++;
+            {
+                /* RECOMP_NV2A_D3D9_PSTRACE=<n>: the first n pixel-shader draws
+                 * after 600 flips, with their combiners, stages and alpha state
+                 * (a diagnostic, off by default). */
+                static int ps_trace = -1;
+                if (ps_trace < 0) {
+                    const char *e = getenv("RECOMP_NV2A_D3D9_PSTRACE");
+                    ps_trace = e ? atoi(e) : 0;
+                }
+                static uint32_t seen[256];
+                static uint32_t nseen;
+                uint32_t sq, seen_it = 0;
+                for (sq = 0; sq < nseen; sq++)
+                    if (seen[sq] == pse->hash) { seen_it = 1; break; }
+                if (ps_trace > 0 && !seen_it && nseen < 256) {
+                    const Nv2aCombiner *rc = d->combiner;
+                    const Nv2aRenderState *rs = d->state;
+                    uint32_t q;
+                    ps_trace--;
+                    seen[nseen++] = pse->hash;
+                    fprintf(stderr, "  [PS-TRACE] -> %08X xf %u vs %s: control %08X stages %08X "
+                            "final %08X/%08X fc %08X/%08X; alpha test %u func %X ref %u, blend %u "
+                            "%X/%X, mask %08X; consts", s->color_va, d->xf.mode, vs ? "gpu" : "cpu",
+                            rc->control, rc->stage_program, rc->final0, rc->final1, rc->final_c0,
+                            rc->final_c1, rs ? rs->alpha_test_enable : 0u, rs ? rs->alpha_func : 0u,
+                            rs ? rs->alpha_ref : 0u, rs ? rs->blend_enable : 0u,
+                            rs ? rs->blend_src : 0u, rs ? rs->blend_dst : 0u,
+                            rs ? rs->color_mask : 0u);
+                    for (q = 0; q < pse->info.nconst; q++)
+                        fprintf(stderr, " (%.2f %.2f %.2f %.2f)", pse->info.c[q][0],
+                                pse->info.c[q][1], pse->info.c[q][2], pse->info.c[q][3]);
+                    fprintf(stderr, "\n");
+                    for (q = 0; q < (rc->control & 0xFF) && q < 8; q++)
+                        fprintf(stderr, "  [PS-TRACE]   stage %u: c %08X/%08X a %08X/%08X "
+                                "f %08X/%08X\n", q, rc->color_icw[q], rc->color_ocw[q],
+                                rc->alpha_icw[q], rc->alpha_ocw[q], rc->factor0[q], rc->factor1[q]);
+                    for (q = 0; q < 4; q++)
+                        if ((pse->info.textures | pse->info.texcoords) & (1u << q))
+                            fprintf(stderr, "  [PS-TRACE]   t%u: valid %u enabled %u at %08X "
+                                    "%ux%u fmt %02X norm %u cube %u levels %u\n", q,
+                                    d->tex[q].valid, d->tex[q].enabled, d->tex[q].offset,
+                                    d->tex[q].width, d->tex[q].height, d->tex[q].color,
+                                    d->tex[q].normalized, d->tex[q].cube, d->tex[q].levels);
+                }
+            }
         } else {
             IDirect3DDevice9_SetPixelShader(s_device, NULL);
             if (d->combiner_active)
@@ -2110,7 +2165,7 @@ int nv2a_d3d9_ps_selftest(int n, uint32_t seed, int verbose, int tol, int *untra
         Nv2aCombiner rc;
         Nv2aPs11Info info;
         IDirect3DPixelShader9 *ps = NULL;
-        float v0[4], v1[4], fog[4] = { 0, 0, 0, 1 }, tc[4][4], want[4];
+        float v0[4], v1[4], fog[4] = { 0, 0, 0, 0 }, tc[4][4], want[4];
         uint32_t c0, c1, tcol[4], stages = 1 + pst_rand(&rs) % 2u, s, px = 0;
 
         memset(&rc, 0, sizeof rc);
