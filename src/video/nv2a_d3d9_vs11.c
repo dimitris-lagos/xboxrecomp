@@ -57,11 +57,17 @@ typedef struct {
     uint32_t     *tok;
     uint32_t      cap, n, instr;
     int           overflow;
-    int           tmap[13];         /* NV2A R0..R12 -> D3D9 r# */
+    int           tmap[13];         /* after the program: R12 -> D3D9 r# */
+    int           rmap[14];         /* this slot: NV2A R0..R12, oT0 staging -> r# read */
+    int           wmap[14];         /* this slot: ... -> r# written */
     uint32_t      taken;            /* D3D9 temps in use */
     int           s_tex;            /* oT0 staging, -1 when oT0 is direct */
-    int           scratch[4];       /* lazily taken scratch temps */
+    int           scratch[4];       /* scratch temps, taken per slot */
+    uint32_t      busy;             /* D3D9 temps holding live values in this slot */
     int           cidx[192];        /* NV2A constant -> D3D9 c#, -1 unused */
+    uint32_t      slot_busy[136];   /* per program slot: D3D9 temps live in it */
+    int8_t        rreg[136][14];    /* per slot: rmap */
+    int8_t        wreg[136][14];    /* per slot: wmap */
     Nv2aVs11Info *info;
 } Ctx;
 
@@ -73,22 +79,22 @@ static void put(Ctx *c, uint32_t t)
         c->overflow = 1;
 }
 
-static int take_temp(Ctx *c)
-{
-    int r;
-    for (r = 0; r < 12; r++)
-        if (!(c->taken & (1u << r))) {
-            c->taken |= 1u << r;
-            return r;
-        }
-    return -1;
-}
-
-/* Scratch register k (0..3), taken on first use; -1 when none is left. */
+/* Scratch register k (0..3) of the current slot: a temp no live value holds
+ * in this slot and no other scratch of it took; -1 when none is left. */
 static int scratch(Ctx *c, int k)
 {
-    if (c->scratch[k] < 0)
-        c->scratch[k] = take_temp(c);
+    if (c->scratch[k] < 0) {
+        uint32_t used = c->busy;
+        int r, j;
+        for (j = 0; j < 4; j++)
+            if (c->scratch[j] >= 0)
+                used |= 1u << c->scratch[j];
+        for (r = 0; r < 12; r++)
+            if (!(used & (1u << r))) {
+                c->scratch[k] = r;
+                break;
+            }
+    }
     if (c->scratch[k] < 0 && !c->info->fail)
         c->info->fail = "no free temporary for a scratch register";
     return c->scratch[k];
@@ -155,7 +161,7 @@ static Src src_of(Ctx *c, const uint32_t *ins, int which)
     s.neg = neg;
     if (mux == 1) {
         s.type = RT_TEMP;
-        s.num = (uint32_t)c->tmap[reg <= 12 ? reg : 0u];   /* 13-15 read R0 */
+        s.num = (uint32_t)c->rmap[reg <= 12 ? reg : 0u];   /* 13-15 read R0 */
     } else if (mux == 2) {
         s.type = RT_INPUT;
         s.num = field(ins, 1, 9, 4);
@@ -251,13 +257,13 @@ static void add_dst(Dst *d, int *nd, uint32_t type, uint32_t num, uint32_t mask)
 static void add_output(Ctx *c, Dst *d, int *nd, uint32_t oaddr, uint32_t mask)
 {
     if (oaddr == 0)
-        add_dst(d, nd, RT_TEMP, (uint32_t)c->tmap[12], mask);
+        add_dst(d, nd, RT_TEMP, (uint32_t)c->wmap[12], mask);
     else if (oaddr == 3 || oaddr == 4)
         add_dst(d, nd, RT_ATTROUT, oaddr - 3, mask);
     else if (oaddr == 5 && (mask & 1))
         add_dst(d, nd, RT_RASTOUT, 1, 1);                   /* oFog.x */
     else if (oaddr == 9 && c->s_tex >= 0)
-        add_dst(d, nd, RT_TEMP, (uint32_t)c->s_tex, mask);
+        add_dst(d, nd, RT_TEMP, (uint32_t)c->wmap[13], mask);
     else if (oaddr >= 9 && oaddr <= 12)
         add_dst(d, nd, RT_TEXCRDOUT, oaddr - 9, mask);
     /* o[1], o[2], o[6..8]: point size and back colours, dropped as the
@@ -352,11 +358,11 @@ static void emit_slot(Ctx *c, const uint32_t *ins)
     int nm = 0, ni = 0;
 
     if (mac && mac != 13 && tdst <= 12)
-        add_dst(md, &nm, RT_TEMP, (uint32_t)c->tmap[tdst], d3d_mask(mac_mask));
+        add_dst(md, &nm, RT_TEMP, (uint32_t)c->wmap[tdst], d3d_mask(mac_mask));
     if (ilu) {
         uint32_t t = mac ? 1u : tdst;                    /* paired: ILU writes R1 */
         if (t <= 12)
-            add_dst(id, &ni, RT_TEMP, (uint32_t)c->tmap[t], d3d_mask(ilu_mask));
+            add_dst(id, &ni, RT_TEMP, (uint32_t)c->wmap[t], d3d_mask(ilu_mask));
     }
     if (omask && field(ins, 3, 11, 1)) {
         if (out_ilu && ilu)
@@ -428,6 +434,40 @@ static uint32_t srcs_read(uint32_t mac, uint32_t ilu)
     if (ilu)
         m |= 4;
     return m;
+}
+
+/* The components (x=1 y=2 z=4 w=8) of the register a slot's source w
+ * (A 0, B 1, C 2) reads: the lanes its operation uses, through the swizzle. */
+static uint32_t src_comps(const uint32_t *ins, int w)
+{
+    uint32_t mac = field(ins, 1, 21, 4), ilu = field(ins, 1, 25, 3);
+    uint32_t mm = d3d_mask(field(ins, 3, 24, 4)), im = d3d_mask(field(ins, 3, 16, 4));
+    uint32_t om = field(ins, 3, 11, 1) ? d3d_mask(field(ins, 3, 12, 4)) : 0;
+    int out_ilu = (int)field(ins, 3, 2, 1);
+    uint32_t lanes = 0, swz, comps = 0, q;
+
+    if (mac && (w == 0 || w == 1 || (w == 2 && (mac == 3 || mac == 4)))) {
+        uint32_t dl = mm | (out_ilu ? 0 : om);
+        switch (mac) {
+        case 5:  lanes = 7; break;                          /* dp3 */
+        case 6:  lanes = w == 0 ? 7 : 0xF; break;           /* dph */
+        case 7:  lanes = 0xF; break;                        /* dp4 */
+        case 8:  lanes = w == 0 ? 6 : 0xA; break;           /* dst: A.yz, B.yw */
+        case 13: lanes = 1; break;                          /* arl */
+        default: lanes = dl; break;                         /* per component */
+        }
+    }
+    if (ilu && w == 2) {
+        uint32_t dl = im | (out_ilu ? om : 0);
+        if (ilu == 1) lanes |= dl;                          /* mov */
+        else if (ilu == 7) lanes |= 0xB;                    /* lit: x y w */
+        else lanes |= 1;                                    /* scalar: C.x */
+    }
+    swz = w == 0 ? field(ins, 1, 0, 8) : w == 1 ? field(ins, 2, 17, 8) : field(ins, 2, 2, 8);
+    for (q = 0; q < 4; q++)
+        if (lanes & (1u << q))
+            comps |= 1u << ((swz >> (6 - 2 * q)) & 3);
+    return comps;
 }
 
 void nv2a_vs11_usage(uint32_t n, uint32_t *usage, uint32_t *index)
@@ -524,22 +564,132 @@ uint32_t nv2a_vs11_translate(const uint32_t (*program)[4], uint32_t slots,
     info->length = end - start + 1;
     info->hash = (h ^ start) * 16777619u;
 
-    /* Temps: R0-R11 keep their numbers; R12 (oPos, read back by the
-     * viewport code Xbox D3D appends) and oT0 get free ones. */
-    c.taken = used_temps & 0xFFFu;
-    for (i = 0; i < 12; i++)
-        c.tmap[i] = i;
-    c.tmap[12] = take_temp(&c);
-    if (c.tmap[12] < 0) {
-        info->fail = "no free temporary for oPos";
-        return 0;
-    }
-    if (writes_t0) {
-        c.s_tex = take_temp(&c);
-        if (c.s_tex < 0) {
-            info->fail = "no free temporary for oT0";
+    /* Temps by value. Component liveness, backwards over the slots, splits
+     * each NV2A temp (R0..R12; R12 is oPos, read back by the viewport code
+     * Xbox D3D appends) and the oT0 staging register (index 13) into values:
+     * a value starts where a write leaves none of the older components live
+     * and ends at its last read. Values whose slot ranges do not overlap
+     * share a D3D9 temp, so a slot reads a temp's old value and writes its
+     * new one in different registers when both meet in it. A component read
+     * before any write reads the NV2A's initial zero: that value starts in
+     * the prologue, which zeroes its register. The epilogue reads R12 and
+     * oT0 (slot len). */
+    {
+        enum { NT = 14, NSEG = 14 * 137 };
+        static uint8_t R[136][NT], W[136][NT], lout[136][NT];
+        static int16_t rseg[136][NT], wseg[136][NT];
+        static int16_t sf[NSEG], sl[NSEG], stemp[NSEG], sreg[NSEG], order[NSEG];
+        static uint8_t szero[NSEG];
+        uint8_t live[NT];
+        int len = (int)(end - start + 1), t, nseg = 0, cur[NT], reg_end[12], si;
+        (void)used_temps;
+        if (len > 136) {
+            info->fail = "more than 136 slots";
             return 0;
         }
+        memset(R, 0, sizeof R);
+        memset(W, 0, sizeof W);
+        for (s = start; s <= end; s++) {
+            const uint32_t *ins = program[s];
+            int idx = (int)(s - start), w;
+            uint32_t mac = field(ins, 1, 21, 4), ilu = field(ins, 1, 25, 3);
+            uint32_t rd = srcs_read(mac, ilu);
+            for (w = 0; w < 3; w++) {
+                uint32_t mux, reg;
+                if (!(rd & (1u << w)))
+                    continue;
+                mux = w == 0 ? field(ins, 2, 26, 2) : w == 1 ? field(ins, 2, 11, 2)
+                                                             : field(ins, 3, 28, 2);
+                if (mux != 1)
+                    continue;
+                reg = w == 0 ? field(ins, 2, 28, 4) : w == 1 ? field(ins, 2, 13, 4)
+                    : (field(ins, 2, 0, 2) << 2) | field(ins, 3, 30, 2);
+                if (reg > 12) reg = 0;
+                R[idx][reg] |= (uint8_t)src_comps(ins, w);
+            }
+            {
+                uint32_t tdst = field(ins, 3, 20, 4), mm = field(ins, 3, 24, 4);
+                uint32_t im = field(ins, 3, 16, 4), om = field(ins, 3, 12, 4);
+                uint32_t oaddr = field(ins, 3, 3, 8);
+                if (mac && mac != 13 && mm && tdst <= 12)
+                    W[idx][tdst] |= (uint8_t)d3d_mask(mm);
+                if (ilu && im && (mac ? 1u : tdst) <= 12)
+                    W[idx][mac ? 1u : tdst] |= (uint8_t)d3d_mask(im);
+                if (om && field(ins, 3, 11, 1) && (oaddr == 0 || (oaddr == 9 && writes_t0))) {
+                    int out_ilu = (int)field(ins, 3, 2, 1);
+                    if ((out_ilu && ilu) || (!out_ilu && mac))
+                        W[idx][oaddr == 0 ? 12 : 13] |= (uint8_t)d3d_mask(om);
+                }
+            }
+        }
+        /* backwards: which components of each temp are live after each slot */
+        memset(live, 0, sizeof live);
+        live[12] = 0xF;
+        if (writes_t0) live[13] = 0xF;
+        for (si = len - 1; si >= 0; si--)
+            for (t = 0; t < NT; t++) {
+                lout[si][t] = live[t];
+                live[t] = (uint8_t)((live[t] & ~W[si][t]) | R[si][t]);
+            }
+        /* forwards: the values (segments) */
+        for (t = 0; t < NT; t++) {
+            cur[t] = -1;
+            if (live[t]) {                       /* read before written: zero */
+                cur[t] = nseg; sf[nseg] = -1; sl[nseg] = -1; stemp[nseg] = (int16_t)t;
+                szero[nseg] = 1; nseg++;
+            }
+        }
+        for (si = 0; si < len; si++)
+            for (t = 0; t < NT; t++) {
+                rseg[si][t] = (int16_t)cur[t];
+                if (W[si][t] && (cur[t] < 0 || !(lout[si][t] & ~W[si][t]))) {
+                    if (cur[t] >= 0 && R[si][t])
+                        sl[cur[t]] = (int16_t)si;    /* the old value's last read */
+                    cur[t] = nseg; sf[nseg] = (int16_t)si; sl[nseg] = (int16_t)si;
+                    stemp[nseg] = (int16_t)t; szero[nseg] = 0; nseg++;
+                }
+                wseg[si][t] = (int16_t)cur[t];
+                if (cur[t] >= 0 && (R[si][t] || W[si][t] || lout[si][t]))
+                    sl[cur[t]] = (int16_t)si;
+                if (!lout[si][t])
+                    cur[t] = -1;
+            }
+        for (t = 12; t < NT; t++)                /* the epilogue's reads */
+            if (cur[t] >= 0)
+                sl[cur[t]] = (int16_t)len;
+        /* registers: values by first slot, each into a temp free by then */
+        for (si = 0; si < nseg; si++) {
+            int j = si - 1, v = si;
+            while (j >= 0 && sf[order[j]] > sf[v]) { order[j + 1] = order[j]; j--; }
+            order[j + 1] = (int16_t)v;
+        }
+        for (i = 0; i < 12; i++)
+            reg_end[i] = -3;
+        for (si = 0; si < nseg; si++) {
+            int v = order[si], r, q;
+            for (r = 0; r < 12; r++)
+                if (reg_end[r] < sf[v])
+                    break;
+            if (r == 12) {
+                info->fail = stemp[v] == 12 ? "no free temporary for oPos"
+                           : stemp[v] == 13 ? "no free temporary for oT0"
+                                            : "more live values than vs_1_1 has temporaries";
+                return 0;
+            }
+            reg_end[r] = sl[v];
+            sreg[v] = (int16_t)r;
+            if (szero[v])
+                c.taken |= 1u << r;              /* zeroed in the prologue */
+            for (q = sf[v] < 0 ? 0 : sf[v]; q <= sl[v] && q < len; q++)
+                c.slot_busy[q] |= 1u << r;
+        }
+        for (si = 0; si < len; si++)
+            for (t = 0; t < NT; t++) {
+                c.rreg[si][t] = (int8_t)(rseg[si][t] >= 0 ? sreg[rseg[si][t]] : 0);
+                c.wreg[si][t] = (int8_t)(wseg[si][t] >= 0 ? sreg[wseg[si][t]] : 0);
+            }
+        c.tmap[12] = cur[12] >= 0 ? sreg[cur[12]] : 0;
+        c.s_tex = writes_t0 ? (cur[13] >= 0 ? sreg[cur[13]] : 0) : -1;
     }
     info->c_conv = info->cmap_n;
     info->c_tex = info->cmap_n + 2;
@@ -567,8 +717,17 @@ uint32_t nv2a_vs11_translate(const uint32_t (*program)[4], uint32_t slots,
                 instr(&c, OP_MOV, &d, &zero, 1);
             }
     }
-    for (s = start; s <= end && !info->fail; s++)
+    for (s = start; s <= end && !info->fail; s++) {
+        int k;
+        c.busy = c.slot_busy[s - start];
+        for (k = 0; k < 14; k++) {
+            c.rmap[k] = c.rreg[s - start][k];
+            c.wmap[k] = c.wreg[s - start][k];
+        }
+        for (k = 0; k < 4; k++)
+            c.scratch[k] = -1;
         emit_slot(&c, program[s]);
+    }
     if (info->fail)
         return 0;
 

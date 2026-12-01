@@ -10,9 +10,11 @@
  *
  * What a vs_1_1 shader cannot hold is refused (info.fail says why) and the
  * caller draws through the CPU interpreter instead: relative constant
- * addressing, constant writes, more temporaries than the 12 vs_1_1 has once
- * oPos (R12) and the translator's own scratch registers are placed, more than
- * 93 distinct constants, more than 128 instructions.
+ * addressing, constant writes, more values live at once than the 12 vs_1_1
+ * temporaries hold (registers go to values, not to NV2A temps: a temp
+ * rewritten with a new value may move, and values that never meet share a
+ * register; oPos (R12) and the translator's scratch registers included),
+ * more than 93 distinct constants, more than 128 instructions.
  *
  * The shader's inputs are v0..v15 as the NV2A numbers them, declared with
  * nv2a_vs11_usage(); the caller feeds them as float4 per vertex. Constants:

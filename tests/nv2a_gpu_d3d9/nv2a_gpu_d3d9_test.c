@@ -780,6 +780,95 @@ int main(void)
         s_fail |= !ok;
     }
 
+    /* ---- vertex programs: values, not temps, take vs_1_1 registers --------
+     * oPos = v0; R0 = v3; R1 = R0; ... R11 = R10; R0 = R11; oD0 = R0. All 12
+     * NV2A temps and oPos are used, one value live at a time: it must fit
+     * (one register per temp left none for oPos) and draw v3's colour. */
+    {
+        static uint32_t prog[NV2A_GPU_PROGRAM_SLOTS][4];
+        static float consts[NV2A_GPU_CONSTANTS][4];
+        static const float verts[12] = { 10,10,0,  50,10,0,  50,40,0,  10,40,0 };
+        static const uint32_t idx[4] = { 0, 1, 2, 3 };
+        static uint32_t px[64 * 48];
+        uint32_t tok[NV2A_VS11_MAX_TOKENS], k;
+        Nv2aVs11Info info;
+        Nv2aRenderState rs;
+        Nv2aGpuDraw d;
+        Nv2aGpuSurface surf;
+        Nv2aGpuClear clr;
+        Nv2aGpuAttr attr[NV2A_GPU_ATTRS];
+        int ok;
+
+        memset(prog, 0, sizeof prog);
+        set_field(prog[0], 1, 21, 4, 1);        /* MAC MOV oPos, v0 */
+        set_field(prog[0], 2, 26, 2, 2);
+        set_field(prog[0], 1, 9, 4, 0);
+        set_field(prog[0], 1, 0, 8, 0x1B);
+        set_field(prog[0], 3, 12, 4, 0xF);
+        set_field(prog[0], 3, 11, 1, 1);
+        set_field(prog[0], 3, 3, 8, 0);
+        for (k = 1; k <= 13; k++) {             /* the chain through R0..R11, R0 */
+            uint32_t dst = k == 13 ? 0u : k - 1u, src = k - 2u;
+            set_field(prog[k], 1, 21, 4, 1);    /* MAC MOV */
+            set_field(prog[k], 1, 0, 8, 0x1B);  /* A.xyzw */
+            if (k == 1) {
+                set_field(prog[k], 2, 26, 2, 2);        /* A = v3 */
+                set_field(prog[k], 1, 9, 4, 3);
+            } else {
+                set_field(prog[k], 2, 26, 2, 1);        /* A = R(src) */
+                set_field(prog[k], 2, 28, 4, src);
+            }
+            set_field(prog[k], 3, 20, 4, dst);  /* temp destination */
+            set_field(prog[k], 3, 24, 4, 0xF);  /* xyzw */
+            set_field(prog[k], 3, 3, 8, 0xFF);  /* no output */
+        }
+        set_field(prog[14], 1, 21, 4, 1);       /* MAC MOV oD0, R0 (final) */
+        set_field(prog[14], 1, 0, 8, 0x1B);
+        set_field(prog[14], 2, 26, 2, 1);
+        set_field(prog[14], 2, 28, 4, 0);
+        set_field(prog[14], 3, 12, 4, 0xF);
+        set_field(prog[14], 3, 11, 1, 1);
+        set_field(prog[14], 3, 3, 8, 3);
+        set_field(prog[14], 3, 0, 1, 1);
+
+        ok = nv2a_vs11_translate((const uint32_t (*)[4])prog, NV2A_GPU_PROGRAM_SLOTS, 0, tok,
+                                 NV2A_VS11_MAX_TOKENS, &info) != 0;
+        if (!ok)
+            printf("vs11 values: translation failed (%s)\n", info.fail ? info.fail : "-");
+        if (ok) {
+            memset(attr, 0, sizeof attr);
+            attr[0].type = 2; attr[0].size = 3; attr[0].stride = 12;
+            attr[0].data = (const uint8_t *)verts; attr[0].span = sizeof verts;
+            attr[0].current[3] = 1.0f;
+            attr[3].current[1] = 1.0f; attr[3].current[3] = 1.0f;      /* green */
+            memset(&rs, 0, sizeof rs);
+            rs.color_mask = 0x01010101u;
+            memset(&d, 0, sizeof d);
+            d.primitive = 8;
+            d.indices = idx; d.index_count = 4; d.first = 0; d.vertex_count = 4;
+            memcpy(d.attr, attr, sizeof attr);
+            d.xf.mode = NV2A_GPU_XF_PROGRAM;
+            d.xf.program = (const uint32_t (*)[4])prog;
+            d.xf.program_start = 0;
+            d.xf.constants = (const float (*)[4])consts;
+            d.state = &rs;
+            nv2a_d3d9_set_vs_enabled(1);
+            surf = make_surface(0x7000, 0, 0, 64, 48);
+            clr = make_clear(0xF0, 0xFF000000, 0, 0, 64, 48);
+            b->clear(&surf, NULL, &clr);
+            b->draw(&surf, &d);
+            if (nv2a_d3d9_read_surface(0x7000, 0, 0, 64, 48, px) != 0
+                || px[25 * 64 + 30] != 0xFF00FF00u || px[5 * 64 + 5] != 0xFF000000u) {
+                printf("vs11 values: inside 0x%08X (expected 0xFF00FF00), outside 0x%08X\n",
+                       px[25 * 64 + 30], px[5 * 64 + 5]);
+                ok = 0;
+            }
+        }
+        printf("%s: vertex program with all temps as vs_1_1 (registers by value)\n",
+               ok ? "PASS" : "FAIL");
+        s_fail |= !ok;
+    }
+
     /* ---- combiners as ps_1_1 against the CPU evaluator ------------------ */
     {
         int untr = 0, refused = 0, n = 400;

@@ -1170,6 +1170,19 @@ static D3D9VsEntry *d3d9_vs_get(const Nv2aGpuDraw *d)
             fprintf(stderr, "  [NV2A-D3D9] vertex program %08X (slot %u, %u slots) stays on "
                     "the CPU: %s\n", h, e->start, e->info.length,
                     e->info.fail ? e->info.fail : "?");
+        {
+            const char *dv = getenv("RECOMP_NV2A_D3D9_VS_DUMP");
+            char hx[16];
+            snprintf(hx, sizeof hx, "%08X", h);
+            if (dv && strstr(dv, hx)) {
+                uint32_t k;
+                for (k = 0; k < e->info.length; k++) {
+                    const uint32_t *w = d->xf.program[e->start + k];
+                    fprintf(stderr, "  [VS-DUMP] %08X slot %u: %08X %08X %08X %08X\n", h,
+                            e->start + k, w[0], w[1], w[2], w[3]);
+                }
+            }
+        }
         return NULL;
     }
     {
