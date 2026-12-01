@@ -374,6 +374,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         nv2a_d3d11_install_from_env();
     }
 
+    /* RECOMP_NV2A_BACKEND=d3d9: the fixed-function back end for old GPUs. */
+    {
+        extern int nv2a_d3d9_install_from_env(void);
+        nv2a_d3d9_install_from_env();
+    }
+
     /* Step 6: Initialize stack */
     g_esp = XBOX_STACK_TOP;
 

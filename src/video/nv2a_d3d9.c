@@ -35,11 +35,16 @@ static IDirect3D9 *s_d3d = NULL;
 static IDirect3DDevice9 *s_device = NULL;
 static HWND s_window = NULL;
 static HWND s_hidden_window = NULL;
+/* s_window_req holds the HWND from the window thread until flip (executor
+ * thread) adopts it; set_window itself never touches D3D9 or creates windows. */
+static HWND volatile s_window_req = NULL;
 static int s_initialized = 0;
+static int s_registered = 0;
 static int s_need_reset = 0;
 static int s_depth_warned = 0;
 static uint32_t s_bb_w = 64;
 static uint32_t s_bb_h = 64;
+static int s_presenting = 0;
 
 static D3D9TargetEntry s_targets[MAX_TARGETS];
 static uint32_t s_num_targets = 0;
@@ -280,16 +285,13 @@ void nv2a_d3d9_shutdown(void)
         s_hidden_window = NULL;
     }
     s_window = NULL;
+    s_window_req = NULL;
     s_initialized = 0;
 }
 
 void nv2a_d3d9_set_window(void *hwnd)
 {
-    s_window = (HWND)hwnd;
-    if (!s_window && s_initialized && !s_hidden_window) {
-        s_hidden_window = nv2a_d3d9_create_hidden_window();
-        s_window = s_hidden_window;
-    }
+    s_window_req = (HWND)hwnd;
 }
 
 static D3D9TargetEntry *nv2a_d3d9_get_or_create_target(const Nv2aGpuSurface *s)
@@ -909,6 +911,11 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
     s_flip_count++;
     s_frame_no++;
 
+    /* Adopt a window handed from the other thread before touching D3D9. */
+    if (s_window_req && s_window_req != s_window) {
+        s_window = s_window_req;
+    }
+
     if (!front) return;
     
     if (s_need_reset) {
@@ -954,13 +961,16 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
     }
 
     if (s_device) {
-        HRESULT hr = IDirect3DDevice9_Present(s_device, NULL, NULL, NULL, NULL);
+        HWND dest = (s_window && s_window != s_hidden_window) ? s_window : NULL;
+        HRESULT hr = IDirect3DDevice9_Present(s_device, NULL, NULL, dest, NULL);
         if (hr == D3DERR_DEVICELOST) {
             s_need_reset = 1;
         } else if (hr == D3DERR_DEVICENOTRESET) {
             RECT rect;
             GetClientRect(s_window ? s_window : s_hidden_window, &rect);
             d3d9_reset(rect.right - rect.left, rect.bottom - rect.top);
+        } else if (SUCCEEDED(hr) && dest) {
+            s_presenting = 1;
         }
     }
 
@@ -1063,6 +1073,11 @@ static const Nv2aGpuBackend s_vtbl = {
     nv2a_d3d9_flip_internal
 };
 
+int nv2a_d3d9_presenting(void)
+{
+    return s_registered && s_presenting;
+}
+
 const Nv2aGpuBackend *nv2a_d3d9_backend(void)
 {
     return &s_vtbl;
@@ -1072,7 +1087,16 @@ int nv2a_d3d9_install_from_env(void)
 {
     const char *e = getenv("RECOMP_NV2A_BACKEND");
     if (!e || _stricmp(e, "d3d9") != 0) return 0;
+    /* The executor's pipeline runs the back end on a second thread with
+     * snapshots of the vertex program; D3D9 draws with the shared CPU
+     * interpreter, which only matches when the pipeline is off. */
+    const char *p = getenv("RECOMP_PB_PIPELINE");
+    if (p && *p && *p != '0') {
+        _putenv_s("RECOMP_PB_PIPELINE", "0");
+        fprintf(stderr, "  [NV2A-D3D9] RECOMP_PB_PIPELINE off: the D3D9 back end runs vertex programs on the executor's thread\n");
+    }
     nv2a_gpu_backend_register(&s_vtbl);
+    s_registered = 1;
     fprintf(stderr, "  [NV2A-D3D9] GPU back end selected (RECOMP_NV2A_BACKEND=d3d9)\n");
     return 1;
 }

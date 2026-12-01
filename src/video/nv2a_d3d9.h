@@ -27,6 +27,10 @@ void nv2a_d3d9_shutdown(void);
 /* Where flip presents; NULL: nowhere. */
 void nv2a_d3d9_set_window(void *hwnd);
 
+/* 1 once the back end is registered, a real window has been set, and at
+ * least one Present has succeeded into it; 0 otherwise. */
+int nv2a_d3d9_presenting(void);
+
 /* Read back the D3D9 target standing for the colour surface at guest address
  * `color_va`: w x h real pixels from (x, y), as 0xAARRGGBB, row-major. Returns
  * 0 on success, non-zero on error (no target or outside). */

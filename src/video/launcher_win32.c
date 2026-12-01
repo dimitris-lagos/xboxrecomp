@@ -85,7 +85,8 @@ static const struct { int first; const char *title; } s_sections[] = {
 #define SECTION_COUNT ((int)(sizeof s_sections / sizeof s_sections[0]))
 
 static Setting s_set[S_COUNT] = {
-    { "Graphics API", "api", { "Direct3D 11" }, { "d3d11" }, 1, 0, NULL },
+    { "Graphics API", "api", { "Direct3D 11", "Direct3D 9 (old GPUs, experimental)" },
+      { "d3d11", "d3d9" }, 2, 0, NULL },
     { "Resolution", "resolution", { 0 }, { 0 }, 0, 0, NULL },
     /* 16:9 tells the title the console is set to widescreen (its EEPROM video
      * setting), so a title that supports it draws a 16:9 picture, which the
