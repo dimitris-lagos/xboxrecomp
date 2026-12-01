@@ -22,18 +22,20 @@ if(WIN32)
     # and calls back into xbox_kernel, which the umbrella target links.
     # nv2a_d3d9.c: the pushbuffer executor's D3D9 back end
     # (RECOMP_NV2A_BACKEND=d3d9), fixed-function for old GPUs.
+    # nv2a_gl.c: the OpenGL back end (RECOMP_NV2A_BACKEND=gl), for
+    # GeForce3/4-class GPUs (pbuffer targets, NVIDIA's extensions).
     # launcher_win32.c: the settings window shown before a title starts
     # (launcher_pad_win32.c: its Controller tab; tab control from comctl32;
     # the Files tab's folder and file pickers from shell32 and comdlg32).
     # perf_overlay.cpp: the performance overlay (Direct2D / DirectWrite, C++).
     enable_language(CXX)
-    target_sources(xbox_video PRIVATE gpu_present.c nv2a_d3d11.c nv2a_d3d9.c nv2a_d3d9_verts.c nv2a_d3d9_vs11.c nv2a_d3d9_ps11.c tex_pack.c launcher_win32.c launcher_pad_win32.c
+    target_sources(xbox_video PRIVATE gpu_present.c nv2a_d3d11.c nv2a_d3d9.c nv2a_d3d9_verts.c nv2a_d3d9_vs11.c nv2a_d3d9_ps11.c nv2a_gl.c tex_pack.c launcher_win32.c launcher_pad_win32.c
                                        perf_overlay.cpp)
     target_include_directories(xbox_video PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../kernel)
     target_link_libraries(xbox_video PUBLIC mfplat mfreadwrite mfuuid mf ole32
                           d3d11 dxgi dxguid d3dcompiler d2d1 dwrite pdh comctl32 windowscodecs
                           shell32 comdlg32
-                          d3d9)
+                          d3d9 opengl32)
 else()
     # The framebuffer window on POSIX hosts: SDL2, on the process main thread
     # (fb_present_sdl.c), which then also pumps the events the game

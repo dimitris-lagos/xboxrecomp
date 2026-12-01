@@ -1,0 +1,23 @@
+cmake_minimum_required(VERSION 3.20)
+project(nv2a_gpu_gl_regression C)
+enable_testing()
+# The OpenGL back end compiled from nv2a_gl.c (and the CPU vertex path it
+# draws with). nv2a_gpu_backend_register and the texture decoders are stubbed.
+# Needs an OpenGL driver with WGL_ARB_pbuffer and WGL_ARB_render_texture;
+# without one the test prints "skip" and returns 77.
+if(NOT WIN32)
+    message(FATAL_ERROR "nv2a_gpu_gl needs Windows (WGL)")
+endif()
+add_executable(nv2a-gpu-gl-test nv2a_gpu_gl_test.c
+    ../../src/video/nv2a_gl.c ../../src/video/nv2a_d3d9_verts.c
+    ../../src/kernel/nv2a_vsh_interp.c ../../src/kernel/nv2a_combiner.c)
+target_include_directories(nv2a-gpu-gl-test PRIVATE
+    ../../src/kernel ../../src ../../src/video)
+target_compile_definitions(nv2a-gpu-gl-test PRIVATE _CRT_SECURE_NO_WARNINGS
+                           WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(nv2a-gpu-gl-test PRIVATE opengl32 gdi32 user32)
+if(MSVC)
+    target_compile_options(nv2a-gpu-gl-test PRIVATE /W4)
+endif()
+add_test(NAME nv2a-gpu-gl COMMAND nv2a-gpu-gl-test)
+set_tests_properties(nv2a-gpu-gl PROPERTIES SKIP_RETURN_CODE 77)

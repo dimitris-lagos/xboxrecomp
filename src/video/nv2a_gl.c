@@ -1,0 +1,988 @@
+/*
+ * The NV2A executor's OpenGL back end (nv2a_gpu_backend.h). See nv2a_gl.h.
+ *
+ * Phase G1: render targets, clear, flip, render state, textures and the CPU
+ * vertex path.
+ *
+ * Targets. One pbuffer per guest colour surface (with depth and stencil when
+ * the surface has a zeta buffer), power-of-two sized, all drawn with one
+ * context (they share a pixel format), which shares its objects with the
+ * window's context. A target is sampled in place through
+ * WGL_ARB_render_texture; its image is released before the next draw into it.
+ *
+ * Orientation. Guest row y is GL row y (row 0 at the bottom of the pbuffer),
+ * so a target sampled as a texture and a decoded texture (row 0 uploaded
+ * first) agree with the guest's coordinates; the flip shows the image upside
+ * down onto the window, which puts row 0 at the top. The winding a guest
+ * triangle has on screen is therefore mirrored in GL's frame.
+ *
+ * Vertices. Phase G1 draws what the CPU path computes (nv2a_d3d9_verts.c:
+ * surface pixels, depth / zmax, 1/w), as (x w, y w, z w, w) under an
+ * orthographic projection, so attributes interpolate perspective-correctly.
+ * Depth outside [0, 1] is clamped when the title asked for clamping
+ * (GL_DEPTH_CLAMP, NV_depth_clamp / OpenGL 3.2) instead of clipped.
+ *
+ * Combiners. Phase G1: stage 0 times the diffuse colour (GL_MODULATE), or the
+ * diffuse colour alone. A stage in a depth format (a shadow map) reads lit.
+ */
+#if defined(_WIN32)
+#include <windows.h>
+#include <GL/gl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "nv2a_gl.h"
+#include "nv2a_d3d9_verts.h"     /* the CPU vertex path (API independent) */
+#include "nv2a_combiner.h"       /* nv2a_rc_eval: stage 0 from the combiners */
+#include <math.h>
+
+/* ---- OpenGL and WGL names beyond OpenGL 1.1 ------------------------------ */
+
+#define GL_CLAMP_TO_EDGE            0x812F
+#define GL_CLAMP_TO_BORDER          0x812D
+#define GL_MIRRORED_REPEAT          0x8370
+#define GL_TEXTURE_RECTANGLE        0x84F5
+#define GL_DEPTH_CLAMP              0x864F
+#define GL_BGRA                     0x80E1
+#define GL_FUNC_ADD                 0x8006
+#define GL_COMBINE                  0x8570
+#define GL_COMBINE_RGB              0x8571
+#define GL_COMBINE_ALPHA            0x8572
+#define GL_SOURCE0_RGB              0x8580
+#define GL_SOURCE1_RGB              0x8581
+#define GL_SOURCE0_ALPHA            0x8588
+#define GL_SOURCE1_ALPHA            0x8589
+#define GL_OPERAND0_RGB             0x8590
+#define GL_OPERAND1_RGB             0x8591
+#define GL_OPERAND0_ALPHA           0x8598
+#define GL_OPERAND1_ALPHA           0x8599
+#define GL_CONSTANT                 0x8576
+#define GL_PRIMARY_COLOR            0x8577
+
+#define WGL_DRAW_TO_PBUFFER_ARB     0x202D
+#define WGL_SUPPORT_OPENGL_ARB      0x2010
+#define WGL_ACCELERATION_ARB        0x2003
+#define WGL_FULL_ACCELERATION_ARB   0x2027
+#define WGL_PIXEL_TYPE_ARB          0x2013
+#define WGL_TYPE_RGBA_ARB           0x202B
+#define WGL_RED_BITS_ARB            0x2015
+#define WGL_GREEN_BITS_ARB          0x2017
+#define WGL_BLUE_BITS_ARB           0x2019
+#define WGL_ALPHA_BITS_ARB          0x201B
+#define WGL_DEPTH_BITS_ARB          0x2022
+#define WGL_STENCIL_BITS_ARB        0x2023
+#define WGL_DOUBLE_BUFFER_ARB       0x2011
+#define WGL_BIND_TO_TEXTURE_RGBA_ARB 0x2071
+#define WGL_TEXTURE_FORMAT_ARB      0x2072
+#define WGL_TEXTURE_TARGET_ARB      0x2073
+#define WGL_TEXTURE_RGBA_ARB        0x2076
+#define WGL_TEXTURE_2D_ARB          0x207A
+#define WGL_FRONT_LEFT_ARB          0x2083
+
+DECLARE_HANDLE(HPBUFFERARB);
+typedef BOOL (WINAPI *PFNCHOOSEPF)(HDC, const int *, const FLOAT *, UINT, int *, UINT *);
+typedef HPBUFFERARB (WINAPI *PFNCREATEPB)(HDC, int, int, int, const int *);
+typedef HDC (WINAPI *PFNGETPBDC)(HPBUFFERARB);
+typedef int (WINAPI *PFNRELEASEPBDC)(HPBUFFERARB, HDC);
+typedef BOOL (WINAPI *PFNDESTROYPB)(HPBUFFERARB);
+typedef BOOL (WINAPI *PFNBINDTEXIMAGE)(HPBUFFERARB, int);
+typedef BOOL (WINAPI *PFNRELEASETEXIMAGE)(HPBUFFERARB, int);
+typedef void (APIENTRY *PFNBLENDEQ)(GLenum);
+typedef void (APIENTRY *PFNBLENDCOLOR)(GLclampf, GLclampf, GLclampf, GLclampf);
+
+static PFNCHOOSEPF        p_wglChoosePixelFormatARB;
+static PFNCREATEPB        p_wglCreatePbufferARB;
+static PFNGETPBDC         p_wglGetPbufferDCARB;
+static PFNRELEASEPBDC     p_wglReleasePbufferDCARB;
+static PFNDESTROYPB       p_wglDestroyPbufferARB;
+static PFNBINDTEXIMAGE    p_wglBindTexImageARB;
+static PFNRELEASETEXIMAGE p_wglReleaseTexImageARB;
+static PFNBLENDEQ         p_glBlendEquation;
+static PFNBLENDCOLOR      p_glBlendColor;
+
+/* ---- state --------------------------------------------------------------- */
+
+typedef struct {
+    uint32_t    color_va, zeta_va, zeta_format;
+    uint32_t    width, height;          /* the guest surface */
+    uint32_t    pw, ph;                 /* the pbuffer (powers of two) */
+    HPBUFFERARB pb;
+    HDC         dc;
+    GLuint      tex;                    /* the texture its image binds to */
+    int         bound;                  /* its image is bound to tex */
+    uint64_t    last_used;
+} GlTarget;
+
+#define MAX_TARGETS 64
+static GlTarget s_targets[MAX_TARGETS];
+static uint32_t s_num_targets;
+static GlTarget *s_current;             /* drawable the pbuffer context is on */
+static uint64_t s_clock;
+
+static HWND  s_window_req, s_window, s_hidden;
+static HDC   s_wdc;                     /* the window's (or hidden window's) DC */
+static HGLRC s_wrc;                     /* its context: present, object root */
+static HGLRC s_prc;                     /* the pbuffers' context */
+static int   s_pbuf_pf;                 /* the pbuffers' pixel format */
+static int   s_inited, s_failed, s_registered, s_presenting;
+static int   s_depth_clamp, s_rect_tex;
+static GLuint s_lit_tex;
+static Nv2aGlTexDecoder s_tex_decoder;
+static uint32_t s_last_draw_va;
+
+/* statistics, every 10 s */
+static DWORD    s_stats_tick;
+static uint32_t s_draws, s_tris, s_clears, s_flips, s_decodes, s_tex_draws, s_rt_samples;
+static uint32_t s_shadow_lit, s_frame_no;
+
+/* ---- context ------------------------------------------------------------- */
+
+static LRESULT CALLBACK hidden_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    return DefWindowProcA(h, m, w, l);
+}
+
+static int window_pixel_format(HDC dc)
+{
+    PIXELFORMATDESCRIPTOR pfd;
+    int pf;
+    memset(&pfd, 0, sizeof pfd);
+    pfd.nSize = sizeof pfd;
+    pfd.nVersion = 1;
+    pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+    pfd.iPixelType = PFD_TYPE_RGBA;
+    pfd.cColorBits = 32;
+    pfd.cAlphaBits = 8;
+    pf = ChoosePixelFormat(dc, &pfd);
+    if (!pf || !SetPixelFormat(dc, pf, &pfd))
+        return 0;
+    return pf;
+}
+
+static int has_ext(const char *list, const char *name)
+{
+    size_t n = strlen(name);
+    const char *p = list;
+    while (p && (p = strstr(p, name)) != NULL) {
+        if ((p == list || p[-1] == ' ') && (p[n] == ' ' || p[n] == 0))
+            return 1;
+        p += n;
+    }
+    return 0;
+}
+
+/* The window context (on a hidden window until the real one arrives), the
+ * WGL entry points and the pbuffers' pixel format. */
+static int gl_init(void)
+{
+    WNDCLASSA wc;
+    const char *ext;
+    typedef const char *(WINAPI *PFNGETEXT)(HDC);
+    PFNGETEXT get_wgl_ext;
+    const char *wext;
+    int attr[32], n = 0;
+    UINT count = 0;
+
+    if (s_inited || s_failed)
+        return s_inited;
+    s_failed = 1;
+    memset(&wc, 0, sizeof wc);
+    wc.lpfnWndProc = hidden_proc;
+    wc.hInstance = GetModuleHandleA(NULL);
+    wc.lpszClassName = "nv2a_gl_hidden";
+    wc.style = CS_OWNDC;
+    RegisterClassA(&wc);
+    s_hidden = CreateWindowA("nv2a_gl_hidden", "nv2a_gl", WS_POPUP, 0, 0, 16, 16, NULL, NULL,
+                             wc.hInstance, NULL);
+    s_wdc = s_hidden ? GetDC(s_hidden) : NULL;
+    if (!s_wdc || !window_pixel_format(s_wdc) || (s_wrc = wglCreateContext(s_wdc)) == NULL
+        || !wglMakeCurrent(s_wdc, s_wrc)) {
+        fprintf(stderr, "  [NV2A-GL] no OpenGL context\n");
+        return 0;
+    }
+    ext = (const char *)glGetString(GL_EXTENSIONS);
+    fprintf(stderr, "  [NV2A-GL] %s / %s / OpenGL %s\n", (const char *)glGetString(GL_VENDOR),
+            (const char *)glGetString(GL_RENDERER), (const char *)glGetString(GL_VERSION));
+    get_wgl_ext = (PFNGETEXT)wglGetProcAddress("wglGetExtensionsStringARB");
+    wext = get_wgl_ext ? get_wgl_ext(s_wdc) : "";
+    p_wglChoosePixelFormatARB = (PFNCHOOSEPF)wglGetProcAddress("wglChoosePixelFormatARB");
+    p_wglCreatePbufferARB = (PFNCREATEPB)wglGetProcAddress("wglCreatePbufferARB");
+    p_wglGetPbufferDCARB = (PFNGETPBDC)wglGetProcAddress("wglGetPbufferDCARB");
+    p_wglReleasePbufferDCARB = (PFNRELEASEPBDC)wglGetProcAddress("wglReleasePbufferDCARB");
+    p_wglDestroyPbufferARB = (PFNDESTROYPB)wglGetProcAddress("wglDestroyPbufferARB");
+    p_wglBindTexImageARB = (PFNBINDTEXIMAGE)wglGetProcAddress("wglBindTexImageARB");
+    p_wglReleaseTexImageARB = (PFNRELEASETEXIMAGE)wglGetProcAddress("wglReleaseTexImageARB");
+    p_glBlendEquation = (PFNBLENDEQ)wglGetProcAddress("glBlendEquation");
+    if (!p_glBlendEquation)
+        p_glBlendEquation = (PFNBLENDEQ)wglGetProcAddress("glBlendEquationEXT");
+    p_glBlendColor = (PFNBLENDCOLOR)wglGetProcAddress("glBlendColor");
+    if (!p_glBlendColor)
+        p_glBlendColor = (PFNBLENDCOLOR)wglGetProcAddress("glBlendColorEXT");
+    if (!p_wglChoosePixelFormatARB || !p_wglCreatePbufferARB || !p_wglBindTexImageARB
+        || !has_ext(wext, "WGL_ARB_pbuffer") || !has_ext(wext, "WGL_ARB_render_texture")) {
+        fprintf(stderr, "  [NV2A-GL] needs WGL_ARB_pbuffer and WGL_ARB_render_texture\n");
+        return 0;
+    }
+    s_depth_clamp = has_ext(ext, "GL_NV_depth_clamp") || has_ext(ext, "GL_ARB_depth_clamp");
+    s_rect_tex = has_ext(ext, "GL_NV_texture_rectangle") || has_ext(ext, "GL_ARB_texture_rectangle")
+                 || has_ext(ext, "GL_EXT_texture_rectangle");
+
+    attr[n++] = WGL_DRAW_TO_PBUFFER_ARB;      attr[n++] = TRUE;
+    attr[n++] = WGL_BIND_TO_TEXTURE_RGBA_ARB; attr[n++] = TRUE;
+    attr[n++] = WGL_SUPPORT_OPENGL_ARB;       attr[n++] = TRUE;
+    attr[n++] = WGL_ACCELERATION_ARB;         attr[n++] = WGL_FULL_ACCELERATION_ARB;
+    attr[n++] = WGL_PIXEL_TYPE_ARB;           attr[n++] = WGL_TYPE_RGBA_ARB;
+    attr[n++] = WGL_RED_BITS_ARB;             attr[n++] = 8;
+    attr[n++] = WGL_GREEN_BITS_ARB;           attr[n++] = 8;
+    attr[n++] = WGL_BLUE_BITS_ARB;            attr[n++] = 8;
+    attr[n++] = WGL_ALPHA_BITS_ARB;           attr[n++] = 8;
+    attr[n++] = WGL_DEPTH_BITS_ARB;           attr[n++] = 24;
+    attr[n++] = WGL_STENCIL_BITS_ARB;         attr[n++] = 8;
+    attr[n++] = WGL_DOUBLE_BUFFER_ARB;        attr[n++] = FALSE;
+    attr[n] = 0;
+    if (!p_wglChoosePixelFormatARB(s_wdc, attr, NULL, 1, &s_pbuf_pf, &count) || !count) {
+        fprintf(stderr, "  [NV2A-GL] no pbuffer pixel format (RGBA8, D24S8, bind to texture)\n");
+        return 0;
+    }
+    fprintf(stderr, "  [NV2A-GL] pbuffer targets (format %d), depth clamp %s, rectangle "
+            "textures %s\n", s_pbuf_pf, s_depth_clamp ? "yes" : "no", s_rect_tex ? "yes" : "no");
+    s_failed = 0;
+    s_inited = 1;
+    s_stats_tick = GetTickCount();
+    return 1;
+}
+
+/* ---- targets ------------------------------------------------------------- */
+
+static uint32_t pow2(uint32_t v)
+{
+    uint32_t p = 1;
+    while (p < v)
+        p <<= 1;
+    return p;
+}
+
+static void target_release(GlTarget *t)
+{
+    if (s_current == t) {
+        wglMakeCurrent(NULL, NULL);
+        s_current = NULL;
+    }
+    if (t->bound && p_wglReleaseTexImageARB)
+        p_wglReleaseTexImageARB(t->pb, WGL_FRONT_LEFT_ARB);
+    if (t->tex) {
+        if (wglMakeCurrent(s_wdc, s_wrc))
+            glDeleteTextures(1, &t->tex);
+    }
+    if (t->dc)
+        p_wglReleasePbufferDCARB(t->pb, t->dc);
+    if (t->pb)
+        p_wglDestroyPbufferARB(t->pb);
+    memset(t, 0, sizeof *t);
+}
+
+static int target_create(GlTarget *t, uint32_t w, uint32_t h)
+{
+    int attr[8], n = 0;
+    t->pw = pow2(w);
+    t->ph = pow2(h);
+    attr[n++] = WGL_TEXTURE_FORMAT_ARB; attr[n++] = WGL_TEXTURE_RGBA_ARB;
+    attr[n++] = WGL_TEXTURE_TARGET_ARB; attr[n++] = WGL_TEXTURE_2D_ARB;
+    attr[n] = 0;
+    t->pb = p_wglCreatePbufferARB(s_wdc, s_pbuf_pf, (int)t->pw, (int)t->ph, attr);
+    if (!t->pb)
+        return 0;
+    t->dc = p_wglGetPbufferDCARB(t->pb);
+    if (!s_prc) {
+        s_prc = wglCreateContext(t->dc);
+        if (!s_prc || !wglShareLists(s_wrc, s_prc)) {
+            fprintf(stderr, "  [NV2A-GL] pbuffer context failed\n");
+            return 0;
+        }
+    }
+    if (wglMakeCurrent(s_wdc, s_wrc)) {
+        glGenTextures(1, &t->tex);
+        glBindTexture(GL_TEXTURE_2D, t->tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    }
+    s_current = NULL;
+    t->width = w;
+    t->height = h;
+    return 1;
+}
+
+/* Make `t` the drawable, its image released from any texture, with the
+ * projection that maps surface pixels to it. */
+static int target_draw_on(GlTarget *t)
+{
+    if (t->bound) {
+        p_wglReleaseTexImageARB(t->pb, WGL_FRONT_LEFT_ARB);
+        t->bound = 0;
+    }
+    if (s_current != t) {
+        if (!wglMakeCurrent(t->dc, s_prc))
+            return 0;
+        s_current = t;
+        glViewport(0, 0, (GLsizei)t->pw, (GLsizei)t->ph);
+        glMatrixMode(GL_PROJECTION);
+        glLoadIdentity();
+        glOrtho(0.0, (double)t->pw, 0.0, (double)t->ph, 0.0, -1.0);
+        glMatrixMode(GL_MODELVIEW);
+        glLoadIdentity();
+        glDisable(GL_LIGHTING);
+        glDisable(GL_DITHER);
+    }
+    t->last_used = ++s_clock;
+    return 1;
+}
+
+static GlTarget *target_get(const Nv2aGpuSurface *s)
+{
+    uint32_t i, w, h, victim = 0;
+    uint64_t oldest = ~0ull;
+    GlTarget *t;
+
+    if (!gl_init())
+        return NULL;
+    w = s->width ? s->width : 64;
+    h = s->height ? s->height : 64;
+    for (i = 0; i < s_num_targets; i++) {
+        t = &s_targets[i];
+        if (t->color_va != s->color_va)
+            continue;
+        if (t->pw >= w && t->ph >= h && t->zeta_va == s->zeta_va
+            && t->zeta_format == s->zeta_format) {
+            if (w > t->width) t->width = w;
+            if (h > t->height) t->height = h;
+            return t;
+        }
+        target_release(t);                      /* grown: pixels are lost */
+        if (!target_create(t, w, h))
+            return NULL;
+        t->color_va = s->color_va;
+        t->zeta_va = s->zeta_va;
+        t->zeta_format = s->zeta_format;
+        return t;
+    }
+    if (s_num_targets < MAX_TARGETS) {
+        victim = s_num_targets++;
+    } else {
+        for (i = 0; i < MAX_TARGETS; i++)
+            if (s_targets[i].last_used < oldest) {
+                oldest = s_targets[i].last_used;
+                victim = i;
+            }
+        target_release(&s_targets[victim]);
+    }
+    t = &s_targets[victim];
+    if (!target_create(t, w, h))
+        return NULL;
+    t->color_va = s->color_va;
+    t->zeta_va = s->zeta_va;
+    t->zeta_format = s->zeta_format;
+    return t;
+}
+
+/* ---- textures -------------------------------------------------------------
+ * Decoded textures by key, decoded again on their first use in a frame (the
+ * guest may rewrite one in place) unless RECOMP_NV2A_GL_TEXCACHE=static. */
+
+typedef struct {
+    uint32_t key[6];
+    GLuint   tex;
+    GLenum   target;
+    int      filled;
+    uint32_t frame;                     /* last decoded in */
+    uint64_t last_used;
+} GlTex;
+
+#define TEXCACHE 4096
+#define TEXPROBE 16
+static GlTex s_tc[TEXCACHE];
+static int s_tc_static = -1;
+
+static GLuint lit_texture(void)
+{
+    static const uint32_t white = 0xFFFFFFFFu;
+    if (!s_lit_tex) {
+        glGenTextures(1, &s_lit_tex);
+        glBindTexture(GL_TEXTURE_2D, s_lit_tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_BGRA, GL_UNSIGNED_BYTE, &white);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    }
+    return s_lit_tex;
+}
+
+/* Bind the texture for stage `tx`; returns its GL target (GL_TEXTURE_2D, or
+ * GL_TEXTURE_RECTANGLE for a linear texture, which addresses texels and may
+ * be any size), 0 when it cannot be decoded. */
+static GLenum texcache_bind(const Nv2aGpuTexture *tx)
+{
+    static uint32_t *scratch;
+    static size_t scratch_n;
+    uint32_t key[6], h = 2166136261u, i;
+    GlTex *e = NULL, *victim = NULL;
+    size_t texels = (size_t)tx->width * tx->height;
+    /* level 0 of a volume texture decodes every slice (phase G1 uploads the
+     * first) */
+    size_t decoded = texels * (tx->depth > 1 && !tx->cube ? tx->depth : 1u);
+
+    if (s_tc_static < 0) {
+        const char *v = getenv("RECOMP_NV2A_GL_TEXCACHE");
+        s_tc_static = v && *v == 's';
+    }
+    if (!texels)
+        return 0;
+    key[0] = tx->offset; key[1] = tx->format_raw; key[2] = tx->width | (tx->height << 16);
+    key[3] = tx->pitch; key[4] = tx->palette; key[5] = tx->control1;
+    for (i = 0; i < 6; i++)
+        h = (h ^ key[i]) * 16777619u;
+    h ^= h >> 15;
+    h *= 2246822519u;
+    h ^= h >> 13;
+    for (i = 0; i < TEXPROBE; i++) {
+        GlTex *c = &s_tc[(h + i) & (TEXCACHE - 1)];
+        if (c->tex && !memcmp(c->key, key, sizeof key)) {
+            e = c;
+            break;
+        }
+        if (!victim || (victim->tex && (!c->tex || c->last_used < victim->last_used)))
+            victim = c;
+    }
+    if (!e) {
+        e = victim;
+        if (e->tex)
+            glDeleteTextures(1, &e->tex);
+        memset(e, 0, sizeof *e);
+        memcpy(e->key, key, sizeof key);
+        glGenTextures(1, &e->tex);
+        e->target = (!tx->normalized && s_rect_tex) ? GL_TEXTURE_RECTANGLE : GL_TEXTURE_2D;
+    }
+    e->last_used = ++s_clock;
+    glBindTexture(e->target, e->tex);
+    if (!e->filled || (!s_tc_static && e->frame != s_frame_no)) {
+        if (decoded > scratch_n) {
+            uint32_t *ns = (uint32_t *)realloc(scratch, decoded * 4);
+            if (!ns)
+                return 0;
+            scratch = ns;
+            scratch_n = decoded;
+        }
+        if (!(s_tex_decoder ? s_tex_decoder(tx, scratch) : nv2a_gpu_decode_texture(tx, scratch)))
+            return 0;
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        if (e->filled)
+            glTexSubImage2D(e->target, 0, 0, 0, (GLsizei)tx->width, (GLsizei)tx->height, GL_BGRA,
+                            GL_UNSIGNED_BYTE, scratch);
+        else
+            glTexImage2D(e->target, 0, GL_RGBA8, (GLsizei)tx->width, (GLsizei)tx->height, 0,
+                         GL_BGRA, GL_UNSIGNED_BYTE, scratch);
+        e->filled = 1;
+        e->frame = s_frame_no;
+        s_decodes++;
+    }
+    return e->target;
+}
+
+static GLint gl_address(uint32_t mode, GLenum target)
+{
+    if (target == GL_TEXTURE_RECTANGLE)
+        return mode == 4 ? GL_CLAMP_TO_BORDER : GL_CLAMP_TO_EDGE;
+    switch (mode) {
+    case 2:  return GL_MIRRORED_REPEAT;
+    case 3:  return GL_CLAMP_TO_EDGE;
+    case 4:  return GL_CLAMP_TO_BORDER;
+    default: return GL_REPEAT;
+    }
+}
+
+/* Stage 0 bound for the draw; *su, *sv scale the vertices' coordinates to
+ * the bound texture's. Returns the enabled GL target, 0 for none. */
+static GLenum bind_stage0(const Nv2aGpuDraw *d, const GlTarget *cur, float *su, float *sv)
+{
+    const Nv2aGpuTexture *tx = &d->tex[0];
+    GLenum target = 0;
+    uint32_t k;
+
+    *su = *sv = 1.0f;
+    if (!d->textured || !tx->valid || !tx->enabled)
+        return 0;
+    if (tx->color >= 0x2A && tx->color <= 0x31) {
+        /* A shadow map: lit until depth textures are compared. */
+        glBindTexture(GL_TEXTURE_2D, lit_texture());
+        s_shadow_lit++;
+        return GL_TEXTURE_2D;
+    }
+    for (k = 0; k < s_num_targets; k++) {
+        GlTarget *src = &s_targets[k];
+        if (src->color_va != tx->offset || src == cur || !src->pb)
+            continue;
+        /* A guest surface drawn on the GPU: its pbuffer's image. */
+        glBindTexture(GL_TEXTURE_2D, src->tex);
+        if (!src->bound) {
+            p_wglBindTexImageARB(src->pb, WGL_FRONT_LEFT_ARB);
+            src->bound = 1;
+        }
+        if (tx->normalized) {
+            *su = (float)src->width / (float)src->pw;
+            *sv = (float)src->height / (float)src->ph;
+        } else {
+            *su = 1.0f / (float)src->pw;
+            *sv = 1.0f / (float)src->ph;
+        }
+        s_rt_samples++;
+        target = GL_TEXTURE_2D;
+        break;
+    }
+    if (!target) {
+        target = texcache_bind(tx);
+        if (!target)
+            return 0;
+    }
+    {
+        uint32_t mag = (tx->filter >> 24) & 0xF, min = (tx->filter >> 16) & 0xFF;
+        glTexParameteri(target, GL_TEXTURE_WRAP_S, gl_address(tx->addr_u, target));
+        glTexParameteri(target, GL_TEXTURE_WRAP_T, gl_address(tx->addr_v, target));
+        glTexParameteri(target, GL_TEXTURE_MAG_FILTER,
+                        (mag == 2 || mag == 4) ? GL_LINEAR : GL_NEAREST);
+        glTexParameteri(target, GL_TEXTURE_MIN_FILTER,
+                        (min == 2 || min == 4 || min == 6) ? GL_LINEAR : GL_NEAREST);
+        if (tx->addr_u == 4 || tx->addr_v == 4) {
+            GLfloat bc[4];
+            bc[0] = (float)((tx->border_color >> 16) & 0xFF) / 255.0f;
+            bc[1] = (float)((tx->border_color >> 8) & 0xFF) / 255.0f;
+            bc[2] = (float)(tx->border_color & 0xFF) / 255.0f;
+            bc[3] = (float)(tx->border_color >> 24) / 255.0f;
+            glTexParameterfv(target, GL_TEXTURE_BORDER_COLOR, bc);
+        }
+    }
+    s_tex_draws++;
+    return target;
+}
+
+/* ---- stage 0 from the combiners --------------------------------------------
+ * Phase G1 has one fixed-function stage, not the combiners. Each new
+ * configuration is run once through the executor's evaluator with texture 0
+ * and the diffuse colour each white or black: what the output follows picks
+ * the operation -- texture * diffuse, the texture or the diffuse alone (times
+ * a constant when white does not come out white), or a constant (as the D3D9
+ * back end does). Without combiners: texture * diffuse, or the diffuse. */
+
+enum { OP_MOD = 0, OP_TEX, OP_DIFF, OP_CONST };
+static uint32_t s_rc_approx;
+
+static void classify(const float a[4], const float b[4], const float c[4], int lo, int hi,
+                     int textured, int *op, int *scaled)
+{
+    int i, dep_t = 0, dep_v = 0, white = 1;
+    for (i = lo; i < hi; i++) {
+        if (fabsf(a[i] - b[i]) > 1.0f / 255.0f) dep_v = 1;   /* the diffuse matters */
+        if (fabsf(a[i] - c[i]) > 1.0f / 255.0f) dep_t = 1;   /* the texture matters */
+        if (a[i] < 254.0f / 255.0f) white = 0;
+    }
+    if (!textured)
+        dep_t = 0;
+    *op = dep_t && dep_v ? OP_MOD : dep_t ? OP_TEX : dep_v ? OP_DIFF : OP_CONST;
+    *scaled = (*op == OP_TEX || *op == OP_DIFF) && !white;
+}
+
+static void env_part(int alpha, int op, int scaled)
+{
+    GLenum comb = alpha ? GL_COMBINE_ALPHA : GL_COMBINE_RGB;
+    GLenum s0 = alpha ? GL_SOURCE0_ALPHA : GL_SOURCE0_RGB, s1 = alpha ? GL_SOURCE1_ALPHA : GL_SOURCE1_RGB;
+    GLenum o0 = alpha ? GL_OPERAND0_ALPHA : GL_OPERAND0_RGB, o1 = alpha ? GL_OPERAND1_ALPHA : GL_OPERAND1_RGB;
+    GLint operand = alpha ? GL_SRC_ALPHA : GL_SRC_COLOR;
+    GLint src0 = op == OP_MOD || op == OP_TEX ? GL_TEXTURE : op == OP_DIFF ? GL_PRIMARY_COLOR : GL_CONSTANT;
+    GLint src1 = op == OP_MOD ? GL_PRIMARY_COLOR : GL_CONSTANT;
+    int two = op == OP_MOD || scaled;
+    glTexEnvi(GL_TEXTURE_ENV, comb, two ? GL_MODULATE : GL_REPLACE);
+    glTexEnvi(GL_TEXTURE_ENV, s0, src0);
+    glTexEnvi(GL_TEXTURE_ENV, o0, operand);
+    glTexEnvi(GL_TEXTURE_ENV, s1, src1);
+    glTexEnvi(GL_TEXTURE_ENV, o1, operand);
+}
+
+static void stage0_env(const Nv2aGpuDraw *d, int textured)
+{
+    static Nv2aCombiner last;
+    static int have_last, last_textured, op_rgb, op_a, sc_rgb, sc_a;
+    static GLfloat factor[4];
+
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE);
+    if (!d->combiner_active || !d->combiner) {
+        int op = textured ? OP_MOD : OP_DIFF;
+        env_part(0, op, 0);
+        env_part(1, op, 0);
+        return;
+    }
+    if (!have_last || last_textured != textured || memcmp(&last, d->combiner, sizeof last) != 0) {
+        static const float one[4] = { 1, 1, 1, 1 }, zero[4] = { 0, 0, 0, 0 };
+        float t1[4][4], t0[4][4], fog[4] = { 0, 0, 0, 0 }, a[4], b[4], c[4];
+        int k;
+        for (k = 0; k < 4; k++) {
+            memcpy(t1[k], k == 0 ? one : zero, sizeof one);
+            memcpy(t0[k], zero, sizeof zero);
+        }
+        nv2a_rc_eval(d->combiner, one, zero, fog, (const float (*)[4])t1, a);
+        nv2a_rc_eval(d->combiner, zero, zero, fog, (const float (*)[4])t1, b);
+        nv2a_rc_eval(d->combiner, one, zero, fog, (const float (*)[4])t0, c);
+        classify(a, b, c, 0, 3, textured, &op_rgb, &sc_rgb);
+        classify(a, b, c, 3, 4, textured, &op_a, &sc_a);
+        memcpy(factor, a, sizeof factor);
+        memcpy(&last, d->combiner, sizeof last);
+        have_last = 1;
+        last_textured = textured;
+    }
+    s_rc_approx++;
+    glTexEnvfv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, factor);
+    env_part(0, op_rgb, sc_rgb);
+    env_part(1, op_a, sc_a);
+}
+
+/* ---- render state ---------------------------------------------------------
+ * The NV2A takes OpenGL's enums: compare functions, blend factors and
+ * equations, stencil operations and faces pass straight through. */
+
+static int apply_state(const Nv2aRenderState *rs, const GlTarget *t)
+{
+    int has_depth = t->zeta_va != 0;
+
+    if (!rs) {
+        glDisable(GL_CULL_FACE);
+        glDisable(GL_BLEND);
+        glDisable(GL_ALPHA_TEST);
+        glDisable(GL_STENCIL_TEST);
+        if (has_depth) {
+            glEnable(GL_DEPTH_TEST);
+            glDepthFunc(GL_LEQUAL);
+        } else {
+            glDisable(GL_DEPTH_TEST);
+        }
+        glDepthMask(GL_FALSE);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        return 1;
+    }
+    if (rs->cull_enable) {
+        if (rs->cull_face == 0x408)             /* GL_FRONT_AND_BACK: nothing drawn */
+            return 0;
+        /* Guest windings are mirrored in GL's frame (y up): keep the faces
+         * the guest keeps. Back faces culled with CCW fronts means the
+         * guest keeps triangles counter-clockwise on its y-down screen,
+         * clockwise in GL's. */
+        glEnable(GL_CULL_FACE);
+        glCullFace(GL_BACK);
+        {
+            int front_ccw = rs->front_face == 0x901, cull_back = rs->cull_face != 0x404;
+            int keep_screen_ccw = cull_back ? front_ccw : !front_ccw;
+            glFrontFace(keep_screen_ccw ? GL_CW : GL_CCW);
+        }
+    } else {
+        glDisable(GL_CULL_FACE);
+    }
+    if (has_depth && rs->depth_test_enable) {
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(rs->depth_func);
+    } else if (has_depth && rs->depth_write) {
+        glEnable(GL_DEPTH_TEST);                /* writes need the test on */
+        glDepthFunc(GL_ALWAYS);
+    } else {
+        glDisable(GL_DEPTH_TEST);
+    }
+    glDepthMask(has_depth && rs->depth_write ? GL_TRUE : GL_FALSE);
+    if (s_depth_clamp) {
+        if (rs->depth_clip == 0)
+            glEnable(GL_DEPTH_CLAMP);
+        else
+            glDisable(GL_DEPTH_CLAMP);
+    }
+    if (rs->alpha_test_enable) {
+        glEnable(GL_ALPHA_TEST);
+        glAlphaFunc(rs->alpha_func, (float)(rs->alpha_ref & 0xFF) / 255.0f);
+    } else {
+        glDisable(GL_ALPHA_TEST);
+    }
+    if (rs->blend_enable) {
+        glEnable(GL_BLEND);
+        glBlendFunc(rs->blend_src, rs->blend_dst);
+        if (p_glBlendEquation)
+            p_glBlendEquation(rs->blend_eq ? rs->blend_eq : GL_FUNC_ADD);
+        if (p_glBlendColor)
+            p_glBlendColor((float)((rs->blend_color >> 16) & 0xFF) / 255.0f,
+                           (float)((rs->blend_color >> 8) & 0xFF) / 255.0f,
+                           (float)(rs->blend_color & 0xFF) / 255.0f,
+                           (float)(rs->blend_color >> 24) / 255.0f);
+    } else {
+        glDisable(GL_BLEND);
+    }
+    glColorMask((rs->color_mask & 0x00010000u) != 0, (rs->color_mask & 0x00000100u) != 0,
+                (rs->color_mask & 0x00000001u) != 0, (rs->color_mask & 0x01000000u) != 0);
+    if (rs->stencil_enable && has_depth && t->zeta_format == 2) {
+        glEnable(GL_STENCIL_TEST);
+        glStencilFunc(rs->stencil_func, (GLint)(rs->stencil_ref & 0xFF), rs->stencil_func_mask);
+        glStencilMask(rs->stencil_write_mask);
+        glStencilOp(rs->stencil_fail, rs->stencil_zfail, rs->stencil_zpass);
+    } else {
+        glDisable(GL_STENCIL_TEST);
+    }
+    if (rs->poly_offset_fill && (rs->poly_offset_units != 0.0f || rs->poly_offset_factor != 0.0f)) {
+        glEnable(GL_POLYGON_OFFSET_FILL);
+        glPolygonOffset(rs->poly_offset_factor, rs->poly_offset_units);
+    } else {
+        glDisable(GL_POLYGON_OFFSET_FILL);
+    }
+    return 1;
+}
+
+/* ---- the back end ---------------------------------------------------------- */
+
+static void gl_clear(const Nv2aGpuSurface *s, const Nv2aRenderState *rs, const Nv2aGpuClear *c)
+{
+    GlTarget *t;
+    GLbitfield bits = 0;
+    (void)rs;
+    if (!s || !c || (t = target_get(s)) == NULL || !target_draw_on(t))
+        return;
+    s_clears++;
+    if (c->x1 <= c->x0 || c->y1 <= c->y0)
+        return;
+    glEnable(GL_SCISSOR_TEST);
+    glScissor((GLint)c->x0, (GLint)c->y0, (GLsizei)(c->x1 - c->x0), (GLsizei)(c->y1 - c->y0));
+    if (c->flags & 0xF0) {
+        glColorMask((c->flags & 0x10) != 0, (c->flags & 0x20) != 0, (c->flags & 0x40) != 0,
+                    (c->flags & 0x80) != 0);
+        glClearColor((float)((c->argb >> 16) & 0xFF) / 255.0f, (float)((c->argb >> 8) & 0xFF) / 255.0f,
+                     (float)(c->argb & 0xFF) / 255.0f, (float)(c->argb >> 24) / 255.0f);
+        bits |= GL_COLOR_BUFFER_BIT;
+    }
+    if ((c->flags & 0x1) && t->zeta_va) {
+        glDepthMask(GL_TRUE);
+        glClearDepth(t->zeta_format == 1 ? (double)(c->zstencil & 0xFFFF) / 65535.0
+                                         : (double)(c->zstencil >> 8) / 16777215.0);
+        bits |= GL_DEPTH_BUFFER_BIT;
+    }
+    if ((c->flags & 0x2) && t->zeta_va && t->zeta_format == 2) {
+        glStencilMask(0xFF);
+        glClearStencil((GLint)(c->zstencil & 0xFF));
+        bits |= GL_STENCIL_BUFFER_BIT;
+    }
+    if (bits)
+        glClear(bits);
+    glDisable(GL_SCISSOR_TEST);
+}
+
+static void gl_draw(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
+{
+    static Nv2aD3d9Vtx *buf;
+    static uint32_t cap;
+    GlTarget *t;
+    Nv2aD3d9VtxStats st;
+    uint32_t n, need, i;
+    float sx, sy, zmax, su, sv;
+    GLenum target;
+    int textured;
+
+    if (!s || !d || (t = target_get(s)) == NULL)
+        return;
+    s_draws++;
+    s_last_draw_va = s->color_va;
+    need = 3 * d->index_count + 6;
+    if (cap < need) {
+        Nv2aD3d9Vtx *nb = (Nv2aD3d9Vtx *)realloc(buf, need * sizeof *buf);
+        if (!nb)
+            return;
+        buf = nb;
+        cap = need;
+    }
+    sx = s->aa_sx ? (float)s->aa_sx : 1.0f;
+    sy = s->aa_sy ? (float)s->aa_sy : 1.0f;
+    zmax = s->zeta_format == 1 ? 65535.0f : s->zeta_format == 2 ? 16777215.0f : 1.0f;
+    memset(&st, 0, sizeof st);
+    n = nv2a_d3d9_build_triangles(d, sx, sy, zmax, buf, cap, &st);
+    s_tris += n / 3;
+    if (!n || !target_draw_on(t) || !apply_state(d->state, t))
+        return;
+    target = bind_stage0(d, t, &su, &sv);
+    textured = target != 0;
+    if (!target) {
+        /* no texture: a white one, so constants and scales still apply */
+        glBindTexture(GL_TEXTURE_2D, lit_texture());
+        target = GL_TEXTURE_2D;
+    }
+    glDisable(GL_TEXTURE_2D);
+    if (s_rect_tex)
+        glDisable(GL_TEXTURE_RECTANGLE);
+    glEnable(target);
+    stage0_env(d, textured);
+    glBegin(GL_TRIANGLES);
+    for (i = 0; i < n; i++) {
+        const Nv2aD3d9Vtx *v = &buf[i];
+        float w = v->rhw > 0.0f ? 1.0f / v->rhw : 1.0f;
+        glColor4ub((GLubyte)(v->diffuse >> 16), (GLubyte)(v->diffuse >> 8), (GLubyte)v->diffuse,
+                   (GLubyte)(v->diffuse >> 24));
+        glTexCoord2f(v->u * su, v->v * sv);
+        glVertex4f(v->x * w, v->y * w, v->z * w, w);
+    }
+    glEnd();
+}
+
+static GlTarget *find_target(uint32_t va)
+{
+    uint32_t i;
+    for (i = 0; i < s_num_targets && va; i++)
+        if (s_targets[i].color_va == va && s_targets[i].pb)
+            return &s_targets[i];
+    return NULL;
+}
+
+static void stats(void)
+{
+    DWORD now = GetTickCount();
+    if (now - s_stats_tick < 10000)
+        return;
+    fprintf(stderr, "  [NV2A-GL] 10 s: %u flips, %u clears, %u draws, %u triangles, %u targets; "
+            "textures: %u textured draws, %u decodes, %u sampled a GPU target, %u shadow maps "
+            "lit, combiners approximated in %u draws\n", s_flips, s_clears, s_draws, s_tris,
+            s_num_targets, s_tex_draws, s_decodes, s_rt_samples, s_shadow_lit, s_rc_approx);
+    s_stats_tick = now;
+    s_flips = s_clears = s_draws = s_tris = s_tex_draws = s_decodes = s_rt_samples = 0;
+    s_shadow_lit = s_rc_approx = 0;
+}
+
+/* Show the swap's framebuffer (else the last draw's surface, else the
+ * frame's largest) in the window, row 0 at the top. */
+static void gl_flip(const Nv2aGpuSurface *front)
+{
+    GlTarget *t;
+    RECT rc;
+    const char *why = "the swap's framebuffer";
+
+    s_flips++;
+    s_frame_no++;
+    if (!s_inited || !front) {
+        stats();
+        return;
+    }
+    if (s_window_req && s_window_req != s_window) {
+        HDC dc = GetDC(s_window_req);
+        PIXELFORMATDESCRIPTOR pfd;
+        int pf = GetPixelFormat(s_wdc);
+        DescribePixelFormat(s_wdc, pf, sizeof pfd, &pfd);
+        if (dc && (GetPixelFormat(dc) == pf || SetPixelFormat(dc, pf, &pfd))) {
+            s_window = s_window_req;
+            s_wdc = dc;
+            s_current = NULL;
+        }
+    }
+    t = find_target(front->scanout_va);
+    if (!t) { t = find_target(s_last_draw_va); why = "the last draw's surface"; }
+    if (!t) { t = find_target(front->color_va); why = "the frame's largest surface"; }
+    if (s_frame_no % 600 == 1) {
+        /* each target's centre pixel: where an image goes missing */
+        uint32_t k, c;
+        for (k = 0; k < s_num_targets; k++)
+            if (s_targets[k].pb && nv2a_gl_read_surface(s_targets[k].color_va, s_targets[k].width / 2,
+                                                        s_targets[k].height / 2, 1, 1, &c) == 0)
+                fprintf(stderr, "  [NV2A-GL]   target 0x%08X %ux%u%s: centre 0x%08X\n",
+                        s_targets[k].color_va, s_targets[k].width, s_targets[k].height,
+                        s_targets[k].zeta_va ? " +depth" : "", c);
+    }
+    if (s_frame_no % 600 == 1)
+        fprintf(stderr, "  [NV2A-GL] flip %u shows 0x%08X %ux%u (%s), window %s\n", s_frame_no,
+                t ? t->color_va : 0u, t ? t->width : 0u, t ? t->height : 0u, why,
+                s_window ? "set" : "none");
+    if (t && s_window && wglMakeCurrent(s_wdc, s_wrc)) {
+        float u1 = (float)t->width / (float)t->pw, v1 = (float)t->height / (float)t->ph;
+        s_current = NULL;
+        GetClientRect(s_window, &rc);
+        glViewport(0, 0, rc.right - rc.left, rc.bottom - rc.top);
+        glMatrixMode(GL_PROJECTION);
+        glLoadIdentity();
+        glMatrixMode(GL_MODELVIEW);
+        glLoadIdentity();
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_BLEND);
+        glDisable(GL_ALPHA_TEST);
+        glDisable(GL_CULL_FACE);
+        glDisable(GL_SCISSOR_TEST);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glEnable(GL_TEXTURE_2D);
+        glBindTexture(GL_TEXTURE_2D, t->tex);
+        if (!t->bound) {
+            p_wglBindTexImageARB(t->pb, WGL_FRONT_LEFT_ARB);
+            t->bound = 1;
+        }
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+        glBegin(GL_QUADS);                       /* guest row 0 at the top */
+        glTexCoord2f(0.0f, v1);   glVertex2f(-1.0f, -1.0f);
+        glTexCoord2f(u1, v1);     glVertex2f(1.0f, -1.0f);
+        glTexCoord2f(u1, 0.0f);   glVertex2f(1.0f, 1.0f);
+        glTexCoord2f(0.0f, 0.0f); glVertex2f(-1.0f, 1.0f);
+        glEnd();
+        glDisable(GL_TEXTURE_2D);
+        SwapBuffers(s_wdc);
+        s_presenting = 1;
+    }
+    stats();
+}
+
+int nv2a_gl_read_surface(uint32_t color_va, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                         uint32_t *argb)
+{
+    GlTarget *t = find_target(color_va);
+    if (!t || w > t->width || h > t->height || x > t->width - w || y > t->height - h
+        || !target_draw_on(t))
+        return -1;
+    glFinish();
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glReadPixels((GLint)x, (GLint)y, (GLsizei)w, (GLsizei)h, GL_BGRA, GL_UNSIGNED_BYTE, argb);
+    return 0;
+}
+
+void nv2a_gl_set_texture_decoder(Nv2aGlTexDecoder fn)
+{
+    s_tex_decoder = fn;
+}
+
+void nv2a_gl_set_window(void *hwnd)
+{
+    s_window_req = (HWND)hwnd;
+}
+
+int nv2a_gl_presenting(void)
+{
+    return s_registered && s_presenting;
+}
+
+static const Nv2aGpuBackend s_vtbl = { gl_clear, gl_draw, gl_flip };
+
+const Nv2aGpuBackend *nv2a_gl_backend(void)
+{
+    return &s_vtbl;
+}
+
+int nv2a_gl_install_from_env(void)
+{
+    const char *e = getenv("RECOMP_NV2A_BACKEND");
+    const char *p;
+    if (!e || _stricmp(e, "gl") != 0)
+        return 0;
+    /* The executor's pipeline runs a back end on a second thread with
+     * snapshots of the vertex program; this one draws with the shared CPU
+     * interpreter, which matches only when the pipeline is off. */
+    p = getenv("RECOMP_PB_PIPELINE");
+    if (p && *p && *p != '0') {
+        _putenv_s("RECOMP_PB_PIPELINE", "0");
+        fprintf(stderr, "  [NV2A-GL] RECOMP_PB_PIPELINE off: the GL back end runs vertex "
+                "programs on the executor's thread\n");
+    }
+    nv2a_gpu_backend_register(&s_vtbl);
+    s_registered = 1;
+    fprintf(stderr, "  [NV2A-GL] GPU back end selected (RECOMP_NV2A_BACKEND=gl)\n");
+    return 1;
+}
+
+#endif

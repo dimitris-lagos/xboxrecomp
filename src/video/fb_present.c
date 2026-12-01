@@ -41,6 +41,7 @@
 #include "gpu_present.h"
 #include "nv2a_d3d11.h"     /* the GPU back end presents into this window */
 #include "nv2a_d3d9.h"      /* same for the D3D9 fixed-function path */
+#include "nv2a_gl.h"        /* and the OpenGL back end */
 #include "recomp_exit_hook.h"   /* src/platform */
 #include "recomp_snapshot_hook.h"   /* src/platform: F12 */
 #include <stdbool.h>
@@ -657,6 +658,7 @@ static DWORD WINAPI fb_thread(LPVOID unused)
         gpu_present_init(hwnd, s_fb_width, s_fb_height);
     nv2a_d3d11_set_window(hwnd);
     nv2a_d3d9_set_window(hwnd);
+    nv2a_gl_set_window(hwnd);
 
     while (InterlockedCompareExchange(&s_fb_running, 1, 1)) {
         MSG msg;
@@ -665,7 +667,7 @@ static DWORD WINAPI fb_thread(LPVOID unused)
             TranslateMessage(&msg);
             DispatchMessageA(&msg);
         }
-        if (nv2a_d3d11_presenting() || nv2a_d3d9_presenting()) {
+        if (nv2a_d3d11_presenting() || nv2a_d3d9_presenting() || nv2a_gl_presenting()) {
             /* The GPU back end presents straight into this window. */
         } else if (s_rgb && fb_copy_presented_frame(s_rgb)) {
             /* A finished frame, published by the flip. Copied into s_rgb so

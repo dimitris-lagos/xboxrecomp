@@ -380,6 +380,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         nv2a_d3d9_install_from_env();
     }
 
+    /* RECOMP_NV2A_BACKEND=gl: the OpenGL back end for GeForce3/4-class GPUs. */
+    {
+        extern int nv2a_gl_install_from_env(void);
+        nv2a_gl_install_from_env();
+    }
+
     /* Step 6: Initialize stack */
     g_esp = XBOX_STACK_TOP;
 
