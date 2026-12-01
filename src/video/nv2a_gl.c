@@ -35,6 +35,7 @@
 #include "nv2a_d3d9_verts.h"     /* the CPU vertex path (API independent) */
 #include "nv2a_combiner.h"       /* nv2a_rc_eval: stage 0 from the combiners */
 #include "nv2a_d3d9_vs11.h"      /* the vertex programs, translated once for both APIs */
+#include "nv2a_gl_rcfp.h"        /* the combiners as ARB fragment programs */
 #include <math.h>
 
 /* ---- OpenGL and WGL names beyond OpenGL 1.1 ------------------------------ */
@@ -60,6 +61,8 @@
 #define GL_CONSTANT                 0x8576
 #define GL_PRIMARY_COLOR            0x8577
 #define GL_VERTEX_PROGRAM_ARB       0x8620
+#define GL_FRAGMENT_PROGRAM_ARB     0x8804
+#define GL_TEXTURE0_ARB             0x84C0
 #define GL_PROGRAM_FORMAT_ASCII_ARB 0x8875
 #define GL_PROGRAM_ERROR_POSITION_ARB 0x864B
 #define GL_PROGRAM_ERROR_STRING_ARB 0x8874
@@ -101,6 +104,7 @@ typedef void (APIENTRY *PFNPROGRAMSTRING)(GLenum, GLenum, GLsizei, const void *)
 typedef void (APIENTRY *PFNPROGRAMLOCAL4FV)(GLenum, GLuint, const GLfloat *);
 typedef void (APIENTRY *PFNATTRIBPOINTER)(GLuint, GLint, GLenum, GLboolean, GLsizei, const void *);
 typedef void (APIENTRY *PFNATTRIBARRAY)(GLuint);
+typedef void (APIENTRY *PFNACTIVETEX)(GLenum);
 
 static PFNCHOOSEPF        p_wglChoosePixelFormatARB;
 static PFNCREATEPB        p_wglCreatePbufferARB;
@@ -120,6 +124,8 @@ static PFNATTRIBPOINTER   p_glVertexAttribPointerARB;
 static PFNATTRIBARRAY     p_glEnableVertexAttribArrayARB;
 static PFNATTRIBARRAY     p_glDisableVertexAttribArrayARB;
 static int s_vp;                        /* ARB_vertex_program usable */
+static PFNACTIVETEX       p_glActiveTextureARB;
+static int s_fp;                        /* ARB_fragment_program usable */
 
 /* ---- state --------------------------------------------------------------- */
 
@@ -258,6 +264,8 @@ static int gl_init(void)
     s_vp = has_ext(ext, "GL_ARB_vertex_program") && p_glGenProgramsARB && p_glBindProgramARB
            && p_glProgramStringARB && p_glProgramLocalParameter4fvARB && p_glVertexAttribPointerARB
            && p_glEnableVertexAttribArrayARB && p_glDisableVertexAttribArrayARB;
+    p_glActiveTextureARB = (PFNACTIVETEX)wglGetProcAddress("glActiveTextureARB");
+    s_fp = s_vp && p_glActiveTextureARB && has_ext(ext, "GL_ARB_fragment_program");
     s_depth_clamp = has_ext(ext, "GL_NV_depth_clamp") || has_ext(ext, "GL_ARB_depth_clamp");
     s_rect_tex = has_ext(ext, "GL_NV_texture_rectangle") || has_ext(ext, "GL_ARB_texture_rectangle")
                  || has_ext(ext, "GL_EXT_texture_rectangle");
@@ -280,8 +288,9 @@ static int gl_init(void)
         return 0;
     }
     fprintf(stderr, "  [NV2A-GL] pbuffer targets (format %d), depth clamp %s, rectangle "
-            "textures %s, vertex programs %s\n", s_pbuf_pf, s_depth_clamp ? "yes" : "no",
-            s_rect_tex ? "yes" : "no", s_vp ? "ARB" : "CPU");
+            "textures %s, vertex programs %s, combiners %s\n", s_pbuf_pf,
+            s_depth_clamp ? "yes" : "no", s_rect_tex ? "yes" : "no", s_vp ? "ARB" : "CPU",
+            s_fp ? "ARB fragment programs" : "stage-0 stand-in");
     s_failed = 0;
     s_inited = 1;
     s_stats_tick = GetTickCount();
@@ -534,16 +543,27 @@ static GLint gl_address(uint32_t mode, GLenum target)
     }
 }
 
+/* Stage i's texture bound to the active unit; *su, *sv scale the stage's
+ * coordinates to the bound texture's. Returns the GL target, 0 for none. */
+static GLenum bind_stage_tex(const Nv2aGpuTexture *tx, const GlTarget *cur, float *su, float *sv);
+
 /* Stage 0 bound for the draw; *su, *sv scale the vertices' coordinates to
  * the bound texture's. Returns the enabled GL target, 0 for none. */
 static GLenum bind_stage0(const Nv2aGpuDraw *d, const GlTarget *cur, float *su, float *sv)
 {
-    const Nv2aGpuTexture *tx = &d->tex[0];
+    *su = *sv = 1.0f;
+    if (!d->textured)
+        return 0;
+    return bind_stage_tex(&d->tex[0], cur, su, sv);
+}
+
+static GLenum bind_stage_tex(const Nv2aGpuTexture *tx, const GlTarget *cur, float *su, float *sv)
+{
     GLenum target = 0;
     uint32_t k;
 
     *su = *sv = 1.0f;
-    if (!d->textured || !tx->valid || !tx->enabled)
+    if (!tx->valid || !tx->enabled)
         return 0;
     if (tx->color >= 0x2A && tx->color <= 0x31) {
         /* A shadow map: lit until depth textures are compared. */
@@ -655,7 +675,7 @@ static void stage0_env(const Nv2aGpuDraw *d, int textured)
     }
     if (!have_last || last_textured != textured || memcmp(&last, d->combiner, sizeof last) != 0) {
         static const float one[4] = { 1, 1, 1, 1 }, zero[4] = { 0, 0, 0, 0 };
-        float t1[4][4], t0[4][4], fog[4] = { 0, 0, 0, 0 }, a[4], b[4], c[4];
+        float t1[4][4], t0[4][4], fog[4] = { 0, 0, 0, 1 }, a[4], b[4], c[4];
         int k;
         for (k = 0; k < 4; k++) {
             memcpy(t1[k], k == 0 ? one : zero, sizeof one);
@@ -860,11 +880,14 @@ static int vp_text(const uint32_t *tok, uint32_t ntok, uint32_t nconst, char *ou
         if (temps & (1u << k))
             PUT("TEMP R%u;\n", k);
     PUT("PARAM c[%u] = { program.local[0..%u] };\n", nconst, nconst - 1);
+    PUT("PARAM outdef = { 0, 0, 0, 1 };\n");
     for (k = 1; k < ntok; k++)
         if (tok[k] == 1 && k + 1 < ntok && tok_regtype(tok[k + 1]) == 3)
             arl = 1;
     if (arl)
         PUT("ADDRESS A0;\n");
+    /* outputs the program may not write: oD1 (0, 0, 0, 1), oFog 0 */
+    PUT("MOV result.color.secondary, outdef;\nMOV result.fogcoord, outdef.x;\n");
     while (i < ntok && tok[i] != 0x0000FFFFu) {
         uint32_t op = tok[i] & 0xFFFF, ns;
         const char *name;
@@ -1112,6 +1135,159 @@ static int draw_vp(const Nv2aGpuDraw *d, const Nv2aGpuSurface *s, const GlTarget
     return 1;
 }
 
+static GlVp *vp_get(const Nv2aGpuDraw *d);
+
+/* The draw's vertices come from its vertex program on the GPU. */
+static int vp_will_run(const Nv2aGpuDraw *d)
+{
+    return d->xf.program && vp_get(d) != NULL;
+}
+
+/* ---- the combiners as ARB fragment programs (phase G3) --------------------
+ * nv2a_gl_rcfp.c writes the program; one per combiner configuration (without
+ * its constants, which are locals) and way the four stages are sampled.
+ * RECOMP_NV2A_GL_FP=0 keeps the stage-0 stand-in (diagnosis). */
+
+typedef struct {
+    Nv2aCombiner rc;                    /* factors and final constants zeroed */
+    uint8_t kind[4];
+    uint32_t fog;                       /* fog mode | NV2A_RCFP_FOG_ON, or 0 */
+    GLuint prog;
+    int failed;
+    uint64_t last_use;
+} GlFp;
+
+#define FP_CACHE 512
+static GlFp s_fpc[FP_CACHE];
+static int s_fp_on = -1;
+static uint32_t s_fp_made, s_fp_refused, s_fp_draws, s_fp_approx_modes;
+
+static GlFp *fp_get(const Nv2aCombiner *rc, const uint8_t kind[4], uint32_t fog)
+{
+    static char text[64 * 1024];
+    static uint64_t clock;
+    Nv2aCombiner key = *rc;
+    uint32_t i, victim = 0;
+    uint64_t oldest = ~0ull;
+    GlFp *e;
+
+    memset(key.factor0, 0, sizeof key.factor0);
+    memset(key.factor1, 0, sizeof key.factor1);
+    key.final_c0 = key.final_c1 = 0;
+    for (i = 0; i < FP_CACHE; i++) {
+        e = &s_fpc[i];
+        if ((e->prog || e->failed) && e->fog == fog && !memcmp(e->kind, kind, 4)
+            && !memcmp(&e->rc, &key, sizeof key)) {
+            e->last_use = ++clock;
+            return e->failed ? NULL : e;
+        }
+        if (!e->prog && !e->failed) {
+            victim = i;
+            oldest = 0;
+        } else if (oldest && e->last_use < oldest) {
+            oldest = e->last_use;
+            victim = i;
+        }
+    }
+    e = &s_fpc[victim];
+    if (e->prog)
+        p_glDeleteProgramsARB(1, &e->prog);
+    memset(e, 0, sizeof *e);
+    e->rc = key;
+    memcpy(e->kind, kind, 4);
+    e->fog = fog;
+    e->last_use = ++clock;
+    if (!nv2a_rcfp_text(rc, kind, fog, text, sizeof text)) {
+        e->failed = 1;
+        return NULL;
+    }
+    while (glGetError() != GL_NO_ERROR)
+        ;
+    p_glGenProgramsARB(1, &e->prog);
+    p_glBindProgramARB(GL_FRAGMENT_PROGRAM_ARB, e->prog);
+    p_glProgramStringARB(GL_FRAGMENT_PROGRAM_ARB, GL_PROGRAM_FORMAT_ASCII_ARB, (GLsizei)strlen(text),
+                         text);
+    if (glGetError() != GL_NO_ERROR) {
+        GLint pos = -1;
+        glGetIntegerv(GL_PROGRAM_ERROR_POSITION_ARB, &pos);
+        if (s_fp_refused++ < 8)
+            fprintf(stderr, "  [NV2A-GL] combiner program refused by the driver at %d: %s\n", pos,
+                    (const char *)glGetString(GL_PROGRAM_ERROR_STRING_ARB));
+        p_glDeleteProgramsARB(1, &e->prog);
+        e->prog = 0;
+        e->failed = 1;
+        return NULL;
+    }
+    s_fp_made++;
+    return e;
+}
+
+/* Bind every stage the combiners read and enable their program; returns 1
+ * when it is in use (then the stages scale their own coordinates). */
+static int fp_begin(const Nv2aGpuDraw *d, const GlTarget *cur)
+{
+    uint8_t kind[4];
+    float scale[4][2];
+    static float loc[NV2A_RCFP_LOCALS][4];
+    uint32_t i, fog;
+    int has_vp;
+    GlFp *fp;
+
+    if (s_fp_on < 0) {
+        const char *v = getenv("RECOMP_NV2A_GL_FP");
+        s_fp_on = s_fp && !(v && v[0] == '0');
+    }
+    if (!s_fp_on || !d->combiner_active || !d->combiner)
+        return 0;
+    for (i = 0; i < 4; i++) {
+        uint32_t mode = (d->combiner->stage_program >> (5 * i)) & 0x1F;
+        GLenum target = 0;
+        scale[i][0] = scale[i][1] = 1.0f;
+        kind[i] = NV2A_RCFP_NONE;
+        if (mode == 4) {
+            kind[i] = NV2A_RCFP_TEXCOORD;
+            continue;
+        }
+        if (mode == 0 || mode == 5)
+            continue;
+        if (mode > 3)
+            s_fp_approx_modes++;                /* dot-product / bump modes: a plain lookup */
+        p_glActiveTextureARB(GL_TEXTURE0_ARB + i);
+        target = bind_stage_tex(&d->tex[i], cur, &scale[i][0], &scale[i][1]);
+        kind[i] = target == GL_TEXTURE_RECTANGLE ? NV2A_RCFP_RECT
+                : target ? NV2A_RCFP_2D : NV2A_RCFP_NONE;
+    }
+    p_glActiveTextureARB(GL_TEXTURE0_ARB);
+    /* fog needs the vertex program's fog coordinate (SET_FOG_ENABLE, _MODE) */
+    has_vp = d->xf.mode == NV2A_GPU_XF_PROGRAM && vp_will_run(d);
+    fog = (has_vp && d->regs && d->regs[0x02A4 / 4]) ? (d->regs[0x029C / 4] & 0xFFFF) | NV2A_RCFP_FOG_ON
+                                                      : 0;
+    fp = fp_get(d->combiner, kind, fog);
+    if (!fp)
+        return 0;
+    glEnable(GL_FRAGMENT_PROGRAM_ARB);
+    p_glBindProgramARB(GL_FRAGMENT_PROGRAM_ARB, fp->prog);
+    {
+        float p0 = 0.0f, p1 = 0.0f;
+        uint32_t fogc = d->regs ? d->regs[0x02A8 / 4] : 0;      /* SET_FOG_COLOR */
+        if (d->regs) {
+            memcpy(&p0, &d->regs[0x09C0 / 4], 4);                /* SET_FOG_PARAMS */
+            memcpy(&p1, &d->regs[0x09C4 / 4], 4);
+        }
+        nv2a_rcfp_locals(d->combiner, (const float (*)[2])scale, has_vp, fogc, p0, p1, loc);
+    }
+    for (i = 0; i < NV2A_RCFP_LOCALS; i++)
+        p_glProgramLocalParameter4fvARB(GL_FRAGMENT_PROGRAM_ARB, i, loc[i]);
+    s_fp_draws++;
+    return 1;
+}
+
+static void fp_end(int on)
+{
+    if (on)
+        glDisable(GL_FRAGMENT_PROGRAM_ARB);
+}
+
 /* ---- the back end ---------------------------------------------------------- */
 
 static void gl_clear(const Nv2aGpuSurface *s, const Nv2aRenderState *rs, const Nv2aGpuClear *c)
@@ -1158,7 +1334,7 @@ static void gl_draw(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     uint32_t n, need, i;
     float sx, sy, zmax, su, sv;
     GLenum target;
-    int textured;
+    int textured, use_fp;
 
     if (!s || !d || (t = target_get(s)) == NULL)
         return;
@@ -1177,26 +1353,35 @@ static void gl_draw(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     zmax = s->zeta_format == 1 ? 65535.0f : s->zeta_format == 2 ? 16777215.0f : 1.0f;
     if (!target_draw_on(t) || !apply_state(d->state, t))
         return;
-    target = bind_stage0(d, t, &su, &sv);
-    textured = target != 0;
-    if (!target) {
-        glBindTexture(GL_TEXTURE_2D, lit_texture());
-        target = GL_TEXTURE_2D;
+    use_fp = fp_begin(d, t);
+    if (use_fp) {
+        su = sv = 1.0f;                         /* the program scales each stage */
+    } else {
+        target = bind_stage0(d, t, &su, &sv);
+        textured = target != 0;
+        if (!target) {
+            glBindTexture(GL_TEXTURE_2D, lit_texture());
+            target = GL_TEXTURE_2D;
+        }
+        glDisable(GL_TEXTURE_2D);
+        if (s_rect_tex)
+            glDisable(GL_TEXTURE_RECTANGLE);
+        glEnable(target);
+        stage0_env(d, textured);
     }
-    glDisable(GL_TEXTURE_2D);
-    if (s_rect_tex)
-        glDisable(GL_TEXTURE_RECTANGLE);
-    glEnable(target);
-    stage0_env(d, textured);
-    if (draw_vp(d, s, t, su, sv))
+    if (draw_vp(d, s, t, su, sv)) {
+        fp_end(use_fp);
         return;
+    }
     if (d->xf.mode == NV2A_GPU_XF_PROGRAM)
         s_vp_cpu_draws++;
     memset(&st, 0, sizeof st);
     n = nv2a_d3d9_build_triangles(d, sx, sy, zmax, buf, cap, &st);
     s_tris += n / 3;
-    if (!n)
+    if (!n) {
+        fp_end(use_fp);
         return;
+    }
     glBegin(GL_TRIANGLES);
     for (i = 0; i < n; i++) {
         const Nv2aD3d9Vtx *v = &buf[i];
@@ -1207,6 +1392,7 @@ static void gl_draw(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
         glVertex4f(v->x * w, v->y * w, v->z * w, w);
     }
     glEnd();
+    fp_end(use_fp);
 }
 
 static GlTarget *find_target(uint32_t va)
@@ -1226,12 +1412,15 @@ static void stats(void)
     fprintf(stderr, "  [NV2A-GL] 10 s: %u flips, %u clears, %u draws, %u triangles, %u targets; "
             "textures: %u textured draws, %u decodes, %u sampled a GPU target, %u shadow maps "
             "lit, combiners approximated in %u draws; vertex programs: %u draws on the GPU, %u on the "
-            "CPU, %u made, %u refused\n", s_flips, s_clears, s_draws, s_tris,
+            "CPU, %u made, %u refused; combiner programs: %u draws, %u made, %u refused, %u "
+            "stage modes approximated\n", s_flips, s_clears, s_draws, s_tris,
             s_num_targets, s_tex_draws, s_decodes, s_rt_samples, s_shadow_lit, s_rc_approx,
-            s_vp_draws, s_vp_cpu_draws, s_vp_made, s_vp_refused);
+            s_vp_draws, s_vp_cpu_draws, s_vp_made, s_vp_refused, s_fp_draws, s_fp_made,
+            s_fp_refused, s_fp_approx_modes);
     s_stats_tick = now;
     s_flips = s_clears = s_draws = s_tris = s_tex_draws = s_decodes = s_rt_samples = 0;
     s_shadow_lit = s_rc_approx = s_vp_draws = s_vp_cpu_draws = 0;
+    s_fp_draws = s_fp_approx_modes = 0;
 }
 
 /* Show the swap's framebuffer (else the last draw's surface, else the

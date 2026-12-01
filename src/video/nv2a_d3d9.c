@@ -1031,7 +1031,7 @@ static void d3d9_stage0_ops(const Nv2aGpuDraw *d, int textured)
         if (!have_last || last_textured != textured
             || memcmp(&last, d->combiner, sizeof last) != 0) {
             static const float one[4] = { 1, 1, 1, 1 }, zero[4] = { 0, 0, 0, 0 };
-            float t1[4][4], t0[4][4], fog[4] = { 0, 0, 0, 0 };
+            float t1[4][4], t0[4][4], fog[4] = { 0, 0, 0, 1 };   /* no fog */
             float a[4], b[4], c[4];
             int k;
             for (k = 0; k < 4; k++) {
@@ -2410,7 +2410,7 @@ int nv2a_d3d9_ps_selftest(int n, uint32_t seed, int verbose, int tol, int *untra
         Nv2aCombiner rc;
         Nv2aPs11Info info;
         IDirect3DPixelShader9 *ps = NULL;
-        float v0[4], v1[4], fog[4] = { 0, 0, 0, 0 }, tc[4][4], want[4];
+        float v0[4], v1[4], fog[4] = { 0, 0, 0, 1 }, tc[4][4], want[4];   /* no fog */
         uint32_t c0, c1, tcol[4], stages = 1 + pst_rand(&rs) % 2u, s, px = 0;
 
         memset(&rc, 0, sizeof rc);

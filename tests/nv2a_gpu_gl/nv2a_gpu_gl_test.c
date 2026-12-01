@@ -24,6 +24,8 @@
 
 #include "nv2a_gl.h"
 #include "nv2a_gpu_backend.h"
+#include "nv2a_combiner.h"
+#include "nv2a_gl_rcfp.h"
 
 void nv2a_gpu_backend_register(const Nv2aGpuBackend *b) { (void)b; }
 
@@ -45,6 +47,37 @@ static int checker(const Nv2aGpuTexture *tex, uint32_t *out)
 }
 
 static int s_fail;
+
+/* Stage textures for the combiner test: one colour per stage, by address
+ * (each configuration uses new addresses: the cache decodes once a frame). */
+static uint32_t s_stage_argb[2];
+
+static int stage_colours(const Nv2aGpuTexture *tex, uint32_t *out)
+{
+    uint32_t i, c = s_stage_argb[tex->offset >= 0x00800000u ? 1 : 0];
+    for (i = 0; i < tex->width * tex->height; i++)
+        out[i] = c;
+    return 1;
+}
+
+static uint32_t rnd(uint32_t *st)
+{
+    *st = *st * 1664525u + 1013904223u;
+    return *st >> 8;
+}
+
+static uint32_t rnd_in(uint32_t *st, int final)
+{
+    static const uint8_t regs[] = { 0, 1, 2, 4, 5, 8, 9, 12, 13, 14, 15 };
+    uint32_t r = regs[rnd(st) % (final ? 11u : 9u)];
+    return r | ((rnd(st) & 1) << 4) | ((final ? (rnd(st) & 1) : (rnd(st) % 8)) << 5);
+}
+
+static uint32_t rnd_out(uint32_t *st)
+{
+    static const uint8_t regs[] = { 0, 0, 12, 13, 12, 4, 8 };
+    return regs[rnd(st) % 7];
+}
 
 static Nv2aGpuSurface surface(uint32_t va, uint32_t zeta, uint32_t w, uint32_t h)
 {
@@ -215,6 +248,113 @@ int main(void)
         nv2a_gl_read_surface(0x9000, 0, 0, 64, 48, px);
         ok = ok && px[25 * 64 + 30] == 0xFF000000u;
         check("culling follows the guest's winding", ok);
+    }
+
+    {
+        /* Random combiner configurations through the fragment-program path,
+         * against the executor's evaluator on the same constant inputs. */
+        static const float fog0[4] = { 0, 0, 0, 1 }, zero4[4] = { 0, 0, 0, 0 };   /* fog: none */
+        static const uint8_t scales[] = { 0x00, 0x08, 0x10, 0x18, 0x20, 0x30 };
+        uint32_t st = 12345u, cfg, differ = 0, worst = 0;
+        Nv2aGpuSurface sc = surface(0x5000, 0, 16, 16);
+        nv2a_gl_set_texture_decoder(stage_colours);
+        for (cfg = 0; cfg < 300; cfg++) {
+            Nv2aCombiner rc;
+            float v0[4], t[4][4], want[4];
+            uint32_t k, n, pxl, ch;
+            memset(&rc, 0, sizeof rc);
+            memset(t, 0, sizeof t);
+            n = 1 + rnd(&st) % 4;
+            rc.control = n | ((rnd(&st) & 1) << 8) | ((rnd(&st) & 1) << 12) | ((rnd(&st) & 1) << 16);
+            rc.stage_program = 1u | (1u << 5);
+            for (k = 0; k < 8; k++) {
+                rc.factor0[k] = rnd(&st) | (rnd(&st) << 24);
+                rc.factor1[k] = rnd(&st) | (rnd(&st) << 24);
+            }
+            for (k = 0; k < n; k++) {
+                uint32_t fl = scales[rnd(&st) % 6] | (rnd(&st) % 3 == 0 ? 4u : 0u);
+                uint32_t afl = scales[rnd(&st) % 6] | (rnd(&st) % 3 == 0 ? 4u : 0u);
+                if (rnd(&st) % 4 == 0) fl |= 1;
+                if (rnd(&st) % 4 == 0) fl |= 2;
+                if (rnd(&st) % 6 == 0) fl |= 0x80;
+                if (rnd(&st) % 6 == 0) fl |= 0x40;
+                rc.color_icw[k] = (rnd_in(&st, 0) << 24) | (rnd_in(&st, 0) << 16)
+                                | (rnd_in(&st, 0) << 8) | rnd_in(&st, 0);
+                rc.alpha_icw[k] = (rnd_in(&st, 0) << 24) | (rnd_in(&st, 0) << 16)
+                                | (rnd_in(&st, 0) << 8) | rnd_in(&st, 0);
+                rc.color_ocw[k] = (fl << 12) | (rnd_out(&st) << 8) | (rnd_out(&st) << 4) | rnd_out(&st);
+                rc.alpha_ocw[k] = (afl << 12) | (rnd_out(&st) << 8) | (rnd_out(&st) << 4) | rnd_out(&st);
+            }
+            if (rnd(&st) & 1) {
+                rc.final0 = (rnd_in(&st, 1) << 24) | (rnd_in(&st, 1) << 16) | (rnd_in(&st, 1) << 8)
+                          | rnd_in(&st, 1);
+                rc.final1 = ((rnd_in(&st, 0) & 0x1F) << 24) | ((rnd_in(&st, 0) & 0x1F) << 16)
+                          | (rnd_in(&st, 0) << 8) | (rnd(&st) & 0xE0);
+                rc.final_c0 = rnd(&st) | (rnd(&st) << 24);
+                rc.final_c1 = rnd(&st) | (rnd(&st) << 24);
+            }
+            s_stage_argb[0] = rnd(&st) | (rnd(&st) << 24);
+            s_stage_argb[1] = rnd(&st) | (rnd(&st) << 24);
+            nv2a_rc_unpack(s_stage_argb[0], t[0]);
+            nv2a_rc_unpack(s_stage_argb[1], t[1]);
+            nv2a_rc_unpack(rnd(&st) | (rnd(&st) << 24), v0);
+            {
+                float tc[8] = { 0, 0, 1, 0, 1, 1, 0, 1 };
+                quad(&d, pos, tc, 0, 0, 16, 16, v0);
+                d.textured = 1;
+                d.combiner = &rc;
+                d.combiner_active = 1;
+                for (k = 0; k < 2; k++) {
+                    d.tex[k].valid = 1; d.tex[k].enabled = 1; d.tex[k].normalized = 1;
+                    d.tex[k].width = 2; d.tex[k].height = 2; d.tex[k].color = 0x06;
+                    d.tex[k].offset = (k ? 0x00800000u : 0x00100000u) + cfg * 0x1000u;
+                    d.tex[k].addr_u = 3; d.tex[k].addr_v = 3; d.tex[k].levels = 1;
+                }
+                b->draw(&sc, &d);
+            }
+            nv2a_rc_eval(&rc, v0, zero4, fog0, (const float (*)[4])t, want);
+            if (nv2a_gl_read_surface(0x5000, 8, 8, 1, 1, &pxl) != 0)
+                break;
+            for (ch = 0; ch < 4; ch++) {
+                static const int sh[4] = { 16, 8, 0, 24 };
+                int got = (int)((pxl >> sh[ch]) & 0xFF);
+                int exp = (int)(want[ch] * 255.0f + 0.5f);
+                uint32_t dd = (uint32_t)(got > exp ? got - exp : exp - got);
+                if (dd > worst) worst = dd;
+                if (dd > 3) {
+                    if (differ == 0 && getenv("GLTEST_DUMP")) {
+                        static char txt[65536];
+                        uint8_t kinds[4] = { 1, 1, 0, 0 };
+                        uint32_t q;
+                        for (q = 0; q < n; q++)
+                            printf("  stage %u: c %08X/%08X a %08X/%08X\n", q, rc.color_icw[q],
+                                   rc.color_ocw[q], rc.alpha_icw[q], rc.alpha_ocw[q]);
+                        printf("  final %08X/%08X v0 %.3f %.3f %.3f %.3f t0a %.3f t1a %.3f\n",
+                               rc.final0, rc.final1, v0[0], v0[1], v0[2], v0[3], t[0][3], t[1][3]);
+                        if (nv2a_rcfp_text(&rc, kinds, 0, txt, sizeof txt))
+                            printf("%s", txt);
+                    }
+                    if (getenv("GLTEST_CAT")) {
+                        uint32_t q, muxes = 0, dots = 0, b2a = 0;
+                        for (q = 0; q < n; q++) {
+                            muxes |= ((rc.color_ocw[q] >> 14) | (rc.alpha_ocw[q] >> 14)) & 1;
+                            dots |= (rc.color_ocw[q] >> 12) & 3;
+                            b2a |= (rc.color_ocw[q] >> 18) & 3;
+                        }
+                        printf("  cat: n %u final %u mux %u (msb %u) dots %u b2a %u ch %u d %u\n", n,
+                               rc.final0 || rc.final1, muxes, (rc.control >> 8) & 1, dots, b2a, ch, dd);
+                    }
+                    if (differ < 3)
+                        printf("  config %u: channel %u got %d want %d (control %08X)\n", cfg, ch,
+                               got, exp, rc.control);
+                    differ++;
+                    break;
+                }
+            }
+        }
+        printf("  combiners as fragment programs: %u of 300 differ (largest difference %u)\n",
+               differ, worst);
+        check("random register-combiner configurations against the evaluator", differ == 0);
     }
 
     {
