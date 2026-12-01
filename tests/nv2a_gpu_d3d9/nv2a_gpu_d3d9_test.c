@@ -71,6 +71,12 @@ int nv2a_gpu_decode_texture_face(const Nv2aGpuTexture *tex, uint32_t face, uint3
     return 0;
 }
 
+int nv2a_gpu_decode_texture_level(const Nv2aGpuTexture *tex, uint32_t level, uint32_t *argb_out)
+{
+    (void)tex; (void)level; (void)argb_out;
+    return 0;
+}
+
 /* ---- Checkerboard fake decoder for the texture test.
  * Fills width*height with 0xAARRGGBB texels: the top-left quarter white,
  * the rest blue (0xFF0000FF). Called when nv2a_d3d9_set_texture_decoder is set. */
