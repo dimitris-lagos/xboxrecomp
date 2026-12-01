@@ -590,11 +590,32 @@ uint32_t nv2a_vs11_translate(const uint32_t (*program)[4], uint32_t slots,
         instr(&c, OP_MUL, &d, m, 2);                      /* P.xyz *= P.w */
         m[1].type = RT_CONST; m[1].num = info->c_conv; m[1].swz = SWZ_XYZW; m[1].neg = 0;
         instr(&c, OP_MUL, &d, m, 2);                      /* *= c_conv */
-        o.type = RT_RASTOUT; o.num = 0; o.mask = 7;
+        o.type = RT_RASTOUT; o.num = 0; o.mask = 3;
         m[0] = temp_src(p, swz_rep(3));
         m[1].type = RT_CONST; m[1].num = info->c_conv + 1; m[1].swz = SWZ_XYZW; m[1].neg = 0;
         m[2] = temp_src(p, SWZ_XYZW);
-        instr(&c, OP_MAD, &o, m, 3);                      /* + P.w * c_conv1 */
+        instr(&c, OP_MAD, &o, m, 3);                      /* xy: + P.w * c_conv1 */
+        /* Depth clamp (the NV2A's depth_clip off): z between 0 and w instead
+         * of clipping on it. k = c[c_conv].w (1 clamp, 0 clip) mixes the two,
+         * in P.x, free once oPos.xy is out:
+         *   x = min(max(z, 0), w) - z;  z += k * x */
+        d = temp_dst(p, 1);
+        m[0] = temp_src(p, swz_rep(2));
+        m[1].type = RT_CONST; m[1].num = info->c_conv + 1; m[1].swz = swz_rep(3); m[1].neg = 0;
+        instr(&c, OP_MAX, &d, m, 2);
+        m[0] = temp_src(p, swz_rep(0));
+        m[1] = temp_src(p, swz_rep(3));
+        instr(&c, OP_MIN, &d, m, 2);
+        m[1] = temp_src(p, swz_rep(2));
+        m[1].neg = 1;
+        instr(&c, OP_ADD, &d, m, 2);
+        d = temp_dst(p, 4);
+        m[1].type = RT_CONST; m[1].num = info->c_conv; m[1].swz = swz_rep(3); m[1].neg = 0;
+        m[2] = temp_src(p, swz_rep(2));
+        instr(&c, OP_MAD, &d, m, 3);
+        o.mask = 4;
+        m[0] = temp_src(p, SWZ_XYZW);
+        instr(&c, OP_MOV, &o, m, 1);                      /* oPos.z (c_conv1.z is 0) */
         o.mask = 8;
         m[0] = temp_src(p, SWZ_XYZW);
         instr(&c, OP_MOV, &o, m, 1);                      /* oPos.w = P.w */

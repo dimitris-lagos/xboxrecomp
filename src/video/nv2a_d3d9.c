@@ -1177,6 +1177,27 @@ static D3D9VsEntry *d3d9_vs_get(const Nv2aGpuDraw *d)
             return NULL;
         }
     }
+    {
+        /* RECOMP_NV2A_D3D9_VS_DUMP=hash: the program's slots (4 words each)
+         * and its vs_1_1 tokens, for an offline disassembly. */
+        const char *dv = getenv("RECOMP_NV2A_D3D9_VS_DUMP");
+        char hx[16];
+        snprintf(hx, sizeof hx, "%08X", h);
+        if (dv && strstr(dv, hx)) {
+            uint32_t k;
+            for (k = 0; k < e->info.length; k++) {
+                const uint32_t *w = d->xf.program[e->start + k];
+                fprintf(stderr, "  [VS-DUMP] %08X slot %u: %08X %08X %08X %08X\n", h,
+                        e->start + k, w[0], w[1], w[2], w[3]);
+            }
+            for (k = 0; k < e->info.ntok; k++)
+                fprintf(stderr, "  [VS-DUMP] %08X tok %u: %08X\n", h, k, tok[k]);
+            for (k = 0; k < e->info.cmap_n; k++)
+                fprintf(stderr, "  [VS-DUMP] %08X c%u <- nv2a c%u\n", h, k, e->info.cmap[k]);
+            fprintf(stderr, "  [VS-DUMP] %08X conv c%u tex c%u inputs %08X\n", h,
+                    e->info.c_conv, e->info.c_tex, e->info.inputs);
+        }
+    }
     if (s_vs_made++ < 64)
         fprintf(stderr, "  [NV2A-D3D9] vertex program %08X (slot %u): vs_1_1 with %u instructions\n",
                 h, e->start, e->info.instructions);
@@ -1950,7 +1971,8 @@ static void nv2a_d3d9_draw_internal(const Nv2aGpuSurface *s, const Nv2aGpuDraw *
         cb[vs->info.c_conv][0] = 2.0f * sx / (float)t->width;
         cb[vs->info.c_conv][1] = -2.0f * sy / (float)t->height;
         cb[vs->info.c_conv][2] = 1.0f / zmax;
-        cb[vs->info.c_conv][3] = 0.0f;
+        /* 1: the NV2A clamps depth (depth_clip off) rather than clipping */
+        cb[vs->info.c_conv][3] = (d->state && d->state->depth_clip == 0) ? 1.0f : 0.0f;
         cb[vs->info.c_conv + 1][0] = -1.0f;
         cb[vs->info.c_conv + 1][1] = 1.0f;
         cb[vs->info.c_conv + 1][2] = 0.0f;
