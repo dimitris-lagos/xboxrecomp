@@ -43,6 +43,40 @@
  * this test registers the vtable through nv2a_d3d9_backend() instead. */
 void nv2a_gpu_backend_register(const Nv2aGpuBackend *b) { (void)b; }
 
+/* ---- Stub decoder: returns 0 (unsupported) when the default is used.
+ * The test overrides this via nv2a_d3d9_set_texture_decoder() with a fake
+ * decoder that draws a checkerboard. */
+int nv2a_gpu_decode_texture(const Nv2aGpuTexture *tex, uint32_t *argb_out)
+{
+    (void)tex; (void)argb_out;
+    return 0;
+}
+
+/* ---- Checkerboard fake decoder for the texture test.
+ * Fills width*height with 0xAARRGGBB texels: the top-left quarter white,
+ * the rest blue (0xFF0000FF). Called when nv2a_d3d9_set_texture_decoder is set. */
+static int tex_test_decoder(const Nv2aGpuTexture *tex, uint32_t *argb_out)
+{
+    if (tex->width == 0 || tex->height == 0 || tex->width > 4096 || tex->height > 4096) {
+        return 0;
+    }
+    uint32_t w = tex->width;
+    uint32_t h = tex->height;
+    uint32_t *out = argb_out;
+    uint32_t i, j;
+    for (i = 0; i < h; i++) {
+        for (j = 0; j < w; j++) {
+            /* White in the top-left quarter, blue elsewhere */
+            if (j < w / 2 && i < h / 2) {
+                out[i * w + j] = 0xFFFFFFFF;
+            } else {
+                out[i * w + j] = 0xFF0000FF;
+            }
+        }
+    }
+    return 1;
+}
+
 static int s_fail = 0;
 
 /* A surface as CLEAR would hand it in: only the fields the back end reads. */
@@ -483,6 +517,157 @@ int main(void)
             }
         }
         printf("%s: blend SRC_ALPHA / ONE_MINUS_SRC_ALPHA into black\n",
+               ok ? "PASS" : "FAIL");
+        s_fail |= !ok;
+    }
+
+    /* ---- Part 4: texture stage 0 test ------------------------------------------- */
+    {
+        /* Set the fake decoder via the hook */
+        nv2a_d3d9_set_texture_decoder(tex_test_decoder);
+
+        /* Draw a SCREEN quad (10,10)-(50,40) with colour (1,1,1,1) */
+        float verts[12] = { 10,10,0,  50,10,0,  50,40,0,  10,40,0 };
+        float tcoords[8] = { 0,0,  1,0,  1,1,  0,1 };
+        Nv2aGpuAttr attr[NV2A_GPU_ATTRS];
+        memset(attr, 0, sizeof(attr));
+        attr[0].type = 2;            /* float */
+        attr[0].size = 3;
+        attr[0].stride = 12;
+        attr[0].data = (const uint8_t *)verts;
+        attr[0].span = sizeof(verts);
+        attr[9].type = 2;            /* float */
+        attr[9].size = 2;
+        attr[9].stride = 8;
+        attr[9].data = (const uint8_t *)tcoords;
+        attr[9].span = sizeof(tcoords);
+        attr[3].current[0] = 1.0f;   /* white: the texel passes unchanged */
+        attr[3].current[1] = 1.0f;
+        attr[3].current[2] = 1.0f;
+        attr[3].current[3] = 1.0f;
+
+        Nv2aGpuTransform xf;
+        memset(&xf, 0, sizeof(xf));
+        xf.mode = NV2A_GPU_XF_SCREEN;
+        xf.color_attr = 3;
+        xf.texcoord_attr = 9;
+
+        Nv2aGpuDraw d;
+        memset(&d, 0, sizeof(d));
+        d.primitive = 8;             /* QUADLIST */
+        static const uint32_t idx[4] = { 0, 1, 2, 3 };
+        d.indices = idx;
+        d.index_count = 4;
+        d.first = 0;
+        d.vertex_count = 4;
+        memcpy(d.attr, attr, sizeof(attr));
+        d.xf = xf;
+        d.state = NULL;
+        d.textured = 1;
+        d.tex[0].valid = 1;
+        d.tex[0].enabled = 1;
+        d.tex[0].normalized = 1;     /* use normalized coords */
+        d.tex[0].width = 4;
+        d.tex[0].height = 4;
+        d.tex[0].color = 0x06;
+        d.tex[0].offset = 0;
+        d.tex[0].addr_u = 3;         /* CLAMP */
+        d.tex[0].addr_v = 3;         /* CLAMP */
+        d.tex[0].filter = 0;         /* point */
+        d.tex[0].levels = 1;
+
+        /* The draw will bind the texture via the decoder stub.
+         * With normalized=1 and checker pattern: (15,15) in top-left quarter -> white,
+         * (45,15) in top-right quarter -> red */
+        Nv2aGpuSurface s_tex = make_surface(0, 0, 0, 64, 48);
+        b->draw(&s_tex, &d);
+
+        uint32_t px[64 * 48];
+        int ok = nv2a_d3d9_read_surface(0, 0, 0, 64, 48, px) == 0;
+        if (ok) {
+            /* (15,15) is in the top-left quarter of the quad, sampling from tex coords (0,0)->(1,1).
+             * With 4x4 checker: top-left 2x2 texels are white (0xFFFFFFFF) */
+            if (px[15 * 64 + 15] != 0xFFFFFFFF) {
+                printf("texture: normalized 1 pixel (15,15) is 0x%08X expected 0xFFFFFFFF\n",
+                       px[15 * 64 + 15]);
+                ok = 0;
+            }
+            /* (45,15) is in the top-right quarter.
+             * With 4x4 checker: remaining texels are red (0xFF0000FF) */
+            if (px[15 * 64 + 45] != 0xFF0000FF) {
+                printf("texture: normalized 1 pixel (45,15) is 0x%08X expected 0xFF0000FF\n",
+                       px[15 * 64 + 45]);
+                ok = 0;
+            }
+        }
+        printf("%s: texture stage 0 normalized=1 checker top-left and top-right pixels\n",
+               ok ? "PASS" : "FAIL");
+        s_fail |= !ok;
+
+        /* Same test with normalized=0 and texel-space coords (0,0) (4,0) (4,4) (0,4) */
+        memset(&xf, 0, sizeof(xf));
+        xf.mode = NV2A_GPU_XF_SCREEN;
+        xf.color_attr = 3;
+        xf.texcoord_attr = 9;
+        float tcoords_texel[8] = { 0,0,  4,0,  4,4,  0,4 };
+        memset(attr, 0, sizeof(attr));
+        attr[0].type = 2;
+        attr[0].size = 3;
+        attr[0].stride = 12;
+        attr[0].data = (const uint8_t *)verts;
+        attr[0].span = sizeof(verts);
+        attr[9].type = 2;
+        attr[9].size = 2;
+        attr[9].stride = 8;
+        attr[9].data = (const uint8_t *)tcoords_texel;
+        attr[9].span = sizeof(tcoords_texel);
+        attr[3].current[0] = 1.0f;
+        attr[3].current[1] = 1.0f;
+        attr[3].current[2] = 1.0f;
+        attr[3].current[3] = 1.0f;
+
+        memset(&d, 0, sizeof(d));
+        d.primitive = 8;
+        d.indices = idx;
+        d.index_count = 4;
+        d.first = 0;
+        d.vertex_count = 4;
+        memcpy(d.attr, attr, sizeof(attr));
+        d.xf = xf;
+        d.state = NULL;
+        d.textured = 1;
+        d.tex[0].valid = 1;
+        d.tex[0].enabled = 1;
+        d.tex[0].normalized = 0;     /* use texel coords */
+        d.tex[0].width = 4;
+        d.tex[0].height = 4;
+        d.tex[0].color = 0x06;
+        d.tex[0].offset = 0;
+        d.tex[0].addr_u = 3;         /* CLAMP */
+        d.tex[0].addr_v = 3;         /* CLAMP */
+        d.tex[0].filter = 0;         /* point */
+        d.tex[0].levels = 1;
+
+        /* When normalized=0, we divide u/v by width/height.
+         * Coords: (0,0)->(0,0), (4,0)->(1,0), (4,4)->(1,1), (0,4)->(0,1)
+         * Same result as normalized=1 case */
+        Nv2aGpuSurface s_tex2 = make_surface(0, 0, 0, 64, 48);
+        b->draw(&s_tex2, &d);
+
+        ok = nv2a_d3d9_read_surface(0, 0, 0, 64, 48, px) == 0;
+        if (ok) {
+            if (px[15 * 64 + 15] != 0xFFFFFFFF) {
+                printf("texture: normalized 0 pixel (15,15) is 0x%08X expected 0xFFFFFFFF\n",
+                       px[15 * 64 + 15]);
+                ok = 0;
+            }
+            if (px[15 * 64 + 45] != 0xFF0000FF) {
+                printf("texture: normalized 0 pixel (45,15) is 0x%08X expected 0xFF0000FF\n",
+                       px[15 * 64 + 45]);
+                ok = 0;
+            }
+        }
+        printf("%s: texture stage 0 normalized=0 texel top-left and top-right pixels\n",
                ok ? "PASS" : "FAIL");
         s_fail |= !ok;
     }

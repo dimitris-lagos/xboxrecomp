@@ -31,7 +31,12 @@ void nv2a_d3d9_set_window(void *hwnd);
  * `color_va`: w x h real pixels from (x, y), as 0xAARRGGBB, row-major. Returns
  * 0 on success, non-zero on error (no target or outside). */
 int nv2a_d3d9_read_surface(uint32_t color_va, uint32_t x, uint32_t y,
-                            uint32_t w, uint32_t h, uint32_t *argb);
+                             uint32_t w, uint32_t h, uint32_t *argb);
+
+/* Texture decoder hook. The executor's thread owns the sampler caches; in tests
+ * a stub is provided. Default (NULL) calls nv2a_gpu_decode_texture directly. */
+typedef int (*Nv2aD3d9TexDecoder)(const Nv2aGpuTexture *tex, uint32_t *argb_out);
+void nv2a_d3d9_set_texture_decoder(Nv2aD3d9TexDecoder fn);
 
 #endif
 #endif
