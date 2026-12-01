@@ -1957,8 +1957,26 @@ static void nv2a_d3d9_draw_internal(const Nv2aGpuSurface *s, const Nv2aGpuDraw *
             }
         } else {
             IDirect3DDevice9_SetPixelShader(s_device, NULL);
-            if (d->combiner_active)
+            if (d->combiner_active) {
+                /* RECOMP_NV2A_D3D9_PS_MARK=1: combiner draws left on the
+                 * stage-0 stand-in come out magenta (diagnosis); =2 only
+                 * in targets wider than 640 (a scene, not the final pass). */
+                static int mark = -1;
+                if (mark < 0) {
+                    const char *e = getenv("RECOMP_NV2A_D3D9_PS_MARK");
+                    mark = e ? atoi(e) : 0;
+                }
                 s_ps_ffp_draws++;
+                if (mark == 1 || (mark == 2 && t->width > 640)) {
+                    IDirect3DDevice9_SetRenderState(s_device, D3DRS_TEXTUREFACTOR, 0xFFFF00FFu);
+                    IDirect3DDevice9_SetTextureStageState(s_device, 0, D3DTSS_COLOROP,
+                                                          D3DTOP_SELECTARG1);
+                    IDirect3DDevice9_SetTextureStageState(s_device, 0, D3DTSS_COLORARG1,
+                                                          D3DTA_TFACTOR);
+                    IDirect3DDevice9_SetTextureStageState(s_device, 1, D3DTSS_COLOROP,
+                                                          D3DTOP_DISABLE);
+                }
+            }
         }
     }
 
