@@ -1,0 +1,614 @@
+/*
+ * NV2A vertex program -> Direct3D 9 vs_1_1 shader tokens. See nv2a_d3d9_vs11.h.
+ *
+ * Instruction fields are read at the positions the interpreter and the HLSL
+ * translator use (src/kernel/nv2a_vsh_interp.c, nv2a_vsh_hlsl.c): (dword,
+ * lowest bit, width). The token format is the documented D3D9 shader
+ * bytecode: a version token, then per instruction an opcode token followed by
+ * a destination and source parameter tokens, then the end token.
+ */
+#include "nv2a_d3d9_vs11.h"
+
+#include <string.h>
+
+/* ---- D3D9 shader token encoding ---------------------------------------- */
+
+#define TOK_VS_1_1  0xFFFE0101u
+#define TOK_END     0x0000FFFFu
+
+enum {                      /* D3DSIO_* opcodes used here */
+    OP_MOV = 1, OP_ADD = 2, OP_MAD = 4, OP_MUL = 5, OP_RCP = 6, OP_RSQ = 7,
+    OP_DP3 = 8, OP_DP4 = 9, OP_MIN = 10, OP_MAX = 11, OP_SLT = 12, OP_SGE = 13,
+    OP_LIT = 16, OP_DST = 17, OP_DCL = 31, OP_EXPP = 78, OP_LOGP = 79
+};
+
+enum {                      /* D3DSPR_* register types */
+    RT_TEMP = 0, RT_INPUT = 1, RT_CONST = 2, RT_ADDR = 3, RT_RASTOUT = 4,
+    RT_ATTROUT = 5, RT_TEXCRDOUT = 6
+};
+
+static uint32_t regtype(uint32_t t)
+{
+    return ((t << 28) & 0x70000000u) | ((t << 8) & 0x00001800u);
+}
+
+/* ---- program fields ------------------------------------------------------ */
+
+static uint32_t field(const uint32_t *ins, int dw, int lo, int width)
+{
+    return (ins[dw] >> lo) & ((1u << width) - 1u);
+}
+
+/* NV2A write mask (x=8 y=4 z=2 w=1) to D3D9's (x=1 y=2 z=4 w=8). */
+static uint32_t d3d_mask(uint32_t m)
+{
+    return ((m >> 3) & 1) | ((m >> 1) & 2) | ((m << 1) & 4) | ((m << 3) & 8);
+}
+
+typedef struct {
+    uint32_t type, num, swz, neg;   /* swz: D3D order, 2 bits per x y z w */
+} Src;
+
+typedef struct {
+    uint32_t type, num, mask;       /* mask: D3D order */
+} Dst;
+
+typedef struct {
+    uint32_t     *tok;
+    uint32_t      cap, n, instr;
+    int           overflow;
+    int           tmap[13];         /* NV2A R0..R12 -> D3D9 r# */
+    uint32_t      taken;            /* D3D9 temps in use */
+    int           s_tex;            /* oT0 staging, -1 when oT0 is direct */
+    int           scratch[4];       /* lazily taken scratch temps */
+    int           cidx[192];        /* NV2A constant -> D3D9 c#, -1 unused */
+    Nv2aVs11Info *info;
+} Ctx;
+
+static void put(Ctx *c, uint32_t t)
+{
+    if (c->n < c->cap)
+        c->tok[c->n++] = t;
+    else
+        c->overflow = 1;
+}
+
+static int take_temp(Ctx *c)
+{
+    int r;
+    for (r = 0; r < 12; r++)
+        if (!(c->taken & (1u << r))) {
+            c->taken |= 1u << r;
+            return r;
+        }
+    return -1;
+}
+
+/* Scratch register k (0..3), taken on first use; -1 when none is left. */
+static int scratch(Ctx *c, int k)
+{
+    if (c->scratch[k] < 0)
+        c->scratch[k] = take_temp(c);
+    if (c->scratch[k] < 0 && !c->info->fail)
+        c->info->fail = "no free temporary for a scratch register";
+    return c->scratch[k];
+}
+
+static uint32_t tok_dst(const Dst *d)
+{
+    return 0x80000000u | regtype(d->type) | (d->mask << 16) | d->num;
+}
+
+static uint32_t tok_src(const Src *s)
+{
+    return 0x80000000u | regtype(s->type) | s->num | (s->swz << 16)
+         | (s->neg ? (1u << 24) : 0u);
+}
+
+static void instr(Ctx *c, uint32_t op, const Dst *d, const Src *s, int ns)
+{
+    int i;
+    put(c, op);
+    put(c, tok_dst(d));
+    for (i = 0; i < ns; i++)
+        put(c, tok_src(&s[i]));
+    c->instr++;
+}
+
+static Src temp_src(int r, uint32_t swz)
+{
+    Src s;
+    s.type = RT_TEMP; s.num = (uint32_t)r; s.swz = swz; s.neg = 0;
+    return s;
+}
+
+static Dst temp_dst(int r, uint32_t mask)
+{
+    Dst d;
+    d.type = RT_TEMP; d.num = (uint32_t)r; d.mask = mask;
+    return d;
+}
+
+#define SWZ_XYZW 0xE4u                         /* x y z w */
+static uint32_t swz_rep(uint32_t comp) { return comp * 0x55u; }
+
+/* Source operand A (0), B (1) or C (2), mapped to D3D9 registers. */
+static Src src_of(Ctx *c, const uint32_t *ins, int which)
+{
+    uint32_t neg, swz, mux, reg;
+    Src s;
+
+    if (which == 0) {
+        neg = field(ins, 1, 8, 1); swz = field(ins, 1, 0, 8);
+        mux = field(ins, 2, 26, 2); reg = field(ins, 2, 28, 4);
+    } else if (which == 1) {
+        neg = field(ins, 2, 25, 1); swz = field(ins, 2, 17, 8);
+        mux = field(ins, 2, 11, 2); reg = field(ins, 2, 13, 4);
+    } else {
+        neg = field(ins, 2, 10, 1); swz = field(ins, 2, 2, 8);
+        mux = field(ins, 3, 28, 2);
+        reg = (field(ins, 2, 0, 2) << 2) | field(ins, 3, 30, 2);
+    }
+    /* NV2A x select in bits 7-6 ... w in 1-0; D3D x in bits 1-0. */
+    s.swz = ((swz >> 6) & 3) | (((swz >> 4) & 3) << 2) | (((swz >> 2) & 3) << 4)
+          | ((swz & 3) << 6);
+    s.neg = neg;
+    if (mux == 1) {
+        s.type = RT_TEMP;
+        s.num = (uint32_t)c->tmap[reg <= 12 ? reg : 0u];   /* 13-15 read R0 */
+    } else if (mux == 2) {
+        s.type = RT_INPUT;
+        s.num = field(ins, 1, 9, 4);
+    } else {
+        uint32_t ci = field(ins, 1, 13, 8);
+        s.type = RT_CONST;
+        s.num = (uint32_t)c->cidx[ci < 192 ? ci : 0u];
+    }
+    return s;
+}
+
+static int src_reads_temp(const Src *s, int n, uint32_t type, uint32_t num)
+{
+    int i;
+    for (i = 0; i < n; i++)
+        if (s[i].type == type && s[i].num == num)
+            return 1;
+    return 0;
+}
+
+/* vs_1_1 reads at most one constant and one input register per instruction:
+ * copy the others into scratch registers first (before the slot writes). */
+static void fix_ports(Ctx *c, Src *s, int ns, int *next_scratch)
+{
+    int i, j;
+    for (i = 1; i < ns; i++) {
+        for (j = 0; j < i; j++) {
+            if ((s[i].type == RT_CONST || s[i].type == RT_INPUT)
+                && s[j].type == s[i].type && s[j].num != s[i].num) {
+                int r = scratch(c, (*next_scratch)++ & 3);
+                Dst d;
+                Src m = s[i];
+                if (r < 0)
+                    return;
+                m.swz = SWZ_XYZW;
+                m.neg = 0;
+                d = temp_dst(r, 0xF);
+                instr(c, OP_MOV, &d, &m, 1);
+                s[i].type = RT_TEMP;
+                s[i].num = (uint32_t)r;
+                break;
+            }
+        }
+    }
+}
+
+/* Write one operation's result to every destination in d[], reading s[].
+ * A destination that is also a source goes last; two of them go through a
+ * scratch register. */
+static void op_to(Ctx *c, uint32_t op, const Src *s, int ns, Dst *d, int nd, int scr)
+{
+    int i, hazards = 0;
+    for (i = 0; i < nd; i++)
+        if (d[i].type == RT_TEMP && src_reads_temp(s, ns, RT_TEMP, d[i].num))
+            hazards++;
+    if (hazards > 1) {
+        int r = scratch(c, scr);
+        Dst t;
+        if (r < 0)
+            return;
+        t = temp_dst(r, 0xF);
+        instr(c, op, &t, s, ns);
+        for (i = 0; i < nd; i++) {
+            Src m = temp_src(r, SWZ_XYZW);
+            instr(c, OP_MOV, &d[i], &m, 1);
+        }
+        return;
+    }
+    for (i = 0; i < nd; i++)
+        if (!(d[i].type == RT_TEMP && src_reads_temp(s, ns, RT_TEMP, d[i].num)))
+            instr(c, op, &d[i], s, ns);
+    for (i = 0; i < nd; i++)
+        if (d[i].type == RT_TEMP && src_reads_temp(s, ns, RT_TEMP, d[i].num))
+            instr(c, op, &d[i], s, ns);
+}
+
+/* Add a destination, merging masks with an earlier one on the same register. */
+static void add_dst(Dst *d, int *nd, uint32_t type, uint32_t num, uint32_t mask)
+{
+    int i;
+    if (!mask)
+        return;
+    for (i = 0; i < *nd; i++)
+        if (d[i].type == type && d[i].num == num) {
+            d[i].mask |= mask;
+            return;
+        }
+    d[*nd].type = type; d[*nd].num = num; d[*nd].mask = mask;
+    (*nd)++;
+}
+
+/* An NV2A output register as a destination (oPos and oT0 are staged). */
+static void add_output(Ctx *c, Dst *d, int *nd, uint32_t oaddr, uint32_t mask)
+{
+    if (oaddr == 0)
+        add_dst(d, nd, RT_TEMP, (uint32_t)c->tmap[12], mask);
+    else if (oaddr == 3 || oaddr == 4)
+        add_dst(d, nd, RT_ATTROUT, oaddr - 3, mask);
+    else if (oaddr == 5 && (mask & 1))
+        add_dst(d, nd, RT_RASTOUT, 1, 1);                   /* oFog.x */
+    else if (oaddr == 9 && c->s_tex >= 0)
+        add_dst(d, nd, RT_TEMP, (uint32_t)c->s_tex, mask);
+    else if (oaddr >= 9 && oaddr <= 12)
+        add_dst(d, nd, RT_TEXCRDOUT, oaddr - 9, mask);
+    /* o[1], o[2], o[6..8]: point size and back colours, dropped as the
+     * interpreter drops them. */
+}
+
+static int dsts_write_temp(const Dst *d, int nd, const Src *s, int ns)
+{
+    int i;
+    for (i = 0; i < nd; i++)
+        if (d[i].type == RT_TEMP && src_reads_temp(s, ns, RT_TEMP, d[i].num))
+            return 1;
+    return 0;
+}
+
+static void emit_mac(Ctx *c, uint32_t mac, Src *A, Src *B, Src *C, Dst *d, int nd)
+{
+    Src s[3];
+    int ns = 0, k = 1;
+
+    switch (mac) {
+    case 2: case 5: case 7: case 8: case 9: case 10: case 11: case 12: case 6:
+        s[0] = *A; s[1] = *B; ns = 2; break;
+    case 3:  s[0] = *A; s[1] = *C; ns = 2; break;
+    case 4:  s[0] = *A; s[1] = *B; s[2] = *C; ns = 3; break;
+    default: s[0] = *A; ns = 1; break;                   /* 1, 13, 14, 15 */
+    }
+    fix_ports(c, s, ns, &k);
+    if (mac == 13) {                                     /* ARL: a0.x = floor(A.x) */
+        Dst a;
+        a.type = RT_ADDR; a.num = 0; a.mask = 1;
+        instr(c, OP_MOV, &a, s, 1);
+        return;
+    }
+    if (!nd)
+        return;
+    if (mac == 6) {                                      /* DPH = dp3(A, B) + B.w */
+        int r = scratch(c, 3);
+        Dst t;
+        Src add[2];
+        if (r < 0)
+            return;
+        t = temp_dst(r, 1);
+        instr(c, OP_DP3, &t, s, 2);
+        add[0] = temp_src(r, swz_rep(0));
+        add[1] = s[1];
+        add[1].swz = swz_rep((s[1].swz >> 6) & 3);
+        instr(c, OP_ADD, &t, add, 2);
+        add[0] = temp_src(r, swz_rep(0));
+        op_to(c, OP_MOV, add, 1, d, nd, 3);
+        return;
+    }
+    {
+        static const uint32_t ops[16] = {
+            0, OP_MOV, OP_MUL, OP_ADD, OP_MAD, OP_DP3, 0, OP_DP4,
+            OP_DST, OP_MIN, OP_MAX, OP_SLT, OP_SGE, 0, OP_MOV, OP_MOV
+        };
+        op_to(c, ops[mac], s, ns, d, nd, 2);
+    }
+}
+
+static void emit_ilu(Ctx *c, uint32_t ilu, const Src *C, Dst *d, int nd)
+{
+    Src s = *C;
+    uint32_t op;
+
+    if (!nd)
+        return;
+    switch (ilu) {
+    case 1:  op = OP_MOV; break;
+    case 2:  case 3: op = OP_RCP; break;                 /* RCC: unclamped rcp */
+    case 4:  op = OP_RSQ; break;
+    case 5:  op = OP_EXPP; break;
+    case 6:  op = OP_LOGP; break;
+    case 7:  op = OP_LIT; break;
+    default: return;
+    }
+    if (op != OP_MOV && op != OP_LIT)
+        s.swz = swz_rep(s.swz & 3);                      /* the scalar is C.x */
+    op_to(c, op, &s, 1, d, nd, 2);
+}
+
+static void emit_slot(Ctx *c, const uint32_t *ins)
+{
+    uint32_t mac = field(ins, 1, 21, 4), ilu = field(ins, 1, 25, 3);
+    uint32_t mac_mask = field(ins, 3, 24, 4), ilu_mask = field(ins, 3, 16, 4);
+    uint32_t tdst = field(ins, 3, 20, 4);
+    uint32_t omask = field(ins, 3, 12, 4), oaddr = field(ins, 3, 3, 8);
+    int out_ilu = (int)field(ins, 3, 2, 1);
+    Src A = src_of(c, ins, 0), B = src_of(c, ins, 1), C = src_of(c, ins, 2);
+    Dst md[4], id[4];
+    int nm = 0, ni = 0;
+
+    if (mac && mac != 13 && tdst <= 12)
+        add_dst(md, &nm, RT_TEMP, (uint32_t)c->tmap[tdst], d3d_mask(mac_mask));
+    if (ilu) {
+        uint32_t t = mac ? 1u : tdst;                    /* paired: ILU writes R1 */
+        if (t <= 12)
+            add_dst(id, &ni, RT_TEMP, (uint32_t)c->tmap[t], d3d_mask(ilu_mask));
+    }
+    if (omask && field(ins, 3, 11, 1)) {
+        if (out_ilu && ilu)
+            add_output(c, id, &ni, oaddr, d3d_mask(omask));
+        else if (!out_ilu && mac)
+            add_output(c, md, &nm, oaddr, d3d_mask(omask));
+    }
+
+    if (!ilu) {
+        if (mac)
+            emit_mac(c, mac, &A, &B, &C, md, nm);
+        return;
+    }
+    if (!mac) {
+        emit_ilu(c, ilu, &C, id, ni);
+        return;
+    }
+    {
+        /* Both units read their sources before either writes. */
+        Src macsrc[3] = { A, B, C };
+        int ilu_clobbers_mac = dsts_write_temp(id, ni, macsrc, 3);
+        int mac_clobbers_ilu = dsts_write_temp(md, nm, &C, 1);
+        if (ilu_clobbers_mac && mac_clobbers_ilu) {
+            int r = scratch(c, 0), i;
+            Dst t;
+            if (r < 0)
+                return;
+            t = temp_dst(r, 0xF);
+            emit_ilu(c, ilu, &C, &t, 1);
+            emit_mac(c, mac, &A, &B, &C, md, nm);
+            for (i = 0; i < ni; i++) {
+                Src m = temp_src(r, SWZ_XYZW);
+                instr(c, OP_MOV, &id[i], &m, 1);
+            }
+        } else if (mac_clobbers_ilu) {
+            emit_ilu(c, ilu, &C, id, ni);
+            emit_mac(c, mac, &A, &B, &C, md, nm);
+        } else {
+            emit_mac(c, mac, &A, &B, &C, md, nm);
+            emit_ilu(c, ilu, &C, id, ni);
+        }
+    }
+}
+
+uint32_t nv2a_vs11_hash(const uint32_t (*program)[4], uint32_t slots, uint32_t start)
+{
+    uint32_t s, h = 2166136261u;
+    int w;
+    for (s = start; s < slots; s++) {
+        for (w = 0; w < 4; w++)
+            h = (h ^ program[s][w]) * 16777619u;
+        if (field(program[s], 3, 0, 1))
+            return (h ^ start) * 16777619u;
+    }
+    return 0;
+}
+
+/* Which of A (1), B (2), C (4) a slot's MAC and ILU operations read. */
+static uint32_t srcs_read(uint32_t mac, uint32_t ilu)
+{
+    uint32_t m = 0;
+    switch (mac) {
+    case 0:  break;
+    case 3:  m = 1 | 4; break;
+    case 4:  m = 1 | 2 | 4; break;
+    case 1: case 13: case 14: case 15: m = 1; break;
+    default: m = 1 | 2; break;
+    }
+    if (ilu)
+        m |= 4;
+    return m;
+}
+
+void nv2a_vs11_usage(uint32_t n, uint32_t *usage, uint32_t *index)
+{
+    /* v0-v7 as TEXCOORD0-7, the rest as usages vs_1_1 accepts as float4:
+     * POSITION, NORMAL, COLOR0, COLOR1, TANGENT, BINORMAL, BLENDWEIGHT,
+     * BLENDINDICES (D3DDECLUSAGE_* numbers). */
+    static const uint32_t hi[8][2] = {
+        { 0, 0 }, { 3, 0 }, { 10, 0 }, { 10, 1 }, { 6, 0 }, { 7, 0 }, { 1, 0 }, { 2, 0 }
+    };
+    if (n < 8) {
+        *usage = 5;
+        *index = n;
+    } else {
+        *usage = hi[(n - 8) & 7][0];
+        *index = hi[(n - 8) & 7][1];
+    }
+}
+
+uint32_t nv2a_vs11_translate(const uint32_t (*program)[4], uint32_t slots,
+                             uint32_t start, uint32_t *tok, uint32_t cap,
+                             Nv2aVs11Info *info)
+{
+    Ctx c;
+    uint32_t s, end = 0, h = 2166136261u, used_temps = 0, writes_t0 = 0;
+    int i, found = 0;
+
+    memset(info, 0, sizeof *info);
+    memset(&c, 0, sizeof c);
+    c.tok = tok; c.cap = cap; c.info = info; c.s_tex = -1;
+    for (i = 0; i < 4; i++) c.scratch[i] = -1;
+    for (i = 0; i < 192; i++) c.cidx[i] = -1;
+
+    /* Pass 1: length, temps, constants, inputs, and what cannot be held. */
+    for (s = start; s < slots; s++) {
+        const uint32_t *ins = program[s];
+        int w;
+        for (w = 0; w < 4; w++)
+            h = (h ^ ins[w]) * 16777619u;
+        for (w = 0; w < 3; w++) {
+            if (!(srcs_read(field(ins, 1, 21, 4), field(ins, 1, 25, 3)) & (1u << w)))
+                continue;               /* a field the slot's operations do not read */
+            uint32_t mux = w == 0 ? field(ins, 2, 26, 2) : w == 1 ? field(ins, 2, 11, 2)
+                                                                  : field(ins, 3, 28, 2);
+            uint32_t reg = w == 0 ? field(ins, 2, 28, 4) : w == 1 ? field(ins, 2, 13, 4)
+                         : (field(ins, 2, 0, 2) << 2) | field(ins, 3, 30, 2);
+            if (mux == 1) {
+                used_temps |= 1u << (reg <= 12 ? reg : 0u);
+            } else if (mux == 2) {
+                info->inputs |= 1u << field(ins, 1, 9, 4);
+            } else {
+                uint32_t ci = field(ins, 1, 13, 8);
+                if (field(ins, 3, 1, 1)) {
+                    info->fail = "relative constant addressing";
+                    return 0;
+                }
+                if (ci >= 192) ci = 0;
+                if (c.cidx[ci] < 0) {
+                    if (info->cmap_n >= 93) {
+                        info->fail = "more than 93 constants";
+                        return 0;
+                    }
+                    c.cidx[ci] = (int)info->cmap_n;
+                    info->cmap[info->cmap_n++] = (uint8_t)ci;
+                }
+            }
+        }
+        {
+            uint32_t mac = field(ins, 1, 21, 4), ilu = field(ins, 1, 25, 3);
+            uint32_t tdst = field(ins, 3, 20, 4);
+            if (mac && mac != 13 && field(ins, 3, 24, 4) && tdst <= 12)
+                used_temps |= 1u << tdst;
+            if (ilu && field(ins, 3, 16, 4) && (mac ? 1u : tdst) <= 12)
+                used_temps |= 1u << (mac ? 1u : tdst);
+            if (field(ins, 3, 12, 4)) {
+                if (!field(ins, 3, 11, 1)) {
+                    info->fail = "constant writes";
+                    return 0;
+                }
+                if (field(ins, 3, 3, 8) == 9)
+                    writes_t0 = 1;
+            }
+        }
+        if (field(ins, 3, 0, 1)) {
+            end = s;
+            found = 1;
+            break;
+        }
+    }
+    if (!found) {
+        info->fail = "no final instruction";
+        return 0;
+    }
+    info->length = end - start + 1;
+    info->hash = (h ^ start) * 16777619u;
+
+    /* Temps: R0-R11 keep their numbers; R12 (oPos, read back by the
+     * viewport code Xbox D3D appends) and oT0 get free ones. */
+    c.taken = used_temps & 0xFFFu;
+    for (i = 0; i < 12; i++)
+        c.tmap[i] = i;
+    c.tmap[12] = take_temp(&c);
+    if (c.tmap[12] < 0) {
+        info->fail = "no free temporary for oPos";
+        return 0;
+    }
+    if (writes_t0) {
+        c.s_tex = take_temp(&c);
+        if (c.s_tex < 0) {
+            info->fail = "no free temporary for oT0";
+            return 0;
+        }
+    }
+    info->c_conv = info->cmap_n;
+    info->c_tex = info->cmap_n + 2;
+
+    /* Pass 2: tokens. */
+    put(&c, TOK_VS_1_1);
+    for (i = 0; i < 16; i++)
+        if (info->inputs & (1u << i)) {
+            uint32_t usage, index;
+            Dst v;
+            nv2a_vs11_usage((uint32_t)i, &usage, &index);
+            v.type = RT_INPUT; v.num = (uint32_t)i; v.mask = 0xF;
+            put(&c, OP_DCL);
+            put(&c, 0x80000000u | usage | (index << 16));
+            put(&c, tok_dst(&v));
+        }
+    {
+        /* NV2A temps start at zero; D3D9 refuses to read one never written.
+         * c[c_conv + 1].w is 0. */
+        Src zero;
+        zero.type = RT_CONST; zero.num = info->c_conv + 1; zero.swz = swz_rep(3); zero.neg = 0;
+        for (i = 0; i < 12; i++)
+            if (c.taken & (1u << i)) {
+                Dst d = temp_dst(i, 0xF);
+                instr(&c, OP_MOV, &d, &zero, 1);
+            }
+    }
+    for (s = start; s <= end && !info->fail; s++)
+        emit_slot(&c, program[s]);
+    if (info->fail)
+        return 0;
+
+    /* Epilogue: oT0 scaled to [0, 1], oPos from screen to clip space. */
+    if (c.s_tex >= 0) {
+        Src m[2];
+        Dst t;
+        t.type = RT_TEXCRDOUT; t.num = 0; t.mask = 0xF;
+        m[0] = temp_src(c.s_tex, SWZ_XYZW);
+        m[1].type = RT_CONST; m[1].num = info->c_tex; m[1].swz = SWZ_XYZW; m[1].neg = 0;
+        instr(&c, OP_MUL, &t, m, 2);
+    }
+    {
+        int p = c.tmap[12];
+        Src m[3];
+        Dst d = temp_dst(p, 7), o;
+        m[0] = temp_src(p, SWZ_XYZW);
+        m[1] = temp_src(p, swz_rep(3));
+        instr(&c, OP_MUL, &d, m, 2);                      /* P.xyz *= P.w */
+        m[1].type = RT_CONST; m[1].num = info->c_conv; m[1].swz = SWZ_XYZW; m[1].neg = 0;
+        instr(&c, OP_MUL, &d, m, 2);                      /* *= c_conv */
+        o.type = RT_RASTOUT; o.num = 0; o.mask = 7;
+        m[0] = temp_src(p, swz_rep(3));
+        m[1].type = RT_CONST; m[1].num = info->c_conv + 1; m[1].swz = SWZ_XYZW; m[1].neg = 0;
+        m[2] = temp_src(p, SWZ_XYZW);
+        instr(&c, OP_MAD, &o, m, 3);                      /* + P.w * c_conv1 */
+        o.mask = 8;
+        m[0] = temp_src(p, SWZ_XYZW);
+        instr(&c, OP_MOV, &o, m, 1);                      /* oPos.w = P.w */
+    }
+    put(&c, TOK_END);
+    info->instructions = c.instr;
+    if (c.overflow) {
+        info->fail = "token buffer too small";
+        return 0;
+    }
+    if (c.instr > 128) {
+        info->fail = "more than 128 instructions";
+        return 0;
+    }
+    info->ntok = c.n;
+    return c.n;
+}

@@ -27,7 +27,7 @@ if(WIN32)
     # the Files tab's folder and file pickers from shell32 and comdlg32).
     # perf_overlay.cpp: the performance overlay (Direct2D / DirectWrite, C++).
     enable_language(CXX)
-    target_sources(xbox_video PRIVATE gpu_present.c nv2a_d3d11.c nv2a_d3d9.c nv2a_d3d9_verts.c tex_pack.c launcher_win32.c launcher_pad_win32.c
+    target_sources(xbox_video PRIVATE gpu_present.c nv2a_d3d11.c nv2a_d3d9.c nv2a_d3d9_verts.c nv2a_d3d9_vs11.c tex_pack.c launcher_win32.c launcher_pad_win32.c
                                        perf_overlay.cpp)
     target_include_directories(xbox_video PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../kernel)
     target_link_libraries(xbox_video PUBLIC mfplat mfreadwrite mfuuid mf ole32

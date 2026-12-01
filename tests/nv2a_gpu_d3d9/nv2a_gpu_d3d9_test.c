@@ -38,6 +38,17 @@
 #include "nv2a_d3d9.h"
 #include "nv2a_gpu_backend.h"
 #include "nv2a_d3d9_verts.h"
+#include "nv2a_d3d9_vs11.h"
+#include "nv2a_vsh_interp.h"
+
+void nv2a_d3d9_set_vs_enabled(int on);   /* nv2a_d3d9.c test hook */
+
+/* Store `v` in bits lo .. lo+width-1 of dword dw of an NV2A instruction. */
+static void set_field(uint32_t *ins, int dw, int lo, int width, uint32_t v)
+{
+    uint32_t m = ((1u << width) - 1u) << lo;
+    ins[dw] = (ins[dw] & ~m) | ((v << lo) & m);
+}
 
 /* The one back end symbol the D3D9 file calls back (registering itself);
  * this test registers the vtable through nv2a_d3d9_backend() instead. */
@@ -668,6 +679,89 @@ int main(void)
             }
         }
         printf("%s: texture stage 0 normalized=0 texel top-left and top-right pixels\n",
+               ok ? "PASS" : "FAIL");
+        s_fail |= !ok;
+    }
+
+    /* ---- vertex programs: vs_1_1 on the GPU against the CPU interpreter --
+     * mov oPos, v0 ; mov oD0, v3 (final): a quad whose positions are already
+     * logical pixels with w = 1, its colour from attribute 3. */
+    {
+        static uint32_t prog[NV2A_GPU_PROGRAM_SLOTS][4];
+        static float consts[NV2A_GPU_CONSTANTS][4];
+        static const float verts[12] = { 10,10,0,  50,10,0,  50,40,0,  10,40,0 };
+        static const float wverts[16] = { 10,10,0,1,  50,10,0,1,  50,40,0,1,  10,40,0,1 };
+        static const uint32_t idx[4] = { 0, 1, 2, 3 };
+        static uint32_t px[64 * 48];
+        uint32_t tok[NV2A_VS11_MAX_TOKENS];
+        Nv2aVs11Info info;
+        Nv2aRenderState rs;
+        Nv2aGpuDraw d;
+        Nv2aGpuSurface surf;
+        Nv2aGpuClear clr;
+        int pass_no, ok = 1;
+
+        memset(prog, 0, sizeof prog);
+        set_field(prog[0], 1, 21, 4, 1);        /* MAC MOV */
+        set_field(prog[0], 2, 26, 2, 2);        /* A = v[...] */
+        set_field(prog[0], 1, 9, 4, 0);         /* v0 */
+        set_field(prog[0], 1, 0, 8, 0x1B);      /* .xyzw */
+        set_field(prog[0], 3, 12, 4, 0xF);      /* output mask xyzw */
+        set_field(prog[0], 3, 11, 1, 1);        /* an output, not c[] */
+        set_field(prog[0], 3, 3, 8, 0);         /* o[0] = oPos */
+        memcpy(prog[1], prog[0], sizeof prog[0]);
+        set_field(prog[1], 1, 9, 4, 3);         /* v3 */
+        set_field(prog[1], 3, 3, 8, 3);         /* o[3] = oD0 */
+        set_field(prog[1], 3, 0, 1, 1);         /* final */
+
+        ok = nv2a_vs11_translate((const uint32_t (*)[4])prog, NV2A_GPU_PROGRAM_SLOTS, 0, tok,
+                                 NV2A_VS11_MAX_TOKENS, &info) != 0
+             && info.inputs == ((1u << 0) | (1u << 3)) && info.cmap_n == 0;
+        if (!ok)
+            printf("vs11: translation failed (%s), inputs 0x%X, constants %u\n",
+                   info.fail ? info.fail : "-", info.inputs, info.cmap_n);
+        /* The interpreter holds the same program, for the CPU pass. */
+        {
+            uint32_t sl;
+            for (sl = 0; sl < 2; sl++)
+                nv2a_vsh_set_instruction(sl, prog[sl]);
+            nv2a_vsh_set_start_slot(0);
+        }
+        for (pass_no = 0; pass_no < 2 && ok; pass_no++) {
+            Nv2aGpuAttr attr[NV2A_GPU_ATTRS];
+            memset(attr, 0, sizeof attr);
+            attr[0].type = 2; attr[0].size = pass_no ? 4 : 3; attr[0].stride = pass_no ? 16 : 12;
+            attr[0].data = pass_no ? (const uint8_t *)wverts : (const uint8_t *)verts;
+            attr[0].span = pass_no ? sizeof wverts : sizeof verts;
+            attr[0].current[3] = 1.0f;
+            attr[3].current[0] = 1.0f; attr[3].current[3] = 1.0f;      /* red */
+            memset(&rs, 0, sizeof rs);
+            rs.color_mask = 0x01010101u;
+            memset(&d, 0, sizeof d);
+            d.primitive = 8;
+            d.indices = idx; d.index_count = 4; d.first = 0; d.vertex_count = 4;
+            memcpy(d.attr, attr, sizeof attr);
+            d.xf.mode = NV2A_GPU_XF_PROGRAM;
+            d.xf.program = (const uint32_t (*)[4])(pass_no ? (const void *)nv2a_vsh_program_memory()
+                                                           : (const void *)prog);
+            d.xf.program_start = 0;
+            d.xf.constants = (const float (*)[4])consts;
+            d.state = &rs;
+            /* Pass 0: the shader; pass 1: the CPU interpreter. */
+            nv2a_d3d9_set_vs_enabled(pass_no == 0);
+            surf = make_surface(0x7000, 0, 0, 64, 48);
+            clr = make_clear(0xF0, 0xFF000000, 0, 0, 64, 48);
+            b->clear(&surf, NULL, &clr);
+            b->draw(&surf, &d);
+            if (nv2a_d3d9_read_surface(0x7000, 0, 0, 64, 48, px) != 0
+                || px[25 * 64 + 30] != 0xFFFF0000u || px[5 * 64 + 5] != 0xFF000000u) {
+                printf("vs11 %s: inside 0x%08X (expected 0xFFFF0000), outside 0x%08X\n",
+                       pass_no ? "CPU" : "GPU", px[25 * 64 + 30], px[5 * 64 + 5]);
+                ok = 0;
+            }
+        }
+        nv2a_d3d9_set_vs_enabled(1);
+        printf("%s: vertex program as vs_1_1 (GPU) and through the interpreter (CPU)\n",
                ok ? "PASS" : "FAIL");
         s_fail |= !ok;
     }
