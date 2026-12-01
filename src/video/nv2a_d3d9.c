@@ -45,6 +45,9 @@ static int s_depth_warned = 0;
 static uint32_t s_bb_w = 64;
 static uint32_t s_bb_h = 64;
 static int s_presenting = 0;
+/* The colour surface the last draw went to: what flip shows when no target
+ * stands for the swap's framebuffer (as the D3D11 back end does). */
+static uint32_t s_last_draw_va = 0;
 
 static D3D9TargetEntry s_targets[MAX_TARGETS];
 static uint32_t s_num_targets = 0;
@@ -808,6 +811,7 @@ static void nv2a_d3d9_draw_internal(const Nv2aGpuSurface *s, const Nv2aGpuDraw *
 {
     if (s_need_reset) return;
     s_draw_count++;
+    if (s) s_last_draw_va = s->color_va;
 
     D3D9TargetEntry *t = nv2a_d3d9_get_or_create_target(s);
     if (!t || !t->render_target) return;
@@ -906,6 +910,53 @@ static void nv2a_d3d9_draw_internal(const Nv2aGpuSurface *s, const Nv2aGpuDraw *
     IDirect3DDevice9_EndScene(s_device);
 }
 
+/* RECOMP_NV2A_D3D9_DUMP=<folder>: the target a flip shows, written as
+ * d3d9-<flip>-<va>.bmp, to tell an empty target from a frame that does not
+ * reach the window. A diagnostic: off unless the variable is set. */
+static void d3d9_dump_target(const D3D9TargetEntry *t, uint32_t flip)
+{
+    static int checked;
+    static char dir[MAX_PATH];
+    char path[MAX_PATH + 64];
+    uint32_t *px;
+    FILE *f;
+
+    if (!checked) {
+        const char *e = getenv("RECOMP_NV2A_D3D9_DUMP");
+        checked = 1;
+        if (e && *e)
+            snprintf(dir, sizeof dir, "%s", e);
+    }
+    if (!dir[0] || !t->width || !t->height)
+        return;
+    px = (uint32_t *)malloc((size_t)t->width * t->height * 4);
+    if (!px)
+        return;
+    if (nv2a_d3d9_read_surface(t->color_va, 0, 0, t->width, t->height, px) == 0) {
+        snprintf(path, sizeof path, "%s\\d3d9-%06u-%08X.bmp", dir, flip, t->color_va);
+        f = fopen(path, "wb");
+        if (f) {
+            /* 32-bit top-down BMP: 0xAARRGGBB little-endian is B, G, R, A. */
+            uint8_t h[54];
+            uint32_t bytes = t->width * t->height * 4, v;
+            memset(h, 0, sizeof h);
+            h[0] = 'B'; h[1] = 'M';
+            v = 54 + bytes;            memcpy(h + 2, &v, 4);
+            v = 54;                    memcpy(h + 10, &v, 4);
+            v = 40;                    memcpy(h + 14, &v, 4);
+            v = t->width;              memcpy(h + 18, &v, 4);
+            v = (uint32_t)-(int32_t)t->height; memcpy(h + 22, &v, 4);
+            h[26] = 1; h[28] = 32;
+            memcpy(h + 34, &bytes, 4);
+            fwrite(h, 1, sizeof h, f);
+            fwrite(px, 1, bytes, f);
+            fclose(f);
+            fprintf(stderr, "  [NV2A-D3D9] dumped %s\n", path);
+        }
+    }
+    free(px);
+}
+
 static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
 {
     s_flip_count++;
@@ -938,18 +989,34 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
         }
     }
 
-    uint32_t scanout = front->scanout_va != 0 ? front->scanout_va : front->color_va;
+    /* The framebuffer the title swapped to when a target stands for it; else
+     * the surface the last draw went to; else the largest surface of the frame. */
     D3D9TargetEntry *t = NULL;
+    const char *why = "none";
     uint32_t i;
-    for (i = 0; i < s_num_targets; i++) {
-        if (s_targets[i].color_va == scanout) {
+    for (i = 0; i < s_num_targets && front->scanout_va; i++)
+        if (s_targets[i].color_va == front->scanout_va && s_targets[i].render_target) {
             t = &s_targets[i];
-            break;
+            why = "the swap's framebuffer";
         }
-    }
-    if (!t && s_num_targets > 0) {
-        t = &s_targets[0];
-    }
+    for (i = 0; i < s_num_targets && !t && s_last_draw_va; i++)
+        if (s_targets[i].color_va == s_last_draw_va && s_targets[i].render_target) {
+            t = &s_targets[i];
+            why = "the last draw's surface";
+        }
+    for (i = 0; i < s_num_targets && !t; i++)
+        if (s_targets[i].color_va == front->color_va && s_targets[i].render_target) {
+            t = &s_targets[i];
+            why = "the frame's largest surface";
+        }
+    if (s_frame_no % 600 == 1)
+        fprintf(stderr, "  [NV2A-D3D9] flip %u shows 0x%08X %ux%u (%s); scanout 0x%08X, "
+                "last draw 0x%08X, largest 0x%08X, window %s\n", s_frame_no,
+                t ? t->color_va : 0u, t ? t->width : 0u, t ? t->height : 0u, why,
+                front->scanout_va, s_last_draw_va, front->color_va,
+                (s_window && s_window != s_hidden_window) ? "set" : "none");
+    if (t && s_frame_no % 600 == 1)
+        d3d9_dump_target(t, s_frame_no);
 
     if (t && t->render_target && s_device) {
         IDirect3DSurface9 *back_buf = NULL;
