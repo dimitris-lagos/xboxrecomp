@@ -154,7 +154,8 @@ typedef struct {
     uint32_t key_color;
     uint32_t key_format_raw;
     uint32_t key_palette;
-    IDirect3DTexture9 *texture;
+    IDirect3DBaseTexture9 *texture;
+    uint8_t cube;                   /* 1: created as cube map, 0: 2D fallback */
     uint32_t last_decoded_flip;     /* s_frame_no of the last decode; ~0u never */
     uint64_t last_use;
     uint8_t  used;                  /* the slot holds a key */
@@ -169,7 +170,9 @@ static uint32_t s_texcache_decodes = 0;
 static uint64_t s_texcache_bytes_decoded = 0;
 static uint32_t s_texcache_decode_failures = 0;
 static uint32_t s_texcache_mips_not_uploaded = 0;
-static uint32_t s_texcache_cube_as_2d = 0;
+static uint32_t s_texcache_cube_maps = 0;   /* cube maps with real IDirect3DBaseTexture9 cube */
+static uint32_t s_texcache_cube_as_2d = 0;  /* cube flag but fell back to 2D-of-face-0 */
+static uint32_t s_texcache_volume_as_2d = 0; /* volume textures drawn as their first slice */
 static int s_texcache_static_mode = 0;
 
 static LRESULT CALLBACK nv2a_d3d9_hidden_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
@@ -328,7 +331,7 @@ void nv2a_d3d9_shutdown(void)
     /* Release all cached textures */
     for (i = 0; i < TEXCACHE_SIZE; i++) {
         if (s_texcache[i].texture) {
-            IDirect3DTexture9_Release(s_texcache[i].texture);
+            IDirect3DBaseTexture9_Release(s_texcache[i].texture);
             s_texcache[i].texture = NULL;
         }
         s_texcache[i].used = 0;
@@ -485,27 +488,88 @@ static int texcache_fill(D3D9TexCacheEntry *e, const Nv2aGpuTexture *tex)
         scratch = ns;
         scratch_texels = texels;
     }
+    if (tex->cube) {
+        static int told;
+        if (told++ < 6)
+            fprintf(stderr, "  [NV2A-D3D9] cube texture at %08X: %ux%u depth %u levels %u fmt %02X\n",
+                    tex->offset, tex->width, tex->height, tex->depth, tex->levels, tex->color);
+    }
+    if (tex->cube && tex->width == tex->height) {
+        /* A cube map: six square faces (+X -X +Y -Y +Z -Z), each decoded by
+         * the executor's sampler and uploaded into its face. The test's
+         * decoder hook gives 2D images only: its image goes to every face.
+         * Without cube support in the device, face 0 as a 2D texture. */
+        static int cube_caps = -1;
+        if (cube_caps < 0) {
+            D3DCAPS9 caps;
+            cube_caps = SUCCEEDED(IDirect3DDevice9_GetDeviceCaps(s_device, &caps))
+                        && (caps.TextureCaps & D3DPTEXTURECAPS_CUBEMAP);
+        }
+        if (cube_caps) {
+            IDirect3DCubeTexture9 *cube = NULL;
+            uint32_t f;
+            if (e->texture && !e->cube) {
+                IDirect3DBaseTexture9_Release(e->texture);
+                e->texture = NULL;
+            }
+            if (e->texture) {
+                cube = (IDirect3DCubeTexture9 *)e->texture;
+            } else if (FAILED(IDirect3DDevice9_CreateCubeTexture(s_device, tex->width, 1, 0,
+                                                                 D3DFMT_A8R8G8B8, D3DPOOL_MANAGED,
+                                                                 &cube, NULL))) {
+                return 0;
+            }
+            for (f = 0; f < 6; f++) {
+                ok = s_tex_decoder ? s_tex_decoder(tex, scratch)
+                                   : nv2a_gpu_decode_texture_face(tex, f, scratch);
+                if (!ok || FAILED(IDirect3DCubeTexture9_LockRect(cube, (D3DCUBEMAP_FACES)f, 0, &lr,
+                                                                 NULL, 0))) {
+                    if (!e->texture)
+                        IDirect3DCubeTexture9_Release(cube);
+                    return 0;
+                }
+                for (row = 0; row < tex->height; row++)
+                    memcpy((uint8_t *)lr.pBits + (size_t)row * (size_t)lr.Pitch,
+                           scratch + (size_t)row * tex->width, (size_t)tex->width * 4);
+                IDirect3DCubeTexture9_UnlockRect(cube, (D3DCUBEMAP_FACES)f, 0);
+            }
+            s_texcache_decodes += 5;
+            s_texcache_bytes_decoded += texels * 4 * 5;
+            e->texture = (IDirect3DBaseTexture9 *)cube;
+            e->cube = 1;
+            return 1;
+        }
+    }
+    /* 2D fallback path (original behaviour) */
     ok = s_tex_decoder ? s_tex_decoder(tex, scratch) : nv2a_gpu_decode_texture(tex, scratch);
     if (!ok)
         return 0;
     s_texcache_decodes++;
     s_texcache_bytes_decoded += texels * 4;
-    if (!e->texture) {
-        hr = IDirect3DDevice9_CreateTexture(s_device, tex->width, tex->height, 1, 0,
-                                            D3DFMT_A8R8G8B8, D3DPOOL_MANAGED,
-                                            &e->texture, NULL);
-        if (FAILED(hr)) {
+    {
+        IDirect3DTexture9 *t2 = NULL;
+        if (e->texture && e->cube) {
+            IDirect3DBaseTexture9_Release(e->texture);
             e->texture = NULL;
-            return 0;
+            e->cube = 0;
         }
+        if (!e->texture) {
+            hr = IDirect3DDevice9_CreateTexture(s_device, tex->width, tex->height, 1, 0,
+                                                D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &t2, NULL);
+            if (FAILED(hr))
+                return 0;
+            e->texture = (IDirect3DBaseTexture9 *)t2;
+        } else {
+            t2 = (IDirect3DTexture9 *)e->texture;
+        }
+        hr = IDirect3DTexture9_LockRect(t2, 0, &lr, NULL, 0);
+        if (FAILED(hr))
+            return 0;
+        for (row = 0; row < tex->height; row++)
+            memcpy((uint8_t *)lr.pBits + (size_t)row * (size_t)lr.Pitch,
+                   scratch + (size_t)row * tex->width, (size_t)tex->width * 4);
+        IDirect3DTexture9_UnlockRect(t2, 0);
     }
-    hr = IDirect3DTexture9_LockRect(e->texture, 0, &lr, NULL, 0);
-    if (FAILED(hr))
-        return 0;
-    for (row = 0; row < tex->height; row++)
-        memcpy((uint8_t *)lr.pBits + (size_t)row * (size_t)lr.Pitch,
-               scratch + (size_t)row * tex->width, (size_t)tex->width * 4);
-    IDirect3DTexture9_UnlockRect(e->texture, 0);
     return 1;
 }
 
@@ -513,7 +577,7 @@ static int texcache_fill(D3D9TexCacheEntry *e, const Nv2aGpuTexture *tex)
  * key; the guest may rewrite a texture in place, so an entry is decoded
  * again on its first use in each frame, unless RECOMP_NV2A_D3D9_TEXCACHE=static
  * (then once). The least recently used entry makes room when all are taken. */
-static IDirect3DTexture9 *nv2a_d3d9_texcache_get(const Nv2aGpuTexture *tex)
+static IDirect3DBaseTexture9 *nv2a_d3d9_texcache_get(const Nv2aGpuTexture *tex)
 {
     D3D9TexCacheEntry *e = NULL;
     uint64_t oldest = ~0ull;
@@ -531,6 +595,9 @@ static IDirect3DTexture9 *nv2a_d3d9_texcache_get(const Nv2aGpuTexture *tex)
         uint32_t h = (tex->offset ^ (tex->width << 7) ^ (tex->height << 17) ^ tex->color * 2654435761u
                       ^ tex->format_raw * 40503u ^ tex->palette) * 2654435761u;
         int free_slot = -1;
+        h ^= h >> 15;                           /* the product's high bits carry the key */
+        h *= 2246822519u;
+        h ^= h >> 13;
         for (i = 0; i < TEXCACHE_PROBE; i++) {
             uint32_t k = (h + i) & (TEXCACHE_SIZE - 1);
             D3D9TexCacheEntry *c = &s_texcache[k];
@@ -558,7 +625,7 @@ static IDirect3DTexture9 *nv2a_d3d9_texcache_get(const Nv2aGpuTexture *tex)
         if (e->used) {
             s_texcache_evictions++;
             if (e->texture)
-                IDirect3DTexture9_Release(e->texture);
+                IDirect3DBaseTexture9_Release(e->texture);
         } else {
             s_texcache_entries++;
         }
@@ -1514,13 +1581,13 @@ static const D3D9TargetEntry *d3d9_bind_stage(const Nv2aGpuDraw *d, uint32_t i,
 {
     const D3D9TargetEntry *src = NULL;
     const Nv2aGpuTexture *tx = &d->tex[i];
-    IDirect3DTexture9 *tex = NULL;
+    IDirect3DBaseTexture9 *tex = NULL;
     uint32_t k, mag, min;
     if (tx->valid && tx->enabled) {
         for (k = 0; k < s_num_targets; k++)
             if (s_targets[k].color_va == tx->offset && s_targets[k].rt_texture) {
                 if (&s_targets[k] != t) {
-                    tex = s_targets[k].rt_texture;
+                    tex = (IDirect3DBaseTexture9 *)s_targets[k].rt_texture;
                     src = &s_targets[k];
                 }
                 break;
@@ -1531,6 +1598,9 @@ static const D3D9TargetEntry *d3d9_bind_stage(const Nv2aGpuDraw *d, uint32_t i,
     IDirect3DDevice9_SetTexture(s_device, i, (IDirect3DBaseTexture9 *)tex);
     if (!tex)
         return NULL;
+    if (IDirect3DBaseTexture9_GetType(tex) == D3DRTYPE_CUBETEXTURE) s_texcache_cube_maps++;
+    else if (tx->cube) s_texcache_cube_as_2d++;
+    else if (tx->depth > 1) s_texcache_volume_as_2d++;
     mag = (tx->filter >> 24) & 0xF;
     min = (tx->filter >> 16) & 0xFF;
     IDirect3DDevice9_SetTextureStageState(s_device, i, D3DTSS_TEXCOORDINDEX, i);
@@ -1612,7 +1682,7 @@ static void nv2a_d3d9_draw_internal(const Nv2aGpuSurface *s, const Nv2aGpuDraw *
     if (!proceed) return;   /* both-face cull: skip entirely */
 
     /* ----- Texture stage 0: texture * diffuse, or diffuse alone ----- */
-    IDirect3DTexture9 *tex0 = NULL;
+    IDirect3DBaseTexture9 *tex0 = NULL;
     const D3D9TargetEntry *src_rt = NULL;
     float tex_scale[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
     if (d->textured && d->tex[0].valid && d->tex[0].enabled) {
@@ -1627,7 +1697,7 @@ static void nv2a_d3d9_draw_internal(const Nv2aGpuSurface *s, const Nv2aGpuDraw *
                 break;
             }
         if (src_rt && src_rt != t) {
-            tex0 = src_rt->rt_texture;
+            tex0 = (IDirect3DBaseTexture9 *)src_rt->rt_texture;
             s_rt_samples++;
         } else if (src_rt) {
             s_rt_self_samples++;
@@ -1670,7 +1740,11 @@ static void nv2a_d3d9_draw_internal(const Nv2aGpuSurface *s, const Nv2aGpuDraw *
                                                                             : D3DTEXF_POINT);
         IDirect3DDevice9_SetSamplerState(s_device, 0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
         if (tx->levels > 1) s_texcache_mips_not_uploaded++;
-        if (tx->cube != 0 || tx->depth > 1) s_texcache_cube_as_2d++;
+
+        /* real cube maps apart from the 2D-of-face-0 fallback */
+        if (IDirect3DBaseTexture9_GetType(tex0) == D3DRTYPE_CUBETEXTURE) s_texcache_cube_maps++;
+        else if (tx->cube) s_texcache_cube_as_2d++;
+        else if (tx->depth > 1) s_texcache_volume_as_2d++;
     } else {
         IDirect3DDevice9_SetTexture(s_device, 0, NULL);
         d3d9_stage0_ops(d, 0);
@@ -1979,13 +2053,13 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
         fprintf(stderr, "  [NV2A-D3D9]   states: unknown enums %u, approximated blend factors %u, "
                 "W-buffer draws %u, clamped-depth draws %u, culled whole %u, sent %u, "
                 "skipped %u; textures: %u textured draws, %u decodes (%llu KB), %u failures, "
-                "%u entries, %u evictions, %u with mips not uploaded, %u cube/volume as 2D; "
+                "%u entries, %u evictions, %u with mips not uploaded, %u cube maps, %u cube as 2D, %u volume as 2D; "
                 "%u draws sampled a GPU target (%u their own, untextured); combiners approximated in %u draws\n",
                 s_unknown_enums, s_approx_blend_factors, s_wbuffer_draws, s_depth_clamp_draws,
                 s_culled_whole, s_state_sent, s_state_skipped, s_texcache_textured_draws,
                 s_texcache_decodes, (unsigned long long)(s_texcache_bytes_decoded >> 10),
                 s_texcache_decode_failures, s_texcache_entries, s_texcache_evictions,
-                s_texcache_mips_not_uploaded, s_texcache_cube_as_2d,
+                s_texcache_mips_not_uploaded, s_texcache_cube_maps, s_texcache_cube_as_2d, s_texcache_volume_as_2d,
                 s_rt_samples, s_rt_self_samples, s_rc_approx);
         s_last_stats_tick = now;
         s_flip_count = 0; s_clear_count = 0; s_partial_colour_masks = 0;
@@ -2000,7 +2074,9 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
         s_texcache_decode_failures = 0;
         s_texcache_evictions = 0;
         s_texcache_mips_not_uploaded = 0;
+        s_texcache_cube_maps = 0;
         s_texcache_cube_as_2d = 0;
+        s_texcache_volume_as_2d = 0;
         s_rt_samples = 0;
         s_rt_self_samples = 0;
         s_rc_approx = 0;
