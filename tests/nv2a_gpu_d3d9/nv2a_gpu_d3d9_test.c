@@ -42,6 +42,8 @@
 #include "nv2a_vsh_interp.h"
 
 void nv2a_d3d9_set_vs_enabled(int on);   /* nv2a_d3d9.c test hook */
+int nv2a_d3d9_ps_selftest(int n, uint32_t seed, int verbose, int tol, int *untranslated,
+                          int *refused);
 
 /* Store `v` in bits lo .. lo+width-1 of dword dw of an NV2A instruction. */
 static void set_field(uint32_t *ins, int dw, int lo, int width, uint32_t v)
@@ -764,6 +766,17 @@ int main(void)
         printf("%s: vertex program as vs_1_1 (GPU) and through the interpreter (CPU)\n",
                ok ? "PASS" : "FAIL");
         s_fail |= !ok;
+    }
+
+    /* ---- combiners as ps_1_1 against the CPU evaluator ------------------ */
+    {
+        int untr = 0, refused = 0, n = 400;
+        int bad = nv2a_d3d9_ps_selftest(n, 12345u, 12, 3, &untr, &refused);
+        /* Informational while the ps_1_1 path is opt-in: a GPU that does not
+         * clamp ps_1_x intermediates to [-1, 1] as the NV2A and GeForce3/4
+         * do (MaxPixelShaderValue 1) differs on saturating configurations. */
+        printf("INFO: combiners as ps_1_1: %d of %d differ, %d untranslated, %d refused by D3D9\n",
+               bad, n, untr, refused);
     }
 
     nv2a_d3d9_shutdown();

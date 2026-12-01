@@ -21,10 +21,12 @@
 #include "nv2a_combiner.h"   /* nv2a_rc_eval: stage 0 from the title's combiners */
 #include "nv2a_d3d9_vs11.h"  /* the title's vertex programs as vs_1_1 shaders */
 #include "guest_dirty.h"     /* which guest pages a vertex buffer copy may have missed */
+#include "nv2a_d3d9_ps11.h"  /* the title's register combiners as ps_1_1 shaders */
 
 static void d3d9_vs_release_all(void);
 static void d3d9_vb_release_all(void);
 static void d3d9_rings_release(void);
+static void d3d9_ps_release_all(void);
 
 #define MAX_TARGETS 32
 
@@ -333,6 +335,7 @@ void nv2a_d3d9_shutdown(void)
     s_texcache_entries = 0;
     d3d9_vs_release_all();
     d3d9_vb_release_all();
+    d3d9_ps_release_all();
 
     if (s_device) {
         IDirect3DDevice9_Release(s_device);
@@ -1402,6 +1405,138 @@ static uint32_t d3d9_build_indices(const Nv2aGpuDraw *d, uint16_t **out16, uint3
     return m;
 }
 
+/* ---- the title's register combiners on the GPU (ps_1_1) ----------------
+ *
+ * A combiner program that nv2a_d3d9_ps11.c can translate runs as a pixel
+ * shader (GeForce3/4 run ps_1_1), with texture stages 1-3 bound as the
+ * program samples them; otherwise stage 0's fixed-function approximation
+ * (d3d9_stage0_ops) stands in. Off by default while it is unfinished: the
+ * combiner self-test matches the CPU evaluator on what it translates, but
+ * Forza's race still draws dark with it; RECOMP_NV2A_D3D9_PS=1 turns it on. */
+typedef struct {
+    Nv2aCombiner rc;
+    uint32_t hash;
+    IDirect3DPixelShader9 *ps;
+    Nv2aPs11Info info;
+    int failed;
+    uint64_t last_use;
+} D3D9PsEntry;
+
+#define PS_CACHE 256
+static D3D9PsEntry s_ps[PS_CACHE];
+static uint64_t s_ps_clock;
+static int s_ps_on = -1;
+static uint32_t s_ps_made, s_ps_refused, s_ps_draws, s_ps_ffp_draws;
+
+static void d3d9_ps_release_all(void)
+{
+    uint32_t i;
+    for (i = 0; i < PS_CACHE; i++) {
+        if (s_ps[i].ps)
+            IDirect3DPixelShader9_Release(s_ps[i].ps);
+        memset(&s_ps[i], 0, sizeof s_ps[i]);
+    }
+}
+
+static D3D9PsEntry *d3d9_ps_get(const Nv2aCombiner *rc)
+{
+    static uint32_t tok[NV2A_PS11_MAX_TOKENS];
+    const uint8_t *b = (const uint8_t *)rc;
+    uint32_t h = 2166136261u, i, victim = 0;
+    uint64_t oldest = ~0ull;
+    D3D9PsEntry *e;
+
+    if (s_ps_on < 0) {
+        const char *v = getenv("RECOMP_NV2A_D3D9_PS");
+        D3DCAPS9 caps;
+        s_ps_on = (v && v[0] == '1')
+                  && SUCCEEDED(IDirect3DDevice9_GetDeviceCaps(s_device, &caps))
+                  && caps.PixelShaderVersion >= D3DPS_VERSION(1, 1);
+    }
+    if (!s_ps_on)
+        return NULL;
+    for (i = 0; i < sizeof *rc; i++)
+        h = (h ^ b[i]) * 16777619u;
+    for (i = 0; i < PS_CACHE; i++) {
+        e = &s_ps[i];
+        if ((e->ps || e->failed) && e->hash == h && !memcmp(&e->rc, rc, sizeof *rc)) {
+            e->last_use = ++s_ps_clock;
+            return e->failed ? NULL : e;
+        }
+        if (!e->ps && !e->failed) {
+            victim = i;
+            oldest = 0;
+        } else if (oldest && e->last_use < oldest) {
+            oldest = e->last_use;
+            victim = i;
+        }
+    }
+    e = &s_ps[victim];
+    if (e->ps)
+        IDirect3DPixelShader9_Release(e->ps);
+    memset(e, 0, sizeof *e);
+    e->rc = *rc;
+    e->hash = h;
+    e->last_use = ++s_ps_clock;
+    if (!nv2a_ps11_translate(rc, tok, NV2A_PS11_MAX_TOKENS, &e->info)) {
+        e->failed = 1;
+        if (s_ps_refused++ < 16)
+            fprintf(stderr, "  [NV2A-D3D9] combiners %08X (%u stages) stay on stage 0: %s\n",
+                    h, rc->control & 0xFF, e->info.fail ? e->info.fail : "?");
+        return NULL;
+    }
+    if (FAILED(IDirect3DDevice9_CreatePixelShader(s_device, (const DWORD *)tok, &e->ps))) {
+        e->ps = NULL;
+        e->failed = 1;
+        if (s_ps_refused++ < 16)
+            fprintf(stderr, "  [NV2A-D3D9] combiners %08X: CreatePixelShader refused them "
+                    "(%u instructions)\n", h, e->info.instructions);
+        return NULL;
+    }
+    s_ps_made++;
+    return e;
+}
+
+/* Bind texture stage i of the draw as the pixel shader samples it; returns
+ * the GPU target it samples, NULL when it samples a decoded texture. */
+static const D3D9TargetEntry *d3d9_bind_stage(const Nv2aGpuDraw *d, uint32_t i,
+                                              const D3D9TargetEntry *t)
+{
+    const D3D9TargetEntry *src = NULL;
+    const Nv2aGpuTexture *tx = &d->tex[i];
+    IDirect3DTexture9 *tex = NULL;
+    uint32_t k, mag, min;
+    if (tx->valid && tx->enabled) {
+        for (k = 0; k < s_num_targets; k++)
+            if (s_targets[k].color_va == tx->offset && s_targets[k].rt_texture) {
+                if (&s_targets[k] != t) {
+                    tex = s_targets[k].rt_texture;
+                    src = &s_targets[k];
+                }
+                break;
+            }
+        if (k == s_num_targets)
+            tex = nv2a_d3d9_texcache_get(tx);
+    }
+    IDirect3DDevice9_SetTexture(s_device, i, (IDirect3DBaseTexture9 *)tex);
+    if (!tex)
+        return NULL;
+    mag = (tx->filter >> 24) & 0xF;
+    min = (tx->filter >> 16) & 0xFF;
+    IDirect3DDevice9_SetTextureStageState(s_device, i, D3DTSS_TEXCOORDINDEX, i);
+    IDirect3DDevice9_SetSamplerState(s_device, i, D3DSAMP_ADDRESSU, d3d9_address(tx->addr_u));
+    IDirect3DDevice9_SetSamplerState(s_device, i, D3DSAMP_ADDRESSV, d3d9_address(tx->addr_v));
+    if (tx->addr_u == 4 || tx->addr_v == 4)
+        IDirect3DDevice9_SetSamplerState(s_device, i, D3DSAMP_BORDERCOLOR, tx->border_color);
+    IDirect3DDevice9_SetSamplerState(s_device, i, D3DSAMP_MAGFILTER,
+                                     (mag == 2 || mag == 4) ? D3DTEXF_LINEAR : D3DTEXF_POINT);
+    IDirect3DDevice9_SetSamplerState(s_device, i, D3DSAMP_MINFILTER,
+                                     (min == 2 || min == 4 || min == 6) ? D3DTEXF_LINEAR
+                                                                        : D3DTEXF_POINT);
+    IDirect3DDevice9_SetSamplerState(s_device, i, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+    return src;
+}
+
 static void nv2a_d3d9_draw_internal(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
 {
     if (s_need_reset) return;
@@ -1529,6 +1664,39 @@ static void nv2a_d3d9_draw_internal(const Nv2aGpuSurface *s, const Nv2aGpuDraw *
     } else {
         IDirect3DDevice9_SetTexture(s_device, 0, NULL);
         d3d9_stage0_ops(d, 0);
+    }
+
+    /* The combiners as a pixel shader when they translate (stages 1-3 need
+     * the vertex shader path: pre-transformed vertices carry one set of
+     * texture coordinates). */
+    {
+        D3D9PsEntry *pse = NULL;
+        if (d->combiner_active && d->combiner)
+            pse = d3d9_ps_get(d->combiner);
+        if (pse && !vs && ((pse->info.textures | pse->info.texcoords) & ~1u))
+            pse = NULL;
+        if (pse) {
+            uint32_t i;
+            /* Every stage the program samples, stage 0 included: with the
+             * combiners programmed the draw's `textured` (the CPU path's
+             * stage-0 stand-in) need not be set. */
+            for (i = 0; i < 4; i++)
+                if ((pse->info.textures | pse->info.texcoords) & (1u << i)) {
+                    const D3D9TargetEntry *src = d3d9_bind_stage(d, i, t);
+                    if (i == 0 && !d->tex[0].normalized && d->tex[0].width && d->tex[0].height) {
+                        tex_scale[0] = 1.0f / (float)(src ? src->width : d->tex[0].width);
+                        tex_scale[1] = 1.0f / (float)(src ? src->height : d->tex[0].height);
+                    }
+                }
+            IDirect3DDevice9_SetPixelShader(s_device, pse->ps);
+            IDirect3DDevice9_SetPixelShaderConstantF(s_device, 0, &pse->info.c[0][0],
+                                                     pse->info.nconst);
+            s_ps_draws++;
+        } else {
+            IDirect3DDevice9_SetPixelShader(s_device, NULL);
+            if (d->combiner_active)
+                s_ps_ffp_draws++;
+        }
     }
 
     /* RECOMP_NV2A_D3D9_TRACE=<n>: the first n draws into the swap's
@@ -1744,13 +1912,15 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
                 "%u draws, %u triangles (behind the eye %u, points/lines %u, lit %u, "
                 "no interpreter %u, bad attributes %u), %u targets; vertex programs: %u draws "
                 "on the GPU, %u on the CPU, %u shaders made, %u refused; vertex buffers: %u "
-                "reused, %u packed (%llu KB), %u through the ring; ring %llu KB\n",
+                "reused, %u packed (%llu KB), %u through the ring; ring %llu KB; combiners: %u "
+                "draws as pixel shaders, %u on stage 0, %u shaders made, %u refused\n",
                 s_flip_count, s_clear_count, s_partial_colour_masks,
                 s_draw_count, s_triangles, s_behind_eye, s_skipped_prims, s_skipped_lit,
                 s_skipped_no_interp, s_bad_attr, s_num_targets, s_vs_draws, s_vs_cpu_draws,
                 s_vs_made, s_vs_refused, s_vb_hits, s_vb_uploads,
                 (unsigned long long)(s_vb_upload_bytes >> 10), s_vb_ring_draws,
-                (unsigned long long)(s_ring_bytes >> 10));
+                (unsigned long long)(s_ring_bytes >> 10), s_ps_draws, s_ps_ffp_draws, s_ps_made,
+                s_ps_refused);
         fprintf(stderr, "  [NV2A-D3D9]   states: unknown enums %u, approximated blend factors %u, "
                 "W-buffer draws %u, clamped-depth draws %u, culled whole %u, sent %u, "
                 "skipped %u; textures: %u textured draws, %u decodes (%llu KB), %u failures, "
@@ -1783,6 +1953,7 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
         s_vs_cpu_draws = 0;
         s_vb_hits = s_vb_uploads = s_vb_ring_draws = 0;
         s_vb_upload_bytes = s_ring_bytes = 0;
+        s_ps_draws = s_ps_ffp_draws = 0;
     }
 }
 
@@ -1878,4 +2049,252 @@ int nv2a_d3d9_install_from_env(void)
     fprintf(stderr, "  [NV2A-D3D9] GPU back end selected (RECOMP_NV2A_BACKEND=d3d9)\n");
     return 1;
 }
+/* ---- combiner self-test ----------------------------------------------------
+ *
+ * `n` random register-combiner configurations, each translated to ps_1_1 and
+ * drawn once over a small target with constant inputs (diffuse, specular and
+ * four 1x1 textures), against nv2a_rc_eval on the same inputs. Returns how
+ * many drawn configurations differ by more than `tol` (of 255) in a channel;
+ * *untranslated and *refused count those the translator or D3D9 declined.
+ * Prints the first `verbose` mismatches and refusals. -1: no device. */
+static uint32_t pst_rand(uint32_t *s)
+{
+    *s = *s * 1664525u + 1013904223u;
+    return *s >> 8;
+}
+
+static uint32_t pst_input(uint32_t *s, int final)
+{
+    static const uint8_t regs[] = { 0, 1, 2, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15 };
+    uint32_t r = regs[pst_rand(s) % (final ? 13u : 11u)];
+    uint32_t map = final ? pst_rand(s) % 2u : pst_rand(s) % 8u;
+    return r | ((pst_rand(s) & 1u) << 4) | (map << 5);
+}
+
+static uint32_t pst_out(uint32_t *s)
+{
+    static const uint8_t regs[] = { 0, 0, 12, 13, 12 };
+    return regs[pst_rand(s) % 5u];
+}
+
+static uint32_t pst_argb(uint32_t *s)
+{
+    return pst_rand(s) ^ (pst_rand(s) << 16);
+}
+
+int nv2a_d3d9_ps_selftest(int n, uint32_t seed, int verbose, int tol, int *untranslated,
+                          int *refused)
+{
+    static uint32_t tok[NV2A_PS11_MAX_TOKENS];
+    IDirect3DTexture9 *tex[4] = { NULL, NULL, NULL, NULL };
+    D3D9TargetEntry *t;
+    Nv2aGpuSurface surf;
+    int bad = 0, shown = 0, k, i;
+    uint32_t rs = seed ? seed : 1u;
+    struct { float x, y, z, rhw; DWORD c0, c1; float uv[4][2]; } q[6];
+
+    *untranslated = *refused = 0;
+    if (!s_initialized && nv2a_d3d9_init(NULL) != 0)
+        return -1;
+    memset(&surf, 0, sizeof surf);
+    surf.color_va = 0xFFF00000u;
+    surf.width = 4; surf.height = 4;
+    t = nv2a_d3d9_get_or_create_target(&surf);
+    if (!t || !t->render_target)
+        return -1;
+    for (i = 0; i < 4; i++)
+        if (FAILED(IDirect3DDevice9_CreateTexture(s_device, 1, 1, 1, 0, D3DFMT_A8R8G8B8,
+                                                  D3DPOOL_MANAGED, &tex[i], NULL)))
+            return -1;
+    for (k = 0; k < n; k++) {
+        Nv2aCombiner rc;
+        Nv2aPs11Info info;
+        IDirect3DPixelShader9 *ps = NULL;
+        float v0[4], v1[4], fog[4] = { 0, 0, 0, 1 }, tc[4][4], want[4];
+        uint32_t c0, c1, tcol[4], stages = 1 + pst_rand(&rs) % 2u, s, px = 0;
+
+        memset(&rc, 0, sizeof rc);
+        rc.control = stages | ((pst_rand(&rs) & 1u) << 8)
+                   | ((pst_rand(&rs) & 1u) << 12) | ((pst_rand(&rs) & 1u) << 16);
+        rc.control |= 0x100;                    /* MSB mux */
+        rc.stage_program = 1u | (1u << 5) | (1u << 10) | (1u << 15);
+        for (s = 0; s < stages; s++) {
+            uint32_t fl = (pst_rand(&rs) % 4u) & 3u, map = (pst_rand(&rs) % 4u) * 0x10u;
+            uint32_t afl = 0, amap = (pst_rand(&rs) % 4u) * 0x10u;
+            if (pst_rand(&rs) % 5u == 0) fl |= 4u;
+            if (pst_rand(&rs) % 5u == 0) afl |= 4u;
+            rc.color_icw[s] = pst_input(&rs, 0) << 24 | pst_input(&rs, 0) << 16
+                            | pst_input(&rs, 0) << 8 | pst_input(&rs, 0);
+            rc.alpha_icw[s] = pst_input(&rs, 0) << 24 | pst_input(&rs, 0) << 16
+                            | pst_input(&rs, 0) << 8 | pst_input(&rs, 0);
+            rc.color_ocw[s] = ((fl | map) << 12) | (pst_out(&rs) << 8) | (pst_out(&rs) << 4)
+                            | pst_out(&rs);
+            rc.alpha_ocw[s] = ((afl | amap) << 12) | (pst_out(&rs) << 8) | (pst_out(&rs) << 4)
+                            | pst_out(&rs);
+            rc.factor0[s] = pst_argb(&rs);
+            rc.factor1[s] = pst_argb(&rs);
+        }
+        if (pst_rand(&rs) & 1u) {
+            rc.final0 = pst_input(&rs, 1) << 24 | pst_input(&rs, 1) << 16
+                      | pst_input(&rs, 1) << 8 | pst_input(&rs, 1);
+            rc.final1 = pst_input(&rs, 1) << 24 | pst_input(&rs, 1) << 16
+                      | pst_input(&rs, 1) << 8 | (pst_rand(&rs) & 0xE0u);
+            rc.final_c0 = pst_argb(&rs);
+            rc.final_c1 = pst_argb(&rs);
+        }
+        if (!nv2a_ps11_translate(&rc, tok, NV2A_PS11_MAX_TOKENS, &info)) {
+            static const char *reason[24];
+            static int count[24];
+            int r;
+            (*untranslated)++;
+            for (r = 0; r < 24 && reason[r] && reason[r] != info.fail; r++)
+                ;
+            if (r < 24) {
+                reason[r] = info.fail;
+                count[r]++;
+            }
+            if (k == n - 1 || *untranslated % 100 == 0)
+                for (r = 0; r < 24 && reason[r]; r++)
+                    fprintf(stderr, "  [PS-TEST] untranslated: %4d %s\n", count[r], reason[r]);
+            continue;
+        }
+        if (FAILED(IDirect3DDevice9_CreatePixelShader(s_device, (const DWORD *)tok, &ps))) {
+            /* Which token property D3D9 objects to: strip one kind at a time
+             * (source modifiers, .b selects, co-issue, result shifts, writes
+             * to t#) and see whether the shader is accepted then. */
+            static int why[9];
+            static const char *const names[6] = {
+                "source modifiers", ".b selects", "co-issue", "result shifts",
+                "writes to t#", "constant pairs"
+            };
+            int v;
+            for (v = 0; v < 9; v++) {
+                uint32_t w2[NV2A_PS11_MAX_TOKENS], wi;
+                IDirect3DPixelShader9 *p2 = NULL;
+                memcpy(w2, tok, info.ntok * 4);
+                for (wi = 1; wi + 1 < info.ntok; wi++) {
+                    uint32_t x = w2[wi];
+                    if (!(x & 0x80000000u)) {                    /* opcode token */
+                        if (v == 2) w2[wi] = x & ~0x40000000u;
+                        continue;
+                    }
+                    if (wi > 0 && !(w2[wi - 1] & 0x80000000u)) {   /* destination */
+                        if (v == 3) w2[wi] = x & ~0x0F000000u;
+                        if (v == 4 && ((x >> 28) & 7) == 3 && w2[wi - 1] != 0x42u
+                            && w2[wi - 1] != 0x40u)
+                            w2[wi] = (x & ~0x70000000u) | 0x00000000u;   /* t# -> r# */
+                        continue;
+                    }
+                    if (v == 0) w2[wi] = x & ~0x0F000000u;
+                    if (v >= 5 && ((x >> 28) & 7) == (uint32_t)(v - 5)) w2[wi] = x & ~0x0F000000u;
+                    if (v == 1 && ((x >> 16) & 0xFF) == 0xAA) w2[wi] = (x & ~0x00FF0000u) | 0x00FF0000u;
+                }
+                if (SUCCEEDED(IDirect3DDevice9_CreatePixelShader(s_device, (const DWORD *)w2, &p2))) {
+                    IDirect3DPixelShader9_Release(p2);
+                    why[v]++;
+                }
+            }
+            (*refused)++;
+            if (k == n - 1 || *refused % 10 == 0)
+                fprintf(stderr, "  [PS-TEST] refusals fixed by stripping: %s %d, %s %d, %s %d, "
+                        "%s %d, %s %d\n", names[0], why[0], names[1], why[1], names[2], why[2],
+                        names[3], why[3], names[4], why[4]);
+            if (k == n - 1 || *refused % 10 == 0)
+                fprintf(stderr, "  [PS-TEST]   modifiers stripped only on r# %d, v# %d, c# %d, t# %d\n",
+                        why[5], why[6], why[7], why[8]);
+            if (shown < verbose) {
+                uint32_t w;
+                shown++;
+                fprintf(stderr, "  [PS-TEST] refused: control %08X c %08X/%08X a %08X/%08X "
+                        "final %08X/%08X; tokens:", rc.control, rc.color_icw[0], rc.color_ocw[0],
+                        rc.alpha_icw[0], rc.alpha_ocw[0], rc.final0, rc.final1);
+                for (w = 0; w < info.ntok; w++)
+                    fprintf(stderr, " %08X", tok[w]);
+                fprintf(stderr, "\n");
+            }
+            continue;
+        }
+        c0 = pst_argb(&rs); c1 = pst_argb(&rs);
+        nv2a_rc_unpack(c0, v0);
+        nv2a_rc_unpack(c1, v1);
+        for (i = 0; i < 4; i++) {
+            D3DLOCKED_RECT lr;
+            tcol[i] = pst_argb(&rs);
+            nv2a_rc_unpack(tcol[i], tc[i]);
+            if (SUCCEEDED(IDirect3DTexture9_LockRect(tex[i], 0, &lr, NULL, 0))) {
+                *(uint32_t *)lr.pBits = tcol[i];
+                IDirect3DTexture9_UnlockRect(tex[i], 0);
+            }
+        }
+        nv2a_rc_eval(&rc, v0, v1, fog, (const float (*)[4])tc, want);
+        for (i = 0; i < 6; i++) {
+            static const float xy[6][2] = { {0,0}, {4,0}, {4,4}, {0,0}, {4,4}, {0,4} };
+            int j;
+            q[i].x = xy[i][0]; q[i].y = xy[i][1]; q[i].z = 0.5f; q[i].rhw = 1.0f;
+            q[i].c0 = c0; q[i].c1 = c1;
+            for (j = 0; j < 4; j++) { q[i].uv[j][0] = 0.5f; q[i].uv[j][1] = 0.5f; }
+        }
+        IDirect3DDevice9_SetRenderTarget(s_device, 0, t->render_target);
+        IDirect3DDevice9_SetDepthStencilSurface(s_device, NULL);
+        IDirect3DDevice9_SetVertexShader(s_device, NULL);
+        IDirect3DDevice9_SetFVF(s_device, D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | D3DFVF_TEX4);
+        nv2a_d3d9_set_render_state(D3DRS_ZENABLE, FALSE);
+        nv2a_d3d9_set_render_state(D3DRS_ALPHABLENDENABLE, FALSE);
+        nv2a_d3d9_set_render_state(D3DRS_ALPHATESTENABLE, FALSE);
+        nv2a_d3d9_set_render_state(D3DRS_CULLMODE, D3DCULL_NONE);
+        nv2a_d3d9_set_render_state(D3DRS_COLORWRITEENABLE, 0xF);
+        nv2a_d3d9_set_render_state(D3DRS_FOGENABLE, FALSE);
+        nv2a_d3d9_set_render_state(D3DRS_STENCILENABLE, FALSE);
+        nv2a_d3d9_set_render_state(D3DRS_SPECULARENABLE, FALSE);
+        for (i = 0; i < 4; i++) {
+            IDirect3DDevice9_SetTexture(s_device, (DWORD)i, (IDirect3DBaseTexture9 *)tex[i]);
+            IDirect3DDevice9_SetTextureStageState(s_device, (DWORD)i, D3DTSS_TEXCOORDINDEX, (DWORD)i);
+            IDirect3DDevice9_SetSamplerState(s_device, (DWORD)i, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+            IDirect3DDevice9_SetSamplerState(s_device, (DWORD)i, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+            IDirect3DDevice9_SetSamplerState(s_device, (DWORD)i, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+        }
+        IDirect3DDevice9_SetPixelShader(s_device, ps);
+        IDirect3DDevice9_SetPixelShaderConstantF(s_device, 0, &info.c[0][0], info.nconst);
+        IDirect3DDevice9_BeginScene(s_device);
+        IDirect3DDevice9_DrawPrimitiveUP(s_device, D3DPT_TRIANGLELIST, 2, q, sizeof q[0]);
+        IDirect3DDevice9_EndScene(s_device);
+        IDirect3DDevice9_SetPixelShader(s_device, NULL);
+        IDirect3DPixelShader9_Release(ps);
+        if (nv2a_d3d9_read_surface(surf.color_va, 1, 1, 1, 1, &px) != 0)
+            return -1;
+        {
+            int got[4] = { (int)((px >> 16) & 0xFF), (int)((px >> 8) & 0xFF), (int)(px & 0xFF),
+                           (int)(px >> 24) };
+            int ok = 1;
+            for (i = 0; i < 4; i++) {
+                int w = (int)(want[i] * 255.0f + 0.5f);
+                if (got[i] - w > tol || w - got[i] > tol)
+                    ok = 0;
+            }
+            if (!ok) {
+                bad++;
+                if (shown < verbose) {
+                    shown++;
+                    fprintf(stderr, "  [PS-TEST] mismatch: control %08X c %08X/%08X a %08X/%08X",
+                            rc.control, rc.color_icw[0], rc.color_ocw[0], rc.alpha_icw[0],
+                            rc.alpha_ocw[0]);
+                    if (stages > 1)
+                        fprintf(stderr, " c1 %08X/%08X a1 %08X/%08X", rc.color_icw[1],
+                                rc.color_ocw[1], rc.alpha_icw[1], rc.alpha_ocw[1]);
+                    fprintf(stderr, " final %08X/%08X: got %02X %02X %02X %02X want %02X %02X "
+                            "%02X %02X\n", rc.final0, rc.final1, got[0], got[1], got[2], got[3],
+                            (int)(want[0] * 255.0f + 0.5f), (int)(want[1] * 255.0f + 0.5f),
+                            (int)(want[2] * 255.0f + 0.5f), (int)(want[3] * 255.0f + 0.5f));
+                }
+            }
+        }
+    }
+    for (i = 0; i < 4; i++) {
+        IDirect3DDevice9_SetTexture(s_device, (DWORD)i, NULL);
+        if (tex[i])
+            IDirect3DTexture9_Release(tex[i]);
+    }
+    return bad;
+}
+
 #endif /* _WIN32 */
