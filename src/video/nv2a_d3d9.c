@@ -3,8 +3,9 @@
  *
  * Direct3D 9 fixed-function back end for old GPUs (GeForce 3/4, Windows XP).
  * Switch: RECOMP_NV2A_BACKEND=d3d9.
- * Part 1 covers: device, render targets, clear, flip, readback.
- * Draws count calls only.
+ * Parts 1-2 cover: device, render targets, clear, flip, readback, triangle build.
+ * Part 3 adds render-state mapping from Nv2aRenderState with state-cache and
+ * statistics counters.
  *
  * COBJMACROS and IDirect3DDevice9_* macros used.
  */
@@ -59,7 +60,21 @@ static uint32_t s_skipped_prims = 0;
 static uint32_t s_skipped_lit = 0;
 static uint32_t s_skipped_no_interp = 0;
 static uint32_t s_bad_attr = 0;
+/* Part 3 render-state statistics */
+static uint32_t s_unknown_enums = 0;
+static uint32_t s_approx_blend_factors = 0;
+static uint32_t s_wbuffer_draws = 0;
+static uint32_t s_depth_clamp_draws = 0;
+static uint32_t s_culled_whole = 0;
+static uint32_t s_state_sent = 0;
+static uint32_t s_state_skipped = 0;
 static DWORD s_last_stats_tick = 0;
+
+/* Cached last SetRenderState value; -1 means "unknown / not yet set".
+ * Reset after each device reset so stale values are not reused. */
+#define MAX_RENDER_STATES 256
+static DWORD s_cached_state[MAX_RENDER_STATES];
+static uint8_t s_cached_valid[MAX_RENDER_STATES];   /* 1: s_cached_state holds the device's value */
 
 static LRESULT CALLBACK nv2a_d3d9_hidden_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
@@ -101,6 +116,9 @@ static int d3d9_reset(uint32_t w, uint32_t h)
     s_num_targets = 0;
 
     if (!s_device) return -1;
+
+    memset(s_cached_state, 0xFF, sizeof(s_cached_state));
+    memset(s_cached_valid, 0, sizeof(s_cached_valid));
 
     D3DPRESENT_PARAMETERS pp;
     memset(&pp, 0, sizeof(pp));
@@ -177,6 +195,9 @@ int nv2a_d3d9_init(void *hwnd)
 
     s_bb_w = 64;
     s_bb_h = 64;
+    /* A new device starts from D3D9's defaults, not from what the cache
+     * remembers of an earlier one. */
+    memset(s_cached_valid, 0, sizeof(s_cached_valid));
     s_initialized = 1;
     s_last_stats_tick = GetTickCount();
     return 0;
@@ -420,6 +441,200 @@ static void nv2a_d3d9_clear_internal(const Nv2aGpuSurface *s, const Nv2aRenderSt
     }
 }
 
+static void nv2a_d3d9_set_render_state(D3DRENDERSTATETYPE type, DWORD value)
+{
+    if ((unsigned)type < MAX_RENDER_STATES && s_cached_valid[type]) {
+        if (s_cached_state[type] == value) {
+            s_state_skipped++;
+            return;
+        }
+    }
+    IDirect3DDevice9_SetRenderState(s_device, type, value);
+    if ((unsigned)type < MAX_RENDER_STATES) {
+        s_cached_state[type] = value;
+        s_cached_valid[type] = 1;
+    }
+    s_state_sent++;
+}
+
+/* Map an NV2A OpenGL-style compare function to a D3D9 compare.
+ * Returns D3DCMP_LESSEQUAL for unknown values; counts them in s_unknown_enums. */
+static DWORD nv2a_cmp_to_d3d9(uint32_t f)
+{
+    if (f >= 0x200 && f <= 0x207)
+        return (DWORD)(D3DCMP_NEVER + (f - 0x200));
+    s_unknown_enums++;
+    return D3DCMP_LESSEQUAL;
+}
+
+/* Map an NV2A blend factor to a D3D9 blend.  For the two CONSTANT_ALPHA
+ * values (0x8003 / 0x8004) we approximate with BLENDFACTOR / INVBLENDFACTOR
+ * and count them in s_approx_blend_factors.  Unknowns get a safe default and
+ * are counted in s_unknown_enums. */
+static DWORD nv2a_blend_to_d3d9(uint32_t f)
+{
+    switch (f) {
+    case 0x0000: return D3DBLEND_ZERO;
+    case 0x0001: return D3DBLEND_ONE;
+    case 0x0300: return D3DBLEND_SRCCOLOR;
+    case 0x0301: return D3DBLEND_INVSRCCOLOR;
+    case 0x0302: return D3DBLEND_SRCALPHA;
+    case 0x0303: return D3DBLEND_INVSRCALPHA;
+    case 0x0304: return D3DBLEND_DESTALPHA;
+    case 0x0305: return D3DBLEND_INVDESTALPHA;
+    case 0x0306: return D3DBLEND_DESTCOLOR;
+    case 0x0307: return D3DBLEND_INVDESTCOLOR;
+    case 0x0308: return D3DBLEND_SRCALPHASAT;
+    case 0x8001: /* CONSTANT_COLOR -> BLENDFACTOR */
+        return D3DBLEND_BLENDFACTOR;
+    case 0x8002: /* ONE_MINUS_CONSTANT_COLOR -> INVBLENDFACTOR */
+        return D3DBLEND_INVBLENDFACTOR;
+    case 0x8003: /* CONSTANT_ALPHA approximated as BLENDFACTOR */
+    case 0x8004: /* ONE_MINUS_CONSTANT_ALPHA approximated as INVBLENDFACTOR */
+        s_approx_blend_factors++;
+        return (f == 0x8003) ? D3DBLEND_BLENDFACTOR : D3DBLEND_INVBLENDFACTOR;
+    default:
+        s_unknown_enums++;
+        return D3DBLEND_ONE;   /* safe default */
+    }
+}
+
+/* Map an NV2A blend equation to a D3D9 blend op. Unknowns default to ADD. */
+static DWORD nv2a_blendop_to_d3d9(uint32_t eq)
+{
+    switch (eq) {
+    case 0x800A: return D3DBLENDOP_SUBTRACT;
+    case 0x800B: return D3DBLENDOP_REVSUBTRACT;
+    case 0x8007: return D3DBLENDOP_MIN;
+    case 0x8008: return D3DBLENDOP_MAX;
+    default:     return D3DBLENDOP_ADD;   /* 0x8006 and everything else */
+    }
+}
+
+/* Map an NV2A stencil operation to a D3D9 stencil op. Unknowns default to KEEP. */
+static DWORD nv2a_stencil_op_to_d3d9(uint32_t op)
+{
+    switch (op) {
+    case 0x1E01: return D3DSTENCILOP_REPLACE;
+    case 0x1E02: return D3DSTENCILOP_INCRSAT;
+    case 0x1E03: return D3DSTENCILOP_DECRSAT;
+    case 0x150A: return D3DSTENCILOP_INVERT;
+    case 0x8507: return D3DSTENCILOP_INCR;
+    case 0x8508: return D3DSTENCILOP_DECR;
+    case 0x0000: return D3DSTENCILOP_ZERO;
+    default:     return D3DSTENCILOP_KEEP;
+    }
+}
+
+/* Apply an Nv2aRenderState to the D3D9 device.  rs == NULL restores the old
+ * phase-A defaults (cull none, Z on when has_depth, LEQUAL, no blending).
+ * zmax is the depth-buffer max in integer depth units (16777215 for D24S8,
+ * 65535 for D16, 1 otherwise) used only for polygon-offset bias.
+ * Returns 0 when the draw must be skipped (both-face culling enabled). */
+static int d3d9_apply_state(const Nv2aRenderState *rs, int has_depth, float zmax)
+{
+    /* ---- Cull mode -------------------------------------------------------- */
+    static int s_cull_on = -1;
+    if (s_cull_on < 0) {
+        const char *e = getenv("RECOMP_NV2A_D3D9_CULL");
+        s_cull_on = !(e && *e == '0');
+    }
+    if (!s_cull_on) {
+        nv2a_d3d9_set_render_state(D3DRS_CULLMODE, D3DCULL_NONE);
+    } else if (rs && rs->cull_enable) {
+        if (rs->cull_face == 0x408) {          /* GL_FRONT_AND_BACK */
+            /* Both faces culled: skip the draw entirely; caller handles this. */
+            s_culled_whole++;
+        } else {
+            int front_is_ccw = (rs->front_face == 0x901);
+            int cull_back = (rs->cull_face == 0x405);
+            /* BACK + CCW-wound front means back faces wind CW in screen space
+             * (y grows downward, same as D3D9 screen-space coords), so cull CW.
+             * FRONT is the opposite convention. */
+            DWORD mode;
+            if (cull_back)
+                mode = front_is_ccw ? D3DCULL_CW : D3DCULL_CCW;
+            else
+                mode = front_is_ccw ? D3DCULL_CCW : D3DCULL_CW;
+            nv2a_d3d9_set_render_state(D3DRS_CULLMODE, mode);
+        }
+    } else {
+        nv2a_d3d9_set_render_state(D3DRS_CULLMODE, D3DCULL_NONE);
+    }
+
+    if (!rs) {
+        /* Phase-A defaults: Z on when available, LEQUAL, no blending. */
+        nv2a_d3d9_set_render_state(D3DRS_ZENABLE,  has_depth ? TRUE  : FALSE);
+        nv2a_d3d9_set_render_state(D3DRS_ZWRITEENABLE, FALSE);
+        nv2a_d3d9_set_render_state(D3DRS_ZFUNC,    D3DCMP_LESSEQUAL);
+        nv2a_d3d9_set_render_state(D3DRS_ALPHATESTENABLE, FALSE);
+        nv2a_d3d9_set_render_state(D3DRS_ALPHABLENDENABLE, FALSE);
+        return 1;
+    }
+
+    /* Depth test / write --------------------------------------------------- */
+    nv2a_d3d9_set_render_state(D3DRS_ZENABLE,      rs->depth_test_enable && has_depth ? TRUE : FALSE);
+    nv2a_d3d9_set_render_state(D3DRS_ZWRITEENABLE,  rs->depth_write           && has_depth ? TRUE : FALSE);
+    nv2a_d3d9_set_render_state(D3DRS_ZFUNC,         nv2a_cmp_to_d3d9(rs->depth_func));
+
+    /* Alpha test ----------------------------------------------------------- */
+    nv2a_d3d9_set_render_state(D3DRS_ALPHATESTENABLE, rs->alpha_test_enable ? TRUE : FALSE);
+    nv2a_d3d9_set_render_state(D3DRS_ALPHAFUNC,       nv2a_cmp_to_d3d9(rs->alpha_func));
+    nv2a_d3d9_set_render_state(D3DRS_ALPHAREF,        rs->alpha_ref & 0xFF);
+
+    /* Blending ------------------------------------------------------------- */
+    nv2a_d3d9_set_render_state(D3DRS_ALPHABLENDENABLE, rs->blend_enable ? TRUE : FALSE);
+    nv2a_d3d9_set_render_state(D3DRS_SRCBLEND,         nv2a_blend_to_d3d9(rs->blend_src));
+    nv2a_d3d9_set_render_state(D3DRS_DESTBLEND,        nv2a_blend_to_d3d9(rs->blend_dst));
+    nv2a_d3d9_set_render_state(D3DRS_BLENDOP,          nv2a_blendop_to_d3d9(rs->blend_eq));
+    nv2a_d3d9_set_render_state(D3DRS_BLENDFACTOR,      rs->blend_color);
+
+    /* Colour write mask ----------------------------------------------------
+     * NV2A packs A/R/G/B into bits 24/16/8/0; D3D uses bits 0/1/2/3. */
+    {
+        DWORD mask = 0;
+        if (rs->color_mask & 0x01000000u) mask |= D3DCOLORWRITEENABLE_ALPHA;
+        if (rs->color_mask & 0x00010000u) mask |= D3DCOLORWRITEENABLE_RED;
+        if (rs->color_mask & 0x00000100u) mask |= D3DCOLORWRITEENABLE_GREEN;
+        if (rs->color_mask & 0x00000001u) mask |= D3DCOLORWRITEENABLE_BLUE;
+        nv2a_d3d9_set_render_state(D3DRS_COLORWRITEENABLE, mask);
+    }
+
+    /* Stencil -------------------------------------------------------------- */
+    {
+        /* Stencil is valid only on D24S8 targets. */
+        int has_stencil = has_depth;  /* true when target's depth format is D24S8 */
+        nv2a_d3d9_set_render_state(D3DRS_STENCILENABLE,
+                              rs->stencil_enable && has_stencil ? TRUE : FALSE);
+        if (rs->stencil_enable && has_stencil) {
+            nv2a_d3d9_set_render_state(D3DRS_STENCILFUNC,     nv2a_cmp_to_d3d9(rs->stencil_func));
+            nv2a_d3d9_set_render_state(D3DRS_STENCILREF,      rs->stencil_ref & 0xFF);
+            nv2a_d3d9_set_render_state(D3DRS_STENCILMASK,     rs->stencil_func_mask & 0xFFFFFFFFu);
+            nv2a_d3d9_set_render_state(D3DRS_STENCILWRITEMASK,rs->stencil_write_mask & 0xFFFFFFFFu);
+            nv2a_d3d9_set_render_state(D3DRS_STENCILFAIL,     nv2a_stencil_op_to_d3d9(rs->stencil_fail));
+            nv2a_d3d9_set_render_state(D3DRS_STENCILZFAIL,    nv2a_stencil_op_to_d3d9(rs->stencil_zfail));
+            nv2a_d3d9_set_render_state(D3DRS_STENCILPASS,     nv2a_stencil_op_to_d3d9(rs->stencil_zpass));
+        }
+    }
+
+    /* Polygon offset -------------------------------------------------------
+     * D3D9 stores float bias/slope as DWORD bit patterns. */
+    if (rs->poly_offset_fill && (rs->poly_offset_units != 0.0f || rs->poly_offset_factor != 0.0f)) {
+        float bias_f  = rs->poly_offset_units / zmax;
+        float slope_f = rs->poly_offset_factor;
+        DWORD bias_dw  = *(DWORD *)&bias_f;
+        DWORD slope_dw = *(DWORD *)&slope_f;
+        nv2a_d3d9_set_render_state(D3DRS_DEPTHBIAS,          bias_dw);
+        nv2a_d3d9_set_render_state(D3DRS_SLOPESCALEDEPTHBIAS, slope_dw);
+    } else {
+        nv2a_d3d9_set_render_state(D3DRS_DEPTHBIAS,          0);
+        nv2a_d3d9_set_render_state(D3DRS_SLOPESCALEDEPTHBIAS, 0);
+    }
+    /* Return 1 when the draw should be skipped (FRONT_AND_BACK cull with env
+     * switch on). */
+    return !(rs && rs->cull_enable && rs->cull_face == 0x408);
+}
+
 static void nv2a_d3d9_draw_internal(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
 {
     if (s_need_reset) return;
@@ -452,16 +667,20 @@ static void nv2a_d3d9_draw_internal(const Nv2aGpuSurface *s, const Nv2aGpuDraw *
 
     if (n == 0) return;
 
+    /* Track w-buffer and depth-clamp draws for statistics. */
+    if (d->state && d->state->z_perspective) s_wbuffer_draws++;
+    if (d->state && d->state->depth_clip == 0) s_depth_clamp_draws++;
+
     IDirect3DDevice9_SetRenderTarget(s_device, 0, t->render_target);
     IDirect3DDevice9_SetDepthStencilSurface(s_device, t->depth_stencil);
     IDirect3DDevice9_SetFVF(s_device, D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1);
 
+    /* Lighting, FVF, and stage-0 diffuse are set here per phase-A contract;
+     * the remaining fixed-function states come from the title's render state. */
     IDirect3DDevice9_SetRenderState(s_device, D3DRS_LIGHTING, FALSE);
-    IDirect3DDevice9_SetRenderState(s_device, D3DRS_CULLMODE, D3DCULL_NONE);
-    IDirect3DDevice9_SetRenderState(s_device, D3DRS_ZENABLE, t->depth_stencil != NULL ? TRUE : FALSE);
-    IDirect3DDevice9_SetRenderState(s_device, D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
-    IDirect3DDevice9_SetRenderState(s_device, D3DRS_ALPHABLENDENABLE, FALSE);
-    
+    int proceed = d3d9_apply_state(d->state, t->depth_stencil != NULL, zmax);
+    if (!proceed) return;   /* both-face cull: skip entirely */
+
     IDirect3DDevice9_SetTextureStageState(s_device, 0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
     IDirect3DDevice9_SetTextureStageState(s_device, 0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
     IDirect3DDevice9_SetTextureStageState(s_device, 0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
@@ -534,12 +753,15 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
 
     DWORD now = GetTickCount();
     if (now - s_last_stats_tick >= 10000) {
-        fprintf(stderr, "  [NV2A-D3D9] 10 s: %u flips, %u clears (%u partial colour masks), %u draws, %u triangles (behind %u, skipped prim %u, lit %u, no interp %u, bad attr %u), %u targets\n",
-                s_flip_count, s_clear_count, s_partial_colour_masks, s_draw_count, s_triangles, s_behind_eye, s_skipped_prims, s_skipped_lit, s_skipped_no_interp, s_bad_attr, s_num_targets);
+        fprintf(stderr, "  [NV2A-D3D9] 10 s: %u flips, %u clears (%u partial colour masks), %u draws, %u triangles (behind %u, skipped prim %u, lit %u, no interp %u, bad attr %u), unknown enums %u, approx blend factors %u, W-buffer %u, depth-clamp %u, culled-whole %u, state sent/skipped %u/%u, %u targets\n",
+                s_flip_count, s_clear_count, s_partial_colour_masks, s_draw_count, s_triangles, s_behind_eye, s_skipped_prims, s_skipped_lit, s_skipped_no_interp, s_bad_attr, s_unknown_enums, s_approx_blend_factors, s_wbuffer_draws, s_depth_clamp_draws, s_culled_whole, s_state_sent, s_state_skipped, s_num_targets);
         s_last_stats_tick = now;
         s_flip_count = 0; s_clear_count = 0; s_partial_colour_masks = 0;
         s_draw_count = 0; s_triangles = 0; s_behind_eye = 0;
         s_skipped_prims = 0; s_skipped_lit = 0; s_skipped_no_interp = 0; s_bad_attr = 0;
+        s_unknown_enums = 0; s_approx_blend_factors = 0;
+        s_wbuffer_draws = 0; s_depth_clamp_draws = 0; s_culled_whole = 0;
+        s_state_sent = 0; s_state_skipped = 0;
     }
 }
 

@@ -1,14 +1,18 @@
 /*
- * Standalone regression test for the NV2A D3D9 back end, part 1.
+ * Standalone regression test for the NV2A D3D9 back end, parts 1-3.
  *
- * Checks that the device, render targets, clear, flip and readback work:
+ * Checks that the device, render targets, clear, flip, readback, draw-state
+ * mapping and blending work:
  *   - clears a 64x48 surface (color_va 0x1000, zeta_va 0x2000, zeta_format 2)
  *     to 0xFF336699 in full and reads every pixel back;
  *   - clears the rectangle (8,8)-(24,16) to 0xFFFF0000 and checks a pixel
  *     inside and one outside;
  *   - a second surface (color_va 0x9000, 32x32) cleared to green, checked
  *     against the first keeping its pixels;
- *   - calls flip once (no window: must not crash).
+ *   - calls flip once (no window: must not crash);
+ *   - GPU SCREEN quad draw and readback (part 2);
+ *   - depth-test LEQUAL with writes on a Z24S8 surface (part 3);
+ *   - SRC_ALPHA / ONE_MINUS_SRC_ALPHA blend into black (part 3).
  *
  * The back end is used directly through its vtable, not through the
  * pushbuffer executor: nv2a_gpu_backend_register() is stubbed, so no other
@@ -325,6 +329,161 @@ int main(void)
             }
         }
         printf("%s: GPU SCREEN quad draw and readback\n", ok ? "PASS" : "FAIL");
+        s_fail |= !ok;
+    }
+
+    /* ---- Part 3: depth test ---------------------------------------------- */
+    {
+        Nv2aGpuSurface s = make_surface(0x4000, 0x5000, 2, 64, 48);
+        /* Clear colour black, Z to 1.0 (zstencil top 24 bits = 0xFFFFFF),
+         * flags 0xF1 = clear colour + Z. */
+        Nv2aGpuClear c = make_clear(0xF1, 0xFF000000, 0, 0, 64, 48);
+        c.zstencil = 0xFFFFFF00u;   /* Z24 depth 1.0 in bits 8-31 */
+        b->clear(&s, NULL, &c);
+
+        /* One vertex array per quad: z in depth units (Z24: 0..16777215). */
+        static float verts[3][12];
+        static const float zq[3] = { 0.5f * 16777215.0f, 0.75f * 16777215.0f,
+                                     0.25f * 16777215.0f };
+        uint32_t idx[4] = { 0, 1, 2, 3 };
+        for (int qi = 0; qi < 3; qi++) {
+            static const float xy[8] = { 10,10, 50,10, 50,40, 10,40 };
+            for (int k = 0; k < 4; k++) {
+                verts[qi][k * 3 + 0] = xy[k * 2 + 0];
+                verts[qi][k * 3 + 1] = xy[k * 2 + 1];
+                verts[qi][k * 3 + 2] = zq[qi];
+            }
+        }
+
+        /* Build three draws with explicit render state. */
+        Nv2aRenderState rs_depth;
+        memset(&rs_depth, 0, sizeof(rs_depth));
+        rs_depth.color_mask        = 0x01010101u;   /* A R G B on */
+        rs_depth.depth_test_enable = 1;
+        rs_depth.depth_func        = 0x203;   /* LEQUAL */
+        rs_depth.depth_write       = 1;
+
+        Nv2aGpuDraw d1, d2, d3;
+        for (int qi = 0; qi < 3; qi++) {
+            Nv2aGpuDraw *d = (qi == 0) ? &d1 : (qi == 1) ? &d2 : &d3;
+            Nv2aGpuAttr attr[NV2A_GPU_ATTRS];
+            memset(attr, 0, sizeof(attr));
+            attr[0].type = 2; attr[0].size = 3; attr[0].stride = 12;
+            attr[0].data = (const uint8_t *)verts[qi]; attr[0].span = sizeof(verts[qi]);
+            uint32_t color = (qi == 0) ? 0xFFFF0000 : (qi == 1) ? 0xFF00FF00 : 0xFF0000FF;
+            attr[3].current[0] = ((color >> 16) & 0xFF) / 255.0f;
+            attr[3].current[1] = ((color >>  8) & 0xFF) / 255.0f;
+            attr[3].current[2] = ( color        & 0xFF) / 255.0f;
+            attr[3].current[3] = ((color >> 24) & 0xFF) / 255.0f;
+
+            Nv2aGpuTransform xf;
+            memset(&xf, 0, sizeof(xf));
+            xf.mode = NV2A_GPU_XF_SCREEN;
+            xf.color_attr = 3;
+            xf.texcoord_attr = 0;
+
+            memset(d, 0, sizeof(*d));
+            d->primitive = 8;               /* QUADLIST */
+            d->indices = idx;
+            d->index_count = 4;
+            d->first = 0;
+            d->vertex_count = 4;
+            memcpy(d->attr, attr, sizeof(attr));
+            d->xf = xf;
+            d->state = &rs_depth;
+        }
+
+        b->draw(&s, &d1);   /* red at z=0.5*zmax */
+        b->draw(&s, &d2);   /* green at z=0.75*zmax: should be occluded */
+
+        static uint32_t px[64 * 48];
+        int ok = nv2a_d3d9_read_surface(0x4000, 0, 0, 64, 48, px) == 0;
+        if (ok) {
+            uint32_t v = px[25 * 64 + 30];
+            /* After d2 (green, deeper): must still be red. */
+            if (v != 0xFFFF0000) {
+                printf("depth: after green@0.75 pixel (30,25) is 0x%08X, expected 0xFFFF0000\n", v);
+                ok = 0;
+            }
+        }
+        b->draw(&s, &d3);   /* blue at z=0.25*zmax: should replace red */
+        ok = ok && nv2a_d3d9_read_surface(0x4000, 0, 0, 64, 48, px) == 0;
+        if (ok) {
+            /* After d3 (blue, shallower): must be blue. */
+            uint32_t v = px[25 * 64 + 30];
+            if (v != 0xFF0000FF) {
+                printf("depth: after blue@0.25 pixel (30,25) is 0x%08X, expected 0xFF0000FF\n", v);
+                ok = 0;
+            }
+        }
+        printf("%s: depth test LEQUAL with writes (red kept, blue replaces)\n",
+               ok ? "PASS" : "FAIL");
+        s_fail |= !ok;
+    }
+
+    /* ---- Part 3: blend test ------------------------------------------------ */
+    {
+        Nv2aGpuSurface s = make_surface(0x6000, 0, 0, 64, 48);
+        /* Clear to black (no zeta). */
+        Nv2aGpuClear c = make_clear(0xF0, 0xFF000000, 0, 0, 64, 48);
+        b->clear(&s, NULL, &c);
+
+        float verts[12] = { 10,10,0,  50,10,0,  50,40,0,  10,40,0 };
+        Nv2aGpuAttr attr[NV2A_GPU_ATTRS];
+        memset(attr, 0, sizeof(attr));
+        attr[0].type = 2; attr[0].size = 3; attr[0].stride = 12;
+        attr[0].data = (const uint8_t *)verts; attr[0].span = sizeof(verts);
+        /* white with alpha 0.5 */
+        attr[3].current[0] = 1.0f;
+        attr[3].current[1] = 1.0f;
+        attr[3].current[2] = 1.0f;
+        attr[3].current[3] = 0.5f;
+
+        Nv2aGpuTransform xf;
+        memset(&xf, 0, sizeof(xf));
+        xf.mode = NV2A_GPU_XF_SCREEN;
+        xf.color_attr = 3;
+        xf.texcoord_attr = 0;
+
+        Nv2aGpuDraw d;
+        memset(&d, 0, sizeof(d));
+        d.primitive = 8;
+        uint32_t idx_blend[4] = { 0, 1, 2, 3 };
+        d.indices = idx_blend;
+        d.index_count = 4;
+        d.first = 0;
+        d.vertex_count = 4;
+        memcpy(d.attr, attr, sizeof(attr));
+        d.xf = xf;
+
+        Nv2aRenderState rs_blend;
+        memset(&rs_blend, 0, sizeof(rs_blend));
+        rs_blend.color_mask    = 0x01010101u;     /* A R G B on */
+        rs_blend.blend_enable  = 1;
+        rs_blend.blend_src     = 0x302;           /* SRC_ALPHA */
+        rs_blend.blend_dst     = 0x303;           /* ONE_MINUS_SRC_ALPHA */
+        rs_blend.blend_eq      = 0x8006;          /* ADD */
+        d.state = &rs_blend;
+
+        b->draw(&s, &d);
+
+        uint32_t px[64 * 48];
+        int ok = nv2a_d3d9_read_surface(0x6000, 0, 0, 64, 48, px) == 0;
+        if (ok) {
+            uint32_t v = px[25 * 64 + 30];
+            /* Blend of white@0.5 into black@1.0: each RGB channel ≈ 0x80. */
+            uint8_t r = (v >> 16) & 0xFF;
+            uint8_t g = (v >>  8) & 0xFF;
+            uint8_t bl =  v        & 0xFF;
+            if (r < 0x7F || r > 0x81 || g < 0x7F || g > 0x81 ||
+                bl < 0x7F || bl > 0x81) {
+                printf("blend: pixel (30,25) is 0x%08X (rgb %02X %02X %02X), expected ~0xFF808080\n",
+                       v, r, g, bl);
+                ok = 0;
+            }
+        }
+        printf("%s: blend SRC_ALPHA / ONE_MINUS_SRC_ALPHA into black\n",
+               ok ? "PASS" : "FAIL");
         s_fail |= !ok;
     }
 
