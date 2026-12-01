@@ -544,7 +544,10 @@ NTSTATUS __stdcall xbox_NtCreateFile(
          * silently decides a volume or asset is missing, and in a Release
          * build that decision was invisible. */
         xbox_log(XBOX_LOG_WARN, XBOX_LOG_FILE,
-                 "NtCreateFile FAILED: %S (err=%u)", win_path, err);
+                 "NtCreateFile FAILED: %S (err=%u; access 0x%08X -> 0x%08X, share 0x%X, "
+                 "disp %u, opts 0x%X)", win_path, err, (unsigned)DesiredAccess,
+                 (unsigned)xbox_access_to_win32(DesiredAccess), (unsigned)ShareAccess,
+                 (unsigned)CreateDisposition, (unsigned)CreateOptions);
         NTSTATUS st;
         switch (err) {
             case ERROR_FILE_NOT_FOUND: st = STATUS_OBJECT_NAME_NOT_FOUND; break;
