@@ -41,6 +41,8 @@ typedef struct {
     int need_r0_init, need_r1_init;
     int final;             /* translating the final combiner */
     uint32_t stage;
+    int vmap[2];           /* v0/v1 once written: the t# that holds them, else -1 */
+    int b2a;               /* the stage's RGB portion wrote .a through blue-to-alpha */
 } Ctx;
 
 static uint32_t regtype(uint32_t t)
@@ -139,7 +141,11 @@ static int src_of(Ctx *c, uint32_t byte, int alpha_part, Src *s)
         return k >= 0;
     }
     case 4: case 5:
-        s->type = RT_INPUT; s->num = reg - 4;
+        if (c->vmap[reg - 4] >= 0) {            /* written earlier: its t# */
+            s->type = RT_TEXTURE; s->num = (uint32_t)c->vmap[reg - 4];
+        } else {
+            s->type = RT_INPUT; s->num = reg - 4;
+        }
         return 1;
     case 8: case 9: case 10: case 11:
         if (!((c->info->textures | c->info->texcoords) & (1u << (reg - 8))))
@@ -165,6 +171,8 @@ static int src_of(Ctx *c, uint32_t byte, int alpha_part, Src *s)
     }
 }
 
+static Ins *emit(Ctx *c, uint32_t op, const Dst *d, const Src *s, uint32_t ns);
+
 static int dst_of(Ctx *c, uint32_t reg, uint32_t mask, uint32_t shift, Dst *d)
 {
     d->mask = mask; d->shift = shift; d->sat = 0;
@@ -174,6 +182,25 @@ static int dst_of(Ctx *c, uint32_t reg, uint32_t mask, uint32_t shift, Dst *d)
         d->type = RT_TEMP; d->num = reg - 12;
         c->written |= (mask & M_RGB ? 1u : 0u) << ((reg - 12) * 2);
         c->written |= (mask & M_A ? 1u : 0u) << ((reg - 12) * 2 + 1);
+    } else if (reg == 4 || reg == 5) {
+        uint32_t r = reg - 4, i, used = c->info->textures | c->info->texcoords;
+        if (c->vmap[r] < 0) {
+            for (i = 0; i < 4; i++)
+                if (!(used & (1u << i)) && c->vmap[r ^ 1] != (int)i)
+                    break;
+            if (i == 4)
+                return fail(c, "writes v0/v1 with no free texture register");
+            c->vmap[r] = (int)i;
+            if (mask != M_ALL) {
+                Dst t;
+                Src v;
+                t.type = RT_TEXTURE; t.num = i; t.mask = M_ALL; t.shift = 0; t.sat = 0;
+                v.type = RT_INPUT; v.num = r; v.swz = SWZ_RGBA; v.mod = MOD_NONE;
+                if (!emit(c, OP_MOV, &t, &v, 1))
+                    return 0;
+            }
+        }
+        d->type = RT_TEXTURE; d->num = (uint32_t)c->vmap[r];
     } else {
         return fail(c, "writes a register ps_1_1 cannot");
     }
@@ -213,8 +240,6 @@ static int portion(Ctx *c, uint32_t icw, uint32_t ocw, int alpha, uint32_t *firs
     *count = 0;
     if (!dab && !dcd && !ds)
         return 1;
-    if (!alpha && (fl & 0xC0))
-        return fail(c, "blue-to-alpha");
     switch (map) {
     case 0x00: shift = 0; break;
     case 0x10: shift = 1; break;
@@ -295,15 +320,35 @@ static int portion(Ctx *c, uint32_t icw, uint32_t ocw, int alpha, uint32_t *firs
         } else {
             Dst t = dS;
             Src prev;
+            int cd_first;
             if (dot_ab || dot_cd) return fail(c, "dot product in a sum");
-            if (same_reg(&dS, &C) || same_reg(&dS, &D))
-                return fail(c, "sum clobbers C/D");
+            cd_first = same_reg(&dS, &C) || same_reg(&dS, &D);
+            if (cd_first && (same_reg(&dS, &A) || same_reg(&dS, &B)))
+                return fail(c, "sum clobbers its sources");
             t.shift = 0;
-            s3[0] = A; s3[1] = B;
+            s3[0] = cd_first ? C : A; s3[1] = cd_first ? D : B;
             if (!emit(c, OP_MUL, &t, s3, 2)) return 0;
             prev.type = dS.type; prev.num = dS.num; prev.swz = alpha ? SWZ_AAAA : SWZ_RGBA; prev.mod = 0;
-            s3[0] = C; s3[1] = D; s3[2] = prev;
+            s3[0] = cd_first ? A : C; s3[1] = cd_first ? B : D; s3[2] = prev;
             if (!emit(c, OP_MAD, &dS, s3, 3)) return 0;
+        }
+    }
+    if (!alpha && (fl & 0xC0)) {
+        /* blue-to-alpha: the product's blue also goes to the register's .a
+         * (the alpha portion's own writes still come after) */
+        Src b;
+        Dst a;
+        if ((fl & 0x80) && dab) {
+            b.type = dAB.type; b.num = dAB.num; b.swz = SWZ_BBBB; b.mod = 0;
+            a = dAB; a.mask = M_A; a.shift = 0;
+            if (!emit(c, OP_MOV, &a, &b, 1)) return 0;
+            c->b2a = 1;
+        }
+        if ((fl & 0x40) && dcd) {
+            b.type = dCD.type; b.num = dCD.num; b.swz = SWZ_BBBB; b.mod = 0;
+            a = dCD; a.mask = M_A; a.shift = 0;
+            if (!emit(c, OP_MOV, &a, &b, 1)) return 0;
+            c->b2a = 1;
         }
     }
     *count = c->n - start;
@@ -333,10 +378,16 @@ static int stage(Ctx *c, uint32_t s)
     uint32_t r0, rn, a0, an;
     Ins tmp[40];
     c->stage = s;
+    c->b2a = 0;
     if (!portion(c, c->rc->color_icw[s], c->rc->color_ocw[s], 0, &r0, &rn))
         return 0;
     if (!portion(c, c->rc->alpha_icw[s], c->rc->alpha_ocw[s], 1, &a0, &an))
         return 0;
+    if (c->b2a) {
+        if (an && clobbers(c, r0, rn, a0, an, 0))
+            return fail(c, "blue-to-alpha read by the alpha portion");
+        return 1;                               /* RGB (with its .a copies) first */
+    }
     if (rn == 1 && an == 1 && c->ins[r0].op != OP_DP3) {
         c->ins[a0].coissue = 1;                 /* both read before either writes */
         return 1;
@@ -358,7 +409,7 @@ static int final_combiner(Ctx *c)
     uint32_t f0 = c->rc->final0, f1 = c->rc->final1, fflags = f1 & 0xFF;
     Src A, B, C, D, G, E, F, s3[3];
     Dst d;
-    int uses_sum = 0, uses_ef = 0, k;
+    int uses_sum = 0, uses_ef = 0, k, mix_r1 = 0;
     uint32_t bytes[5] = { f0 >> 24, f0 >> 16, f0 >> 8, f0, f1 >> 8 };
 
     c->final = 1;
@@ -393,18 +444,29 @@ static int final_combiner(Ctx *c)
         || !src_of(c, bytes[3], 0, &D) || !src_of(c, bytes[4], 1, &G))
         return 0;
     G.swz = (bytes[4] & 0x10) ? SWZ_AAAA : SWZ_BBBB;
-    d.type = RT_TEMP; d.num = 0; d.shift = 0; d.sat = 0;
+    {
+        /* D on r0 would read the mix instead of r0: mix into r1 when free. */
+        int d_r0 = D.type == RT_TEMP && D.num == 0
+                   && !((bytes[3] & 0xF) == 0 && ((bytes[3] >> 5) & 7) == 0);
+        int r1_free = !uses_sum && !uses_ef;
+        for (k = 0; k < 5; k++)
+            if ((bytes[k] & 0xF) == 13)
+                r1_free = 0;
+        mix_r1 = d_r0 && r1_free;
+    }
+    d.type = RT_TEMP; d.num = mix_r1 ? 1 : 0; d.shift = 0; d.sat = 0;
     d.mask = M_RGB;
     s3[0] = A; s3[1] = B; s3[2] = C;
     if (!emit(c, OP_LRP, &d, s3, 3)) return 0;
+    d.num = 0;
     d.mask = M_A;
     if (!emit(c, OP_MOV, &d, &G, 1)) return 0;
     c->ins[c->n - 1].coissue = 1;
     if (!((bytes[3] & 0xF) == 0 && ((bytes[3] >> 5) & 7) == 0)) {
         Src r;
-        if (D.type == RT_TEMP && D.num == 0)
+        if (D.type == RT_TEMP && D.num == 0 && !mix_r1)
             return fail(c, "final D reads r0");
-        r.type = RT_TEMP; r.num = 0; r.swz = SWZ_RGBA; r.mod = 0;
+        r.type = RT_TEMP; r.num = mix_r1 ? 1 : 0; r.swz = SWZ_RGBA; r.mod = 0;
         d.mask = M_RGB;
         s3[0] = r; s3[1] = D;
         if (!emit(c, OP_ADD, &d, s3, 2)) return 0;
@@ -434,6 +496,7 @@ uint32_t nv2a_ps11_translate(const Nv2aCombiner *rc, uint32_t *tok, uint32_t cap
     memset(&c, 0, sizeof c);
     c.rc = rc;
     c.info = info;
+    c.vmap[0] = c.vmap[1] = -1;
     if (stages > 8)
         stages = 8;
     for (i = 0; i < 4; i++) {

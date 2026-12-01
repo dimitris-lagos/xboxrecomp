@@ -2120,16 +2120,17 @@ static uint32_t pst_rand(uint32_t *s)
 
 static uint32_t pst_input(uint32_t *s, int final)
 {
-    static const uint8_t regs[] = { 0, 1, 2, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15 };
-    uint32_t r = regs[pst_rand(s) % (final ? 13u : 11u)];
+    /* stages 0 and 1 sample (t0, t1); t2/t3 stay free for v0/v1 writes */
+    static const uint8_t regs[] = { 0, 1, 2, 4, 5, 8, 9, 12, 13, 14, 15 };
+    uint32_t r = regs[pst_rand(s) % (final ? 11u : 9u)];
     uint32_t map = final ? pst_rand(s) % 2u : pst_rand(s) % 8u;
     return r | ((pst_rand(s) & 1u) << 4) | (map << 5);
 }
 
 static uint32_t pst_out(uint32_t *s)
 {
-    static const uint8_t regs[] = { 0, 0, 12, 13, 12 };
-    return regs[pst_rand(s) % 5u];
+    static const uint8_t regs[] = { 0, 0, 12, 13, 12, 4, 5 };
+    return regs[pst_rand(s) % 7u];
 }
 
 static uint32_t pst_argb(uint32_t *s)
@@ -2172,11 +2173,13 @@ int nv2a_d3d9_ps_selftest(int n, uint32_t seed, int verbose, int tol, int *untra
         rc.control = stages | ((pst_rand(&rs) & 1u) << 8)
                    | ((pst_rand(&rs) & 1u) << 12) | ((pst_rand(&rs) & 1u) << 16);
         rc.control |= 0x100;                    /* MSB mux */
-        rc.stage_program = 1u | (1u << 5) | (1u << 10) | (1u << 15);
+        rc.stage_program = 1u | (1u << 5);
         for (s = 0; s < stages; s++) {
             uint32_t fl = (pst_rand(&rs) % 4u) & 3u, map = (pst_rand(&rs) % 4u) * 0x10u;
             uint32_t afl = 0, amap = (pst_rand(&rs) % 4u) * 0x10u;
             if (pst_rand(&rs) % 5u == 0) fl |= 4u;
+            if (pst_rand(&rs) % 6u == 0) fl |= 0x80u;
+            if (pst_rand(&rs) % 6u == 0) fl |= 0x40u;
             if (pst_rand(&rs) % 5u == 0) afl |= 4u;
             rc.color_icw[s] = pst_input(&rs, 0) << 24 | pst_input(&rs, 0) << 16
                             | pst_input(&rs, 0) << 8 | pst_input(&rs, 0);
