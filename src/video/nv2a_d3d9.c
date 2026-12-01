@@ -172,6 +172,8 @@ static uint32_t s_texcache_decode_failures = 0;
 static uint32_t s_texcache_mips_not_uploaded = 0;
 static uint32_t s_texcache_cube_maps = 0;   /* cube maps with real IDirect3DBaseTexture9 cube */
 static uint32_t s_texcache_volume_maps = 0;
+static uint32_t s_shadow_lit = 0;              /* shadow-map lookups drawn lit */
+static IDirect3DTexture9 *s_lit_tex;
 static uint32_t s_texcache_cube_as_2d = 0;  /* cube flag but fell back to 2D-of-face-0 */
 static uint32_t s_texcache_volume_as_2d = 0; /* volume textures drawn as their first slice */
 static int s_texcache_static_mode = 0;
@@ -328,6 +330,11 @@ void nv2a_d3d9_shutdown(void)
         target_release(&s_targets[i]);
     }
     s_num_targets = 0;
+
+    if (s_lit_tex) {
+        IDirect3DTexture9_Release(s_lit_tex);
+        s_lit_tex = NULL;
+    }
 
     /* Release all cached textures */
     for (i = 0; i < TEXCACHE_SIZE; i++) {
@@ -1676,6 +1683,26 @@ static D3D9PsEntry *d3d9_ps_get(const Nv2aCombiner *rc)
 
 /* Bind texture stage i of the draw as the pixel shader samples it; returns
  * the GPU target it samples, NULL when it samples a decoded texture. */
+/* A shadow map (a stage in a depth format: the NV2A compares the stage's
+ * r/q with the stored depth) reads as lit until the depth targets become
+ * textures the stage can compare against. A 1x1 white texture. */
+static IDirect3DBaseTexture9 *d3d9_lit_texture(void)
+{
+    D3DLOCKED_RECT lr;
+    if (s_lit_tex)
+        return (IDirect3DBaseTexture9 *)s_lit_tex;
+    if (FAILED(IDirect3DDevice9_CreateTexture(s_device, 1, 1, 1, 0, D3DFMT_A8R8G8B8,
+                                              D3DPOOL_MANAGED, &s_lit_tex, NULL))) {
+        s_lit_tex = NULL;
+        return NULL;
+    }
+    if (SUCCEEDED(IDirect3DTexture9_LockRect(s_lit_tex, 0, &lr, NULL, 0))) {
+        *(uint32_t *)lr.pBits = 0xFFFFFFFFu;
+        IDirect3DTexture9_UnlockRect(s_lit_tex, 0);
+    }
+    return (IDirect3DBaseTexture9 *)s_lit_tex;
+}
+
 static const D3D9TargetEntry *d3d9_bind_stage(const Nv2aGpuDraw *d, uint32_t i,
                                               const D3D9TargetEntry *t)
 {
@@ -1683,7 +1710,12 @@ static const D3D9TargetEntry *d3d9_bind_stage(const Nv2aGpuDraw *d, uint32_t i,
     const Nv2aGpuTexture *tx = &d->tex[i];
     IDirect3DBaseTexture9 *tex = NULL;
     uint32_t k, mag, min;
-    if (tx->valid && tx->enabled) {
+    if (tx->valid && tx->enabled && tx->color >= 0x2A && tx->color <= 0x31) {
+        /* before the targets: the shadow pass's colour target can share the
+         * depth buffer's address */
+        tex = d3d9_lit_texture();
+        s_shadow_lit++;
+    } else if (tx->valid && tx->enabled) {
         for (k = 0; k < s_num_targets; k++)
             if (s_targets[k].color_va == tx->offset && s_targets[k].rt_texture) {
                 if (&s_targets[k] != t) {
@@ -2156,13 +2188,13 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
         fprintf(stderr, "  [NV2A-D3D9]   states: unknown enums %u, approximated blend factors %u, "
                 "W-buffer draws %u, clamped-depth draws %u, culled whole %u, sent %u, "
                 "skipped %u; textures: %u textured draws, %u decodes (%llu KB), %u failures, "
-                "%u entries, %u evictions, %u with mips not uploaded, %u cube maps, %u volume maps, %u cube as 2D, %u volume as 2D; "
+                "%u entries, %u evictions, %u with mips not uploaded, %u cube maps, %u volume maps, %u cube as 2D, %u volume as 2D, %u shadow maps lit; "
                 "%u draws sampled a GPU target (%u their own, untextured); combiners approximated in %u draws\n",
                 s_unknown_enums, s_approx_blend_factors, s_wbuffer_draws, s_depth_clamp_draws,
                 s_culled_whole, s_state_sent, s_state_skipped, s_texcache_textured_draws,
                 s_texcache_decodes, (unsigned long long)(s_texcache_bytes_decoded >> 10),
                 s_texcache_decode_failures, s_texcache_entries, s_texcache_evictions,
-                s_texcache_mips_not_uploaded, s_texcache_cube_maps, s_texcache_volume_maps, s_texcache_cube_as_2d, s_texcache_volume_as_2d,
+                s_texcache_mips_not_uploaded, s_texcache_cube_maps, s_texcache_volume_maps, s_texcache_cube_as_2d, s_texcache_volume_as_2d, s_shadow_lit,
                 s_rt_samples, s_rt_self_samples, s_rc_approx);
         s_last_stats_tick = now;
         s_flip_count = 0; s_clear_count = 0; s_partial_colour_masks = 0;
@@ -2179,6 +2211,7 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
         s_texcache_mips_not_uploaded = 0;
         s_texcache_cube_maps = 0;
         s_texcache_volume_maps = 0;
+        s_shadow_lit = 0;
         s_texcache_cube_as_2d = 0;
         s_texcache_volume_as_2d = 0;
         s_rt_samples = 0;
