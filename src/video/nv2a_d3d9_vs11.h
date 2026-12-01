@@ -55,6 +55,15 @@ uint32_t nv2a_vs11_translate(const uint32_t (*program)[4], uint32_t slots,
                              uint32_t start, uint32_t *tok, uint32_t cap,
                              Nv2aVs11Info *info);
 
+/* NV2A_VS11_GL_DEPTH: oPos.z = 2 z - w for OpenGL's clip volume (z in
+ * [-w, w]), with c[c_conv + 1].z = 2; x and y follow c[c_conv] and
+ * c[c_conv + 1] as for D3D9 (an OpenGL target with row 0 at the bottom sets
+ * c[c_conv].y = 2 scale_y / height and c[c_conv + 1].y = -1). */
+#define NV2A_VS11_GL_DEPTH 1u
+uint32_t nv2a_vs11_translate_ex(const uint32_t (*program)[4], uint32_t slots,
+                                uint32_t start, uint32_t *tok, uint32_t cap,
+                                Nv2aVs11Info *info, uint32_t flags);
+
 /* The cache key of the program at `start`: the hash translate() stores in
  * info.hash, without translating (0 when there is no FINAL slot). */
 uint32_t nv2a_vs11_hash(const uint32_t (*program)[4], uint32_t slots, uint32_t start);

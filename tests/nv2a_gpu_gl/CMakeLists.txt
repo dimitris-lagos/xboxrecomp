@@ -9,7 +9,7 @@ if(NOT WIN32)
     message(FATAL_ERROR "nv2a_gpu_gl needs Windows (WGL)")
 endif()
 add_executable(nv2a-gpu-gl-test nv2a_gpu_gl_test.c
-    ../../src/video/nv2a_gl.c ../../src/video/nv2a_d3d9_verts.c
+    ../../src/video/nv2a_gl.c ../../src/video/nv2a_d3d9_verts.c ../../src/video/nv2a_d3d9_vs11.c
     ../../src/kernel/nv2a_vsh_interp.c ../../src/kernel/nv2a_combiner.c)
 target_include_directories(nv2a-gpu-gl-test PRIVATE
     ../../src/kernel ../../src ../../src/video)

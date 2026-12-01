@@ -34,6 +34,7 @@
 #include "nv2a_gl.h"
 #include "nv2a_d3d9_verts.h"     /* the CPU vertex path (API independent) */
 #include "nv2a_combiner.h"       /* nv2a_rc_eval: stage 0 from the combiners */
+#include "nv2a_d3d9_vs11.h"      /* the vertex programs, translated once for both APIs */
 #include <math.h>
 
 /* ---- OpenGL and WGL names beyond OpenGL 1.1 ------------------------------ */
@@ -58,6 +59,10 @@
 #define GL_OPERAND1_ALPHA           0x8599
 #define GL_CONSTANT                 0x8576
 #define GL_PRIMARY_COLOR            0x8577
+#define GL_VERTEX_PROGRAM_ARB       0x8620
+#define GL_PROGRAM_FORMAT_ASCII_ARB 0x8875
+#define GL_PROGRAM_ERROR_POSITION_ARB 0x864B
+#define GL_PROGRAM_ERROR_STRING_ARB 0x8874
 
 #define WGL_DRAW_TO_PBUFFER_ARB     0x202D
 #define WGL_SUPPORT_OPENGL_ARB      0x2010
@@ -89,6 +94,13 @@ typedef BOOL (WINAPI *PFNBINDTEXIMAGE)(HPBUFFERARB, int);
 typedef BOOL (WINAPI *PFNRELEASETEXIMAGE)(HPBUFFERARB, int);
 typedef void (APIENTRY *PFNBLENDEQ)(GLenum);
 typedef void (APIENTRY *PFNBLENDCOLOR)(GLclampf, GLclampf, GLclampf, GLclampf);
+typedef void (APIENTRY *PFNGENPROGRAMS)(GLsizei, GLuint *);
+typedef void (APIENTRY *PFNDELPROGRAMS)(GLsizei, const GLuint *);
+typedef void (APIENTRY *PFNBINDPROGRAM)(GLenum, GLuint);
+typedef void (APIENTRY *PFNPROGRAMSTRING)(GLenum, GLenum, GLsizei, const void *);
+typedef void (APIENTRY *PFNPROGRAMLOCAL4FV)(GLenum, GLuint, const GLfloat *);
+typedef void (APIENTRY *PFNATTRIBPOINTER)(GLuint, GLint, GLenum, GLboolean, GLsizei, const void *);
+typedef void (APIENTRY *PFNATTRIBARRAY)(GLuint);
 
 static PFNCHOOSEPF        p_wglChoosePixelFormatARB;
 static PFNCREATEPB        p_wglCreatePbufferARB;
@@ -99,6 +111,15 @@ static PFNBINDTEXIMAGE    p_wglBindTexImageARB;
 static PFNRELEASETEXIMAGE p_wglReleaseTexImageARB;
 static PFNBLENDEQ         p_glBlendEquation;
 static PFNBLENDCOLOR      p_glBlendColor;
+static PFNGENPROGRAMS     p_glGenProgramsARB;
+static PFNDELPROGRAMS     p_glDeleteProgramsARB;
+static PFNBINDPROGRAM     p_glBindProgramARB;
+static PFNPROGRAMSTRING   p_glProgramStringARB;
+static PFNPROGRAMLOCAL4FV p_glProgramLocalParameter4fvARB;
+static PFNATTRIBPOINTER   p_glVertexAttribPointerARB;
+static PFNATTRIBARRAY     p_glEnableVertexAttribArrayARB;
+static PFNATTRIBARRAY     p_glDisableVertexAttribArrayARB;
+static int s_vp;                        /* ARB_vertex_program usable */
 
 /* ---- state --------------------------------------------------------------- */
 
@@ -223,6 +244,20 @@ static int gl_init(void)
         fprintf(stderr, "  [NV2A-GL] needs WGL_ARB_pbuffer and WGL_ARB_render_texture\n");
         return 0;
     }
+    p_glGenProgramsARB = (PFNGENPROGRAMS)wglGetProcAddress("glGenProgramsARB");
+    p_glDeleteProgramsARB = (PFNDELPROGRAMS)wglGetProcAddress("glDeleteProgramsARB");
+    p_glBindProgramARB = (PFNBINDPROGRAM)wglGetProcAddress("glBindProgramARB");
+    p_glProgramStringARB = (PFNPROGRAMSTRING)wglGetProcAddress("glProgramStringARB");
+    p_glProgramLocalParameter4fvARB =
+        (PFNPROGRAMLOCAL4FV)wglGetProcAddress("glProgramLocalParameter4fvARB");
+    p_glVertexAttribPointerARB = (PFNATTRIBPOINTER)wglGetProcAddress("glVertexAttribPointerARB");
+    p_glEnableVertexAttribArrayARB =
+        (PFNATTRIBARRAY)wglGetProcAddress("glEnableVertexAttribArrayARB");
+    p_glDisableVertexAttribArrayARB =
+        (PFNATTRIBARRAY)wglGetProcAddress("glDisableVertexAttribArrayARB");
+    s_vp = has_ext(ext, "GL_ARB_vertex_program") && p_glGenProgramsARB && p_glBindProgramARB
+           && p_glProgramStringARB && p_glProgramLocalParameter4fvARB && p_glVertexAttribPointerARB
+           && p_glEnableVertexAttribArrayARB && p_glDisableVertexAttribArrayARB;
     s_depth_clamp = has_ext(ext, "GL_NV_depth_clamp") || has_ext(ext, "GL_ARB_depth_clamp");
     s_rect_tex = has_ext(ext, "GL_NV_texture_rectangle") || has_ext(ext, "GL_ARB_texture_rectangle")
                  || has_ext(ext, "GL_EXT_texture_rectangle");
@@ -245,7 +280,8 @@ static int gl_init(void)
         return 0;
     }
     fprintf(stderr, "  [NV2A-GL] pbuffer targets (format %d), depth clamp %s, rectangle "
-            "textures %s\n", s_pbuf_pf, s_depth_clamp ? "yes" : "no", s_rect_tex ? "yes" : "no");
+            "textures %s, vertex programs %s\n", s_pbuf_pf, s_depth_clamp ? "yes" : "no",
+            s_rect_tex ? "yes" : "no", s_vp ? "ARB" : "CPU");
     s_failed = 0;
     s_inited = 1;
     s_stats_tick = GetTickCount();
@@ -735,6 +771,347 @@ static int apply_state(const Nv2aRenderState *rs, const GlTarget *t)
     return 1;
 }
 
+/* ---- the title's vertex programs (phase G2) -------------------------------
+ * nv2a_d3d9_vs11.c translates a program once (registers by value, the
+ * screen-to-clip epilogue with OpenGL's depth); its vs_1_1 tokens map one to
+ * one onto ARB_vertex_program text: r# -> R#, v# -> vertex.attrib[#], c# ->
+ * program.local[#], oPos/oFog/oD#/oT# -> result.*. Programs it refuses, and
+ * all without ARB_vertex_program, run on the CPU path. RECOMP_NV2A_GL_VP=0
+ * keeps everything on the CPU (diagnosis). */
+
+typedef struct {
+    uint32_t hash, start;
+    GLuint prog;
+    Nv2aVs11Info info;
+    int failed;
+    uint64_t last_use;
+} GlVp;
+
+#define VP_CACHE 256
+static GlVp s_vpc[VP_CACHE];
+static int s_vp_on = -1;
+static uint32_t s_vp_made, s_vp_refused, s_vp_draws, s_vp_cpu_draws;
+
+static uint32_t tok_regtype(uint32_t t)
+{
+    return ((t >> 28) & 7) | ((t >> 8) & 0x18);
+}
+
+static void vp_reg(char *b, size_t n, uint32_t t)
+{
+    uint32_t num = t & 0x7FF;
+    switch (tok_regtype(t)) {
+    case 0:  snprintf(b, n, "R%u", num); break;
+    case 1:  snprintf(b, n, "vertex.attrib[%u]", num); break;
+    case 2:  snprintf(b, n, "c[%u]", num); break;
+    case 3:  snprintf(b, n, "A0"); break;
+    case 4:  snprintf(b, n, num == 0 ? "result.position" : num == 1 ? "result.fogcoord"
+                                                                    : "result.pointsize"); break;
+    case 5:  snprintf(b, n, num == 0 ? "result.color.primary" : "result.color.secondary"); break;
+    case 6:  snprintf(b, n, "result.texcoord[%u]", num); break;
+    default: snprintf(b, n, "R0"); break;
+    }
+}
+
+static void vp_dst(char *b, size_t n, uint32_t t)
+{
+    uint32_t m = (t >> 16) & 0xF;
+    size_t l;
+    vp_reg(b, n, t);
+    if (m != 0xF) {
+        l = strlen(b);
+        snprintf(b + l, n - l, ".%s%s%s%s", (m & 1) ? "x" : "", (m & 2) ? "y" : "",
+                 (m & 4) ? "z" : "", (m & 8) ? "w" : "");
+    }
+}
+
+static void vp_src(char *b, size_t n, uint32_t t, int scalar)
+{
+    static const char sw[] = "xyzw";
+    uint32_t swz = (t >> 16) & 0xFF;
+    size_t l;
+    char r[40];
+    vp_reg(r, sizeof r, t);
+    snprintf(b, n, "%s%s", ((t >> 24) & 0xF) == 1 ? "-" : "", r);
+    l = strlen(b);
+    if (scalar)
+        snprintf(b + l, n - l, ".%c", sw[swz & 3]);
+    else if (swz != 0xE4)
+        snprintf(b + l, n - l, ".%c%c%c%c", sw[swz & 3], sw[(swz >> 2) & 3], sw[(swz >> 4) & 3],
+                 sw[(swz >> 6) & 3]);
+}
+
+/* !!ARBvp1.0 text for a vs_1_1 token stream; 0 when it holds something
+ * this does not know. */
+static int vp_text(const uint32_t *tok, uint32_t ntok, uint32_t nconst, char *out, size_t cap)
+{
+    size_t len = 0;
+    uint32_t i = 1, temps = 0, k;
+    int arl = 0;
+    char d[48], a[48], b2[48], c3[48];
+
+#define PUT(...) do { int w_ = snprintf(out + len, cap - len, __VA_ARGS__); \
+        if (w_ < 0 || (size_t)w_ >= cap - len) return 0; len += (size_t)w_; } while (0)
+    for (k = 1; k < ntok; k++)
+        if ((tok[k] & 0x80000000u) && tok_regtype(tok[k]) == 0)
+            temps |= 1u << (tok[k] & 0xF);
+    PUT("!!ARBvp1.0\n");
+    for (k = 0; k < 12; k++)
+        if (temps & (1u << k))
+            PUT("TEMP R%u;\n", k);
+    PUT("PARAM c[%u] = { program.local[0..%u] };\n", nconst, nconst - 1);
+    for (k = 1; k < ntok; k++)
+        if (tok[k] == 1 && k + 1 < ntok && tok_regtype(tok[k + 1]) == 3)
+            arl = 1;
+    if (arl)
+        PUT("ADDRESS A0;\n");
+    while (i < ntok && tok[i] != 0x0000FFFFu) {
+        uint32_t op = tok[i] & 0xFFFF, ns;
+        const char *name;
+        int scalar = 0;
+        if (op == 31) {                         /* dcl usage, register */
+            i += 3;
+            continue;
+        }
+        switch (op) {
+        case 1:  name = "MOV"; ns = 1; break;
+        case 2:  name = "ADD"; ns = 2; break;
+        case 4:  name = "MAD"; ns = 3; break;
+        case 5:  name = "MUL"; ns = 2; break;
+        case 6:  name = "RCP"; ns = 1; scalar = 1; break;
+        case 7:  name = "RSQ"; ns = 1; scalar = 1; break;
+        case 8:  name = "DP3"; ns = 2; break;
+        case 9:  name = "DP4"; ns = 2; break;
+        case 10: name = "MIN"; ns = 2; break;
+        case 11: name = "MAX"; ns = 2; break;
+        case 12: name = "SLT"; ns = 2; break;
+        case 13: name = "SGE"; ns = 2; break;
+        case 16: name = "LIT"; ns = 1; break;
+        case 17: name = "DST"; ns = 2; break;
+        case 78: name = "EXP"; ns = 1; scalar = 1; break;
+        case 79: name = "LOG"; ns = 1; scalar = 1; break;
+        default: return 0;
+        }
+        if (i + 1 + ns >= ntok)
+            return 0;
+        if (op == 1 && tok_regtype(tok[i + 1]) == 3) {
+            name = "ARL";
+            scalar = 1;
+        }
+        vp_dst(d, sizeof d, tok[i + 1]);
+        vp_src(a, sizeof a, tok[i + 2], scalar);
+        if (ns == 1) {
+            PUT("%s %s, %s;\n", name, d, a);
+        } else {
+            vp_src(b2, sizeof b2, tok[i + 3], 0);
+            if (ns == 2) {
+                PUT("%s %s, %s, %s;\n", name, d, a, b2);
+            } else {
+                vp_src(c3, sizeof c3, tok[i + 4], 0);
+                PUT("%s %s, %s, %s, %s;\n", name, d, a, b2, c3);
+            }
+        }
+        i += 2 + ns;
+    }
+    PUT("END\n");
+#undef PUT
+    return 1;
+}
+
+static GlVp *vp_get(const Nv2aGpuDraw *d)
+{
+    static uint32_t tok[NV2A_VS11_MAX_TOKENS];
+    static char text[48 * 1024];
+    uint32_t h, i, victim = 0;
+    uint64_t oldest = ~0ull;
+    static uint64_t clock;
+    GlVp *e;
+
+    if (s_vp_on < 0) {
+        const char *v = getenv("RECOMP_NV2A_GL_VP");
+        s_vp_on = s_vp && !(v && v[0] == '0');
+    }
+    if (!s_vp_on)
+        return NULL;
+    h = nv2a_vs11_hash(d->xf.program, NV2A_GPU_PROGRAM_SLOTS, d->xf.program_start);
+    if (!h)
+        return NULL;
+    for (i = 0; i < VP_CACHE; i++) {
+        e = &s_vpc[i];
+        if ((e->prog || e->failed) && e->hash == h && e->start == d->xf.program_start) {
+            e->last_use = ++clock;
+            return e->failed ? NULL : e;
+        }
+        if (!e->prog && !e->failed) {
+            victim = i;
+            oldest = 0;
+        } else if (oldest && e->last_use < oldest) {
+            oldest = e->last_use;
+            victim = i;
+        }
+    }
+    e = &s_vpc[victim];
+    if (e->prog)
+        p_glDeleteProgramsARB(1, &e->prog);
+    memset(e, 0, sizeof *e);
+    e->hash = h;
+    e->start = d->xf.program_start;
+    e->last_use = ++clock;
+    if (!nv2a_vs11_translate_ex(d->xf.program, NV2A_GPU_PROGRAM_SLOTS, d->xf.program_start, tok,
+                                NV2A_VS11_MAX_TOKENS, &e->info, NV2A_VS11_GL_DEPTH)
+        || !vp_text(tok, e->info.ntok, e->info.c_tex + 1, text, sizeof text)) {
+        e->failed = 1;
+        if (s_vp_refused++ < 16)
+            fprintf(stderr, "  [NV2A-GL] vertex program %08X stays on the CPU: %s\n", h,
+                    e->info.fail ? e->info.fail : "token not converted");
+        return NULL;
+    }
+    while (glGetError() != GL_NO_ERROR)
+        ;
+    p_glGenProgramsARB(1, &e->prog);
+    p_glBindProgramARB(GL_VERTEX_PROGRAM_ARB, e->prog);
+    p_glProgramStringARB(GL_VERTEX_PROGRAM_ARB, GL_PROGRAM_FORMAT_ASCII_ARB, (GLsizei)strlen(text),
+                         text);
+    if (glGetError() != GL_NO_ERROR) {
+        GLint pos = -1;
+        glGetIntegerv(GL_PROGRAM_ERROR_POSITION_ARB, &pos);
+        if (s_vp_refused++ < 16)
+            fprintf(stderr, "  [NV2A-GL] vertex program %08X refused by the driver at %d: %s\n",
+                    h, pos, (const char *)glGetString(GL_PROGRAM_ERROR_STRING_ARB));
+        p_glDeleteProgramsARB(1, &e->prog);
+        e->prog = 0;
+        e->failed = 1;
+        return NULL;
+    }
+    s_vp_made++;
+    return e;
+}
+
+/* The inputs `mask` reads as float4s, vertex after vertex (from d->first). */
+static float *pack_inputs(const Nv2aGpuDraw *d, uint32_t mask, uint32_t *stride)
+{
+    static float *buf;
+    static size_t cap;
+    uint32_t na = 0, i, k;
+    size_t need;
+    float *o;
+
+    for (i = 0; i < 16; i++)
+        if (mask & (1u << i))
+            na++;
+    *stride = 16 * na;
+    need = (size_t)d->vertex_count * na * 4;
+    if (need > cap) {
+        float *nb = (float *)realloc(buf, need * sizeof(float));
+        if (!nb)
+            return NULL;
+        buf = nb;
+        cap = need;
+    }
+    o = buf;
+    for (k = 0; k < d->vertex_count; k++)
+        for (i = 0; i < 16; i++) {
+            const Nv2aGpuAttr *at = &d->attr[i];
+            if (!(mask & (1u << i)))
+                continue;
+            if (at->data && (size_t)k * at->stride + nv2a_gpu_attr_bytes(at->type, at->size)
+                                <= at->span)
+                nv2a_gpu_attr_decode(at->type, at->size, at->data + (size_t)k * at->stride, o);
+            else
+                memcpy(o, at->current, 16);
+            o += 4;
+        }
+    return buf;
+}
+
+/* The batch's primitive as a triangle list of indices into the packed
+ * vertices (0 = d->first); 0 for points and lines. */
+static uint32_t build_indices(const Nv2aGpuDraw *d, uint32_t **out)
+{
+    static uint32_t *idx;
+    static uint32_t cap;
+    const uint32_t *I = d->indices;
+    uint32_t c = d->index_count, f = d->first, vc = d->vertex_count, k, m = 0;
+    uint32_t need = 3 * c + 6;
+
+    if (need > cap) {
+        uint32_t *n32 = (uint32_t *)realloc(idx, need * sizeof(uint32_t));
+        if (!n32)
+            return 0;
+        idx = n32;
+        cap = need;
+    }
+#define TRI(a, b, e) do { uint32_t i0 = I[a] - f, i1 = I[b] - f, i2 = I[e] - f; \
+        if (i0 < vc && i1 < vc && i2 < vc) { idx[m++] = i0; idx[m++] = i1; idx[m++] = i2; } \
+    } while (0)
+    switch (d->primitive) {
+    case 5:  for (k = 0; k + 2 < c; k += 3) TRI(k, k + 1, k + 2); break;
+    case 6:  for (k = 0; k + 2 < c; k++)
+                 if (k & 1) TRI(k + 1, k, k + 2); else TRI(k, k + 1, k + 2);
+             break;
+    case 7: case 10: for (k = 1; k + 1 < c; k++) TRI(0, k, k + 1); break;
+    case 8:  for (k = 0; k + 3 < c; k += 4) { TRI(k, k + 1, k + 2); TRI(k, k + 2, k + 3); }
+             break;
+    case 9:  for (k = 0; k + 3 < c; k += 2) { TRI(k, k + 1, k + 3); TRI(k, k + 3, k + 2); }
+             break;
+    default: return 0;
+    }
+#undef TRI
+    *out = idx;
+    return m;
+}
+
+/* Draw `d` through its vertex program; 0 when it must take the CPU path. */
+static int draw_vp(const Nv2aGpuDraw *d, const Nv2aGpuSurface *s, const GlTarget *t, float su,
+                   float sv)
+{
+    GlVp *vp;
+    uint32_t *idx = NULL, n, stride, i, k;
+    float *v, sx, sy, zmax;
+    GLfloat cv[4];
+
+    if (d->xf.mode != NV2A_GPU_XF_PROGRAM || !d->xf.program || (vp = vp_get(d)) == NULL)
+        return 0;
+    n = build_indices(d, &idx);
+    if (!n)
+        return 1;                               /* nothing drawn either way */
+    v = pack_inputs(d, vp->info.inputs, &stride);
+    if (!v)
+        return 0;
+    sx = s->aa_sx ? (float)s->aa_sx : 1.0f;
+    sy = s->aa_sy ? (float)s->aa_sy : 1.0f;
+    zmax = s->zeta_format == 1 ? 65535.0f : s->zeta_format == 2 ? 16777215.0f : 1.0f;
+    glEnable(GL_VERTEX_PROGRAM_ARB);
+    p_glBindProgramARB(GL_VERTEX_PROGRAM_ARB, vp->prog);
+    for (i = 0; i < vp->info.cmap_n; i++)
+        p_glProgramLocalParameter4fvARB(GL_VERTEX_PROGRAM_ARB, i, d->xf.constants[vp->info.cmap[i]]);
+    /* screen to clip for this pbuffer (row 0 at the bottom), the depth clamp
+     * flag, OpenGL's z; then the scale of oT0 for the bound texture */
+    cv[0] = 2.0f * sx / (float)t->pw;
+    cv[1] = 2.0f * sy / (float)t->ph;
+    cv[2] = 1.0f / zmax;
+    cv[3] = (d->state && d->state->depth_clip == 0) ? 1.0f : 0.0f;
+    p_glProgramLocalParameter4fvARB(GL_VERTEX_PROGRAM_ARB, vp->info.c_conv, cv);
+    cv[0] = -1.0f; cv[1] = -1.0f; cv[2] = 2.0f; cv[3] = 0.0f;
+    p_glProgramLocalParameter4fvARB(GL_VERTEX_PROGRAM_ARB, vp->info.c_conv + 1, cv);
+    cv[0] = su; cv[1] = sv; cv[2] = 1.0f; cv[3] = 1.0f;
+    p_glProgramLocalParameter4fvARB(GL_VERTEX_PROGRAM_ARB, vp->info.c_tex, cv);
+    for (i = 0, k = 0; i < 16; i++)
+        if (vp->info.inputs & (1u << i)) {
+            p_glVertexAttribPointerARB(i, 4, GL_FLOAT, GL_FALSE, (GLsizei)stride, v + 4 * k);
+            p_glEnableVertexAttribArrayARB(i);
+            k++;
+        }
+    glDrawElements(GL_TRIANGLES, (GLsizei)n, GL_UNSIGNED_INT, idx);
+    for (i = 0; i < 16; i++)
+        if (vp->info.inputs & (1u << i))
+            p_glDisableVertexAttribArrayARB(i);
+    glDisable(GL_VERTEX_PROGRAM_ARB);
+    s_vp_draws++;
+    s_tris += n / 3;
+    return 1;
+}
+
 /* ---- the back end ---------------------------------------------------------- */
 
 static void gl_clear(const Nv2aGpuSurface *s, const Nv2aRenderState *rs, const Nv2aGpuClear *c)
@@ -798,15 +1175,11 @@ static void gl_draw(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     sx = s->aa_sx ? (float)s->aa_sx : 1.0f;
     sy = s->aa_sy ? (float)s->aa_sy : 1.0f;
     zmax = s->zeta_format == 1 ? 65535.0f : s->zeta_format == 2 ? 16777215.0f : 1.0f;
-    memset(&st, 0, sizeof st);
-    n = nv2a_d3d9_build_triangles(d, sx, sy, zmax, buf, cap, &st);
-    s_tris += n / 3;
-    if (!n || !target_draw_on(t) || !apply_state(d->state, t))
+    if (!target_draw_on(t) || !apply_state(d->state, t))
         return;
     target = bind_stage0(d, t, &su, &sv);
     textured = target != 0;
     if (!target) {
-        /* no texture: a white one, so constants and scales still apply */
         glBindTexture(GL_TEXTURE_2D, lit_texture());
         target = GL_TEXTURE_2D;
     }
@@ -815,6 +1188,15 @@ static void gl_draw(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
         glDisable(GL_TEXTURE_RECTANGLE);
     glEnable(target);
     stage0_env(d, textured);
+    if (draw_vp(d, s, t, su, sv))
+        return;
+    if (d->xf.mode == NV2A_GPU_XF_PROGRAM)
+        s_vp_cpu_draws++;
+    memset(&st, 0, sizeof st);
+    n = nv2a_d3d9_build_triangles(d, sx, sy, zmax, buf, cap, &st);
+    s_tris += n / 3;
+    if (!n)
+        return;
     glBegin(GL_TRIANGLES);
     for (i = 0; i < n; i++) {
         const Nv2aD3d9Vtx *v = &buf[i];
@@ -843,11 +1225,13 @@ static void stats(void)
         return;
     fprintf(stderr, "  [NV2A-GL] 10 s: %u flips, %u clears, %u draws, %u triangles, %u targets; "
             "textures: %u textured draws, %u decodes, %u sampled a GPU target, %u shadow maps "
-            "lit, combiners approximated in %u draws\n", s_flips, s_clears, s_draws, s_tris,
-            s_num_targets, s_tex_draws, s_decodes, s_rt_samples, s_shadow_lit, s_rc_approx);
+            "lit, combiners approximated in %u draws; vertex programs: %u draws on the GPU, %u on the "
+            "CPU, %u made, %u refused\n", s_flips, s_clears, s_draws, s_tris,
+            s_num_targets, s_tex_draws, s_decodes, s_rt_samples, s_shadow_lit, s_rc_approx,
+            s_vp_draws, s_vp_cpu_draws, s_vp_made, s_vp_refused);
     s_stats_tick = now;
     s_flips = s_clears = s_draws = s_tris = s_tex_draws = s_decodes = s_rt_samples = 0;
-    s_shadow_lit = s_rc_approx = 0;
+    s_shadow_lit = s_rc_approx = s_vp_draws = s_vp_cpu_draws = 0;
 }
 
 /* Show the swap's framebuffer (else the last draw's surface, else the

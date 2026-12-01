@@ -62,6 +62,8 @@ typedef struct {
     int           wmap[14];         /* this slot: ... -> r# written */
     uint32_t      taken;            /* D3D9 temps in use */
     int           s_tex;            /* oT0 staging, -1 when oT0 is direct */
+    int           s_tex_init;       /* its prologue register (a read before any
+                                     * write), -1 when every component is written */
     int           scratch[4];       /* scratch temps, taken per slot */
     uint32_t      busy;             /* D3D9 temps holding live values in this slot */
     int           cidx[192];        /* NV2A constant -> D3D9 c#, -1 unused */
@@ -69,6 +71,7 @@ typedef struct {
     int8_t        rreg[136][14];    /* per slot: rmap */
     int8_t        wreg[136][14];    /* per slot: wmap */
     Nv2aVs11Info *info;
+    uint32_t      flags;            /* NV2A_VS11_* */
 } Ctx;
 
 static void put(Ctx *c, uint32_t t)
@@ -491,13 +494,21 @@ uint32_t nv2a_vs11_translate(const uint32_t (*program)[4], uint32_t slots,
                              uint32_t start, uint32_t *tok, uint32_t cap,
                              Nv2aVs11Info *info)
 {
+    return nv2a_vs11_translate_ex(program, slots, start, tok, cap, info, 0);
+}
+
+uint32_t nv2a_vs11_translate_ex(const uint32_t (*program)[4], uint32_t slots,
+                                uint32_t start, uint32_t *tok, uint32_t cap,
+                                Nv2aVs11Info *info, uint32_t flags)
+{
     Ctx c;
     uint32_t s, end = 0, h = 2166136261u, used_temps = 0, writes_t0 = 0;
     int i, found = 0;
 
     memset(info, 0, sizeof *info);
     memset(&c, 0, sizeof c);
-    c.tok = tok; c.cap = cap; c.info = info; c.s_tex = -1;
+    c.tok = tok; c.cap = cap; c.info = info; c.s_tex = -1; c.flags = flags;
+    c.s_tex_init = -1;
     for (i = 0; i < 4; i++) c.scratch[i] = -1;
     for (i = 0; i < 192; i++) c.cidx[i] = -1;
 
@@ -680,6 +691,8 @@ uint32_t nv2a_vs11_translate(const uint32_t (*program)[4], uint32_t slots,
             sreg[v] = (int16_t)r;
             if (szero[v])
                 c.taken |= 1u << r;              /* zeroed in the prologue */
+            if (szero[v] && stemp[v] == 13)
+                c.s_tex_init = r;
             for (q = sf[v] < 0 ? 0 : sf[v]; q <= sl[v] && q < len; q++)
                 c.slot_busy[q] |= 1u << r;
         }
@@ -716,6 +729,14 @@ uint32_t nv2a_vs11_translate(const uint32_t (*program)[4], uint32_t slots,
                 Dst d = temp_dst(i, 0xF);
                 instr(&c, OP_MOV, &d, &zero, 1);
             }
+        if (c.s_tex_init >= 0) {
+            /* an NV2A output starts as (0, 0, 0, 1): q of a program that
+             * writes only s and t is 1 (c[c_tex].w is 1) */
+            Dst d = temp_dst(c.s_tex_init, 8);
+            Src one;
+            one.type = RT_CONST; one.num = info->c_tex; one.swz = swz_rep(3); one.neg = 0;
+            instr(&c, OP_MOV, &d, &one, 1);
+        }
     }
     for (s = start; s <= end && !info->fail; s++) {
         int k;
@@ -773,8 +794,17 @@ uint32_t nv2a_vs11_translate(const uint32_t (*program)[4], uint32_t slots,
         m[2] = temp_src(p, swz_rep(2));
         instr(&c, OP_MAD, &d, m, 3);
         o.mask = 4;
-        m[0] = temp_src(p, SWZ_XYZW);
-        instr(&c, OP_MOV, &o, m, 1);                      /* oPos.z (c_conv1.z is 0) */
+        if (c.flags & NV2A_VS11_GL_DEPTH) {
+            /* OpenGL clips z to [-w, w]: oPos.z = 2 z - w (c_conv1.z is 2) */
+            m[0] = temp_src(p, swz_rep(2));
+            m[1].type = RT_CONST; m[1].num = info->c_conv + 1; m[1].swz = swz_rep(2); m[1].neg = 0;
+            m[2] = temp_src(p, swz_rep(3));
+            m[2].neg = 1;
+            instr(&c, OP_MAD, &o, m, 3);
+        } else {
+            m[0] = temp_src(p, SWZ_XYZW);
+            instr(&c, OP_MOV, &o, m, 1);                  /* oPos.z (c_conv1.z is 0) */
+        }
         o.mask = 8;
         m[0] = temp_src(p, SWZ_XYZW);
         instr(&c, OP_MOV, &o, m, 1);                      /* oPos.w = P.w */
