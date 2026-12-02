@@ -266,6 +266,13 @@ static int gl_init(void)
         (PFNATTRIBARRAY)wglGetProcAddress("glDisableVertexAttribArrayARB");
     p_glVertexAttrib4fvARB = (PFNATTRIB4FV)wglGetProcAddress("glVertexAttrib4fvARB");
     s_attr_bgra = has_ext(ext, "GL_EXT_vertex_array_bgra") || has_ext(ext, "GL_ARB_vertex_array_bgra");
+    /* RECOMP_NV2A_GL_NO_BGRA_EXT=1: force the no-extension path (diagnosis on a GPU that
+     * does have the extension) */
+    {
+        const char *e = getenv("RECOMP_NV2A_GL_NO_BGRA_EXT");
+        if (e && e[0] == '1')
+            s_attr_bgra = 0;
+    }
     s_vp = has_ext(ext, "GL_ARB_vertex_program") && p_glGenProgramsARB && p_glBindProgramARB
            && p_glProgramStringARB && p_glProgramLocalParameter4fvARB && p_glVertexAttribPointerARB
            && p_glEnableVertexAttribArrayARB && p_glDisableVertexAttribArrayARB
@@ -840,6 +847,7 @@ typedef struct {
     Nv2aVs11Info info;
     int failed;
     uint64_t last_use;
+    uint32_t bgra;                /* bit i: input v[i] is D3DCOLOR without BGRA ext; x<->z swapped */
 } GlVp;
 
 #define VP_CACHE 256
@@ -884,7 +892,7 @@ static void vp_dst(char *b, size_t n, uint32_t t)
     }
 }
 
-static void vp_src(char *b, size_t n, uint32_t t, int scalar)
+static void vp_src(char *b, size_t n, uint32_t t, int scalar, uint32_t bgra)
 {
     static const char sw[] = "xyzw";
     uint32_t swz = (t >> 16) & 0xFF;
@@ -893,16 +901,30 @@ static void vp_src(char *b, size_t n, uint32_t t, int scalar)
     vp_reg(r, sizeof r, t);
     snprintf(b, n, "%s%s", ((t >> 24) & 0xF) == 1 ? "-" : "", r);
     l = strlen(b);
-    if (scalar)
+    /* When reading an input register and the draw's bgra mask has its bit set,
+     * OpenGL delivers B,G,R,A as x,y,z,w. Swap x and z textually so the
+     * program sees R,G,B,A without requiring an extra temporary (the GeForce4
+     * has only 12). */
+    if ((tok_regtype(t) == 1) && (bgra & (1u << (t & 0x7FF)))) {
+        static const char cmap[] = "zyxw";
+        if (scalar)
+            snprintf(b + l, n - l, ".%c", cmap[swz & 3]);
+        else                                    /* .xyzw too: it becomes .zyxw */
+            snprintf(b + l, n - l, ".%c%c%c%c", cmap[swz & 3], cmap[(swz >> 2) & 3],
+                     cmap[(swz >> 4) & 3], cmap[(swz >> 6) & 3]);
+    } else if (scalar) {
         snprintf(b + l, n - l, ".%c", sw[swz & 3]);
-    else if (swz != 0xE4)
+    } else if (swz != 0xE4) {
         snprintf(b + l, n - l, ".%c%c%c%c", sw[swz & 3], sw[(swz >> 2) & 3], sw[(swz >> 4) & 3],
                  sw[(swz >> 6) & 3]);
+    }
 }
 
 /* !!ARBvp1.0 text for a vs_1_1 token stream; 0 when it holds something
- * this does not know. */
-static int vp_text(const uint32_t *tok, uint32_t ntok, uint32_t nconst, char *out, size_t cap)
+ * this does not know. `bgra`: bit i set means input v[i] arrives with x and
+ * z swapped (D3DCOLOR read without GL_EXT/ARB_vertex_array_bgra). */
+static int vp_text(const uint32_t *tok, uint32_t ntok, uint32_t nconst, char *out, size_t cap,
+                   uint32_t bgra)
 {
     size_t len = 0;
     uint32_t i = 1, temps = 0, k;
@@ -965,15 +987,15 @@ static int vp_text(const uint32_t *tok, uint32_t ntok, uint32_t nconst, char *ou
             scalar = 1;
         }
         vp_dst(d, sizeof d, tok[i + 1]);
-        vp_src(a, sizeof a, tok[i + 2], scalar);
+        vp_src(a, sizeof a, tok[i + 2], scalar, bgra);
         if (ns == 1) {
             PUT("%s %s, %s;\n", name, d, a);
         } else {
-            vp_src(b2, sizeof b2, tok[i + 3], 0);
+            vp_src(b2, sizeof b2, tok[i + 3], 0, bgra);
             if (ns == 2) {
                 PUT("%s %s, %s, %s;\n", name, d, a, b2);
             } else {
-                vp_src(c3, sizeof c3, tok[i + 4], 0);
+                vp_src(c3, sizeof c3, tok[i + 4], 0, bgra);
                 PUT("%s %s, %s, %s, %s;\n", name, d, a, b2, c3);
             }
         }
@@ -984,11 +1006,13 @@ static int vp_text(const uint32_t *tok, uint32_t ntok, uint32_t nconst, char *ou
     return 1;
 }
 
+static uint32_t bgra_inputs(const Nv2aGpuDraw *d);
+
 static GlVp *vp_lookup(const Nv2aGpuDraw *d)
 {
     static uint32_t tok[NV2A_VS11_MAX_TOKENS];
     static char text[48 * 1024];
-    uint32_t h, i, victim = 0;
+    uint32_t h, i, victim = 0, bgra;
     uint64_t oldest = ~0ull;
     static uint64_t clock;
     GlVp *e;
@@ -1002,9 +1026,11 @@ static GlVp *vp_lookup(const Nv2aGpuDraw *d)
     h = nv2a_vs11_hash(d->xf.program, NV2A_GPU_PROGRAM_SLOTS, d->xf.program_start);
     if (!h)
         return NULL;
+    bgra = bgra_inputs(d);
     for (i = 0; i < VP_CACHE; i++) {
         e = &s_vpc[i];
-        if ((e->prog || e->failed) && e->hash == h && e->start == d->xf.program_start) {
+        if ((e->prog || e->failed) && e->hash == h && e->start == d->xf.program_start
+            && e->bgra == bgra) {
             e->last_use = ++clock;
             return e->failed ? NULL : e;
         }
@@ -1022,10 +1048,11 @@ static GlVp *vp_lookup(const Nv2aGpuDraw *d)
     memset(e, 0, sizeof *e);
     e->hash = h;
     e->start = d->xf.program_start;
+    e->bgra = bgra;
     e->last_use = ++clock;
     if (!nv2a_vs11_translate_ex(d->xf.program, NV2A_GPU_PROGRAM_SLOTS, d->xf.program_start, tok,
                                 NV2A_VS11_MAX_TOKENS, &e->info, NV2A_VS11_GL_DEPTH)
-        || !vp_text(tok, e->info.ntok, e->info.c_tex + 1, text, sizeof text)) {
+        || !vp_text(tok, e->info.ntok, e->info.c_tex + 1, text, sizeof text, bgra)) {
         e->failed = 1;
         if (s_vp_refused++ < 16)
             fprintf(stderr, "  [NV2A-GL] vertex program %08X stays on the CPU: %s\n", h,
@@ -1126,10 +1153,12 @@ static GlVp *vp_get(const Nv2aGpuDraw *d)
 
 /* The inputs OpenGL can read from the guest's arrays as they are: float,
  * normalised unsigned byte, signed short (normalised or not), D3DCOLOR (B,G,R,A
- * bytes, where the driver reads that order), with every vertex of the batch
- * inside the array. Packed 11:11:10 goes through pack_inputs; an input with no
- * array is a constant attribute (draw_vp). RECOMP_NV2A_GL_
- * NATIVE_ATTRS=0 decodes everything on the CPU (diagnosis). */
+ * bytes, where the driver reads that order when GL_EXT/ARB_vertex_array_bgra
+ * is present; otherwise size 4 GL_UNSIGNED_BYTE gives B,G,R,A as x,y,z,w so
+ * the vertex program swaps x and z). Every vertex of the batch inside the
+ * array. Packed 11:11:10 goes through pack_inputs; an input with no array is
+ * a constant attribute (draw_vp). RECOMP_NV2A_GL_NATIVE_ATTRS=0 decodes
+ * everything on the CPU (diagnosis). */
 static uint32_t native_inputs(const Nv2aGpuDraw *d, uint32_t mask)
 {
     static int on = -1;
@@ -1145,7 +1174,7 @@ static uint32_t native_inputs(const Nv2aGpuDraw *d, uint32_t mask)
         const Nv2aGpuAttr *at = &d->attr[i];
         if (!(mask & (1u << i)) || !at->data || !at->stride || at->size < 1 || at->size > 4
             || !(at->type == 1 || at->type == 2 || at->type == 4 || at->type == 5
-                 || (at->type == 0 && at->size == 4 && s_attr_bgra)))
+                 || (at->type == 0 && at->size == 4)))
             continue;
         if ((uint64_t)(d->vertex_count - 1) * at->stride + nv2a_gpu_attr_bytes(at->type, at->size)
             > at->span)
@@ -1153,6 +1182,22 @@ static uint32_t native_inputs(const Nv2aGpuDraw *d, uint32_t mask)
         r |= 1u << i;
     }
     return r;
+}
+
+/* Without vertex_array_bgra: the D3DCOLOR attributes read natively, which
+ * reach the program as B,G,R,A in x,y,z,w (the program swaps x and z). The
+ * mask keys the program; draw_vp checks the draw still agrees with it. */
+static uint32_t bgra_inputs(const Nv2aGpuDraw *d)
+{
+    uint32_t n, i, m = 0;
+
+    if (s_attr_bgra)
+        return 0;
+    n = native_inputs(d, 0xFFFFu);
+    for (i = 0; i < 16; i++)
+        if ((n & (1u << i)) && d->attr[i].type == 0)
+            m |= 1u << i;
+    return m;
 }
 
 /* The batch's primitive as a triangle list of indices into the packed
@@ -1207,6 +1252,8 @@ static int draw_vp(const Nv2aGpuDraw *d, const Nv2aGpuSurface *s, const GlTarget
     if (!n)
         return 1;                               /* nothing drawn either way */
     native = native_inputs(d, vp->info.inputs);
+    if (bgra_inputs(d) != vp->bgra)
+        return 0;                               /* colours swapped differently: CPU path */
     for (i = 0, konst = 0; i < 16; i++)
         if ((vp->info.inputs & (1u << i)) && !d->attr[i].data)
             konst |= 1u << i;
@@ -1240,7 +1287,8 @@ static int draw_vp(const Nv2aGpuDraw *d, const Nv2aGpuSurface *s, const GlTarget
                  * (0, 0, 0, 1) as the NV2A does */
                 ty = at->type == 2 ? GL_FLOAT
                      : at->type == 4 || at->type == 0 ? GL_UNSIGNED_BYTE : GL_SHORT;
-                p_glVertexAttribPointerARB(i, at->type == 0 ? GL_BGRA : (GLint)at->size, ty,
+                p_glVertexAttribPointerARB(i, at->type == 0 && s_attr_bgra ? GL_BGRA : (GLint)at->size,
+                                           ty,
                                            at->type == 0 || at->type == 1 || at->type == 4
                                                ? GL_TRUE : GL_FALSE,
                                            (GLsizei)at->stride, at->data);

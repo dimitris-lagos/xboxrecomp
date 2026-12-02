@@ -12,6 +12,8 @@
  *     with texel coordinates;
  *   - culls back faces with the guest's winding;
  *   - runs a vertex program with relative constant reads (c[a0.x + n]);
+ *   - runs a 2-slot MOV program with a D3DCOLOR attribute and swaps x/z when
+ *     the BGRA extension is unavailable;
  *   - flips without a window.
  *
  * The back end is used through its vtable: nv2a_gpu_backend_register() and
@@ -189,7 +191,7 @@ static void check(const char *what, int ok)
 
 int main(void)
 {
-    const Nv2aGpuBackend *b = nv2a_gl_backend();
+    const Nv2aGpuBackend *b;
     static uint32_t px[64 * 48];
     static const float white[4] = { 1, 1, 1, 1 }, red[4] = { 1, 0, 0, 1 };
     Nv2aGpuSurface s1 = surface(0x1000, 0x2000, 64, 48), s2 = surface(0x9000, 0, 64, 48);
@@ -199,6 +201,10 @@ int main(void)
     uint32_t i;
     int ok;
 
+    /* the GeForce3/4 path: D3DCOLOR without vertex_array_bgra (read before
+     * the back end initialises) */
+    _putenv("RECOMP_NV2A_GL_NO_BGRA_EXT=1");
+    b = nv2a_gl_backend();
     c = clear_of(0xF3, 0xFF336699u, 0, 0, 64, 48);
     b->clear(&s1, NULL, &c);
     if (nv2a_gl_read_surface(0x1000, 0, 0, 64, 48, px) != 0) {
@@ -329,6 +335,57 @@ int main(void)
             printf("  inside 0x%08X (expected 0xFFFF00FF) outside 0x%08X\n", px[25 * 64 + 30],
                    px[5 * 64 + 5]);
         check("vertex program with relative constant reads (ARB_vertex_program)", ok);
+    }
+
+    {
+        /* A 2-slot MOV program: MOV oPos, v0; MOV oD0, v3 (final). Attribute 3
+         * is a D3DCOLOR array; without GL_EXT/ARB_vertex_array_bgra the bytes
+         * arrive as B,G,R,A -> x,y,z,w and the back end swaps x and z in the
+         * generated ARB text. 0xFF0000FF is blue (B=A=0xFF, R=G=0x00); red
+         * would mean the swap was omitted. */
+        static uint32_t prog[NV2A_GPU_PROGRAM_SLOTS][4];
+        static float consts[NV2A_GPU_CONSTANTS][4];
+        static const uint32_t idx[4] = { 0, 1, 2, 3 };
+        Nv2aRenderState rs;
+        static const uint32_t color[4] = { 0xFF0000FFu, 0xFF0000FFu, 0xFF0000FFu, 0xFF0000FFu };
+        memset(prog, 0, sizeof prog);
+        set_field(prog[0], 1, 21, 4, 1);       /* MAC MOV oPos, v0 */
+        set_field(prog[0], 2, 26, 2, 2);
+        set_field(prog[0], 1, 9, 4, 0);
+        set_field(prog[0], 1, 0, 8, 0x1B);
+        set_field(prog[0], 3, 12, 4, 0xF);
+        set_field(prog[0], 3, 11, 1, 1);
+        set_field(prog[0], 3, 3, 8, 0);
+        set_field(prog[1], 1, 21, 4, 1);       /* MAC MOV oD0, v3 (final) */
+        set_field(prog[1], 2, 26, 2, 2);
+        set_field(prog[1], 1, 9, 4, 3);
+        set_field(prog[1], 1, 0, 8, 0x1B);
+        set_field(prog[1], 3, 12, 4, 0xF);
+        set_field(prog[1], 3, 11, 1, 1);
+        set_field(prog[1], 3, 3, 8, 3);
+        set_field(prog[1], 3, 0, 1, 1);
+        memset(consts, 0, sizeof consts);
+        quad(&d, pos, NULL, 10, 10, 50, 40, white);
+        memset(&rs, 0, sizeof rs);
+        rs.color_mask = 0x01010101u;
+        d.state = &rs;
+        d.indices = idx;
+        d.attr[0].current[3] = 1.0f;
+        d.attr[3].type = 0; d.attr[3].size = 4; d.attr[3].stride = 4;
+        d.attr[3].data = (const uint8_t *)color; d.attr[3].span = 16;
+        d.xf.mode = NV2A_GPU_XF_PROGRAM;
+        d.xf.program = (const uint32_t (*)[4])prog;
+        d.xf.program_start = 0;
+        d.xf.constants = (const float (*)[4])consts;
+        c = clear_of(0xF0, 0xFF000000u, 0, 0, 64, 48);
+        b->clear(&s2, NULL, &c);
+        b->draw(&s2, &d);
+        nv2a_gl_read_surface(0x9000, 0, 0, 64, 48, px);
+        ok = px[25 * 64 + 30] == 0xFF0000FFu && px[5 * 64 + 5] == 0xFF000000u;
+        if (!ok)
+            printf("  inside 0x%08X (expected 0xFF0000FF) outside 0x%08X\n", px[25 * 64 + 30],
+                   px[5 * 64 + 5]);
+        check("vertex program with D3DCOLOR attribute (no BGRA ext)", ok);
     }
 
     {
