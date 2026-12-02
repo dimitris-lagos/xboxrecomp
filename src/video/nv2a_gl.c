@@ -104,6 +104,7 @@ typedef void (APIENTRY *PFNPROGRAMSTRING)(GLenum, GLenum, GLsizei, const void *)
 typedef void (APIENTRY *PFNPROGRAMLOCAL4FV)(GLenum, GLuint, const GLfloat *);
 typedef void (APIENTRY *PFNATTRIBPOINTER)(GLuint, GLint, GLenum, GLboolean, GLsizei, const void *);
 typedef void (APIENTRY *PFNATTRIBARRAY)(GLuint);
+typedef void (APIENTRY *PFNATTRIB4FV)(GLuint, const GLfloat *);
 typedef void (APIENTRY *PFNACTIVETEX)(GLenum);
 
 static PFNCHOOSEPF        p_wglChoosePixelFormatARB;
@@ -123,6 +124,8 @@ static PFNPROGRAMLOCAL4FV p_glProgramLocalParameter4fvARB;
 static PFNATTRIBPOINTER   p_glVertexAttribPointerARB;
 static PFNATTRIBARRAY     p_glEnableVertexAttribArrayARB;
 static PFNATTRIBARRAY     p_glDisableVertexAttribArrayARB;
+static PFNATTRIB4FV      p_glVertexAttrib4fvARB;
+static int s_attr_bgra;                 /* EXT/ARB_vertex_array_bgra: D3DCOLOR read as it is */
 static int s_vp;                        /* ARB_vertex_program usable */
 static PFNACTIVETEX       p_glActiveTextureARB;
 static int s_fp;                        /* ARB_fragment_program usable */
@@ -261,9 +264,12 @@ static int gl_init(void)
         (PFNATTRIBARRAY)wglGetProcAddress("glEnableVertexAttribArrayARB");
     p_glDisableVertexAttribArrayARB =
         (PFNATTRIBARRAY)wglGetProcAddress("glDisableVertexAttribArrayARB");
+    p_glVertexAttrib4fvARB = (PFNATTRIB4FV)wglGetProcAddress("glVertexAttrib4fvARB");
+    s_attr_bgra = has_ext(ext, "GL_EXT_vertex_array_bgra") || has_ext(ext, "GL_ARB_vertex_array_bgra");
     s_vp = has_ext(ext, "GL_ARB_vertex_program") && p_glGenProgramsARB && p_glBindProgramARB
            && p_glProgramStringARB && p_glProgramLocalParameter4fvARB && p_glVertexAttribPointerARB
-           && p_glEnableVertexAttribArrayARB && p_glDisableVertexAttribArrayARB;
+           && p_glEnableVertexAttribArrayARB && p_glDisableVertexAttribArrayARB
+           && p_glVertexAttrib4fvARB;
     p_glActiveTextureARB = (PFNACTIVETEX)wglGetProcAddress("glActiveTextureARB");
     s_fp = s_vp && p_glActiveTextureARB && has_ext(ext, "GL_ARB_fragment_program");
     s_depth_clamp = has_ext(ext, "GL_NV_depth_clamp") || has_ext(ext, "GL_ARB_depth_clamp");
@@ -1057,6 +1063,8 @@ static float *pack_inputs(const Nv2aGpuDraw *d, uint32_t mask, uint32_t *stride)
             na++;
     *stride = 16 * na;
     need = (size_t)d->vertex_count * na * 4;
+    if (!need)
+        need = 4;                               /* every input read in place */
     if (need > cap) {
         float *nb = (float *)realloc(buf, need * sizeof(float));
         if (!nb)
@@ -1078,6 +1086,37 @@ static float *pack_inputs(const Nv2aGpuDraw *d, uint32_t mask, uint32_t *stride)
             o += 4;
         }
     return buf;
+}
+
+/* The inputs OpenGL can read from the guest's arrays as they are: float,
+ * normalised unsigned byte, signed short (normalised or not), D3DCOLOR (B,G,R,A
+ * bytes, where the driver reads that order), with every vertex of the batch
+ * inside the array. Packed 11:11:10 goes through pack_inputs; an input with no
+ * array is a constant attribute (draw_vp). RECOMP_NV2A_GL_
+ * NATIVE_ATTRS=0 decodes everything on the CPU (diagnosis). */
+static uint32_t native_inputs(const Nv2aGpuDraw *d, uint32_t mask)
+{
+    static int on = -1;
+    uint32_t i, r = 0;
+
+    if (on < 0) {
+        const char *e = getenv("RECOMP_NV2A_GL_NATIVE_ATTRS");
+        on = !(e && e[0] == '0');
+    }
+    if (!on || !d->vertex_count)
+        return 0;
+    for (i = 0; i < 16; i++) {
+        const Nv2aGpuAttr *at = &d->attr[i];
+        if (!(mask & (1u << i)) || !at->data || !at->stride || at->size < 1 || at->size > 4
+            || !(at->type == 1 || at->type == 2 || at->type == 4 || at->type == 5
+                 || (at->type == 0 && at->size == 4 && s_attr_bgra)))
+            continue;
+        if ((uint64_t)(d->vertex_count - 1) * at->stride + nv2a_gpu_attr_bytes(at->type, at->size)
+            > at->span)
+            continue;
+        r |= 1u << i;
+    }
+    return r;
 }
 
 /* The batch's primitive as a triangle list of indices into the packed
@@ -1122,7 +1161,7 @@ static int draw_vp(const Nv2aGpuDraw *d, const Nv2aGpuSurface *s, const GlTarget
                    float sv)
 {
     GlVp *vp;
-    uint32_t *idx = NULL, n, stride, i, k;
+    uint32_t *idx = NULL, n, stride, i, k, native, konst;
     float *v, sx, sy, zmax;
     GLfloat cv[4];
 
@@ -1131,7 +1170,11 @@ static int draw_vp(const Nv2aGpuDraw *d, const Nv2aGpuSurface *s, const GlTarget
     n = build_indices(d, &idx);
     if (!n)
         return 1;                               /* nothing drawn either way */
-    v = pack_inputs(d, vp->info.inputs, &stride);
+    native = native_inputs(d, vp->info.inputs);
+    for (i = 0, konst = 0; i < 16; i++)
+        if ((vp->info.inputs & (1u << i)) && !d->attr[i].data)
+            konst |= 1u << i;
+    v = pack_inputs(d, vp->info.inputs & ~native & ~konst, &stride);
     if (!v)
         return 0;
     sx = s->aa_sx ? (float)s->aa_sx : 1.0f;
@@ -1154,9 +1197,25 @@ static int draw_vp(const Nv2aGpuDraw *d, const Nv2aGpuSurface *s, const GlTarget
     p_glProgramLocalParameter4fvARB(GL_VERTEX_PROGRAM_ARB, vp->info.c_tex, cv);
     for (i = 0, k = 0; i < 16; i++)
         if (vp->info.inputs & (1u << i)) {
-            p_glVertexAttribPointerARB(i, 4, GL_FLOAT, GL_FALSE, (GLsizei)stride, v + 4 * k);
-            p_glEnableVertexAttribArrayARB(i);
-            k++;
+            const Nv2aGpuAttr *at = &d->attr[i];
+            GLenum ty;
+            if (native & (1u << i)) {
+                /* the guest's own bytes; GL fills missing components with
+                 * (0, 0, 0, 1) as the NV2A does */
+                ty = at->type == 2 ? GL_FLOAT
+                     : at->type == 4 || at->type == 0 ? GL_UNSIGNED_BYTE : GL_SHORT;
+                p_glVertexAttribPointerARB(i, at->type == 0 ? GL_BGRA : (GLint)at->size, ty,
+                                           at->type == 0 || at->type == 1 || at->type == 4
+                                               ? GL_TRUE : GL_FALSE,
+                                           (GLsizei)at->stride, at->data);
+                p_glEnableVertexAttribArrayARB(i);
+            } else if (konst & (1u << i)) {
+                p_glVertexAttrib4fvARB(i, at->current);  /* every vertex reads it */
+            } else {
+                p_glVertexAttribPointerARB(i, 4, GL_FLOAT, GL_FALSE, (GLsizei)stride, v + 4 * k);
+                p_glEnableVertexAttribArrayARB(i);
+                k++;
+            }
         }
     glDrawElements(GL_TRIANGLES, (GLsizei)n, GL_UNSIGNED_INT, idx);
     for (i = 0; i < 16; i++)
