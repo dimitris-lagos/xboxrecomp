@@ -396,11 +396,23 @@ static GlTarget *target_get(const Nv2aGpuSurface *s)
         t = &s_targets[i];
         if (t->color_va != s->color_va)
             continue;
-        if (t->pw >= w && t->ph >= h && t->zeta_va == s->zeta_va
-            && t->zeta_format == s->zeta_format) {
+        if (t->pw >= w && t->ph >= h) {
+            /* Every pbuffer has depth and stencil: a title that points the
+             * same colour surface at another (or no) zeta buffer, or draws a
+             * smaller part of it, keeps its pixels. The zeta address only
+             * says whether depth applies now. */
             if (w > t->width) t->width = w;
             if (h > t->height) t->height = h;
+            t->zeta_va = s->zeta_va;
+            t->zeta_format = s->zeta_format;
             return t;
+        }
+        {
+            static uint32_t told;
+            if (told++ < 12)
+                fprintf(stderr, "  [NV2A-GL] target %08X recreated: %ux%u zeta %08X/%u -> %ux%u "
+                        "zeta %08X/%u (pixels lost)\n", t->color_va, t->pw, t->ph, t->zeta_va,
+                        t->zeta_format, w, h, s->zeta_va, s->zeta_format);
         }
         target_release(t);                      /* grown: pixels are lost */
         if (!target_create(t, w, h))
@@ -575,6 +587,23 @@ static GLenum bind_stage_tex(const Nv2aGpuTexture *tx, const GlTarget *cur, floa
         GlTarget *src = &s_targets[k];
         if (src->color_va != tx->offset || src == cur || !src->pb)
             continue;
+        {
+            /* RECOMP_NV2A_GL_RT_LIT=<hex address>: that target reads white
+             * where it is sampled (diagnosis: is a target's content what
+             * darkens a surface?) */
+            static int rt_lit = -1;
+            static unsigned long rt_va;
+            if (rt_lit < 0) {
+                const char *e = getenv("RECOMP_NV2A_GL_RT_LIT");
+                rt_lit = e != NULL;
+                rt_va = e ? strtoul(e, NULL, 16) : 0;
+            }
+            if (rt_lit && src->color_va == (uint32_t)rt_va) {
+                glBindTexture(GL_TEXTURE_2D, lit_texture());
+                target = GL_TEXTURE_2D;
+                break;
+            }
+        }
         /* A guest surface drawn on the GPU: its pbuffer's image. */
         glBindTexture(GL_TEXTURE_2D, src->tex);
         if (!src->bound) {
@@ -888,6 +917,10 @@ static int vp_text(const uint32_t *tok, uint32_t ntok, uint32_t nconst, char *ou
         PUT("ADDRESS A0;\n");
     /* outputs the program may not write: oD1 (0, 0, 0, 1), oFog 0 */
     PUT("MOV result.color.secondary, outdef;\nMOV result.fogcoord, outdef.x;\n");
+    /* texture coordinates the program leaves unwritten are (0, 0, 0, 1), as
+     * the NV2A's outputs start: q is 1 for a projective lookup */
+    for (k = 0; k < 4; k++)
+        PUT("MOV result.texcoord[%u], outdef;\n", k);
     while (i < ntok && tok[i] != 0x0000FFFFu) {
         uint32_t op = tok[i] & 0xFFFF, ns;
         const char *name;
@@ -1152,6 +1185,7 @@ typedef struct {
     Nv2aCombiner rc;                    /* factors and final constants zeroed */
     uint8_t kind[4];
     uint32_t fog;                       /* fog mode | NV2A_RCFP_FOG_ON, or 0 */
+    uint32_t index;                     /* order made, for RECOMP_NV2A_GL_FP_MARK */
     GLuint prog;
     int failed;
     uint64_t last_use;
@@ -1161,6 +1195,7 @@ typedef struct {
 static GlFp s_fpc[FP_CACHE];
 static int s_fp_on = -1;
 static uint32_t s_fp_made, s_fp_refused, s_fp_draws, s_fp_approx_modes;
+static uint32_t s_last_fp;              /* the last combiner program bound */
 
 static GlFp *fp_get(const Nv2aCombiner *rc, const uint8_t kind[4], uint32_t fog)
 {
@@ -1218,7 +1253,7 @@ static GlFp *fp_get(const Nv2aCombiner *rc, const uint8_t kind[4], uint32_t fog)
         e->failed = 1;
         return NULL;
     }
-    s_fp_made++;
+    e->index = s_fp_made++;
     return e;
 }
 
@@ -1265,8 +1300,45 @@ static int fp_begin(const Nv2aGpuDraw *d, const GlTarget *cur)
     fp = fp_get(d->combiner, kind, fog);
     if (!fp)
         return 0;
+    {
+        /* RECOMP_NV2A_GL_FP_MARK=a-b: draws through programs a..b (in the
+         * order made) come out magenta; each program made is logged with its
+         * stages (diagnosis: find a surface's combiners). */
+        static int mark = -1;
+        static uint32_t lo, hi;
+        static GLuint magenta;
+        static uint32_t logged;
+        if (mark < 0) {
+            const char *e = getenv("RECOMP_NV2A_GL_FP_MARK");
+            mark = e != NULL && sscanf(e, "%u-%u", &lo, &hi) == 2;
+        }
+        if (mark && logged <= fp->index && logged < 256) {
+            const Nv2aCombiner *rc = d->combiner;
+            logged = fp->index + 1;
+            fprintf(stderr, "  [NV2A-GL] combiner program %u: control %08X stages %08X final %08X/%08X "
+                    "fog %X; t0 %02X %ux%u kind %u, t1 %02X %ux%u kind %u, t2 %02X kind %u, t3 %02X "
+                    "kind %u -> %08X; t1 at %08X\n", fp->index, rc->control, rc->stage_program,
+                    rc->final0, rc->final1, fog, d->tex[0].color, d->tex[0].width, d->tex[0].height,
+                    kind[0], d->tex[1].color, d->tex[1].width, d->tex[1].height, kind[1],
+                    d->tex[2].color, kind[2], d->tex[3].color, kind[3], cur->color_va,
+                    d->tex[1].offset);
+        }
+        if (mark && fp->index >= lo && fp->index <= hi) {
+            static const char txt[] = "!!ARBfp1.0\nMOV result.color, {1, 0, 1, 1};\nEND\n";
+            if (!magenta) {
+                p_glGenProgramsARB(1, &magenta);
+                p_glBindProgramARB(GL_FRAGMENT_PROGRAM_ARB, magenta);
+                p_glProgramStringARB(GL_FRAGMENT_PROGRAM_ARB, GL_PROGRAM_FORMAT_ASCII_ARB,
+                                     (GLsizei)(sizeof txt - 1), txt);
+            }
+            glEnable(GL_FRAGMENT_PROGRAM_ARB);
+            p_glBindProgramARB(GL_FRAGMENT_PROGRAM_ARB, magenta);
+            return 1;
+        }
+    }
     glEnable(GL_FRAGMENT_PROGRAM_ARB);
     p_glBindProgramARB(GL_FRAGMENT_PROGRAM_ARB, fp->prog);
+    s_last_fp = fp->index;
     {
         float p0 = 0.0f, p1 = 0.0f;
         uint32_t fogc = d->regs ? d->regs[0x02A8 / 4] : 0;      /* SET_FOG_COLOR */
@@ -1289,6 +1361,34 @@ static void fp_end(int on)
 }
 
 /* ---- the back end ---------------------------------------------------------- */
+
+/* RECOMP_NV2A_GL_TRACE=<hex address>[:frame]: every clear and draw into that
+ * target during that frame (default 2000), with its state and the target's
+ * centre pixel after it (diagnosis). */
+static int trace_on(uint32_t va)
+{
+    static int on = -1;
+    static unsigned long tva, tframe = 2000;
+    static uint32_t lines;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_NV2A_GL_TRACE");
+        on = e != NULL;
+        if (e) {
+            char *end;
+            tva = strtoul(e, &end, 16);
+            if (*end == ':')
+                tframe = strtoul(end + 1, NULL, 10);
+        }
+    }
+    return on && va == (uint32_t)tva && s_frame_no == tframe && lines++ < 400;
+}
+
+static uint32_t centre_pixel(const GlTarget *t)
+{
+    uint32_t c = 0;
+    glReadPixels((GLint)(t->width / 2), (GLint)(t->height / 2), 1, 1, GL_BGRA, GL_UNSIGNED_BYTE, &c);
+    return c;
+}
 
 static void gl_clear(const Nv2aGpuSurface *s, const Nv2aRenderState *rs, const Nv2aGpuClear *c)
 {
@@ -1323,6 +1423,26 @@ static void gl_clear(const Nv2aGpuSurface *s, const Nv2aRenderState *rs, const N
     if (bits)
         glClear(bits);
     glDisable(GL_SCISSOR_TEST);
+    if (trace_on(s->color_va))
+        fprintf(stderr, "  [GL-TRACE] clear flags %02X argb %08X z/s %08X rect %u,%u-%u,%u zeta %08X "
+                "-> centre %08X\n", c->flags, c->argb, c->zstencil, c->x0, c->y0, c->x1, c->y1,
+                s->zeta_va, centre_pixel(t));
+}
+
+static void trace_draw(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d, const GlTarget *t,
+                       const char *path, int fp)
+{
+    const Nv2aRenderState *r = d->state;
+    if (!trace_on(s->color_va))
+        return;
+    fprintf(stderr, "  [GL-TRACE] draw %s prim %u idx %u fp %d#%u zeta %08X; depth %u/%X/w%u blend %u "
+            "%X/%X/%X mask %08X atest %u/%X/%u stencil %u; tex %08X %08X %08X %08X -> centre %08X\n",
+            path, d->primitive, d->index_count, fp, s_last_fp, s->zeta_va,
+            r ? r->depth_test_enable : 0, r ? r->depth_func : 0, r ? r->depth_write : 0,
+            r ? r->blend_enable : 0, r ? r->blend_src : 0, r ? r->blend_dst : 0, r ? r->blend_eq : 0,
+            r ? r->color_mask : 0, r ? r->alpha_test_enable : 0, r ? r->alpha_func : 0,
+            r ? r->alpha_ref : 0, r ? r->stencil_enable : 0, d->tex[0].offset, d->tex[1].offset,
+            d->tex[2].offset, d->tex[3].offset, centre_pixel(t));
 }
 
 static void gl_draw(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
@@ -1334,7 +1454,7 @@ static void gl_draw(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     uint32_t n, need, i;
     float sx, sy, zmax, su, sv;
     GLenum target;
-    int textured, use_fp;
+    int textured, use_fp, magenta = 0;
 
     if (!s || !d || (t = target_get(s)) == NULL)
         return;
@@ -1371,10 +1491,31 @@ static void gl_draw(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     }
     if (draw_vp(d, s, t, su, sv)) {
         fp_end(use_fp);
+        trace_draw(s, d, t, "vp", use_fp);
         return;
     }
     if (d->xf.mode == NV2A_GPU_XF_PROGRAM)
         s_vp_cpu_draws++;
+    {
+        /* RECOMP_NV2A_GL_MARK_CPU=1: program draws left on the CPU path
+         * come out magenta (diagnosis) */
+        static int mark = -1;
+        if (mark < 0) {
+            const char *e = getenv("RECOMP_NV2A_GL_MARK_CPU");
+            mark = e && e[0] == '1';
+        }
+        magenta = mark && d->xf.mode == NV2A_GPU_XF_PROGRAM;
+        if (magenta) {
+            fp_end(use_fp);
+            use_fp = 0;
+            glDisable(GL_TEXTURE_2D);
+            if (s_rect_tex)
+                glDisable(GL_TEXTURE_RECTANGLE);
+            glDisable(GL_BLEND);
+            glDisable(GL_ALPHA_TEST);
+            glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+        }
+    }
     memset(&st, 0, sizeof st);
     n = nv2a_d3d9_build_triangles(d, sx, sy, zmax, buf, cap, &st);
     s_tris += n / 3;
@@ -1386,13 +1527,17 @@ static void gl_draw(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     for (i = 0; i < n; i++) {
         const Nv2aD3d9Vtx *v = &buf[i];
         float w = v->rhw > 0.0f ? 1.0f / v->rhw : 1.0f;
-        glColor4ub((GLubyte)(v->diffuse >> 16), (GLubyte)(v->diffuse >> 8), (GLubyte)v->diffuse,
-                   (GLubyte)(v->diffuse >> 24));
+        if (magenta)
+            glColor4ub(255, 0, 255, 255);
+        else
+            glColor4ub((GLubyte)(v->diffuse >> 16), (GLubyte)(v->diffuse >> 8), (GLubyte)v->diffuse,
+                       (GLubyte)(v->diffuse >> 24));
         glTexCoord2f(v->u * su, v->v * sv);
         glVertex4f(v->x * w, v->y * w, v->z * w, w);
     }
     glEnd();
     fp_end(use_fp);
+    trace_draw(s, d, t, "cpu", use_fp);
 }
 
 static GlTarget *find_target(uint32_t va)

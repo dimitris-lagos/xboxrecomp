@@ -128,10 +128,16 @@ size_t nv2a_rcfp_text(const Nv2aCombiner *rc, const uint8_t kind[4], uint32_t fo
     for (i = 0; i < 4; i++) {
         static const char *const tgt[] = { "", "2D", "RECT", "3D", "CUBE" };
         switch (kind[i]) {
-        case NV2A_RCFP_2D: case NV2A_RCFP_RECT: case NV2A_RCFP_3D: case NV2A_RCFP_CUBE:
+        case NV2A_RCFP_2D: case NV2A_RCFP_RECT: case NV2A_RCFP_3D: case NV2A_RCFP_CUBE: {
+            /* PROJECT2D / PROJECT3D (modes 1, 2) divide by q; a cube map
+             * looks up its direction as it is */
+            uint32_t mode = (rc->stage_program >> (5 * i)) & 0x1F;
+            int proj = (mode == 1 || mode == 2) && kind[i] != NV2A_RCFP_CUBE;
             put(&b, "MUL X, fragment.texcoord[%u], K[%u];\n", i, 19 + i);
-            put(&b, "TEX R%u, X, texture[%u], %s;\n", 8 + i, i, tgt[kind[i]]);
+            put(&b, "%s R%u, X, texture[%u], %s;\n", proj ? "TXP" : "TEX", 8 + i, i,
+                tgt[kind[i]]);
             break;
+        }
         case NV2A_RCFP_TEXCOORD:
             put(&b, "MOV R%u, fragment.texcoord[%u];\n", 8 + i, i);
             break;
