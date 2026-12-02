@@ -984,7 +984,7 @@ static int vp_text(const uint32_t *tok, uint32_t ntok, uint32_t nconst, char *ou
     return 1;
 }
 
-static GlVp *vp_get(const Nv2aGpuDraw *d)
+static GlVp *vp_lookup(const Nv2aGpuDraw *d)
 {
     static uint32_t tok[NV2A_VS11_MAX_TOKENS];
     static char text[48 * 1024];
@@ -1107,6 +1107,21 @@ static float *pack_inputs(const Nv2aGpuDraw *d, uint32_t mask, uint32_t *stride)
             o += 4;
         }
     return buf;
+}
+
+/* The draw's program: the last draw's when no state method (the program and
+ * its start among them) changed in between, else a cache lookup (hashing
+ * the program's slots). */
+static GlVp *vp_get(const Nv2aGpuDraw *d)
+{
+    static uint32_t gen;
+    static GlVp *last;
+
+    if (d->state_gen && d->state_gen == gen)
+        return last;
+    last = vp_lookup(d);
+    gen = d->state_gen;
+    return last;
 }
 
 /* The inputs OpenGL can read from the guest's arrays as they are: float,
@@ -1377,7 +1392,21 @@ static int fp_begin(const Nv2aGpuDraw *d, const GlTarget *cur)
     has_vp = d->xf.mode == NV2A_GPU_XF_PROGRAM && vp_will_run(d);
     fog = (has_vp && d->regs && d->regs[0x02A4 / 4]) ? (d->regs[0x029C / 4] & 0xFFFF) | NV2A_RCFP_FOG_ON
                                                       : 0;
-    fp = fp_get(d->combiner, kind, fog);
+    {
+        /* the last draw's program when no state method changed in between
+         * and the stages are sampled the same way */
+        static uint32_t gen, last_fog;
+        static uint8_t last_kind[4];
+        static GlFp *last;
+        if (d->state_gen && d->state_gen == gen && fog == last_fog && !memcmp(kind, last_kind, 4)) {
+            fp = last;
+        } else {
+            fp = last = fp_get(d->combiner, kind, fog);
+            gen = d->state_gen;
+            last_fog = fog;
+            memcpy(last_kind, kind, 4);
+        }
+    }
     if (!fp)
         return 0;
     {
