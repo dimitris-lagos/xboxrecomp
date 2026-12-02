@@ -52,6 +52,49 @@ static void set_field(uint32_t *ins, int dw, int lo, int width, uint32_t v)
     ins[dw] = (ins[dw] & ~m) | ((v << lo) & m);
 }
 
+/* a0 = v9.x; oPos = v0; R0 = c[a0 + 100]; oD0 = R0 + c[5] (final). With
+ * v9 = 2, c[102] red and c[5] blue the quad is magenta; c[100] is green, so
+ * an a0 of 0 draws cyan. */
+static void relative_program(uint32_t (*prog)[4], float (*consts)[4])
+{
+    memset(prog, 0, 4 * 4 * sizeof(uint32_t));
+    set_field(prog[0], 1, 21, 4, 13);       /* MAC ARL a0, v9.x */
+    set_field(prog[0], 2, 26, 2, 2);
+    set_field(prog[0], 1, 9, 4, 9);
+    set_field(prog[0], 3, 3, 8, 0xFF);
+    set_field(prog[1], 1, 21, 4, 1);        /* MAC MOV oPos, v0 */
+    set_field(prog[1], 2, 26, 2, 2);
+    set_field(prog[1], 1, 9, 4, 0);
+    set_field(prog[1], 1, 0, 8, 0x1B);
+    set_field(prog[1], 3, 12, 4, 0xF);
+    set_field(prog[1], 3, 11, 1, 1);
+    set_field(prog[1], 3, 3, 8, 0);
+    set_field(prog[2], 1, 21, 4, 1);        /* MAC MOV R0, c[a0 + 100] */
+    set_field(prog[2], 2, 26, 2, 3);
+    set_field(prog[2], 1, 13, 8, 100);
+    set_field(prog[2], 3, 1, 1, 1);         /* relative */
+    set_field(prog[2], 1, 0, 8, 0x1B);
+    set_field(prog[2], 3, 20, 4, 0);
+    set_field(prog[2], 3, 24, 4, 0xF);
+    set_field(prog[2], 3, 3, 8, 0xFF);
+    set_field(prog[3], 1, 21, 4, 3);        /* MAC ADD oD0, R0, c[5] (final) */
+    set_field(prog[3], 2, 26, 2, 1);
+    set_field(prog[3], 2, 28, 4, 0);
+    set_field(prog[3], 1, 0, 8, 0x1B);
+    set_field(prog[3], 3, 28, 2, 3);
+    set_field(prog[3], 1, 13, 8, 5);
+    set_field(prog[3], 2, 2, 8, 0x1B);
+    set_field(prog[3], 3, 12, 4, 0xF);
+    set_field(prog[3], 3, 11, 1, 1);
+    set_field(prog[3], 3, 3, 8, 3);
+    set_field(prog[3], 3, 0, 1, 1);
+    memset(consts, 0, 192 * 4 * sizeof(float));
+    consts[100][1] = 1.0f; consts[100][3] = 1.0f;
+    consts[101][3] = 1.0f;
+    consts[102][0] = 1.0f; consts[102][3] = 1.0f;
+    consts[5][2] = 1.0f;
+}
+
 /* The one back end symbol the D3D9 file calls back (registering itself);
  * this test registers the vtable through nv2a_d3d9_backend() instead. */
 void nv2a_gpu_backend_register(const Nv2aGpuBackend *b) { (void)b; }
@@ -866,6 +909,60 @@ int main(void)
         }
         printf("%s: vertex program with all temps as vs_1_1 (registers by value)\n",
                ok ? "PASS" : "FAIL");
+        s_fail |= !ok;
+    }
+
+    /* ---- vertex programs: relative constant reads c[a0.x + n] ------------ */
+    {
+        static uint32_t prog[NV2A_GPU_PROGRAM_SLOTS][4];
+        static float consts[NV2A_GPU_CONSTANTS][4];
+        static const float verts[12] = { 10,10,0,  50,10,0,  50,40,0,  10,40,0 };
+        static const uint32_t idx[4] = { 0, 1, 2, 3 };
+        static uint32_t px[64 * 48];
+        uint32_t tok[NV2A_VS11_MAX_TOKENS];
+        Nv2aVs11Info info;
+        Nv2aRenderState rs;
+        Nv2aGpuDraw d;
+        Nv2aGpuSurface surf;
+        Nv2aGpuClear clr;
+        int ok;
+
+        memset(prog, 0, sizeof prog);
+        relative_program(prog, consts);
+        ok = nv2a_vs11_translate((const uint32_t (*)[4])prog, NV2A_GPU_PROGRAM_SLOTS, 0, tok,
+                                 NV2A_VS11_MAX_TOKENS, &info) != 0
+             && info.rel_lo == 100 && info.rel_n == 92;
+        if (!ok)
+            printf("vs11 relative: translation failed (%s), window %u+%u\n",
+                   info.fail ? info.fail : "-", info.rel_lo, info.rel_n);
+        if (ok) {
+            memset(&rs, 0, sizeof rs);
+            rs.color_mask = 0x01010101u;
+            memset(&d, 0, sizeof d);
+            d.primitive = 8;
+            d.indices = idx; d.index_count = 4; d.first = 0; d.vertex_count = 4;
+            d.attr[0].type = 2; d.attr[0].size = 3; d.attr[0].stride = 12;
+            d.attr[0].data = (const uint8_t *)verts; d.attr[0].span = sizeof verts;
+            d.attr[0].current[3] = 1.0f;
+            d.attr[9].current[0] = 2.0f; d.attr[9].current[3] = 1.0f;     /* a0 = 2 */
+            d.xf.mode = NV2A_GPU_XF_PROGRAM;
+            d.xf.program = (const uint32_t (*)[4])prog;
+            d.xf.program_start = 0;
+            d.xf.constants = (const float (*)[4])consts;
+            d.state = &rs;
+            nv2a_d3d9_set_vs_enabled(1);
+            surf = make_surface(0x7000, 0, 0, 64, 48);
+            clr = make_clear(0xF0, 0xFF000000, 0, 0, 64, 48);
+            b->clear(&surf, NULL, &clr);
+            b->draw(&surf, &d);
+            if (nv2a_d3d9_read_surface(0x7000, 0, 0, 64, 48, px) != 0
+                || px[25 * 64 + 30] != 0xFFFF00FFu || px[5 * 64 + 5] != 0xFF000000u) {
+                printf("vs11 relative: inside 0x%08X (expected 0xFFFF00FF), outside 0x%08X\n",
+                       px[25 * 64 + 30], px[5 * 64 + 5]);
+                ok = 0;
+            }
+        }
+        printf("%s: vertex program with relative constant reads as vs_1_1\n", ok ? "PASS" : "FAIL");
         s_fail |= !ok;
     }
 

@@ -9,8 +9,8 @@
  * check the tokens anywhere.
  *
  * What a vs_1_1 shader cannot hold is refused (info.fail says why) and the
- * caller draws through the CPU interpreter instead: relative constant
- * addressing, constant writes, more values live at once than the 12 vs_1_1
+ * caller draws through the CPU interpreter instead: relative constant reads
+ * whose window (below) does not fit, constant writes, more values live at once than the 12 vs_1_1
  * temporaries hold (registers go to values, not to NV2A temps: a temp
  * rewritten with a new value may move, and values that never meet share a
  * register; oPos (R12) and the translator's scratch registers included),
@@ -46,6 +46,11 @@ typedef struct {
     uint32_t    instructions;  /* arithmetic instructions emitted */
     uint32_t    length;        /* NV2A slots translated */
     uint32_t    hash;          /* of those slots and the start slot */
+    /* Relative reads c[a0.x + n]: NV2A constants rel_lo .. rel_lo+rel_n-1 sit
+     * in c[0 .. rel_n-1] in order, so a0 indexes them as on the NV2A (an index
+     * outside the window reads what the D3D/GL program reads there). rel_n is
+     * 0 when the program reads none relatively. */
+    uint32_t    rel_lo, rel_n;
     const char *fail;          /* NULL when translated */
 } Nv2aVs11Info;
 

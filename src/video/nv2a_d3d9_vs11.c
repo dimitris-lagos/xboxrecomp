@@ -46,7 +46,9 @@ static uint32_t d3d_mask(uint32_t m)
 }
 
 typedef struct {
-    uint32_t type, num, swz, neg;   /* swz: D3D order, 2 bits per x y z w */
+    uint32_t type, num, swz, neg;   /* swz: D3D order, 2 bits per x y z w;
+                                     * neg bit 0 negates, bit 1 (SRC_REL) reads
+                                     * c[a0.x + num] */
 } Src;
 
 typedef struct {
@@ -108,10 +110,12 @@ static uint32_t tok_dst(const Dst *d)
     return 0x80000000u | regtype(d->type) | (d->mask << 16) | d->num;
 }
 
+#define SRC_REL 2u
+
 static uint32_t tok_src(const Src *s)
 {
     return 0x80000000u | regtype(s->type) | s->num | (s->swz << 16)
-         | (s->neg ? (1u << 24) : 0u);
+         | ((s->neg & 1u) ? (1u << 24) : 0u) | ((s->neg & SRC_REL) ? (1u << 13) : 0u);
 }
 
 static void instr(Ctx *c, uint32_t op, const Dst *d, const Src *s, int ns)
@@ -172,6 +176,8 @@ static Src src_of(Ctx *c, const uint32_t *ins, int which)
         uint32_t ci = field(ins, 1, 13, 8);
         s.type = RT_CONST;
         s.num = (uint32_t)c->cidx[ci < 192 ? ci : 0u];
+        if (field(ins, 3, 1, 1))
+            s.neg |= SRC_REL;           /* c[a0.x + ci]: an offset into the window */
     }
     return s;
 }
@@ -193,14 +199,15 @@ static void fix_ports(Ctx *c, Src *s, int ns, int *next_scratch)
     for (i = 1; i < ns; i++) {
         for (j = 0; j < i; j++) {
             if ((s[i].type == RT_CONST || s[i].type == RT_INPUT)
-                && s[j].type == s[i].type && s[j].num != s[i].num) {
+                && s[j].type == s[i].type
+                && (s[j].num != s[i].num || (s[j].neg & SRC_REL) != (s[i].neg & SRC_REL))) {
                 int r = scratch(c, (*next_scratch)++ & 3);
                 Dst d;
                 Src m = s[i];
                 if (r < 0)
                     return;
                 m.swz = SWZ_XYZW;
-                m.neg = 0;
+                m.neg &= SRC_REL;
                 d = temp_dst(r, 0xF);
                 instr(c, OP_MOV, &d, &m, 1);
                 s[i].type = RT_TEMP;
@@ -503,6 +510,8 @@ uint32_t nv2a_vs11_translate_ex(const uint32_t (*program)[4], uint32_t slots,
 {
     Ctx c;
     uint32_t s, end = 0, h = 2166136261u, used_temps = 0, writes_t0 = 0;
+    uint32_t rel_lo = 192, rel_hi = 0, nused = 0;
+    uint8_t used_order[192];
     int i, found = 0;
 
     memset(info, 0, sizeof *info);
@@ -531,18 +540,13 @@ uint32_t nv2a_vs11_translate_ex(const uint32_t (*program)[4], uint32_t slots,
                 info->inputs |= 1u << field(ins, 1, 9, 4);
             } else {
                 uint32_t ci = field(ins, 1, 13, 8);
-                if (field(ins, 3, 1, 1)) {
-                    info->fail = "relative constant addressing";
-                    return 0;
-                }
                 if (ci >= 192) ci = 0;
-                if (c.cidx[ci] < 0) {
-                    if (info->cmap_n >= 93) {
-                        info->fail = "more than 93 constants";
-                        return 0;
-                    }
-                    c.cidx[ci] = (int)info->cmap_n;
-                    info->cmap[info->cmap_n++] = (uint8_t)ci;
+                if (field(ins, 3, 1, 1)) {
+                    if (ci < rel_lo) rel_lo = ci;
+                    if (ci > rel_hi) rel_hi = ci;
+                } else if (c.cidx[ci] == -1) {
+                    c.cidx[ci] = -2;                    /* read; mapped below */
+                    used_order[nused++] = (uint8_t)ci;
                 }
             }
         }
@@ -574,6 +578,48 @@ uint32_t nv2a_vs11_translate_ex(const uint32_t (*program)[4], uint32_t slots,
     }
     info->length = end - start + 1;
     info->hash = (h ^ start) * 16777619u;
+
+    /* Constants. Relative reads c[a0.x + n] need the NV2A constants they can
+     * reach in one run of D3D9 registers: a window from the lowest base read
+     * relatively, as long as the other constants still fit, mapped to c0 up
+     * (an index taken by a0 is not known before the draw; the window covers
+     * every index the 93 registers can). The other constants follow in the
+     * order first read. */
+    if (rel_lo < 192) {
+        uint32_t wlen = 192 - rel_lo < 93 ? 192 - rel_lo : 93, k, outside;
+        for (;; wlen--) {
+            for (k = 0, outside = 0; k < nused; k++)
+                if (used_order[k] < rel_lo || used_order[k] >= rel_lo + wlen)
+                    outside++;
+            if (wlen + outside <= 93)
+                break;
+        }
+        if (wlen < rel_hi - rel_lo + 1 || rel_hi - rel_lo > 63) {
+            info->fail = "relative constant window does not fit";
+            return 0;
+        }
+        for (k = 0; k < wlen; k++) {
+            c.cidx[rel_lo + k] = (int)k;
+            info->cmap[k] = (uint8_t)(rel_lo + k);
+        }
+        info->cmap_n = wlen;
+        info->rel_lo = rel_lo;
+        info->rel_n = wlen;
+    }
+    {
+        uint32_t k;
+        for (k = 0; k < nused; k++) {
+            uint32_t ci = used_order[k];
+            if (c.cidx[ci] >= 0)
+                continue;                           /* inside the window */
+            if (info->cmap_n >= 93) {
+                info->fail = "more than 93 constants";
+                return 0;
+            }
+            c.cidx[ci] = (int)info->cmap_n;
+            info->cmap[info->cmap_n++] = (uint8_t)ci;
+        }
+    }
 
     /* Temps by value. Component liveness, backwards over the slots, splits
      * each NV2A temp (R0..R12; R12 is oPos, read back by the viewport code

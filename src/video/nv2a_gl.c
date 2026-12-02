@@ -858,7 +858,11 @@ static void vp_reg(char *b, size_t n, uint32_t t)
     switch (tok_regtype(t)) {
     case 0:  snprintf(b, n, "R%u", num); break;
     case 1:  snprintf(b, n, "vertex.attrib[%u]", num); break;
-    case 2:  snprintf(b, n, "c[%u]", num); break;
+    case 2:  if (t & (1u << 13))                /* relative: c[a0.x + num] */
+                 snprintf(b, n, "c[A0.x + %u]", num);
+             else
+                 snprintf(b, n, "c[%u]", num);
+             break;
     case 3:  snprintf(b, n, "A0"); break;
     case 4:  snprintf(b, n, num == 0 ? "result.position" : num == 1 ? "result.fogcoord"
                                                                     : "result.pointsize"); break;
@@ -1026,6 +1030,23 @@ static GlVp *vp_get(const Nv2aGpuDraw *d)
         if (s_vp_refused++ < 16)
             fprintf(stderr, "  [NV2A-GL] vertex program %08X stays on the CPU: %s\n", h,
                     e->info.fail ? e->info.fail : "token not converted");
+        {
+            /* RECOMP_NV2A_GL_VP_DUMP=hash: the refused program's slots up to
+             * its final one (diagnosis, for an offline disassembly) */
+            const char *dv = getenv("RECOMP_NV2A_GL_VP_DUMP");
+            char hx[16];
+            snprintf(hx, sizeof hx, "%08X", h);
+            if (dv && strstr(dv, hx)) {
+                uint32_t k;
+                for (k = d->xf.program_start; k < NV2A_GPU_PROGRAM_SLOTS; k++) {
+                    const uint32_t *w = d->xf.program[k];
+                    fprintf(stderr, "  [VP-DUMP] %08X slot %u: %08X %08X %08X %08X\n", h, k,
+                            w[0], w[1], w[2], w[3]);
+                    if (w[3] & 1)
+                        break;
+                }
+            }
+        }
         return NULL;
     }
     while (glGetError() != GL_NO_ERROR)
