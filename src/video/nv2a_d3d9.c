@@ -1102,6 +1102,9 @@ typedef struct {
     uint64_t last_use;
 } D3D9VsEntry;
 
+static uint32_t s_vs_last_gen;          /* d3d9_vs_get's last draw (0: none) */
+static D3D9VsEntry *s_vs_last;
+
 #define VS_CACHE 256
 static D3D9VsEntry s_vs[VS_CACHE];
 static uint64_t s_vs_clock;
@@ -1112,9 +1115,10 @@ static uint32_t s_vs_made, s_vs_refused, s_vs_draws, s_vs_cpu_draws;
 void nv2a_d3d9_set_vs_enabled(int on)
 {
     s_vs_on = on;
+    s_vs_last_gen = 0;                  /* the remembered program may differ now */
 }
 
-static D3D9VsEntry *d3d9_vs_get(const Nv2aGpuDraw *d)
+static D3D9VsEntry *d3d9_vs_lookup(const Nv2aGpuDraw *d)
 {
     static uint32_t tok[NV2A_VS11_MAX_TOKENS];
     uint32_t h, i, victim = 0;
@@ -1224,6 +1228,20 @@ static D3D9VsEntry *d3d9_vs_get(const Nv2aGpuDraw *d)
     return e;
 }
 
+/* Fast path: when no state method changed since the previous draw, reuse
+ * the previously looked-up entry (including NULL). state_gen == 0 means
+ * unknown, so always fall through to the slow path. The remembered entry is
+ * the newest lookup's, so a cache slot it names is never replaced behind it;
+ * emptying the cache or switching shaders on/off forgets it (s_vs_last_gen 0). */
+static D3D9VsEntry *d3d9_vs_get(const Nv2aGpuDraw *d)
+{
+    if (d->state_gen && d->state_gen == s_vs_last_gen)
+        return s_vs_last;
+    s_vs_last = d3d9_vs_lookup(d);
+    s_vs_last_gen = d->state_gen;
+    return s_vs_last;
+}
+
 static struct { uint32_t mask; IDirect3DVertexDeclaration9 *decl; } s_decl[64];
 
 /* The declaration for the inputs in `mask`, each a float4, in order. */
@@ -1267,6 +1285,8 @@ static IDirect3DVertexDeclaration9 *d3d9_decl_get(uint32_t mask)
 static void d3d9_vs_release_all(void)
 {
     uint32_t i;
+    s_vs_last_gen = 0;
+    s_vs_last = NULL;
     for (i = 0; i < VS_CACHE; i++) {
         if (s_vs[i].vs)
             IDirect3DVertexShader9_Release(s_vs[i].vs);
@@ -1619,6 +1639,9 @@ typedef struct {
     uint64_t last_use;
 } D3D9PsEntry;
 
+static uint32_t s_ps_last_gen;          /* d3d9_ps_get's last draw (0: none) */
+static D3D9PsEntry *s_ps_last;
+
 #define PS_CACHE 256
 static D3D9PsEntry s_ps[PS_CACHE];
 static uint64_t s_ps_clock;
@@ -1628,6 +1651,8 @@ static uint32_t s_ps_made, s_ps_refused, s_ps_draws, s_ps_ffp_draws;
 static void d3d9_ps_release_all(void)
 {
     uint32_t i;
+    s_ps_last_gen = 0;
+    s_ps_last = NULL;
     for (i = 0; i < PS_CACHE; i++) {
         if (s_ps[i].ps)
             IDirect3DPixelShader9_Release(s_ps[i].ps);
@@ -1635,7 +1660,7 @@ static void d3d9_ps_release_all(void)
     }
 }
 
-static D3D9PsEntry *d3d9_ps_get(const Nv2aCombiner *rc)
+static D3D9PsEntry *d3d9_ps_lookup(const Nv2aCombiner *rc)
 {
     static uint32_t tok[NV2A_PS11_MAX_TOKENS];
     const uint8_t *b = (const uint8_t *)rc;
@@ -1692,6 +1717,16 @@ static D3D9PsEntry *d3d9_ps_get(const Nv2aCombiner *rc)
     }
     s_ps_made++;
     return e;
+}
+
+/* The same fast path for the pixel shader (see d3d9_vs_get). */
+static D3D9PsEntry *d3d9_ps_get(const Nv2aCombiner *rc, uint32_t state_gen)
+{
+    if (state_gen && state_gen == s_ps_last_gen)
+        return s_ps_last;
+    s_ps_last = d3d9_ps_lookup(rc);
+    s_ps_last_gen = state_gen;
+    return s_ps_last;
 }
 
 /* Bind texture stage i of the draw as the pixel shader samples it; returns
@@ -1903,7 +1938,7 @@ static void nv2a_d3d9_draw_internal(const Nv2aGpuSurface *s, const Nv2aGpuDraw *
     {
         D3D9PsEntry *pse = NULL;
         if (d->combiner_active && d->combiner)
-            pse = d3d9_ps_get(d->combiner);
+            pse = d3d9_ps_get(d->combiner, d->state_gen);
         if (pse && !vs && ((pse->info.textures | pse->info.texcoords) & ~1u))
             pse = NULL;
         if (pse) {
