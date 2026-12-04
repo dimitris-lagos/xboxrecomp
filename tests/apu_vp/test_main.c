@@ -34,6 +34,8 @@
  *     whole response fell 3 dB with none and 11 dB at +17 dB.
  *   - voice_fields_*: voice_set_mask was a plain read-modify-write, so the
  *     frame thread's envelope write could put back a VOICE_OFF's active bit.
+ *   - fast_level_*: RECOMP_APU_VP_FAST=2 (kept ADPCM blocks, one lowpass pass,
+ *     SSE mix, kept voice pages) must mix what level 1 mixes.
  *   - hwmix_*: a voice the host mixer (RECOMP_APU_HWMIX) takes must not be
  *     rendered into the bins too, and must take its offset and end from it.
  *
@@ -69,6 +71,7 @@ uint8_t *mcpx_apu_phys(uint64_t addr)
     return s_ram + addr;
 }
 
+uint8_t *mcpx_apu_phys_page(uint32_t pa) { return mcpx_apu_phys(pa & ~0xFFFu); }
 const char *mcpx_apu_phys_class(uint64_t addr) { (void)addr; return "fake"; }
 int apu_env_on(const char *name) { (void)name; return 0; }
 ApuIrqStats apu_irq_stats;
@@ -765,7 +768,7 @@ static int fake_hw_voice(const ApuHwVoiceIn *in, uint32_t ba, bool restart,
 
 static void fake_hw_frame_end(void) {}
 
-static const ApuHwMixOps s_fake_hw = { fake_hw_voice, fake_hw_frame_end };
+static const ApuHwMixOps s_fake_hw = { fake_hw_voice, NULL, fake_hw_frame_end };
 
 static void hwmix_voice_leaves_the_software_mix(void)
 {
@@ -842,6 +845,64 @@ static void hwmix_voice_leaves_the_software_mix(void)
     g_apu_hwmix = NULL;
 }
 
+/* Four lowpassed mono ADPCM voices mixed at a VP_FAST level, over blocks that
+ * change under the voice halfway (a kept block must not outlive its bytes). */
+static void fast_run(int level, float *out, int frames)
+{
+    static MCPXAPUState d;
+    static float mix[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
+    static float buf[NUM_SAMPLES_PER_FRAME][2];
+
+    if (s_vp_fast < 0) vp_fast_init();
+    s_vp_fast = level;
+    setup_adpcm_voice(&d, 1);
+    for (uint32_t i = 0; i < 0x2000u; i++)
+        s_ram[DATA_BASE + i] = (uint8_t)(i * 37u + 11u + (i >> 7));
+    for (uint32_t v = 100; v < 104; v++) {
+        set_voice_reg((uint16_t)v, NV_PAVS_VOICE_CFG_FMT,
+                      (NV_PAVS_VOICE_CFG_FMT_CONTAINER_SIZE_ADPCM << 30) |
+                      NV_PAVS_VOICE_CFG_FMT_LOOP);
+        set_voice_reg((uint16_t)v, NV_PAVS_VOICE_PAR_NEXT, 0x1000);
+        set_voice_reg((uint16_t)v, NV_PAVS_VOICE_CUR_PSL_START, (v - 100) * 36u * 7u);
+        set_voice_reg((uint16_t)v, NV_PAVS_VOICE_PAR_STATE,
+                      NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE | (3u << 24) | (3u << 28));
+        set_voice_reg((uint16_t)v, NV_PAVS_VOICE_CFG_MISC, 1u << 16);
+        set_voice_reg((uint16_t)v, NV_PAVS_VOICE_TAR_FCA,
+                      0x80000000u | (uint16_t)(-8000 - (int)v * 5));
+        set_voice_reg((uint16_t)v, NV_PAVS_VOICE_TAR_VOLA, 0x12301230u);
+        set_voice_reg((uint16_t)v, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                      (uint32_t)(uint16_t)(-2048 + (int)v) << 16);
+    }
+    vp_voice_pages(&d);
+    for (int n = 0; n < frames; n++) {
+        if (n == frames / 2)
+            for (uint32_t i = 0; i < 0x2000u; i++)
+                s_ram[DATA_BASE + i] ^= (uint8_t)(i * 5u);
+        memset(mix, 0, sizeof mix);
+        for (uint16_t v = 100; v < 104; v++)
+            voice_process(&d, mix, buf, v, 0);
+        memcpy(out + n * NUM_SAMPLES_PER_FRAME, mix[0], sizeof mix[0]);
+    }
+    s_vpage_base = 0xFFFFFFFFu;
+    s_vp_fast = -1;
+}
+
+static void fast_level_two_mixes_the_same(void)
+{
+    enum { FRAMES = 400 };
+    static float a[FRAMES * NUM_SAMPLES_PER_FRAME], b[FRAMES * NUM_SAMPLES_PER_FRAME];
+    float peak = 0.0f, diff = 0.0f;
+
+    fast_run(1, a, FRAMES);
+    fast_run(2, b, FRAMES);
+    for (int i = 0; i < FRAMES * NUM_SAMPLES_PER_FRAME; i++) {
+        peak = fmaxf(peak, fabsf(a[i]));
+        diff = fmaxf(diff, fabsf(a[i] - b[i]));
+    }
+    CHECK(peak > 0.01f, "the voices are silent (%g)", peak);
+    CHECK(diff <= peak * 1e-5f, "level 2 differs from level 1 by %g (peak %g)", diff, peak);
+}
+
 int main(void)
 {
     s_ram = (uint8_t *)calloc(1, RAM_SIZE);
@@ -863,6 +924,7 @@ int main(void)
     dls2_lowpass_keeps_its_passband();
     voice_fields_survive_concurrent_writes();
     hwmix_voice_leaves_the_software_mix();
+    fast_level_two_mixes_the_same();
 
     free(s_ram);
     if (s_failures) {

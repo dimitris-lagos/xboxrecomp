@@ -139,7 +139,8 @@ size_t nv2a_rcfp_text(const Nv2aCombiner *rc, const uint8_t kind[4], uint32_t fo
             break;
         }
         case NV2A_RCFP_TEXCOORD:
-            put(&b, "MOV R%u, fragment.texcoord[%u];\n", 8 + i, i);
+            /* PASSTHRU: the coordinates clamped to [0, 1], as the NV2A */
+            put(&b, "MOV_SAT R%u, fragment.texcoord[%u];\n", 8 + i, i);
             break;
         default:
             put(&b, "MOV R%u, KC.x;\n", 8 + i);

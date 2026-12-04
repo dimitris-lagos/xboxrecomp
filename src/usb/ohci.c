@@ -1107,8 +1107,15 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
         /* Operational is HCFS == 10b in bits 7:6. Interrupting a controller
          * the driver has not started yet is not a test of anything. */
         if ((control & 0xC0u) != 0x80u) {
-            if (++waited > 1500)              /* 30 s and it never started */
-                break;
+            /* Keep waiting: on a slow or single-core host the title can take
+             * well over 30 s to start its USB driver (a first-boot cache
+             * install), and a thread that gave up left it without pads for
+             * the whole session. The wait costs one sleep per tick. */
+            if (++waited == 1500) {
+                fprintf(stderr, "  [OHCI0] the driver has not started the "
+                                "controller after 30 s; still waiting\n");
+                fflush(stderr);
+            }
             continue;
         }
         if (!(enable & INTR_MIE))

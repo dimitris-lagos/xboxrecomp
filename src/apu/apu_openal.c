@@ -178,6 +178,7 @@ typedef struct ALCcontext_ ALCcontext;
 #define AL_STOPPED              0x1014
 #define AL_INITIAL              0x1011
 #define AL_BUFFERS_QUEUED       0x1015
+#define AL_FORMAT_MONO8         0x1100
 #define AL_FORMAT_MONO16        0x1101
 #define AL_FORMAT_MONO_FLOAT32  0x10010     /* AL_EXT_FLOAT32 */
 
@@ -326,6 +327,7 @@ missing:
 #define HWMIX_BUFS        16u        /* buffers per source */
 #define HWMIX_STAGE       4096u      /* frames per buffer at most */
 #define HWMIX_AHEAD_MS    40u        /* queued ahead of the play position */
+#define HWMIX_REFILL_MS   30u        /* queued at once when below that */
 #define HWMIX_POLL        8u         /* VP frames between source updates */
 #define HWMIX_COOLDOWN    150u       /* VP frames before a voice is retaken */
 #define HWMIX_STAT_FRAMES 15000u     /* an [APU-HWMIX] line every 10 s */
@@ -341,26 +343,67 @@ typedef struct HwVoice {
     uint32_t  channels, bytes;
     uint32_t  base_hz, hz;
     float     gain, pitch;
+    float     px, pz;          /* the position last sent (group voices) */
     uint32_t  retired;     /* frames of the buffers unqueued, mod ring size */
     uint32_t  last_cbo;    /* what it last reported to the VP */
     uint32_t  seen;        /* VP frame it was last offered in */
     uint32_t  poll;
     uint32_t  cooldown;    /* frames before it may be taken again */
     bool      live;
+    bool      adpcm;       /* decoded through io->read_adpcm */
+    int       group;       /* the bin a multipass voice places it from, or -1 */
+    float     src_gain;    /* a group voice's level into that bin */
+    bool      placed;      /* a placer has set its gain and direction */
+    bool      due;         /* its poll came in this frame: update the source */
 } HwVoice;
 
 static ALCdevice  *s_dev;
-static uint32_t s_max_live;     /* sources the device offers (stereo) */
-static uint32_t s_live;         /* sources in use */
+/* Sources by kind: a mono voice plays on a mono source (one hardware voice
+ * on a card such as the SB Live!), a stereo voice on a stereo source (two). */
+static uint32_t s_max_live[2];  /* [0] mono, [1] stereo the device offers */
+static uint32_t s_live[2];      /* in use */
 static ALCcontext *s_ctx;
 static HwVoice s_v[MCPX_HW_MAX_VOICES];
 static uint32_t s_frame = 1;
-static uint8_t s_raw[HWMIX_STAGE * 4];      /* frame thread only */
 static uint8_t s_stage[HWMIX_STAGE * 4];
+
+/* Group voices taken in this frame and not yet placed (by voice number). */
+static uint16_t s_pend[MCPX_HW_MAX_VOICES];
+static uint32_t s_npend;
+static float s_pan_deg = 90.0f;          /* RECOMP_APU_HWMIX_PAN_DEG */
+static uint32_t s_poll_frames = HWMIX_POLL; /* RECOMP_APU_HWMIX_POLL */
+static uint32_t s_refill_ms = HWMIX_REFILL_MS; /* RECOMP_APU_HWMIX_REFILL_MS */
+
+/* RECOMP_APU_HWMIX_TIMES=1 (diagnosis): time the OpenAL work for the cost
+ * line. Off by default: the clock is read tens of times a VP frame, and
+ * where it is a chipset timer (Windows XP) each read costs microseconds. */
+static int s_times;
+
+static uint64_t hw_ticks(void)
+{
+    LARGE_INTEGER t;
+    if (!s_times)
+        return 0;
+    QueryPerformanceCounter(&t);
+    return (uint64_t)t.QuadPart;
+}
+
+/* A source update is sent only when it is heard: a hardware device turns
+ * each one into a driver call (on a Creative card a DirectSound3D buffer
+ * call into the kernel), which costs more than the mixing it replaces. */
+static bool hw_differs(float a, float b, float rel)
+{
+    float d = a - b;
+    if (d < 0.0f) d = -d;
+    return d > rel * (a > b ? a : b) || (a == 0.0f) != (b == 0.0f);
+}
 
 static struct {
     uint32_t frames;
     uint64_t on_host;                    /* voice-frames played by OpenAL */
+    uint64_t grouped, unplaced;          /* of them: in a group; not placed */
+    uint64_t t_poll, t_fill, t_place;    /* QPC ticks in OpenAL work, by kind */
+    uint32_t n_pitch, n_gain, n_pos, n_fill; /* source updates and buffers queued */
     uint64_t reject[APU_HWV_REJECT_COUNT];
     uint32_t peak, created, restarts, starved, underruns;
 } s_stat;
@@ -374,54 +417,60 @@ static void hv_release(HwVoice *h, uint32_t cooldown)
         s_al.alDeleteBuffers(HWMIX_BUFS, h->bufs);
         s_al.alGetError();
         s_stat.underruns += h->ring.underruns;
-        s_live--;
+        s_live[h->channels == 2]--;
     }
     memset(h, 0, sizeof(*h));
     h->cooldown = cooldown;
 }
 
-static uint32_t fmt_key(const ApuHwVoiceIn *in, uint32_t *channels, uint32_t *bytes)
+static bool fmt_adpcm(const ApuHwVoiceIn *in)
 {
-    /* Only U8 and S16 get here (apu_hwmix_classify). */
-    *channels = (in->fmt & NV_PAVS_VOICE_CFG_FMT_STEREO) ? 2u : 1u;
-    *bytes = (in->fmt & NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE) ? 2u : 1u;
-    return *channels << 4 | *bytes;
+    return ((in->fmt & NV_PAVS_VOICE_CFG_FMT_CONTAINER_SIZE) >> 30)
+           == NV_PAVS_VOICE_CFG_FMT_CONTAINER_SIZE_ADPCM;
 }
 
-/* One chunk into the staging buffer at frame `at`, as stereo. */
+static uint32_t fmt_key(const ApuHwVoiceIn *in, uint32_t *channels, uint32_t *bytes)
+{
+    /* U8, S16 and ADPCM get here (apu_hwmix_classify); ADPCM is queued
+     * decoded, as 16-bit. */
+    bool adpcm = fmt_adpcm(in);
+    *channels = (in->fmt & NV_PAVS_VOICE_CFG_FMT_STEREO) ? 2u : 1u;
+    *bytes = adpcm || (in->fmt & NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE) ? 2u : 1u;
+    return (adpcm ? 0x100u : 0u) | *channels << 4 | *bytes;
+}
+
+/* One chunk into the staging buffer at frame `at`, in the voice's own
+ * channels (a mono source reaches both front speakers unpanned). */
 static void hv_stage(HwVoice *h, uint32_t ba, const ApuHwVoiceIo *io,
                      const ApuHwChunk *c, uint32_t at)
 {
     uint32_t in_align = h->channels * h->bytes;
-    uint8_t *dst = s_stage + at * 2u * h->bytes;
+    uint8_t *dst = s_stage + at * in_align;
 
     if (c->silence) {
-        memset(dst, h->bytes == 1 ? 0x80 : 0x00, c->frames * 2u * h->bytes);
+        memset(dst, h->bytes == 1 ? 0x80 : 0x00, c->frames * in_align);
         return;
     }
-    if (h->channels == 2) {
-        io->read(io->ctx, ba + c->src * in_align, dst, c->frames * in_align);
+    if (h->adpcm) {
+        io->read_adpcm(io->ctx, ba, h->channels, c->src, c->frames, (int16_t *)dst);
         return;
     }
-    io->read(io->ctx, ba + c->src * in_align, s_raw, c->frames * in_align);
-    if (h->bytes == 1) {
-        for (uint32_t i = 0; i < c->frames; i++)
-            dst[2 * i] = dst[2 * i + 1] = s_raw[i];
-    } else {
-        const uint16_t *s = (const uint16_t *)s_raw;
-        uint16_t *d = (uint16_t *)dst;
-        for (uint32_t i = 0; i < c->frames; i++)
-            d[2 * i] = d[2 * i + 1] = s[i];
-    }
+    io->read(io->ctx, ba + c->src * in_align, dst, c->frames * in_align);
 }
 
 /* Queue what the ring wants ahead of the play position. */
 static int hv_fill(HwVoice *h, uint32_t ba, const ApuHwVoiceIo *io)
 {
-    uint32_t target = h->hz * HWMIX_AHEAD_MS / 1000u
-                    + h->hz * HWMIX_POLL * NUM_SAMPLES_PER_FRAME / 48000u;
-    ALenum fmt = h->bytes == 1 ? AL_FORMAT_STEREO8 : AL_FORMAT_STEREO16;
+    uint32_t low = h->hz * HWMIX_AHEAD_MS / 1000u
+                 + h->hz * s_poll_frames * NUM_SAMPLES_PER_FRAME / 48000u;
+    uint32_t target = low + h->hz * s_refill_ms / 1000u;
+    ALenum fmt = h->channels == 2 ? (h->bytes == 1 ? AL_FORMAT_STEREO8 : AL_FORMAT_STEREO16)
+                                  : (h->bytes == 1 ? AL_FORMAT_MONO8 : AL_FORMAT_MONO16);
 
+    /* Each buffer is a driver call (on a Creative card ~90 us, XP run 34):
+     * top up only when below the low mark, then by REFILL_MS at once. */
+    if (h->ring.ahead >= low)
+        return 1;
     while (h->nfree > 0) {
         ApuHwChunk c;
         uint32_t n = 0, t = h->ring.ahead + HWMIX_STAGE, slot;
@@ -434,8 +483,9 @@ static int hv_fill(HwVoice *h, uint32_t ba, const ApuHwVoiceIo *io)
         if (n == 0)
             break;
         slot = h->free_slot[--h->nfree];
+        s_stat.n_fill++;
         s_al.alBufferData(h->bufs[slot], fmt, s_stage,
-                          (ALsizei)(n * 2u * h->bytes), (ALsizei)h->base_hz);
+                          (ALsizei)(n * h->channels * h->bytes), (ALsizei)h->base_hz);
         s_al.alSourceQueueBuffers(h->src, 1, &h->bufs[slot]);
         h->frames[slot] = n;
         if (s_al.alGetError() != AL_NO_ERROR)
@@ -446,10 +496,13 @@ static int hv_fill(HwVoice *h, uint32_t ba, const ApuHwVoiceIo *io)
 
 static int hv_create(HwVoice *h, const ApuHwVoiceIn *in, uint32_t ba,
                      const ApuHwVoiceIo *io, uint32_t cbo, uint32_t lead,
-                     float gain)
+                     float gain, int group)
 {
+    uint32_t channels, bytes;
+
     memset(h, 0, sizeof(*h));
-    if (s_live >= s_max_live)
+    fmt_key(in, &channels, &bytes);
+    if (s_live[channels == 2] >= s_max_live[channels == 2])
         return 0;                       /* the device's sources are taken */
     s_al.alGetError();
     s_al.alGenSources(1, &h->src);
@@ -461,18 +514,26 @@ static int hv_create(HwVoice *h, const ApuHwVoiceIn *in, uint32_t ba,
         return 0;
     }
     h->live = true;
-    s_live++;
+    s_live[channels == 2]++;
     h->fmt_key = fmt_key(in, &h->channels, &h->bytes);
     h->hz = h->base_hz = apu_hwmix_frequency(in->rate);
     h->pitch = 1.0f;
+    h->adpcm = fmt_adpcm(in);
+    h->group = group;
+    if (group >= 0) {
+        /* silent until its placer gives the level and direction */
+        h->src_gain = gain;
+        gain = 0.0f;
+    }
     h->gain = gain;
     for (uint32_t i = 0; i < HWMIX_BUFS; i++)
         h->free_slot[i] = (uint8_t)i;
     h->nfree = HWMIX_BUFS;
 
-    /* Unpanned and unattenuated: the source is the listener's own. */
+    /* Unpanned and unattenuated: the source is the listener's own (a
+     * group voice is placed in front until its placer moves it). */
     s_al.alSourcei(h->src, AL_SOURCE_RELATIVE, AL_TRUE);
-    s_al.alSource3f(h->src, AL_POSITION, 0.0f, 0.0f, 0.0f);
+    s_al.alSource3f(h->src, AL_POSITION, 0.0f, 0.0f, group >= 0 ? -1.0f : 0.0f);
     s_al.alSourcef(h->src, AL_ROLLOFF_FACTOR, 0.0f);
     s_al.alSourcef(h->src, AL_PITCH, 1.0f);
     s_al.alSourcef(h->src, AL_GAIN, gain);
@@ -480,7 +541,7 @@ static int hv_create(HwVoice *h, const ApuHwVoiceIn *in, uint32_t ba,
     apu_hwring_init(&h->ring, HWMIX_RING_FRAMES, cbo, in->lbo, in->ebo,
                     (in->fmt & NV_PAVS_VOICE_CFG_FMT_LOOP) != 0, lead);
     h->last_cbo = cbo;
-    h->poll = in->voice % HWMIX_POLL;    /* spread the polls over frames */
+    h->poll = in->voice % s_poll_frames; /* spread the polls over frames */
     if (!hv_fill(h, ba, io)) {
         hv_release(h, HWMIX_COOLDOWN);
         return 0;
@@ -501,6 +562,30 @@ static uint32_t lead_frames(const ApuHwVoiceIn *in)
     return q > 0 ? (uint32_t)((uint64_t)q * apu_hwmix_frequency(in->rate) / 48000u) : 0;
 }
 
+/* RECOMP_APU_HWMIX_LOG=1 (diagnosis): a voice's descriptor when it is
+ * refused for a reason other than the last one logged for it, at most 400. */
+static void hw_reject_log(const ApuHwVoiceIn *in, ApuHwReject why)
+{
+    static int on = -1;
+    static uint8_t last[MCPX_HW_MAX_VOICES];
+    static unsigned lines;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_APU_HWMIX_LOG");
+        on = e && e[0] == '1';
+    }
+    if (!on || last[in->voice % MCPX_HW_MAX_VOICES] == (uint8_t)why || lines >= 400)
+        return;
+    last[in->voice % MCPX_HW_MAX_VOICES] = (uint8_t)why;
+    lines++;
+    fprintf(stderr, "[APU-HWMIX] voice %u %s: fmt %08X misc %08X rate %.4f ea %.3f bins "
+            "%u/%03X %u/%03X %u/%03X %u/%03X %u/%03X %u/%03X %u/%03X %u/%03X\n",
+            in->voice, apu_hwmix_reject_name(why), in->fmt, in->misc, in->rate, in->ea,
+            in->bin[0], in->vol[0] & 0xFFF, in->bin[1], in->vol[1] & 0xFFF, in->bin[2],
+            in->vol[2] & 0xFFF, in->bin[3], in->vol[3] & 0xFFF, in->bin[4], in->vol[4] & 0xFFF,
+            in->bin[5], in->vol[5] & 0xFFF, in->bin[6], in->vol[6] & 0xFFF, in->bin[7],
+            in->vol[7] & 0xFFF);
+}
+
 static int hw_reject(HwVoice *h, ApuHwReject why)
 {
     s_stat.reject[why]++;
@@ -517,9 +602,13 @@ static int al_voice(const ApuHwVoiceIn *in, uint32_t ba, bool restart,
     uint32_t channels, bytes, hz;
     ALint processed = 0, offset = 0, state = AL_PLAYING;
     float l, r, gain;
+    int group = why == APU_HWV_OK ? apu_hwmix_group_bin(in) : -1;
+    uint64_t t0, t1;
 
-    if (why != APU_HWV_OK)
+    if (why != APU_HWV_OK) {
+        hw_reject_log(in, why);
         return hw_reject(h, why);
+    }
     if (h->cooldown) {
         h->cooldown--;
         s_stat.reject[APU_HWV_DEVICE]++;
@@ -528,32 +617,49 @@ static int al_voice(const ApuHwVoiceIn *in, uint32_t ba, bool restart,
     /* A new start, another format, or the title moved the play offset
      * (SET_VOICE_BUF_CBO): start the source again from where the VP is. */
     if (h->live && (restart || fmt_key(in, &channels, &bytes) != h->fmt_key ||
-                    in->cbo != h->last_cbo))
+                    in->cbo != h->last_cbo || h->group != group))
         hv_release(h, 0);
     if (!h->live) {
-        apu_hwmix_gains(in, &l, &r);
-        if (!apu_hwmix_source_gain(l, r, &gain))
-            return hw_reject(h, APU_HWV_PAN);
+        if (group >= 0) {
+            gain = apu_hwmix_group_gain(in, group);
+        } else {
+            apu_hwmix_gains(in, &l, &r);
+            if (!apu_hwmix_source_gain(l, r, &gain))
+                return hw_reject(h, APU_HWV_PAN);
+        }
         /* Sources are few on a hardware device (32 on an SB Live!): a voice
          * gets one when it is heard, and keeps it while it plays. */
         if (gain == 0.0f)
             return hw_reject(h, APU_HWV_SILENT);
-        if (!hv_create(h, in, ba, io, in->cbo, lead_frames(in), gain))
+        if (!hv_create(h, in, ba, io, in->cbo, lead_frames(in), gain, group))
             return hw_reject(h, APU_HWV_DEVICE);
     }
 
     h->seen = s_frame;
     s_stat.on_host++;
     *ended = false;
-    if (++h->poll < HWMIX_POLL) {
+    h->due = false;
+    if (group >= 0) {
+        s_stat.grouped++;
+        if (s_npend < MCPX_HW_MAX_VOICES)
+            s_pend[s_npend++] = (uint16_t)(in->voice % MCPX_HW_MAX_VOICES);
+    }
+    if (++h->poll < s_poll_frames) {
         *cbo = h->last_cbo;
         return 1;
     }
     h->poll = 0;
+    h->due = true;
+    t0 = hw_ticks();
 
-    apu_hwmix_gains(in, &l, &r);
-    if (!apu_hwmix_source_gain(l, r, &gain))
-        return hw_reject(h, APU_HWV_PAN);
+    if (group >= 0) {
+        h->src_gain = apu_hwmix_group_gain(in, group);   /* AL_GAIN in al_place */
+        gain = h->gain;
+    } else {
+        apu_hwmix_gains(in, &l, &r);
+        if (!apu_hwmix_source_gain(l, r, &gain))
+            return hw_reject(h, APU_HWV_PAN);
+    }
 
     /* What played: the buffers it finished, then the offset into the
      * first one still queued. */
@@ -587,35 +693,111 @@ static int al_voice(const ApuHwVoiceIn *in, uint32_t ba, bool restart,
             uint32_t at = h->ring.play_src <= in->ebo ? h->ring.play_src : in->ebo;
             hv_release(h, 0);
             s_stat.restarts++;
-            if (!hv_create(h, in, ba, io, at, 0, gain))
+            if (!hv_create(h, in, ba, io, at, 0, group >= 0 ? h->src_gain : gain, group))
                 return hw_reject(h, APU_HWV_DEVICE);
             h->seen = s_frame;
             *cbo = at;
             return 1;
         }
-        s_al.alSourcef(h->src, AL_PITCH, p);
+        if (hw_differs(p, h->pitch, 0.003f)) {
+            s_al.alSourcef(h->src, AL_PITCH, p);
+            h->pitch = p;
+            s_stat.n_pitch++;
+        }
         h->hz = hz;
-        h->pitch = p;
     }
-    if (gain != h->gain) {
+    if (hw_differs(gain, h->gain, 0.02f)) {      /* ~0.2 dB */
         s_al.alSourcef(h->src, AL_GAIN, gain);
         h->gain = gain;
+        s_stat.n_gain++;
     }
+    t1 = hw_ticks();
+    s_stat.t_poll += t1 - t0;
     hv_fill(h, ba, io);
+    s_stat.t_fill += hw_ticks() - t1;
+    t0 = hw_ticks();
     if (state != AL_PLAYING) {
         /* It ran dry: play what was just queued. */
         s_stat.starved++;
         s_al.alSourcePlay(h->src);
     }
     s_al.alGetError();
+    s_stat.t_poll += hw_ticks() - t0;
     *cbo = h->ring.play_src <= in->ebo ? h->ring.play_src : in->ebo;
     h->last_cbo = *cbo;
     return 1;
 }
 
+/* A multipass voice reads `bin`: the group voices taken for it since the
+ * last placer of that bin get its level and direction (on their poll
+ * frames, and at once when not yet placed). */
+static void al_place(const ApuHwVoiceIn *placer, int bin)
+{
+    float l, r, g, x, z;
+    uint32_t i, kept = 0;
+
+    uint64_t t0;
+    bool any = false;
+
+    for (i = 0; i < s_npend && !any; i++) {
+        const HwVoice *h = &s_v[s_pend[i]];
+        any = h->group == bin && h->live && (!h->placed || h->due);
+    }
+    if (!any) {                         /* nothing to send this frame */
+        for (i = 0; i < s_npend; i++)
+            if (s_v[s_pend[i]].group != bin)
+                s_pend[kept++] = s_pend[i];
+        s_npend = kept;
+        return;
+    }
+    t0 = hw_ticks();
+    apu_hwmix_place_gains(placer, &l, &r);
+    apu_hwmix_pan(l, r, s_pan_deg, &g, &x, &z);
+    for (i = 0; i < s_npend; i++) {
+        HwVoice *h = &s_v[s_pend[i]];
+        float total;
+        if (h->group != bin) {
+            s_pend[kept++] = s_pend[i];
+            continue;
+        }
+        if (!h->live || (h->placed && !h->due))
+            continue;
+        total = h->src_gain * g;
+        if (total > 1.0f)
+            total = 1.0f;
+        if (!h->placed || hw_differs(total, h->gain, 0.02f)) {
+            s_al.alSourcef(h->src, AL_GAIN, total);
+            h->gain = total;
+            s_stat.n_gain++;
+        }
+        /* ~1 degree */
+        if (!h->placed || (x - h->px) * (x - h->px) + (z - h->pz) * (z - h->pz) > 3e-4f) {
+            s_al.alSource3f(h->src, AL_POSITION, x, 0.0f, z);
+            h->px = x;
+            h->pz = z;
+            s_stat.n_pos++;
+        }
+        h->placed = true;
+    }
+    s_npend = kept;
+    s_stat.t_place += hw_ticks() - t0;
+}
+
 static void al_frame_end(void)
 {
     uint32_t live = 0;
+
+    /* Group voices no placer read this frame: not heard (their bin went
+     * nowhere in the software mix either). */
+    for (uint32_t i = 0; i < s_npend; i++) {
+        HwVoice *h = &s_v[s_pend[i]];
+        s_stat.unplaced++;
+        if (h->live && h->gain != 0.0f) {
+            s_al.alSourcef(h->src, AL_GAIN, 0.0f);
+            h->gain = 0.0f;
+        }
+    }
+    s_npend = 0;
 
     for (unsigned v = 0; v < MCPX_HW_MAX_VOICES; v++) {
         HwVoice *h = &s_v[v];
@@ -647,13 +829,29 @@ static void al_frame_end(void)
                 fprintf(stderr, " %s=%llu", apu_hwmix_reject_name((ApuHwReject)r),
                         (unsigned long long)s_stat.reject[r]);
         fprintf(stderr, "; sources made %u, pitch restarts %u, ran dry %u,"
-                        " underruns %u\n",
-                s_stat.created, s_stat.restarts, s_stat.starved, s_stat.underruns);
+                        " underruns %u; placed by a multipass voice %llu, not placed %llu\n",
+                s_stat.created, s_stat.restarts, s_stat.starved, s_stat.underruns,
+                (unsigned long long)s_stat.grouped, (unsigned long long)s_stat.unplaced);
+        {
+            LARGE_INTEGER f;
+            double us;
+            QueryPerformanceFrequency(&f);
+            us = 1e6 / (double)f.QuadPart / (double)s_stat.frames;
+            fprintf(stderr, "[APU-HWMIX] host mixer cost per VP frame: source polls %.1f us,"
+                            " buffers %.1f us, placement %.1f us; per second %.0f pitch,"
+                            " %.0f gain, %.0f position updates, %.0f buffers (poll every %u"
+                            " frames)\n",
+                    (double)s_stat.t_poll * us, (double)s_stat.t_fill * us,
+                    (double)s_stat.t_place * us,
+                    s_stat.n_pitch * 1500.0 / s_stat.frames, s_stat.n_gain * 1500.0 / s_stat.frames,
+                    s_stat.n_pos * 1500.0 / s_stat.frames, s_stat.n_fill * 1500.0 / s_stat.frames,
+                    s_poll_frames);
+        }
         memset(&s_stat, 0, sizeof(s_stat));
     }
 }
 
-static const ApuHwMixOps s_al_ops = { al_voice, al_frame_end };
+static const ApuHwMixOps s_al_ops = { al_voice, al_place, al_frame_end };
 
 /* ============================================================
  * fx: the reverb on EFX, and the output stream
@@ -1126,9 +1324,13 @@ void apu_hwmix_backend_init(void)
         s_dev = al_open(vista);
     }
     if (s_dev) {
-        /* Stereo sources: every voice hw takes is played as one. Two
-         * auxiliary sends: fx feeds up to two reverbs from one source. */
-        static const ALint attrs[] = { ALC_STEREO_SOURCES, 64, ALC_MONO_SOURCES, 32,
+        /* Mostly mono sources: most voices are mono, and a hardware device
+         * splits one pool of voices between the kinds (an SB Live!'s
+         * Generic Hardware: 31 mono, or 15 stereo + 1 mono when stereo is
+         * asked for first). A few stereo ones for stereo voices and the
+         * output stream. Two auxiliary sends: fx feeds up to two reverbs
+         * from one source. */
+        static const ALint attrs[] = { ALC_MONO_SOURCES, 64, ALC_STEREO_SOURCES, 3,
                                        ALC_MAX_AUXILIARY_SENDS, 2, 0 };
         s_ctx = s_al.alcCreateContext(s_dev, attrs);
         if (!s_ctx)
@@ -1174,10 +1376,34 @@ void apu_hwmix_backend_init(void)
     }
     s_al.alDistanceModel(AL_NONE);
     s_al.alGetError();
-    /* Every voice is a stereo source; keep one back for the overflow
-     * stream (phase 3). A device that does not say: try-allocate. */
-    s_max_live = stereo > 1 ? (uint32_t)stereo - 1u : MCPX_HW_MAX_VOICES;
-    s_live = 0;
+    /* Mono voices on mono sources, stereo ones on stereo sources; keep a
+     * stereo source back for the output stream and a mono one for the
+     * reverb send. A device that does not say: try-allocate. */
+    {
+        /* RECOMP_APU_HWMIX_PAN_DEG: the azimuth a hard-left or hard-right
+         * group voice is placed at (90 by default; a device whose speakers
+         * sit at +-30 degrees pans fully there already). */
+        const char *e = getenv("RECOMP_APU_HWMIX_PAN_DEG");
+        if (e && atof(e) > 0.0 && atof(e) <= 90.0)
+            s_pan_deg = (float)atof(e);
+        /* RECOMP_APU_HWMIX_POLL: VP frames between source updates (each
+         * 0.67 ms; the queue ahead grows with it) */
+        e = getenv("RECOMP_APU_HWMIX_TIMES");
+        s_times = e && e[0] == '1';
+        e = getenv("RECOMP_APU_HWMIX_POLL");
+        if (e && atoi(e) >= 1 && atoi(e) <= 64)
+            s_poll_frames = (uint32_t)atoi(e);
+        /* RECOMP_APU_HWMIX_REFILL_MS: queued in one buffer when a source runs
+         * low (0 = top up at every poll, as before) */
+        e = getenv("RECOMP_APU_HWMIX_REFILL_MS");
+        if (e && atoi(e) >= 0 && atoi(e) <= 200)
+            s_refill_ms = (uint32_t)atoi(e);
+    }
+    s_max_live[0] = mono > 1 ? (uint32_t)mono - 1u : MCPX_HW_MAX_VOICES;
+    s_max_live[1] = stereo > 1 ? (uint32_t)stereo - 1u : stereo == 1 ? 0u : MCPX_HW_MAX_VOICES;
+    s_live[0] = s_live[1] = 0;
+    fprintf(stderr, "[APU-HWMIX] hw: up to %u mono and %u stereo voices on the device\n",
+            s_max_live[0], s_max_live[1]);
     memset(s_v, 0, sizeof(s_v));
     memset(&s_stat, 0, sizeof(s_stat));
     s_frame = 1;

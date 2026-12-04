@@ -127,19 +127,157 @@ static float clampf(float v, float mn, float mx)
     return v;
 }
 
-static float attenuate(uint16_t vol)
+static float attenuate_calc(uint16_t vol)
 {
     vol &= 0xFFF;
     return (vol == 0xFFF) ? 0.0f : powf(10.0f, vol / (64.0f * -20.0f));
+}
+
+/* RECOMP_APU_VP_FAST=0 turns off what follows (on by default; the results
+ * are the same either way). A voice frame asked powf for each of its eight
+ * bins and for its pitch, and mixed every bin, also those at 0xFFF (silent):
+ * on a CPU without fast float (an Athlon XP, x87) that was a large part of
+ * the voice processor's time. Now the attenuation comes from a table made
+ * with the same expression, the pitch's powf is kept while its argument does
+ * not change, and a bin silent at both ends of the frame is not mixed
+ * (adding 0 * sample changes nothing).
+ *
+ * Level 2 (the default; 1 is the above alone): an ADPCM block is decoded once
+ * while its bytes stay the same, not again for every frame that reads from
+ * it; the lowpass coefficient's powf is kept like the pitch's; a mono voice's
+ * lowpass runs once, with its state in locals and without the peak
+ * statistics; the bin mix is four samples at a time (SSE). */
+static int s_vp_fast = -1;
+static float s_atten[4096];
+
+static void vp_fast_init(void)
+{
+    const char *e = getenv("RECOMP_APU_VP_FAST");
+    s_vp_fast = e && e[0] >= '0' && e[0] <= '2' ? e[0] - '0' : 2;
+    for (unsigned i = 0; i < 4096; i++)
+        s_atten[i] = attenuate_calc((uint16_t)i);
+}
+
+static float attenuate(uint16_t vol)
+{
+    return s_vp_fast > 0 ? s_atten[vol & 0xFFF] : attenuate_calc(vol);
+}
+
+/* 1 / 2^(x / 4096), the last argument and result kept per voice. */
+static float vp_rate(uint16_t v, float x)
+{
+    static float last_x[MCPX_HW_MAX_VOICES], last_r[MCPX_HW_MAX_VOICES];
+    static uint8_t have[MCPX_HW_MAX_VOICES];
+    float r;
+    if (s_vp_fast > 0 && have[v] && last_x[v] == x)
+        return last_r[v];
+    r = 1.0f / powf(2.0f, x / 4096.0f);
+    last_x[v] = x;
+    last_r[v] = r;
+    have[v] = 1;
+    return r;
+}
+
+/* The lowpass coefficient of a cutoff code, the last one kept per voice and
+ * channel. */
+static float vp_lowpass_fc(uint16_t v, int ch, int16_t fc)
+{
+    static int16_t last[MCPX_HW_MAX_VOICES][2];
+    static float last_f[MCPX_HW_MAX_VOICES][2];
+    static uint8_t have[MCPX_HW_MAX_VOICES][2];
+    float f;
+    if (s_vp_fast > 1 && have[v][ch] && last[v][ch] == fc)
+        return last_f[v][ch];
+    f = clampf(powf(2, fc / 4096.0f), 0.003906f, 1.0f);
+    last[v][ch] = fc;
+    last_f[v][ch] = f;
+    have[v][ch] = 1;
+    return f;
+}
+
+static inline float vp_flush(float x)
+{
+    return x < 1e-20f && x > -1e-20f ? 0.0f : x;    /* no denormals */
+}
+
+/* run_svf's lowpass over one channel of a frame, the state in locals. */
+static void vp_lowpass(sv_filter *sv, float samples[][2], int ch)
+{
+    float f = sv->f, q = sv->q, h = sv->h, b = sv->b, l = sv->l;
+    for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+        float in = samples[i][ch];
+        for (int r = 0; r < F_R; r++) {
+            h = vp_flush(in - l - q * b);
+            b = b + f * h;
+            l = vp_flush(l + f * b);
+            in = l;
+        }
+        samples[i][ch] = in;
+    }
+    sv->h = h;
+    sv->b = vp_flush(b);
+    sv->l = l;
+    sv->n = l + h;
+    sv->p = l - h;
+}
+
+#if defined(_M_IX86) || defined(_M_X64) || defined(__SSE__)
+#include <xmmintrin.h>
+#define VP_SSE 1
+#endif
+
+/* out[i] += (g0 + step * (i + 1)) * x[i], a frame. */
+static void vp_mix_bin(float *out, const float *x, float g0, float step)
+{
+#ifdef VP_SSE
+    __m128 k = _mm_setr_ps(1.0f, 2.0f, 3.0f, 4.0f);
+    const __m128 four = _mm_set1_ps(4.0f), vg = _mm_set1_ps(g0), vs = _mm_set1_ps(step);
+    for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i += 4) {
+        __m128 g = _mm_add_ps(vg, _mm_mul_ps(vs, k));
+        _mm_storeu_ps(out + i, _mm_add_ps(_mm_loadu_ps(out + i),
+                                          _mm_mul_ps(g, _mm_loadu_ps(x + i))));
+        k = _mm_add_ps(k, four);
+    }
+#else
+    for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++)
+        out[i] += (g0 + step * (i + 1)) * x[i];
+#endif
 }
 
 /* ============================================================
  * Voice register accessors (read/write voice struct in RAM)
  * ============================================================ */
 
+/* The host pages of the voice array (RECOMP_APU_VP_FAST=2), resolved anew at
+ * every VP frame: a voice frame reads some forty fields, and each resolved
+ * its guest address. NULL where the page does not resolve as a whole. */
+#define VP_VOICE_PAGES (MCPX_HW_MAX_VOICES * NV_PAVS_SIZE / 0x1000u + 1u)
+static uint8_t *volatile s_vpage[VP_VOICE_PAGES];
+static volatile uint32_t s_vpage_base = 0xFFFFFFFFu;
+
+static void vp_voice_pages(MCPXAPUState *d)
+{
+    uint32_t base = d->regs[NV_PAPU_VPVADDR];
+    if (s_vp_fast < 2)
+        return;
+    s_vpage_base = 0xFFFFFFFFu;
+    if (!base)
+        return;
+    for (uint32_t i = 0; i < VP_VOICE_PAGES; i++)
+        s_vpage[i] = mcpx_apu_phys_page((base & ~0xFFFu) + i * 0x1000u);
+    s_vpage_base = base;
+}
+
 static uint32_t voice_get_mask(MCPXAPUState *d, uint16_t voice_handle,
                                hwaddr offset, uint32_t mask)
 {
+    if (s_vpage_base == d->regs[NV_PAPU_VPVADDR]) {
+        uint32_t o = (uint32_t)(d->regs[NV_PAPU_VPVADDR] & 0xFFFu)
+                   + voice_handle * NV_PAVS_SIZE + (uint32_t)offset;
+        uint8_t *pg = o >> 12 < VP_VOICE_PAGES ? s_vpage[o >> 12] : NULL;
+        if (pg)
+            return (*(volatile uint32_t *)(pg + (o & 0xFFFu)) & mask) >> ctz32(mask);
+    }
     hwaddr voice = d->regs[NV_PAPU_VPVADDR] + voice_handle * NV_PAVS_SIZE;
     return (ldl_le_phys(address_space_memory, voice + offset) & mask) >>
            ctz32(mask);
@@ -1272,6 +1410,34 @@ static void vp_ring_report(unsigned secs)
  * Sample fetching from voice buffers
  * ============================================================ */
 
+/* The block a voice last decoded (RECOMP_APU_VP_FAST=2): ordinary blocks of
+ * one or two channels. A frame takes some 20-30 of a block's 65 samples, so
+ * each block was decoded two or three times. Kept by its bytes, so memory
+ * that changes is decoded again. */
+typedef struct {
+    uint32_t raw[2 * 36 / 4];
+    int16_t pcm[65 * 2];
+    uint8_t size, channels;             /* size 0: empty */
+} VpAdpcmBlock;
+static VpAdpcmBlock s_adpcm_kept[MCPX_HW_MAX_VOICES];
+
+static const int16_t *vp_adpcm_decode(uint32_t v, const uint32_t *raw, size_t size,
+                                      unsigned channels, int16_t *scratch)
+{
+    VpAdpcmBlock *k = &s_adpcm_kept[v];
+    if (s_vp_fast < 2 || size > sizeof k->raw || size != 36u * channels) {
+        adpcm_decode_block(scratch, (const uint8_t *)raw, size, (int)channels);
+        return scratch;
+    }
+    if (k->size != size || k->channels != channels || memcmp(k->raw, raw, size) != 0) {
+        memcpy(k->raw, raw, size);
+        k->size = (uint8_t)size;
+        k->channels = (uint8_t)channels;
+        adpcm_decode_block(k->pcm, (const uint8_t *)k->raw, size, (int)channels);
+    }
+    return k->pcm;
+}
+
 static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                        int num_samples_requested)
 {
@@ -1314,7 +1480,8 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
     int adpcm_block_index = -1;
     /* Room for the largest block the MCPX accepts (see the check below). */
     uint32_t adpcm_block[36 * ADPCM_MAX_BLOCKS / 4];
-    int16_t adpcm_decoded[65 * ADPCM_MAX_BLOCKS * 2];
+    int16_t adpcm_scratch[65 * ADPCM_MAX_BLOCKS * 2];
+    const int16_t *adpcm_decoded = adpcm_scratch;
 
     voice_set_mask(d, (uint16_t)v, NV_PAVS_VOICE_PAR_STATE,
                    NV_PAVS_VOICE_PAR_STATE_NEW_VOICE, 0);
@@ -1429,9 +1596,18 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                     memcpy(adpcm_block, mcpx_apu_phys(addr),
                            block_size);
                 } else {
+                    uint8_t *pg = NULL;
                     linear_addr += ba;
+                    if (s_vp_fast > 1
+                            && linear_addr % TARGET_PAGE_SIZE + block_size <= TARGET_PAGE_SIZE) {
+                        hwaddr addr = get_data_ptr(d->regs[NV_PAPU_VPSGEADDR],
+                                                   0xFFFFFFFF, linear_addr);
+                        if (((uint32_t)addr & 0xFFFu) + block_size <= 0x1000u
+                                && (pg = mcpx_apu_phys_page((uint32_t)addr)) != NULL)
+                            memcpy(adpcm_block, pg + ((uint32_t)addr & 0xFFFu), block_size);
+                    }
                     for (unsigned int word_index = 0;
-                         word_index < (9 * samples_per_block); word_index++) {
+                         !pg && word_index < (9 * samples_per_block); word_index++) {
                         hwaddr addr = get_data_ptr(d->regs[NV_PAPU_VPSGEADDR],
                                                    0xFFFFFFFF, linear_addr);
                         adpcm_block[word_index] =
@@ -1439,8 +1615,8 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                         linear_addr += 4;
                     }
                 }
-                adpcm_decode_block(adpcm_decoded, (uint8_t *)adpcm_block,
-                                   block_size, channels);
+                adpcm_decoded = vp_adpcm_decode(v, adpcm_block, block_size, channels,
+                                                adpcm_scratch);
                 adpcm_block_index = block_index;
             }
 
@@ -1671,6 +1847,68 @@ static void voice_get_routing(MCPXAPUState *d, uint16_t v, int bin[8],
 
 const ApuHwMixOps *g_apu_hwmix;
 static uint8_t s_hw_owned[MCPX_HW_MAX_VOICES];
+/* Bins multipass voices read: in this frame so far, and in the last one. */
+static uint32_t s_mp_bins_now, s_mp_bins_last;
+
+/* RECOMP_APU_PEQ=0 leaves the parametric EQ out (voice_process). */
+static int vp_peq_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_APU_PEQ");
+        on = !(e && e[0] == '0');
+    }
+    return on;
+}
+
+/* An ADPCM voice's frames for the host mixer, decoded as
+ * voice_get_samples decodes them (64 frames a block of 36 bytes per
+ * channel, read through the scatter-gather table). */
+static void vp_hw_read_adpcm(void *ctx, uint32_t ba, uint32_t channels, uint32_t frame,
+                             uint32_t n, int16_t *dst)
+{
+    MCPXAPUState *d = (MCPXAPUState *)ctx;
+    uint32_t block[9 * 2];
+    int16_t pcm[65 * 2];
+    uint32_t block_size = 36u * channels, have = 0xFFFFFFFFu;
+
+    while (n--) {
+        uint32_t bi = frame / ADPCM_SAMPLES_PER_BLOCK, pos = frame % ADPCM_SAMPLES_PER_BLOCK, c;
+        if (bi != have) {
+            uint32_t lin = ba + bi * block_size;
+            for (uint32_t w = 0; w < 9 * channels; w++, lin += 4)
+                block[w] = ldl_le_phys(address_space_memory,
+                                       get_data_ptr(d->regs[NV_PAPU_VPSGEADDR], 0xFFFFFFFF, lin));
+            adpcm_decode_block(pcm, (uint8_t *)block, block_size, (int)channels);
+            have = bi;
+        }
+        for (c = 0; c < channels; c++)
+            *dst++ = pcm[pos * channels + c];
+        frame++;
+    }
+}
+
+/* What a voice looks like to the host mixer this frame. */
+static void vp_hw_in(MCPXAPUState *d, uint16_t v, float rate, float ea, int list,
+                     ApuHwVoiceIn *in)
+{
+    int bin[8];
+
+    memset(in, 0, sizeof(*in));
+    in->voice = v;
+    in->fmt = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT, 0xFFFFFFFF);
+    in->misc = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_MISC, 0xFFFFFFFF);
+    voice_get_routing(d, v, bin, in->vol);
+    for (int b = 0; b < 8; b++)
+        in->bin[b] = (uint8_t)bin[b];
+    in->submix_headroom = d->vp.submix_headroom;
+    in->hrtf_headroom = (uint8_t)d->vp.hrtf_headroom;
+    in->ea = ea;
+    in->rate = rate;
+    in->no_peq = !vp_peq_on();
+    in->list = (uint8_t)list;
+    in->mp_bins = s_mp_bins_last;
+}
 
 static void vp_hw_read(void *ctx, uint32_t linear, void *dst, uint32_t len)
 {
@@ -1688,29 +1926,34 @@ static void vp_hw_read(void *ctx, uint32_t linear, void *dst, uint32_t len)
     }
 }
 
-static bool vp_hw_voice(MCPXAPUState *d, uint16_t v, float rate, float ea)
+static bool vp_hw_voice(MCPXAPUState *d, uint16_t v, float rate, float ea, int list)
 {
     ApuHwVoiceIn in;
-    ApuHwVoiceIo io = { d, vp_hw_read };
-    int bin[8];
+    ApuHwVoiceIo io = { d, vp_hw_read, vp_hw_read_adpcm };
     uint32_t cbo = 0;
     bool ended = false;
 
+    /* Most voices are refused for their kind alone: do not collect the rest
+     * (bins, volumes, offsets) for those. */
     memset(&in, 0, sizeof(in));
     in.voice = v;
     in.fmt = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT, 0xFFFFFFFF);
     in.misc = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_MISC, 0xFFFFFFFF);
-    voice_get_routing(d, v, bin, in.vol);
-    for (int b = 0; b < 8; b++)
-        in.bin[b] = (uint8_t)bin[b];
-    in.submix_headroom = d->vp.submix_headroom;
-    in.ea = ea;
-    in.rate = rate;
+    in.no_peq = !vp_peq_on();
+    in.muted = voice_should_mute(v) || d->monitor.point == MCPX_APU_DEBUG_MON_VP;
+    switch (apu_hwmix_classify(&in)) {
+    case APU_HWV_MUTED: case APU_HWV_3D: case APU_HWV_MULTIPASS:
+    case APU_HWV_STREAM: case APU_HWV_FORMAT: case APU_HWV_FILTER:
+        break;                          /* as the back end will find too */
+    default:
+        vp_hw_in(d, v, rate, ea, list, &in);
+        in.muted = false;               /* MUTED was ruled out above */
+        break;
+    }
     in.cbo = voice_get_mask(d, v, NV_PAVS_VOICE_PAR_OFFSET, NV_PAVS_VOICE_PAR_OFFSET_CBO);
     in.lbo = voice_get_mask(d, v, NV_PAVS_VOICE_CUR_PSH_SAMPLE,
                             NV_PAVS_VOICE_CUR_PSH_SAMPLE_LBO);
     in.ebo = voice_get_mask(d, v, NV_PAVS_VOICE_PAR_NEXT, NV_PAVS_VOICE_PAR_NEXT_EBO);
-    in.muted = voice_should_mute(v) || d->monitor.point == MCPX_APU_DEBUG_MON_VP;
 
     /* voice_reset_filters (VOICE_ON) clears gain_valid: a new start. */
     if (!g_apu_hwmix->voice(&in,
@@ -1778,7 +2021,9 @@ static void voice_process(MCPXAPUState *d,
                                          NV_PAVS_VOICE_TAR_PITCH_LINK_PITCH);
     int8_t ps = (int8_t)voice_get_mask(d, v, NV_PAVS_VOICE_CFG_ENV0,
                                         NV_PAVS_VOICE_CFG_ENV0_EF_PITCHSCALE);
-    float rate = 1.0f / powf(2.0f, (p + ps * 32 * ef_value) / 4096.0f);
+    if (s_vp_fast < 0)
+        vp_fast_init();
+    float rate = vp_rate(v, p + ps * 32 * ef_value);
     dbg->rate = rate;
     s_flt.mixed++;
     s_flt.in_frame++;
@@ -1794,7 +2039,7 @@ static void voice_process(MCPXAPUState *d,
     if (ea_value < 0.0f) ea_value = 0.0f;
     if (ea_value > 1.0f) ea_value = 1.0f;
 
-    if (g_apu_hwmix && vp_hw_voice(d, v, rate, ea_value))
+    if (g_apu_hwmix && vp_hw_voice(d, v, rate, ea_value, voice_list))
         return;
 
     float samples[NUM_SAMPLES_PER_FRAME][2];
@@ -1809,6 +2054,13 @@ static void voice_process(MCPXAPUState *d,
         int mp_bin = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
                                     NV_PAVS_VOICE_CFG_FMT_MULTIPASS_BIN);
         dbg->multipass_bin = (uint8_t)mp_bin;
+        s_mp_bins_now |= 1u << (mp_bin & 31);
+        if (g_apu_hwmix && g_apu_hwmix->place) {
+            /* the group voices the host mixer took follow this voice */
+            ApuHwVoiceIn pin;
+            vp_hw_in(d, v, rate, ea_value, voice_list, &pin);
+            g_apu_hwmix->place(&pin, mp_bin);
+        }
         for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
             samples[i][0] = mixbins[mp_bin][i];
             samples[i][1] = mixbins[mp_bin][i];
@@ -1894,7 +2146,7 @@ static void voice_process(MCPXAPUState *d,
             int16_t fc = (int16_t)voice_get_mask(
                 d, v, NV_PAVS_VOICE_TAR_FCA + (ch % channels) * 4,
                 NV_PAVS_VOICE_TAR_FCA_FC0);
-            float fc_f = clampf(powf(2, fc / 4096.0f), 0.003906f, 1.0f);
+            float fc_f = vp_lowpass_fc(v, ch, fc);
             uint16_t q = (uint16_t)voice_get_mask(
                 d, v, NV_PAVS_VOICE_TAR_FCA + (ch % channels) * 4,
                 NV_PAVS_VOICE_TAR_FCA_FC1);
@@ -1903,6 +2155,18 @@ static void voice_process(MCPXAPUState *d,
             setup_svf(filter, fc_f, q_f, F_LP);
             if (fc_f > s_flt.fc_max) s_flt.fc_max = fc_f;
             if (q_f < s_flt.q_min) s_flt.q_min = q_f;
+            if (s_vp_fast > 1 && F_R > 0) {
+                if (ch == 1 && channels == 1) {    /* the same input and state */
+                    sv_filter *l = &d->vp.filters[v].svf[0];
+                    filter->h = l->h; filter->b = l->b; filter->l = l->l;
+                    filter->n = l->n; filter->p = l->p;
+                    for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++)
+                        samples[i][1] = samples[i][0];
+                } else {
+                    vp_lowpass(filter, samples, ch);
+                }
+                continue;
+            }
             for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
                 float in = fabsf(samples[i][ch]);
                 samples[i][ch] = run_svf(filter, samples[i][ch]);
@@ -1934,12 +2198,7 @@ static void voice_process(MCPXAPUState *d,
      * Without it a title that shapes a sound with the EQ -- an engine whose
      * layers are boosted as the revs change -- loses that boost and follows
      * the lowpass alone. RECOMP_APU_PEQ=0 leaves the EQ out. */
-    static int peq_on = -1;
-    if (peq_on < 0) {
-        const char *e = getenv("RECOMP_APU_PEQ");
-        peq_on = !(e && e[0] == '0');
-    }
-    if (peq_on && v >= MCPX_HW_MAX_3D_VOICES && !stereo && (fmode & 2)) {
+    if (vp_peq_on() && v >= MCPX_HW_MAX_3D_VOICES && !stereo && (fmode & 2)) {
         uint32_t fcb = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_FCB, 0xFFFFFFFF);
         uint32_t misc = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_MISC, 0xFFFFFFFF);
         uint16_t gw = (uint16_t)(fcb >> 16);
@@ -2021,7 +2280,21 @@ static void voice_process(MCPXAPUState *d,
         }
     }
 
+    /* A frame of zeros (after the filters) adds nothing to the bins: a voice
+     * playing silence, or a multipass voice whose sources all went to the
+     * host mixer (RECOMP_APU_VP_FAST). */
+    bool zeros = s_vp_fast > 0 && s_vstat_on <= 0;
+    for (int i = 0; zeros && i < NUM_SAMPLES_PER_FRAME; i++)
+        if (samples[i][0] != 0.0f || samples[i][1] != 0.0f || (send && send[i] != 0.0f))
+            zeros = false;
+
     /* Mix into bins */
+    float chan[2][NUM_SAMPLES_PER_FRAME];
+    bool split = s_vp_fast > 1 && s_vstat_on <= 0 && !zeros;
+    for (int i = 0; split && i < NUM_SAMPLES_PER_FRAME; i++) {
+        chan[0][i] = samples[i][0];
+        chan[1][i] = samples[i][1];
+    }
     for (int b = 0; b < 8; b++) {
         float g = ea_value;
         float hr;
@@ -2040,6 +2313,8 @@ static void voice_process(MCPXAPUState *d,
         float g0 = f->gain_valid ? f->gain_prev[b] : g;
         float step = (g - g0) / NUM_SAMPLES_PER_FRAME;
         f->gain_prev[b] = g;
+        if (zeros || (g0 == 0.0f && g == 0.0f && s_vp_fast > 0 && s_vstat_on <= 0))
+            continue;                   /* silent all frame (RECOMP_APU_VP_FAST) */
         /* A 3D voice's first four bins are its HRTF submixes, which
          * DirectSound sets to front-left, back-left, front-right, back-right
          * (SET_HRTF_SUBMIXES 6, 8, 7, 9): the left ear feeds the first two,
@@ -2048,6 +2323,10 @@ static void voice_process(MCPXAPUState *d,
         int ch = b % output_channels;
         if (v < MCPX_HW_MAX_3D_VOICES && b < 4 && output_channels == 2)
             ch = b >> 1;
+        if (split) {
+            vp_mix_bin(mixbins[bin[b]], send && b >= 4 ? send : chan[ch], g0, step);
+            continue;
+        }
         if (send && b >= 4) {
             for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++)
                 mixbins[bin[b]][i] += (g0 + step * (i + 1)) * send[i];
@@ -2133,7 +2412,12 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
     bool past_last = d->vp.idle_trap_last == 0xFFFF;
 
     memset(d->vp.sample_buf, 0, sizeof(d->vp.sample_buf));
+    if (s_vp_fast < 0)
+        vp_fast_init();
+    vp_voice_pages(d);
     s_vorder = 0;
+    s_mp_bins_last = s_mp_bins_now;
+    s_mp_bins_now = 0;
 
     for (int list = 0; list < 3; list++) {
         hwaddr top, current, next;

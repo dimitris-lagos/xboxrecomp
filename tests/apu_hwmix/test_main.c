@@ -166,7 +166,7 @@ static void voices_phase_one_takes(void)
     in = base_voice();
     in.fmt = ((uint32_t)NV_PAVS_VOICE_CFG_FMT_CONTAINER_SIZE_ADPCM << 30) |
              (NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S24 << 28);
-    CHECK(apu_hwmix_classify(&in) == APU_HWV_FORMAT, "ADPCM");
+    CHECK(apu_hwmix_classify(&in) == APU_HWV_OK, "ADPCM, mono");
     in.fmt = ((uint32_t)NV_PAVS_VOICE_CFG_FMT_CONTAINER_SIZE_B32 << 30) |
              (NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S24 << 28);
     CHECK(apu_hwmix_classify(&in) == APU_HWV_FORMAT, "24 bits in 32");
@@ -186,6 +186,11 @@ static void voices_phase_one_takes(void)
     CHECK(apu_hwmix_classify(&in) == APU_HWV_FILTER, "mono DLS2");
     in.misc = 2u << 16;
     CHECK(apu_hwmix_classify(&in) == APU_HWV_FILTER, "mono EQ");
+    in.no_peq = true;
+    CHECK(apu_hwmix_classify(&in) == APU_HWV_OK, "mono EQ the VP leaves out");
+    in.misc = 3u << 16;
+    CHECK(apu_hwmix_classify(&in) == APU_HWV_FILTER, "mono DLS2 with the EQ left out");
+    in.no_peq = false; in.misc = 2u << 16;
     in.fmt |= stereo | (1u << 16);
     CHECK(apu_hwmix_classify(&in) == APU_HWV_OK, "stereo mode 2: no filter applies");
     in.misc = 1u << 16;
@@ -213,6 +218,53 @@ static void voices_phase_one_takes(void)
     CHECK(!strcmp(apu_hwmix_reject_name(APU_HWV_BINS), "bins") &&
           !strcmp(apu_hwmix_reject_name(APU_HWV_SILENT), "silent") &&
           !strcmp(apu_hwmix_reject_name(APU_HWV_REJECT_COUNT), "?"), "reject names");
+}
+
+/* A sound DirectSound builds as a 3D voice: a source on the multipass list
+ * into bin 31, then a multipass voice that reads bin 31 and places it. */
+static void groups_and_placement(void)
+{
+    ApuHwVoiceIn in = base_voice(), p;
+    uint8_t headroom[NUM_MIXBINS] = { 0 };
+    float l, r, g, x, z;
+
+    in.bin[0] = 31; in.bin[1] = 31; in.vol[1] = 0xFFF;
+    CHECK(apu_hwmix_classify(&in) == APU_HWV_BINS, "bin 31 off the multipass list");
+    in.list = 2;
+    CHECK(apu_hwmix_classify(&in) == APU_HWV_BINS, "bin 31 no multipass voice read");
+    in.mp_bins = 1u << 31;
+    CHECK(apu_hwmix_classify(&in) == APU_HWV_OK && apu_hwmix_group_bin(&in) == 31,
+          "a group voice of bin 31");
+    in.bin[1] = 10; in.vol[1] = 0x100;
+    CHECK(apu_hwmix_group_bin(&in) == -1 && apu_hwmix_classify(&in) == APU_HWV_BINS,
+          "also an audible send elsewhere");
+    in.bin[1] = 31; in.vol[1] = 0xFFF;
+    headroom[31] = 1; in.submix_headroom = headroom; in.vol[0] = 384; in.ea = 0.5f;
+    g = apu_hwmix_group_gain(&in, 31);
+    CHECK(fabsf(g - 0.25f * 0.501187f) < 1e-4f, "group level %f", g);
+
+    /* The placer: a 3D voice, HRTF submixes 6, 8, 7, 9, a send to bin 10. */
+    memset(&p, 0, sizeof(p));
+    p.voice = 24; p.list = 2; p.ea = 1.0f; p.submix_headroom = s_headroom0;
+    p.bin[0] = 6; p.bin[1] = 8; p.bin[2] = 7; p.bin[3] = 9; p.bin[4] = 10;
+    p.vol[0] = 0; p.vol[1] = 0xFFF; p.vol[2] = 384; p.vol[3] = 0xFFF; p.vol[4] = 0;
+    for (int b = 5; b < 8; b++) { p.bin[b] = (uint8_t)(b - 5); p.vol[b] = 0xFFF; }
+    p.hrtf_headroom = 1;
+    apu_hwmix_place_gains(&p, &l, &r);
+    CHECK(fabsf(l - 0.5f * APU_HWMIX_XTALK_GAIN) < 1e-5f &&
+          fabsf(r - 0.5f * APU_HWMIX_XTALK_GAIN * 0.501187f) < 1e-4f,
+          "placer front pair %f %f", l, r);
+
+    apu_hwmix_pan(0.5f, 0.5f, 90.0f, &g, &x, &z);
+    CHECK(fabsf(g - 0.70710678f) < 1e-5f && fabsf(x) < 1e-5f && fabsf(z + 1.0f) < 1e-5f,
+          "centre: %f (%f, %f)", g, x, z);
+    apu_hwmix_pan(0.5f, 0.0f, 90.0f, &g, &x, &z);
+    CHECK(fabsf(g - 0.5f) < 1e-6f && fabsf(x + 1.0f) < 1e-5f && fabsf(z) < 1e-5f,
+          "hard left: %f (%f, %f)", g, x, z);
+    apu_hwmix_pan(0.0f, 0.3f, 30.0f, &g, &x, &z);
+    CHECK(fabsf(x - 0.5f) < 1e-5f, "hard right at 30 degrees: x %f", x);
+    apu_hwmix_pan(0.0f, 0.0f, 90.0f, &g, &x, &z);
+    CHECK(g == 0.0f && z == -1.0f, "silent");
 }
 
 static void levels_and_rates(void)
@@ -342,6 +394,7 @@ int main(void)
     hardware_devices_by_name();
     choice_follows_mode_device_and_build();
     voices_phase_one_takes();
+    groups_and_placement();
     levels_and_rates();
     source_positions_step_like_the_vp();
     ring_fills_and_reports_positions();

@@ -12,6 +12,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include "../platform/host_dll.h"   /* optional DLLs on older Windows */
 #include <wincodec.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -306,7 +307,7 @@ static uint32_t *image_read(const char *path, uint32_t *w, uint32_t *h)
     UINT iw = 0, ih = 0;
     uint32_t *px = NULL;
 
-    if (!f || !wide_path(path, wpath, MAX_PATH))
+    if (!f || !host_dll_present("windowscodecs.dll") || !wide_path(path, wpath, MAX_PATH))
         return NULL;
     if (SUCCEEDED(IWICImagingFactory_CreateDecoderFromFilename(f, wpath, NULL, GENERIC_READ,
                                                                WICDecodeMetadataCacheOnDemand, &dec))

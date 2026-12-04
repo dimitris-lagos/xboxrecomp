@@ -138,6 +138,29 @@ static void sampler_thread_name(int t)
         WideCharToMultiByte(CP_UTF8, 0, desc, -1, s_thr[t].name, sizeof s_thr[t].name, NULL, NULL);
         LocalFree(desc);
     }
+    if (!s_thr[t].name[0]) {
+        /* No thread names before Windows 10 (Windows XP): the thread's start
+         * address instead, "exe+<offset>" as the build's map has it, so
+         * RECOMP_SAMPLE_STACK can still pick a thread. */
+        typedef LONG (WINAPI *query_fn)(HANDLE, int, PVOID, ULONG, PULONG);
+        static query_fn query;
+        static int q_looked;
+        uintptr_t start = 0, exe = (uintptr_t)GetModuleHandleW(NULL);
+        HANDLE h;
+
+        if (!q_looked) {
+            query = (query_fn)(void (*)(void))
+                GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread");
+            q_looked = 1;
+        }
+        h = query ? OpenThread(THREAD_QUERY_INFORMATION, FALSE, s_thr[t].tid) : NULL;
+        if (h) {
+            if (query(h, 9 /* ThreadQuerySetWin32StartAddress */, &start, sizeof start, NULL) >= 0
+                    && start >= exe && start - exe < 0x10000000u)
+                snprintf(s_thr[t].name, sizeof s_thr[t].name, "exe+%X", (unsigned)(start - exe));
+            CloseHandle(h);
+        }
+    }
     s_thr[t].stack = name_listed(s_thr[t].name, s_stack_name);
 }
 
@@ -285,7 +308,7 @@ static void sampler_write(DWORD seconds)
 
 static DWORD WINAPI sampler_thread(LPVOID arg)
 {
-    ULONGLONG start, next_refresh = 0;
+    ULONGLONG start, next_refresh = 0, next_write;
     (void)arg;
     Sleep(s_delay_s * 1000);
     timeBeginPeriod(1);
@@ -293,6 +316,7 @@ static DWORD WINAPI sampler_thread(LPVOID arg)
     QueryPerformanceCounter(&s_t0);
     InterlockedExchange(&s_running, 1);
     start = GetTickCount64();
+    next_write = start + 30000;
     fprintf(stderr, "[SAMPLE] sampling every %lu ms for %lu s%s%s\n",
             (unsigned long)s_period_ms, (unsigned long)s_secs,
             s_stack_name[0] ? ", stacks of threads named *" : "", s_stack_name);
@@ -327,6 +351,12 @@ static DWORD WINAPI sampler_thread(LPVOID arg)
                 s->n = (uint8_t)sampler_unwind(&c, s->pc, SAMPLER_STACK_DEPTH);
             }
 #endif
+        }
+        /* What there is so far, every 30 s: a run closed before the window
+         * ends keeps its samples. */
+        if (GetTickCount64() >= next_write) {
+            sampler_write((DWORD)((GetTickCount64() - start) / 1000));
+            next_write = GetTickCount64() + 30000;
         }
         Sleep(s_period_ms);
     }

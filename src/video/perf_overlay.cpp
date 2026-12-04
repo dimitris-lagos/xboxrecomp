@@ -12,6 +12,7 @@
  *   VRAM     DXGI's local video memory in use by this process, and its budget
  */
 #include "perf_overlay.h"
+#include "../platform/host_dll.h"   /* optional DLLs on older Windows */
 
 #include <windows.h>
 #include <d3d11.h>
@@ -231,6 +232,8 @@ static int init_once(ID3D11Device *dev)
     if (state)
         return state > 0;
     state = -1;
+    if (!host_dll_present("d2d1.dll") || !host_dll_present("dwrite.dll"))
+        return 0;
     if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory),
                                  NULL, (void **)&s_d2d)))
         return 0;

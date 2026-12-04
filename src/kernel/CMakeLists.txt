@@ -22,6 +22,7 @@ set(KERNEL_SOURCES
     kernel_keys.c
     kernel_thunks.c
     kernel_bridge.c
+    host_thread_cpu.c
     xbox_memory_layout.c
     recomp_fiber.c
     recomp_snapshot.c

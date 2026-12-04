@@ -2179,6 +2179,23 @@ static void bridge_KeSetEvent(void)
         g_eax = 0;
 }
 
+/* KeSetEvent on behalf of the hardware, from a host thread: what an
+ * interrupt routine the runtime could not deliver would have done (a
+ * title-specific watchdog uses it when the condition the title sleeps on is
+ * already true). Returns 1 when the object was a known event. */
+int xbox_KeSetEventFromHost(uint32_t guest_va)
+{
+    int type;
+    HANDLE h = ke_guest_event(guest_va, &type);
+
+    if (h) {
+        BRIDGE_MEM32(guest_va + 4) = 1;
+        return SetEvent(h) != 0;
+    }
+    h = ke_shadow_lookup(guest_va);
+    return h ? SetEvent(h) != 0 : 0;
+}
+
 /* ── KeWaitForSingleObject (ordinal 159) ─────────────────── */
 static void bridge_KeWaitForSingleObject(void)
 {
@@ -3076,6 +3093,11 @@ static volatile LONG g_vbl_tick_busy;
  * pass, and a performance-counter read there was 4-6% of the executor
  * thread. The tick's 16 ms steps are nothing against VBL_ACK_LATE_MS. */
 static volatile LONG g_vbl_ack_seen_ms;
+/* Set when xbox_VblankAckWrite took the DPC's ack in the guest's own write. */
+static volatile LONG g_vbl_acked_by_write;
+/* Guest writes of PCRTC_INTR_0 and why one was not taken as an ack
+ * (diagnosis, on the 600-vblank line). */
+static volatile LONG g_vbl_wr_seen, g_vbl_wr_unowned, g_vbl_wr_busy, g_vbl_wr_down, g_vbl_wr_taken;
 
 static DWORD WINAPI kernel_vblank_ack_thread(LPVOID unused)
 {
@@ -3098,6 +3120,8 @@ static DWORD WINAPI kernel_vblank_ack_thread(LPVOID unused)
             InterlockedIncrement(&g_vbl_ack_late);
             if (late_ms > g_vbl_ack_late_max)
                 InterlockedExchange(&g_vbl_ack_late_max, late_ms);
+        } else if (r == XBOX_VBL_ACK_NONE && InterlockedExchange(&g_vbl_acked_by_write, 0)) {
+            /* acked in the guest's write: on time */
         } else if (r != XBOX_VBL_ACK_ON_TIME) {
             InterlockedIncrement(&g_vbl_ack_giveups);
         }
@@ -3106,6 +3130,30 @@ static DWORD WINAPI kernel_vblank_ack_thread(LPVOID unused)
 }
 
 static volatile LONG g_vbl_ack_owned;
+
+/* The DPC's ack written to PCRTC_INTR_0 (xbox_MmioWrite): taken at once, in
+ * the writing thread, as the hardware's write-1-to-clear does. Left to the
+ * vblank-ack thread alone, the ack waited for that thread to be scheduled;
+ * on a single-core host the D3D DPC spins writing the ack until PMC_INTR_0's
+ * PCRTC bit drops, so it waited a whole scheduler quantum of its own spin,
+ * every vblank (Windows XP: 80-170 ms, the frame loop at ~10 Hz). While the
+ * timer thread is raising a vblank (tick_busy) the bit is that vblank, not
+ * an ack, and is left to the thread as before. */
+void xbox_VblankAckWrite(void)
+{
+    volatile uint32_t *pcrtc = &BRIDGE_MEM32(XBOX_NV2A_REG_BASE + NV2A_PCRTC_INTR_0);
+    volatile uint32_t *pmc = &BRIDGE_MEM32(XBOX_NV2A_REG_BASE + NV2A_PMC_INTR_0);
+
+    InterlockedIncrement(&g_vbl_wr_seen);
+    if (!g_vbl_ack_owned) { InterlockedIncrement(&g_vbl_wr_unowned); return; }
+    if (g_vbl_tick_busy) { InterlockedIncrement(&g_vbl_wr_busy); return; }
+    if (!(*pcrtc & NV2A_PCRTC_INTR_VBLANK)) { InterlockedIncrement(&g_vbl_wr_down); return; }
+    InterlockedAnd((volatile LONG *)pcrtc, (LONG)~NV2A_PCRTC_INTR_VBLANK);
+    InterlockedAnd((volatile LONG *)pmc, (LONG)~NV2A_PMC_INTR_PCRTC);
+    InterlockedExchange(&g_vbl_ack_seen_ms, (LONG)(uint32_t)kernel_clock_ms());
+    InterlockedExchange(&g_vbl_acked_by_write, 1);
+    InterlockedIncrement(&g_vbl_wr_taken);
+}
 
 /* The nv2a-ack thread's backstop. While the vblank-ack thread runs it owns
  * the two vblank bits, and nv2a-ack leaves them, unless no ack has come for
@@ -3251,10 +3299,18 @@ static void kernel_vblank_count(long long now)
                 (long)InterlockedExchange(&g_vbl_ack_late, 0),
                 (long)InterlockedExchange(&g_vbl_ack_late_max, 0),
                 (long)InterlockedExchange(&g_vbl_declined, 0));
+        fprintf(stderr, "  [NV2A] ack writes %ld (taken %ld; not owned %ld,"
+                " during a raise %ld, bit already down %ld)\n",
+                (long)InterlockedExchange(&g_vbl_wr_seen, 0),
+                (long)InterlockedExchange(&g_vbl_wr_taken, 0),
+                (long)InterlockedExchange(&g_vbl_wr_unowned, 0),
+                (long)InterlockedExchange(&g_vbl_wr_busy, 0),
+                (long)InterlockedExchange(&g_vbl_wr_down, 0));
         fflush(stderr);
         xbox_IrqReport();
         xbox_GuestCpuReport();
         xbox_FaultCensusReport();
+        xbox_HostThreadCpuReport();
         gap_min = 1e9;
         gap_max = 0;
         last_ms = now;
@@ -4437,6 +4493,8 @@ static int bridge_is_cdrom_device(const char *path)
 
 /* Open a file by delegating to the ported xbox_NtCreateFile kernel HLE.
  * bridge_create_file_impl, below, wraps this with the per-attempt log. */
+static int async_io_drain(void);
+
 static NTSTATUS bridge_create_file_open(
     uint32_t handle_va, ACCESS_MASK access, uint32_t obj_attrs_va,
     uint32_t iostatus_va, ULONG file_attrs, ULONG share,
@@ -4473,6 +4531,21 @@ static NTSTATUS bridge_create_file_open(
 
     st = xbox_NtCreateFile(&h, access, &oa, &ios, NULL,
                            file_attrs, share, disposition, options);
+    /* A request still on the I/O thread holds a duplicate of a handle the
+     * title has already closed, with that handle's share mode, so reopening
+     * the file to overwrite it fails with a sharing violation that the
+     * console, whose close settles at once, never shows. A slow disk on a
+     * single core (Forza's cache install on an Athlon XP) hits it every
+     * time. Let the queue finish, then try once more. */
+    if (!NT_SUCCESS(st)) {
+        extern uint32_t xbox_LastFileError(void);
+        if (xbox_LastFileError() == ERROR_SHARING_VIOLATION && async_io_drain()) {
+            memset(&ios, 0, sizeof(ios));
+            h = NULL;
+            st = xbox_NtCreateFile(&h, access, &oa, &ios, NULL,
+                                   file_attrs, share, disposition, options);
+        }
+    }
 
     if (NT_SUCCESS(st)) {
         bridge_write_handle(handle_va, h);
@@ -5270,6 +5343,20 @@ static AsyncIo *s_aio_head, *s_aio_tail;
 static HANDLE s_aio_thread;
 static INIT_ONCE s_aio_once = INIT_ONCE_STATIC_INIT;
 static volatile LONG s_aio_queued, s_aio_done, s_aio_max_depth, s_aio_depth;
+
+/* Wait (up to 5 s) until the I/O thread has nothing queued or in flight, and
+ * so holds no duplicated file handle. Returns 1 if anything was waited for
+ * and the queue is now empty. */
+static int async_io_drain(void)
+{
+    int waited = 0, i;
+
+    for (i = 0; i < 5000 && s_aio_depth > 0; i++) {
+        Sleep(1);
+        waited = 1;
+    }
+    return waited && s_aio_depth <= 0;
+}
 
 /* Runs on the thread that issued the request, in an alertable host wait (the
  * guest's, or bridge_run_io_apcs's look before one): the completion joins

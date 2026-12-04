@@ -851,6 +851,8 @@ void     xbox_GuestCpuPreempt(uint32_t va); /* RECOMP_BACK_EDGE with the flag se
  * CPU, not at the end of its quantum. A title names its known spins at
  * start-up (at most 16). */
 void     xbox_GuestCpuSpinEdge(uint32_t va);
+/* KeSetEvent from a host thread, for the hardware (kernel_bridge.c). */
+int      xbox_KeSetEventFromHost(uint32_t guest_va);
 int      xbox_GuestCpuEnterCallback(void);      /* 1 when it took the CPU */
 void     xbox_GuestCpuLeaveCallback(int took);
 unsigned long xbox_GuestCpuOwner(void);         /* the holder's tid, 0 when free */
@@ -1433,6 +1435,10 @@ void xbox_VblankArmBits(volatile uint32_t *pcrtc_intr, volatile LONG *tick_busy,
  * PCRTC_INTR_0's vblank bit to the vblank-ack thread: it runs, and an ack
  * has come (or a vblank is being raised) within the last second. */
 int xbox_VblankAckHeld(void);
+/* The guest wrote PCRTC_INTR_0 (0xFD600100): take a DPC's vblank ack now. */
+void xbox_VblankAckWrite(void);
+/* RECOMP_THREAD_CPU=1: per-thread user/kernel ms since the last call (host_thread_cpu.c). */
+void xbox_HostThreadCpuReport(void);
 
 /* ============================================================================
  * State snapshots (recomp_snapshot.c)

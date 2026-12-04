@@ -177,21 +177,27 @@ ApuHwReject apu_hwmix_classify(const ApuHwVoiceIn *in)
      * block: the VP reads frame n at n * container * samples-per-block,
      * channel c at + c * container, so the frames are packed only when the
      * block holds exactly one sample per channel. */
+    /* ADPCM: 36-byte blocks of 64 frames per channel, the block holding
+     * one per channel (decoded for the host by io->read_adpcm). */
     if (!((cs == NV_PAVS_VOICE_CFG_FMT_CONTAINER_SIZE_B8 &&
            ss == NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_U8) ||
           (cs == NV_PAVS_VOICE_CFG_FMT_CONTAINER_SIZE_B16 &&
-           ss == NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S16)) ||
+           ss == NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S16) ||
+          cs == NV_PAVS_VOICE_CFG_FMT_CONTAINER_SIZE_ADPCM) ||
         spb != channels)
         return APU_HWV_FORMAT;
     /* The VP's filter rules for a 2D voice: stereo, mode 1 is the DLS2
-     * lowpass (the EQ is mono only); mono, bit 0 the lowpass, bit 1 the EQ. */
-    if (stereo ? fmode == 1 : fmode != 0)
+     * lowpass (the EQ is mono only); mono, bit 0 the lowpass, bit 1 the EQ
+     * (not a filter where the VP leaves the EQ out). */
+    if (stereo ? fmode == 1 : (fmode & 1) || ((fmode & 2) && !in->no_peq))
         return APU_HWV_FILTER;
-    for (int b = 0; b < 8; b++) {
-        if ((in->vol[b] & 0xFFF) == 0xFFF)
-            continue;                       /* silent: not routed */
-        if (stereo ? in->bin[b] != (b & 1) : in->bin[b] > 1)
-            return APU_HWV_BINS;
+    if (apu_hwmix_group_bin(in) < 0) {
+        for (int b = 0; b < 8; b++) {
+            if ((in->vol[b] & 0xFFF) == 0xFFF)
+                continue;                   /* silent: not routed */
+            if (stereo ? in->bin[b] != (b & 1) : in->bin[b] > 1)
+                return APU_HWV_BINS;
+        }
     }
     if (apu_hwmix_frequency(in->rate) == 0)
         return APU_HWV_PITCH;
@@ -203,8 +209,16 @@ ApuHwReject apu_hwmix_classify(const ApuHwVoiceIn *in)
 
 static float attenuation(uint16_t vol)
 {
+    /* Each value worked out once (0 is not a result but for 0xFFF; the APU
+     * thread is the only caller). */
+    static float table[0x1000];
+
     vol &= 0xFFF;
-    return vol == 0xFFF ? 0.0f : powf(10.0f, vol / (64.0f * -20.0f));
+    if (vol == 0xFFF)
+        return 0.0f;
+    if (table[vol] == 0.0f)
+        table[vol] = powf(10.0f, vol / (64.0f * -20.0f));
+    return table[vol];
 }
 
 void apu_hwmix_gains(const ApuHwVoiceIn *in, float *left, float *right)
@@ -221,6 +235,77 @@ void apu_hwmix_gains(const ApuHwVoiceIn *in, float *left, float *right)
     }
     *left = in->ea * g[0];
     *right = in->ea * g[1];
+}
+
+int apu_hwmix_group_bin(const ApuHwVoiceIn *in)
+{
+    int bin = -1;
+
+    if (in->list != 2)
+        return -1;
+    for (int b = 0; b < 8; b++) {
+        if ((in->vol[b] & 0xFFF) == 0xFFF)
+            continue;
+        if (bin >= 0 && (in->bin[b] & 0x1F) != bin)
+            return -1;
+        bin = in->bin[b] & 0x1F;
+    }
+    if (bin < 2 || !(in->mp_bins & (1u << bin)))
+        return -1;
+    return bin;
+}
+
+float apu_hwmix_group_gain(const ApuHwVoiceIn *in, int bin)
+{
+    float g = 0.0f;
+    float hr = in->submix_headroom
+             ? (float)(1u << (in->submix_headroom[bin & 0x1F] & 7)) : 1.0f;
+
+    for (int b = 0; b < 8; b++)
+        if ((int)(in->bin[b] & 0x1F) == bin)
+            g += attenuation(in->vol[b]);
+    return in->ea * g / hr;
+}
+
+void apu_hwmix_place_gains(const ApuHwVoiceIn *p, float *left, float *right)
+{
+    float g[2] = { 0.0f, 0.0f };
+
+    for (int b = 0; b < 8; b++) {
+        unsigned bin = p->bin[b] & 0x1F;
+        float hr, k;
+        if (bin == 0 || bin == 1)
+            k = 1.0f;
+        else if (bin == 6 || bin == 7)
+            k = APU_HWMIX_XTALK_GAIN;
+        else
+            continue;
+        if (p->voice < MCPX_HW_MAX_3D_VOICES && b < 4)
+            hr = (float)(1u << (p->hrtf_headroom & 7));
+        else
+            hr = p->submix_headroom ? (float)(1u << (p->submix_headroom[bin] & 7)) : 1.0f;
+        g[bin & 1] += k * attenuation(p->vol[b]) / hr;
+    }
+    *left = p->ea * g[0];
+    *right = p->ea * g[1];
+}
+
+void apu_hwmix_pan(float left, float right, float max_deg, float *gain,
+                   float *x, float *z)
+{
+    const float half_pi = 1.57079633f;
+    float phi, az;
+
+    *gain = sqrtf(left * left + right * right);
+    if (!(*gain > 0.0f)) {
+        *x = 0.0f;
+        *z = -1.0f;
+        return;
+    }
+    phi = atan2f(right > 0.0f ? right : 0.0f, left > 0.0f ? left : 0.0f); /* 0..pi/2 */
+    az = (phi / half_pi - 0.5f) * 2.0f * max_deg * (half_pi / 90.0f);
+    *x = sinf(az);
+    *z = -cosf(az);
 }
 
 int apu_hwmix_source_gain(float left, float right, float *gain)

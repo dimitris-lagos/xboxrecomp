@@ -16,6 +16,7 @@
  */
 
 #include "d3d8_internal.h"
+#include "../platform/host_dll.h"   /* optional DLLs on older Windows */
 #include <stdio.h>
 #include <string.h>
 #include "recomp_exit_hook.h"
@@ -227,6 +228,9 @@ static HRESULT d3d11_create_device_and_swap_chain(
     scd.Windowed = pp->Windowed;
     scd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
 
+    if (!host_dll_present("d3d11.dll") || !host_dll_present("d3dcompiler_47.dll"))
+        hr = E_FAIL;
+    else
     hr = D3D11CreateDeviceAndSwapChain(
         NULL,
         D3D_DRIVER_TYPE_HARDWARE,

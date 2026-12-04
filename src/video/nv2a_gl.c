@@ -36,6 +36,12 @@
 #include "nv2a_combiner.h"       /* nv2a_rc_eval: stage 0 from the combiners */
 #include "nv2a_d3d9_vs11.h"      /* the vertex programs, translated once for both APIs */
 #include "nv2a_gl_rcfp.h"        /* the combiners as ARB fragment programs */
+#include "pvideo_scanout.h"      /* the video overlay, composed on the CPU */
+#include "guest_dirty.h"         /* texture cache: re-decode what the title wrote */
+#include "../nv2a/nv2a_mmio_hook.h"   /* nv2a_hook_pvideo_snapshot / _consume */
+#include "xbox_memory_layout.h"  /* xbox_GuestHostAddress */
+extern uint32_t g_xbox_contig_size;
+extern ptrdiff_t xbox_GetMemoryOffset(void);
 #include <math.h>
 
 /* ---- OpenGL and WGL names beyond OpenGL 1.1 ------------------------------ */
@@ -129,6 +135,32 @@ static int s_attr_bgra;                 /* EXT/ARB_vertex_array_bgra: D3DCOLOR r
 static int s_vp;                        /* ARB_vertex_program usable */
 static PFNACTIVETEX       p_glActiveTextureARB;
 static int s_fp;                        /* ARB_fragment_program usable */
+static int s_nvrc;                      /* NV_register_combiners + 2 usable */
+static void nvrc_load(const char *ext);
+/* RECOMP_NV2A_GL_ALT=<seconds>[:<vertex program hash>] (diagnosis on a PC
+ * that cannot be tested here): in turn for that long each, 0 as usual, 1 that
+ * vertex program on the CPU, 2 that program with oPos.z = 0 and oPos.w = 1
+ * (no near-plane clipping), 3 that program with a white opaque colour. The
+ * phase is in the screenshot's name. -1: off. */
+static int s_alt = -1;
+static unsigned long s_alt_vp;
+static void alt_update(void)
+{
+    static DWORD ms, t0;
+    static int init;
+    if (!init) {
+        const char *v = getenv("RECOMP_NV2A_GL_ALT");
+        init = 1;
+        if (v && atoi(v) > 0) {
+            const char *c = strchr(v, ':');
+            ms = (DWORD)atoi(v) * 1000u;
+            s_alt_vp = c ? strtoul(c + 1, NULL, 16) : 0;
+            t0 = GetTickCount();
+        }
+    }
+    if (ms)
+        s_alt = (int)(((GetTickCount() - t0) / ms) & 3);
+}
 
 /* ---- state --------------------------------------------------------------- */
 
@@ -279,6 +311,7 @@ static int gl_init(void)
            && p_glVertexAttrib4fvARB;
     p_glActiveTextureARB = (PFNACTIVETEX)wglGetProcAddress("glActiveTextureARB");
     s_fp = s_vp && p_glActiveTextureARB && has_ext(ext, "GL_ARB_fragment_program");
+    nvrc_load(ext);
     s_depth_clamp = has_ext(ext, "GL_NV_depth_clamp") || has_ext(ext, "GL_ARB_depth_clamp");
     s_rect_tex = has_ext(ext, "GL_NV_texture_rectangle") || has_ext(ext, "GL_ARB_texture_rectangle")
                  || has_ext(ext, "GL_EXT_texture_rectangle");
@@ -303,7 +336,8 @@ static int gl_init(void)
     fprintf(stderr, "  [NV2A-GL] pbuffer targets (format %d), depth clamp %s, rectangle "
             "textures %s, vertex programs %s, combiners %s\n", s_pbuf_pf,
             s_depth_clamp ? "yes" : "no", s_rect_tex ? "yes" : "no", s_vp ? "ARB" : "CPU",
-            s_fp ? "ARB fragment programs" : "stage-0 stand-in");
+            s_fp ? "ARB fragment programs"
+                 : s_nvrc ? "NV register combiners" : "stage-0 stand-in");
     s_failed = 0;
     s_inited = 1;
     s_stats_tick = GetTickCount();
@@ -370,16 +404,85 @@ static int target_create(GlTarget *t, uint32_t w, uint32_t h)
     return 1;
 }
 
+/* Where the back end's time goes, by kind of call (the [NV2A-GL] cost
+ * line every 10 s): QPC ticks and counts. A driver call that enters the
+ * kernel (a context switch, a pbuffer bind, an upload, a read back) costs
+ * far more on an old card's driver than a draw that stays in user mode. */
+enum { GLC_DRAW, GLC_MAKECURRENT, GLC_BIND, GLC_RELEASE, GLC_UPLOAD, GLC_READBACK, GLC_SWAP,
+       GLC_COUNT };
+static const char *const s_glc_name[GLC_COUNT] = {
+    "draws", "context switches", "pbuffer binds", "pbuffer releases", "texture uploads",
+    "read backs", "swaps" };
+static uint64_t s_glc_ticks[GLC_COUNT];
+static uint64_t s_glc_cpu[GLC_COUNT];   /* the thread's own CPU time in them, 100 ns */
+static uint32_t s_glc_n[GLC_COUNT];
+static uint32_t s_ov_frames;            /* (defined with the overlay below) */
+
+static uint64_t glc_now(void)
+{
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return (uint64_t)t.QuadPart;
+}
+/* CPU time of this thread (user + kernel), 100 ns units: the part of a
+ * call's wall time the driver spent working rather than waiting. */
+static uint64_t glc_cpu(void)
+{
+    FILETIME c, e, k, u;
+    if (!GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u))
+        return 0;
+    return ((uint64_t)k.dwHighDateTime << 32 | k.dwLowDateTime)
+         + ((uint64_t)u.dwHighDateTime << 32 | u.dwLowDateTime);
+}
+/* RECOMP_NV2A_GL_PERF_PHASES=<seconds> (diagnosis: what limits the GPU):
+ * in turn for that long each, 0 as usual, 1 every draw scissored to one
+ * pixel (no pixels: what the vertices alone cost), 2 no draws at all (what
+ * everything but the GPU's drawing costs). Flips per second by phase on the
+ * cost line. -1: off. */
+static int s_perf_phase = -1;
+static uint32_t s_perf_flips[3];
+static uint64_t s_perf_ms[3];
+
+static void perf_phase_update(void)
+{
+    static DWORD ms, t0, last;
+    static int init;
+    DWORD now = GetTickCount();
+    if (!init) {
+        const char *v = getenv("RECOMP_NV2A_GL_PERF_PHASES");
+        init = 1;
+        if (v && atoi(v) > 0) {
+            ms = (DWORD)atoi(v) * 1000u;
+            t0 = last = now;
+        }
+    }
+    if (!ms)
+        return;
+    if (s_perf_phase >= 0)
+        s_perf_ms[s_perf_phase] += now - last;
+    last = now;
+    s_perf_phase = (int)(((now - t0) / ms) % 3u);
+}
+
+#define GLC_BEGIN() uint64_t glc_t0_ = glc_now(), glc_c0_ = glc_cpu()
+#define GLC_END(k) (s_glc_ticks[k] += glc_now() - glc_t0_, s_glc_cpu[k] += glc_cpu() - glc_c0_, \
+                    s_glc_n[k]++)
+
 /* Make `t` the drawable, its image released from any texture, with the
  * projection that maps surface pixels to it. */
 static int target_draw_on(GlTarget *t)
 {
     if (t->bound) {
+        GLC_BEGIN();
         p_wglReleaseTexImageARB(t->pb, WGL_FRONT_LEFT_ARB);
+        GLC_END(GLC_RELEASE);
         t->bound = 0;
     }
     if (s_current != t) {
-        if (!wglMakeCurrent(t->dc, s_prc))
+        GLC_BEGIN();
+        BOOL ok = wglMakeCurrent(t->dc, s_prc);
+        GLC_END(GLC_MAKECURRENT);
+        if (!ok)
             return 0;
         s_current = t;
         glViewport(0, 0, (GLsizei)t->pw, (GLsizei)t->ph);
@@ -465,12 +568,20 @@ typedef struct {
     int      filled;
     uint32_t frame;                     /* last decoded in */
     uint64_t last_used;
+    uint64_t sig, psig;                 /* guest_dirty signatures at the decode */
+    int      watched;                   /* sig/psig are live */
 } GlTex;
 
 #define TEXCACHE 4096
 #define TEXPROBE 16
 static GlTex s_tc[TEXCACHE];
-static int s_tc_static = -1;
+/* RECOMP_NV2A_GL_TEXCACHE: unset or "dirty", a texture is decoded again
+ * when the title wrote its bytes (or palette) since the last decode, found
+ * from the pages (guest_dirty.h; where they are not tracked, on its first use
+ * in each frame); "frame" decodes on the first use in every frame; "static"
+ * decodes once (benchmarks: in-place rewrites, a menu reusing a texture's
+ * memory for the next image, then show the old one). */
+static int s_tc_static = -1;            /* 0 dirty, 1 static, 2 frame */
 
 static GLuint lit_texture(void)
 {
@@ -501,7 +612,7 @@ static GLenum texcache_bind(const Nv2aGpuTexture *tx)
 
     if (s_tc_static < 0) {
         const char *v = getenv("RECOMP_NV2A_GL_TEXCACHE");
-        s_tc_static = v && *v == 's';
+        s_tc_static = v && *v == 's' ? 1 : v && *v == 'f' ? 2 : 0;
     }
     if (!texels)
         return 0;
@@ -532,7 +643,30 @@ static GLenum texcache_bind(const Nv2aGpuTexture *tx)
     }
     e->last_used = ++s_clock;
     glBindTexture(e->target, e->tex);
-    if (!e->filled || (!s_tc_static && e->frame != s_frame_no)) {
+    {
+        int stale;
+        const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+
+        if (!e->filled)
+            stale = 1;
+        else if (s_tc_static == 1)
+            stale = 0;
+        else if (s_tc_static == 0 && e->watched)
+            stale = guest_dirty_changed(mem + tx->offset, tx->bytes, e->sig)
+                    || (tx->palette && guest_dirty_changed(mem + tx->palette, 256 * 4, e->psig));
+        else
+            stale = e->frame != s_frame_no;
+        if (stale && s_tc_static == 0 && tx->bytes) {
+            /* Watched before the read, so a write while it decodes shows up
+             * next time. */
+            e->watched = guest_dirty_watch(mem + tx->offset, tx->bytes, &e->sig)
+                         && (!tx->palette
+                             || guest_dirty_watch(mem + tx->palette, 256 * 4, &e->psig));
+        }
+        if (!stale)
+            goto bound;
+    }
+    {
         if (decoded > scratch_n) {
             uint32_t *ns = (uint32_t *)realloc(scratch, decoded * 4);
             if (!ns)
@@ -542,17 +676,67 @@ static GLenum texcache_bind(const Nv2aGpuTexture *tx)
         }
         if (!(s_tex_decoder ? s_tex_decoder(tx, scratch) : nv2a_gpu_decode_texture(tx, scratch)))
             return 0;
+        {
+            /* RECOMP_NV2A_GL_TEX_DUMP=<hex address>:<file.bmp>: the first
+             * decode of the texture at that address, as decoded (alpha in
+             * the BMP's fourth byte), with its format on the log
+             * (diagnosis). */
+            static int dump = -1;
+            static unsigned long dva;
+            static const char *dpath;
+            if (dump < 0) {
+                const char *e = getenv("RECOMP_NV2A_GL_TEX_DUMP");
+                char *end = NULL;
+                dump = 0;
+                if (e) {
+                    dva = strtoul(e, &end, 16);
+                    if (end && *end == ':' && end[1]) {
+                        dpath = end + 1;
+                        dump = 1;
+                    }
+                }
+            }
+            if (dump && tx->offset == (uint32_t)dva) {
+                /* every decode; the file keeps the latest. Win32 file calls,
+                 * not the C runtime's: an fopen here stopped this thread for
+                 * good on the XP PC (a runtime lock another thread held). */
+                HANDLE f;
+                dump++;
+                fprintf(stderr, "  [NV2A-GL] texture %08X decode %d (frame %u, watched %d): format "
+                        "%02X %ux%u pitch %u palette %08X control1 %08X\n", tx->offset, dump - 1,
+                        s_frame_no, e->watched, tx->format_raw, tx->width, tx->height,
+                        tx->pitch, tx->palette, tx->control1);
+                f = CreateFileA(dpath, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS,
+                                FILE_ATTRIBUTE_NORMAL, NULL);
+                if (f != INVALID_HANDLE_VALUE) {
+                    uint32_t bytes = tx->width * tx->height * 4;
+                    uint8_t hd[54] = { 'B', 'M' };
+                    uint32_t v[] = { 54 + bytes, 0, 54, 40, tx->width, 0u - tx->height,
+                                     1 | (32u << 16), 0, bytes };
+                    DWORD wr;
+                    memcpy(hd + 2, v, sizeof v);
+                    WriteFile(f, hd, 54, &wr, NULL);
+                    WriteFile(f, scratch, bytes, &wr, NULL);
+                    CloseHandle(f);
+                }
+            }
+        }
         glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-        if (e->filled)
-            glTexSubImage2D(e->target, 0, 0, 0, (GLsizei)tx->width, (GLsizei)tx->height, GL_BGRA,
-                            GL_UNSIGNED_BYTE, scratch);
-        else
-            glTexImage2D(e->target, 0, GL_RGBA8, (GLsizei)tx->width, (GLsizei)tx->height, 0,
-                         GL_BGRA, GL_UNSIGNED_BYTE, scratch);
+        {
+            GLC_BEGIN();
+            if (e->filled)
+                glTexSubImage2D(e->target, 0, 0, 0, (GLsizei)tx->width, (GLsizei)tx->height,
+                                GL_BGRA, GL_UNSIGNED_BYTE, scratch);
+            else
+                glTexImage2D(e->target, 0, GL_RGBA8, (GLsizei)tx->width, (GLsizei)tx->height, 0,
+                             GL_BGRA, GL_UNSIGNED_BYTE, scratch);
+            GLC_END(GLC_UPLOAD);
+        }
         e->filled = 1;
         e->frame = s_frame_no;
         s_decodes++;
     }
+bound:
     return e->target;
 }
 
@@ -620,7 +804,9 @@ static GLenum bind_stage_tex(const Nv2aGpuTexture *tx, const GlTarget *cur, floa
         /* A guest surface drawn on the GPU: its pbuffer's image. */
         glBindTexture(GL_TEXTURE_2D, src->tex);
         if (!src->bound) {
+            GLC_BEGIN();
             p_wglBindTexImageARB(src->pb, WGL_FRONT_LEFT_ARB);
+            GLC_END(GLC_BIND);
             src->bound = 1;
         }
         if (tx->normalized) {
@@ -848,6 +1034,7 @@ typedef struct {
     int failed;
     uint64_t last_use;
     uint32_t bgra;                /* bit i: input v[i] is D3DCOLOR without BGRA ext; x<->z swapped */
+    int alt;                      /* RECOMP_NV2A_GL_ALT variant (2, 3) or 0 */
 } GlVp;
 
 #define VP_CACHE 256
@@ -1013,6 +1200,7 @@ static GlVp *vp_lookup(const Nv2aGpuDraw *d)
     static uint32_t tok[NV2A_VS11_MAX_TOKENS];
     static char text[48 * 1024];
     uint32_t h, i, victim = 0, bgra;
+    int alt;
     uint64_t oldest = ~0ull;
     static uint64_t clock;
     GlVp *e;
@@ -1024,13 +1212,16 @@ static GlVp *vp_lookup(const Nv2aGpuDraw *d)
     if (!s_vp_on)
         return NULL;
     h = nv2a_vs11_hash(d->xf.program, NV2A_GPU_PROGRAM_SLOTS, d->xf.program_start);
+    if (s_alt == 1 && h == (uint32_t)s_alt_vp)
+        return NULL;                            /* RECOMP_NV2A_GL_ALT phase 1 */
     if (!h)
         return NULL;
     bgra = bgra_inputs(d);
+    alt = h == (uint32_t)s_alt_vp && (s_alt == 2 || s_alt == 3) ? s_alt : 0;
     for (i = 0; i < VP_CACHE; i++) {
         e = &s_vpc[i];
         if ((e->prog || e->failed) && e->hash == h && e->start == d->xf.program_start
-            && e->bgra == bgra) {
+            && e->bgra == bgra && e->alt == alt) {
             e->last_use = ++clock;
             return e->failed ? NULL : e;
         }
@@ -1049,6 +1240,7 @@ static GlVp *vp_lookup(const Nv2aGpuDraw *d)
     e->hash = h;
     e->start = d->xf.program_start;
     e->bgra = bgra;
+    e->alt = alt;
     e->last_use = ++clock;
     if (!nv2a_vs11_translate_ex(d->xf.program, NV2A_GPU_PROGRAM_SLOTS, d->xf.program_start, tok,
                                 NV2A_VS11_MAX_TOKENS, &e->info, NV2A_VS11_GL_DEPTH)
@@ -1076,6 +1268,16 @@ static GlVp *vp_lookup(const Nv2aGpuDraw *d)
         }
         return NULL;
     }
+    if (alt) {
+        /* RECOMP_NV2A_GL_ALT phases 2 and 3: outputs overridden at the end */
+        char *end = strstr(text, "END");
+        const char *add = alt == 2 ? "MOV result.position.z, outdef.x;\nMOV result.position.w, outdef.w;\n"
+                                   : "MOV result.color.primary, outdef.w;\n";
+        if (end && strlen(text) + strlen(add) < sizeof text) {
+            memmove(end + strlen(add), end, strlen(end) + 1);
+            memcpy(end, add, strlen(add));
+        }
+    }
     while (glGetError() != GL_NO_ERROR)
         ;
     p_glGenProgramsARB(1, &e->prog);
@@ -1092,6 +1294,14 @@ static GlVp *vp_lookup(const Nv2aGpuDraw *d)
         e->prog = 0;
         e->failed = 1;
         return NULL;
+    }
+    {
+        /* RECOMP_NV2A_GL_VP_TEXT=1: every program made, as ARB text, with
+         * its hash (diagnosis) */
+        const char *v = getenv("RECOMP_NV2A_GL_VP_TEXT");
+        if (v && v[0] == '1')
+            fprintf(stderr, "  [NV2A-GL] vertex program %08X made (inputs %04X):\n%s\n", h,
+                    e->info.inputs, text);
     }
     s_vp_made++;
     return e;
@@ -1143,11 +1353,13 @@ static GlVp *vp_get(const Nv2aGpuDraw *d)
 {
     static uint32_t gen;
     static GlVp *last;
+    static int last_alt = -1;
 
-    if (d->state_gen && d->state_gen == gen)
+    if (d->state_gen && d->state_gen == gen && s_alt == last_alt)
         return last;
     last = vp_lookup(d);
     gen = d->state_gen;
+    last_alt = s_alt;
     return last;
 }
 
@@ -1301,7 +1513,18 @@ static int draw_vp(const Nv2aGpuDraw *d, const Nv2aGpuSurface *s, const GlTarget
                 k++;
             }
         }
-    glDrawElements(GL_TRIANGLES, (GLsizei)n, GL_UNSIGNED_INT, idx);
+    {
+        GLC_BEGIN();
+        if (s_perf_phase == 1) {
+            glEnable(GL_SCISSOR_TEST);
+            glScissor(0, 0, 1, 1);
+        }
+        if (s_perf_phase != 2)
+            glDrawElements(GL_TRIANGLES, (GLsizei)n, GL_UNSIGNED_INT, idx);
+        if (s_perf_phase == 1)
+            glDisable(GL_SCISSOR_TEST);
+        GLC_END(GLC_DRAW);
+    }
     for (i = 0; i < 16; i++)
         if (vp->info.inputs & (1u << i))
             p_glDisableVertexAttribArrayARB(i);
@@ -1395,6 +1618,22 @@ static GlFp *fp_get(const Nv2aCombiner *rc, const uint8_t kind[4], uint32_t fog)
         e->prog = 0;
         e->failed = 1;
         return NULL;
+    }
+    {
+        /* RECOMP_NV2A_GL_FP_DUMP=<n>: program n's combiner words and text
+         * on the log (diagnosis) */
+        const char *v = getenv("RECOMP_NV2A_GL_FP_DUMP");
+        if (v && (uint32_t)atoi(v) == s_fp_made) {
+            uint32_t k;
+            fprintf(stderr, "  [NV2A-GL] combiner program %u words: control %08X stages %08X "
+                    "final %08X %08X\n", s_fp_made, rc->control, rc->stage_program, rc->final0,
+                    rc->final1);
+            for (k = 0; k < 8; k++)
+                fprintf(stderr, "    stage %u: color icw %08X ocw %08X alpha icw %08X ocw %08X "
+                        "c0 %08X c1 %08X\n", k, rc->color_icw[k], rc->color_ocw[k], rc->alpha_icw[k],
+                        rc->alpha_ocw[k], rc->factor0[k], rc->factor1[k]);
+            fprintf(stderr, "%s\n", text);
+        }
     }
     e->index = s_fp_made++;
     return e;
@@ -1517,15 +1756,474 @@ static void fp_end(int on)
         glDisable(GL_FRAGMENT_PROGRAM_ARB);
 }
 
+/* ---- the combiners as NV_register_combiners -------------------------------
+ * A GPU without ARB fragment programs but with NV_register_combiners(2) (the
+ * GeForce3/4 Ti) has the NV2A's own combiner hardware: eight general stages
+ * with the same inputs, input mappings, output scale/bias, dot products and
+ * mux, per-stage constants and a final combiner computing D + mix(C, B, A)
+ * with alpha from G. Each NV2A combiner word maps onto one call. What the PC
+ * part cannot express is approximated and counted in the stats line: the LSB
+ * mux, blue-to-alpha, complements in the final sum, final-combiner mappings
+ * other than identity/invert, fog alpha outside the final A, a stage
+ * coordinate scale on stages 1-3 (render targets sampled there), and texture
+ * shader modes past a plain lookup (no NV_texture_shader set-up yet).
+ * RECOMP_NV2A_GL_NVRC=0 keeps the stage-0 stand-in (diagnosis). */
+
+#define GL_REGISTER_COMBINERS_NV           0x8522
+#define GL_VARIABLE_A_NV                   0x8523
+#define GL_VARIABLE_E_NV                   0x8527
+#define GL_VARIABLE_F_NV                   0x8528
+#define GL_VARIABLE_G_NV                   0x8529
+#define GL_CONSTANT_COLOR0_NV              0x852A
+#define GL_CONSTANT_COLOR1_NV              0x852B
+#define GL_PRIMARY_COLOR_NV                0x852C
+#define GL_SECONDARY_COLOR_NV              0x852D
+#define GL_SPARE0_NV                       0x852E
+#define GL_SPARE1_NV                       0x852F
+#define GL_DISCARD_NV                      0x8530
+#define GL_E_TIMES_F_NV                    0x8531
+#define GL_SPARE0_PLUS_SECONDARY_COLOR_NV  0x8532
+#define GL_PER_STAGE_CONSTANTS_NV          0x8535
+#define GL_UNSIGNED_IDENTITY_NV            0x8536
+#define GL_UNSIGNED_INVERT_NV              0x8537
+#define GL_SCALE_BY_TWO_NV                 0x853E
+#define GL_SCALE_BY_FOUR_NV                0x853F
+#define GL_SCALE_BY_ONE_HALF_NV            0x8540
+#define GL_BIAS_BY_NEGATIVE_ONE_HALF_NV    0x8541
+#define GL_MAX_GENERAL_COMBINERS_NV        0x854D
+#define GL_NUM_GENERAL_COMBINERS_NV        0x854E
+#define GL_COLOR_SUM_CLAMP_NV              0x854F
+#define GL_COMBINER0_NV                    0x8550
+#define GL_TEXTURE_SHADER_NV               0x86DE
+#define GL_SHADER_OPERATION_NV             0x86DF
+#define GL_PASS_THROUGH_NV                 0x86E6
+
+typedef void (APIENTRY *PFNCOMBINERPARAMFV)(GLenum, const GLfloat *);
+typedef void (APIENTRY *PFNCOMBINERPARAMI)(GLenum, GLint);
+typedef void (APIENTRY *PFNCOMBINERINPUT)(GLenum, GLenum, GLenum, GLenum, GLenum, GLenum);
+typedef void (APIENTRY *PFNCOMBINEROUTPUT)(GLenum, GLenum, GLenum, GLenum, GLenum, GLenum, GLenum,
+                                           GLboolean, GLboolean, GLboolean);
+typedef void (APIENTRY *PFNFINALCOMBINERINPUT)(GLenum, GLenum, GLenum, GLenum);
+typedef void (APIENTRY *PFNCOMBINERSTAGEPARAMFV)(GLenum, GLenum, const GLfloat *);
+
+static PFNCOMBINERPARAMFV      p_glCombinerParameterfvNV;
+static PFNCOMBINERPARAMI       p_glCombinerParameteriNV;
+static PFNCOMBINERINPUT        p_glCombinerInputNV;
+static PFNCOMBINEROUTPUT       p_glCombinerOutputNV;
+static PFNFINALCOMBINERINPUT   p_glFinalCombinerInputNV;
+static PFNCOMBINERSTAGEPARAMFV p_glCombinerStageParameterfvNV;
+static int s_nvrc_on = -1;
+static GLint s_nvrc_max = 2;            /* general stages the GPU has */
+static uint32_t s_nvrc_draws, s_nvrc_approx, s_nvrc_errors;
+/* NV_texture_shader: the stages' lookups as the NV2A's texture shader
+ * (pass-through of the coordinates; later the dot-product modes) */
+static int s_nvts;
+/* RECOMP_NV2A_GL_NVRC_DIAG=<seconds> (diagnosis): draws with a pass-through
+ * stage show, in turn for that long each, 0 their own result, 1 texture 0,
+ * 2 texture 1, 3 spare0 after the general stages (opaque); the phase is in
+ * the screenshot's name. -1: off. */
+static int s_nvrc_diag = -1;
+static uint32_t s_nvrc_gen, s_nvrc_fog;  /* the set-up programmed last */
+static int s_nvrc_have;
+
+static void nvrc_load(const char *ext)
+{
+    p_glCombinerParameterfvNV = (PFNCOMBINERPARAMFV)wglGetProcAddress("glCombinerParameterfvNV");
+    p_glCombinerParameteriNV = (PFNCOMBINERPARAMI)wglGetProcAddress("glCombinerParameteriNV");
+    p_glCombinerInputNV = (PFNCOMBINERINPUT)wglGetProcAddress("glCombinerInputNV");
+    p_glCombinerOutputNV = (PFNCOMBINEROUTPUT)wglGetProcAddress("glCombinerOutputNV");
+    p_glFinalCombinerInputNV = (PFNFINALCOMBINERINPUT)wglGetProcAddress("glFinalCombinerInputNV");
+    p_glCombinerStageParameterfvNV =
+        (PFNCOMBINERSTAGEPARAMFV)wglGetProcAddress("glCombinerStageParameterfvNV");
+    s_nvrc = p_glActiveTextureARB && has_ext(ext, "GL_NV_register_combiners")
+             && has_ext(ext, "GL_NV_register_combiners2") && p_glCombinerParameterfvNV
+             && p_glCombinerParameteriNV && p_glCombinerInputNV && p_glCombinerOutputNV
+             && p_glFinalCombinerInputNV && p_glCombinerStageParameterfvNV;
+    s_nvts = s_nvrc && has_ext(ext, "GL_NV_texture_shader");
+    if (s_nvrc) {
+        glGetIntegerv(GL_MAX_GENERAL_COMBINERS_NV, &s_nvrc_max);
+        if (s_nvrc_max < 1)
+            s_nvrc = 0;
+        if (s_nvrc_max > 8)
+            s_nvrc_max = 8;
+    }
+}
+
+/* An NV2A register number as a combiner input; 0 (GL_ZERO) when the PC part
+ * has no such input there. `where`: 0 general stage, 1 final A-D, 2 final
+ * E/F/G. */
+static GLenum nvrc_reg(uint32_t r, int where)
+{
+    switch (r) {
+    case 1:  return GL_CONSTANT_COLOR0_NV;
+    case 2:  return GL_CONSTANT_COLOR1_NV;
+    case 3:  return GL_FOG;
+    case 4:  return GL_PRIMARY_COLOR_NV;
+    case 5:  return GL_SECONDARY_COLOR_NV;
+    case 8: case 9: case 10: case 11: return GL_TEXTURE0_ARB + (r - 8);
+    case 12: return GL_SPARE0_NV;
+    case 13: return GL_SPARE1_NV;
+    case 14: return where == 1 ? GL_SPARE0_PLUS_SECONDARY_COLOR_NV : 0;
+    case 15: return where == 1 ? GL_E_TIMES_F_NV : 0;
+    default: return 0;
+    }
+}
+
+/* One general-stage input. */
+static void nvrc_in(GLenum stage, GLenum portion, GLenum var, uint32_t byte)
+{
+    int alpha_bit = (byte & 0x10) != 0;
+    GLenum reg = nvrc_reg(byte & 0xF, 0);
+    GLenum usage = portion == GL_ALPHA ? (alpha_bit ? GL_ALPHA : GL_BLUE)
+                                       : (alpha_bit ? GL_ALPHA : GL_RGB);
+    if (reg == GL_FOG && usage == GL_ALPHA) {
+        reg = 0;                                /* the fog factor: final A only */
+        s_nvrc_approx++;
+    }
+    if (!reg) {
+        reg = GL_ZERO;
+        if ((byte & 0xF) != 0)
+            s_nvrc_approx++;
+    }
+    p_glCombinerInputNV(stage, portion, var, reg,
+                        GL_UNSIGNED_IDENTITY_NV + ((byte >> 5) & 7), usage);
+}
+
+static GLenum nvrc_out(uint32_t r)
+{
+    switch (r) {
+    case 4:  return GL_PRIMARY_COLOR_NV;
+    case 5:  return GL_SECONDARY_COLOR_NV;
+    case 8: case 9: case 10: case 11: return GL_TEXTURE0_ARB + (r - 8);
+    case 12: return GL_SPARE0_NV;
+    case 13: return GL_SPARE1_NV;
+    default: return GL_DISCARD_NV;
+    }
+}
+
+/* One general-stage output word (fl = ocw >> 12). */
+static void nvrc_output(GLenum stage, GLenum portion, uint32_t ocw)
+{
+    uint32_t fl = ocw >> 12;
+    GLenum ab = nvrc_out((ocw >> 4) & 0xF), cd = nvrc_out(ocw & 0xF), sum = nvrc_out((ocw >> 8) & 0xF);
+    GLenum scale = GL_NONE, bias = GL_NONE;
+    GLboolean abdot = portion == GL_RGB && (fl & 2), cddot = portion == GL_RGB && (fl & 1);
+
+    switch (fl & 0x38) {
+    case 0x08: bias = GL_BIAS_BY_NEGATIVE_ONE_HALF_NV; break;
+    case 0x10: scale = GL_SCALE_BY_TWO_NV; break;
+    case 0x18: scale = GL_SCALE_BY_TWO_NV; bias = GL_BIAS_BY_NEGATIVE_ONE_HALF_NV; break;
+    case 0x20: scale = GL_SCALE_BY_FOUR_NV; break;
+    case 0x30: scale = GL_SCALE_BY_ONE_HALF_NV; break;
+    default: break;
+    }
+    /* The NV2A writes ab, cd, then the sum: a later one to the same register
+     * wins. The PC part refuses two outputs to one register. */
+    if (sum != GL_DISCARD_NV && (abdot || cddot)) {
+        sum = GL_DISCARD_NV;                    /* refused with a dot product */
+        s_nvrc_approx++;
+    }
+    if (ab != GL_DISCARD_NV && (ab == cd || ab == sum))
+        ab = GL_DISCARD_NV;
+    if (cd != GL_DISCARD_NV && cd == sum)
+        cd = GL_DISCARD_NV;
+    if (portion == GL_RGB && (fl & 0xC0))
+        s_nvrc_approx++;                        /* blue to alpha */
+    p_glCombinerOutputNV(stage, portion, ab, cd, sum, scale, bias, abdot, cddot,
+                         (fl & 4) ? GL_TRUE : GL_FALSE);
+}
+
+static void nvrc_final_in(GLenum var, uint32_t byte)
+{
+    int where = var <= GL_VARIABLE_A_NV + 3 ? 1 : 2;
+    int alpha_bit = (byte & 0x10) != 0;
+    uint32_t map = (byte >> 5) & 7;
+    GLenum reg = nvrc_reg(byte & 0xF, where);
+    GLenum usage = var == GL_VARIABLE_G_NV ? (alpha_bit ? GL_ALPHA : GL_BLUE)
+                                           : (alpha_bit ? GL_ALPHA : GL_RGB);
+    if (reg == GL_FOG && usage == GL_ALPHA && var != GL_VARIABLE_A_NV) {
+        reg = 0;
+        s_nvrc_approx++;
+    }
+    if (!reg) {
+        reg = GL_ZERO;
+        if ((byte & 0xF) != 0)
+            s_nvrc_approx++;
+    }
+    if (map > 1) {
+        map = 0;                                /* the final combiner maps only these */
+        s_nvrc_approx++;
+    }
+    p_glFinalCombinerInputNV(var, reg, map ? GL_UNSIGNED_INVERT_NV : GL_UNSIGNED_IDENTITY_NV,
+                             usage);
+}
+
+static void nvrc_color(uint32_t argb, GLfloat o[4])
+{
+    o[0] = (float)((argb >> 16) & 0xFF) / 255.0f;
+    o[1] = (float)((argb >> 8) & 0xFF) / 255.0f;
+    o[2] = (float)(argb & 0xFF) / 255.0f;
+    o[3] = (float)(argb >> 24) / 255.0f;
+}
+
+/* The fog factor the NV2A computes from the fog coordinate, as GL fog (the
+ * GL_FOG register's alpha); see nv2a_gl_rcfp.c for the NV2A's formulas.
+ * Off: EXP with density 0, a factor of 1 whatever the coordinate. */
+static void nvrc_fog(uint32_t fog, uint32_t fogc, float p0, float p1)
+{
+    GLfloat col[4];
+    uint32_t m = fog & 0xFFFF;
+
+    col[0] = (float)(fogc & 0xFF) / 255.0f;
+    col[1] = (float)((fogc >> 8) & 0xFF) / 255.0f;
+    col[2] = (float)((fogc >> 16) & 0xFF) / 255.0f;
+    col[3] = 0.0f;
+    glEnable(GL_FOG);
+    glFogfv(GL_FOG_COLOR, col);
+    if (!(fog & NV2A_RCFP_FOG_ON)) {
+        glFogi(GL_FOG_MODE, GL_EXP);
+        glFogf(GL_FOG_DENSITY, 0.0f);
+    } else if (m == 0x800 || m == 0x802) {
+        glFogi(GL_FOG_MODE, GL_EXP);            /* 2^(16 d p1) */
+        glFogf(GL_FOG_DENSITY, -16.0f * p1 * 0.69314718f);
+    } else if (m == 0x801 || m == 0x803) {
+        glFogi(GL_FOG_MODE, GL_EXP2);           /* 2^(-32 (d p1)^2) */
+        glFogf(GL_FOG_DENSITY, 4.7096285f * fabsf(p1));
+    } else if (p1 != 0.0f) {
+        float end = (p0 - 1.0f) * (-1.0f / p1); /* p0 + d p1 - 1 */
+        glFogi(GL_FOG_MODE, GL_LINEAR);
+        glFogf(GL_FOG_END, end);
+        glFogf(GL_FOG_START, end + 1.0f / p1);
+    } else {
+        glFogi(GL_FOG_MODE, GL_EXP);
+        glFogf(GL_FOG_DENSITY, 0.0f);
+    }
+}
+
+/* Bind the stages and program the combiners for the draw; returns 1 when in
+ * use, with stage 0's coordinate scale in *su, *sv. */
+static int nvrc_begin(const Nv2aGpuDraw *d, const GlTarget *cur, float *su, float *sv)
+{
+    const Nv2aCombiner *rc = d->combiner;
+    uint32_t i, s, n, flags, fog;
+    int has_vp;
+
+    if (s_nvrc_on < 0) {
+        const char *v = getenv("RECOMP_NV2A_GL_NVRC");
+        s_nvrc_on = s_nvrc && !(v && v[0] == '0');
+    }
+    if (!s_nvrc_on || !d->combiner_active || !rc)
+        return 0;
+    *su = *sv = 1.0f;
+    for (i = 0; i < 4; i++) {
+        uint32_t mode = (rc->stage_program >> (5 * i)) & 0x1F;
+        GLenum target = 0;
+        float u = 1.0f, v = 1.0f;
+        p_glActiveTextureARB(GL_TEXTURE0_ARB + i);
+        glDisable(GL_TEXTURE_2D);
+        if (s_rect_tex)
+            glDisable(GL_TEXTURE_RECTANGLE);
+        if (mode == 4 && s_nvts) {
+            /* PASSTHRU: the coordinates, clamped, as the stage's colour */
+            glTexEnvi(GL_TEXTURE_SHADER_NV, GL_SHADER_OPERATION_NV, GL_PASS_THROUGH_NV);
+            continue;
+        }
+        if (mode != 0 && mode != 5) {
+            if (mode > 3)
+                s_fp_approx_modes++;            /* dot product, bump: a lookup */
+            target = bind_stage_tex(&d->tex[i], cur, &u, &v);
+        }
+        if (s_nvts)
+            glTexEnvi(GL_TEXTURE_SHADER_NV, GL_SHADER_OPERATION_NV, target ? (GLint)target : GL_NONE);
+        else if (target)
+            glEnable(target);
+        if (i == 0) {
+            *su = u;
+            *sv = v;
+        } else if (target && (u != 1.0f || v != 1.0f)) {
+            s_nvrc_approx++;                    /* only oT0 is scaled */
+        }
+    }
+    p_glActiveTextureARB(GL_TEXTURE0_ARB);
+    if (s_nvts)
+        glEnable(GL_TEXTURE_SHADER_NV);
+    has_vp = d->xf.mode == NV2A_GPU_XF_PROGRAM && vp_will_run(d);
+    fog = (has_vp && d->regs && d->regs[0x02A4 / 4]) ? (d->regs[0x029C / 4] & 0xFFFF) | NV2A_RCFP_FOG_ON
+                                                      : 0;
+    {
+        if (s_nvrc_have && d->state_gen && d->state_gen == s_nvrc_gen && fog == s_nvrc_fog) {
+            glEnable(GL_REGISTER_COMBINERS_NV);
+            glEnable(GL_PER_STAGE_CONSTANTS_NV);
+            glEnable(GL_FOG);
+            s_nvrc_draws++;
+            return 1;
+        }
+        s_nvrc_gen = d->state_gen;
+        s_nvrc_fog = fog;
+        s_nvrc_have = 1;
+    }
+    {
+        float p0 = 0.0f, p1 = 0.0f;
+        uint32_t fogc = d->regs ? d->regs[0x02A8 / 4] : 0;      /* SET_FOG_COLOR */
+        if (d->regs) {
+            memcpy(&p0, &d->regs[0x09C0 / 4], 4);                /* SET_FOG_PARAMS */
+            memcpy(&p1, &d->regs[0x09C4 / 4], 4);
+        }
+        nvrc_fog(fog, fogc, p0, p1);
+    }
+    while (glGetError() != GL_NO_ERROR)
+        ;
+    n = rc->control & 0xFF;
+    flags = rc->control >> 8;
+    if (n > 8)
+        n = 8;
+    if (n > (uint32_t)s_nvrc_max) {
+        n = (uint32_t)s_nvrc_max;
+        s_nvrc_approx++;
+    }
+    if ((rc->color_ocw[0] | rc->alpha_ocw[0]) && !(flags & 1))
+        for (s = 0; s < n; s++)
+            if (((rc->color_ocw[s] | rc->alpha_ocw[s]) >> 12) & 4)
+                s_nvrc_approx++;                /* LSB mux: the PC part has MSB only */
+    glEnable(GL_REGISTER_COMBINERS_NV);
+    glEnable(GL_PER_STAGE_CONSTANTS_NV);
+    p_glCombinerParameteriNV(GL_NUM_GENERAL_COMBINERS_NV, n ? (GLint)n : 1);
+    if (!n) {
+        /* No general stage: r0 keeps (0, 0, 0, texture 0's alpha); one stage
+         * that writes zero to spare0's colour. */
+        GLenum st = GL_COMBINER0_NV;
+        p_glCombinerInputNV(st, GL_RGB, GL_VARIABLE_A_NV, GL_ZERO, GL_UNSIGNED_IDENTITY_NV, GL_RGB);
+        p_glCombinerInputNV(st, GL_RGB, GL_VARIABLE_A_NV + 1, GL_ZERO, GL_UNSIGNED_IDENTITY_NV, GL_RGB);
+        p_glCombinerOutputNV(st, GL_RGB, GL_SPARE0_NV, GL_DISCARD_NV, GL_DISCARD_NV, GL_NONE,
+                             GL_NONE, GL_FALSE, GL_FALSE, GL_FALSE);
+        p_glCombinerOutputNV(st, GL_ALPHA, GL_DISCARD_NV, GL_DISCARD_NV, GL_DISCARD_NV, GL_NONE,
+                             GL_NONE, GL_FALSE, GL_FALSE, GL_FALSE);
+    }
+    for (s = 0; s < n; s++) {
+        GLenum st = GL_COMBINER0_NV + s;
+        uint32_t icw = rc->color_icw[s], aicw = rc->alpha_icw[s];
+        GLfloat c[4];
+        nvrc_color(rc->factor0[(flags & 0x010) ? s : 0], c);
+        p_glCombinerStageParameterfvNV(st, GL_CONSTANT_COLOR0_NV, c);
+        nvrc_color(rc->factor1[(flags & 0x100) ? s : 0], c);
+        p_glCombinerStageParameterfvNV(st, GL_CONSTANT_COLOR1_NV, c);
+        for (i = 0; i < 4; i++) {
+            nvrc_in(st, GL_RGB, GL_VARIABLE_A_NV + i, (icw >> (24 - 8 * i)) & 0xFF);
+            nvrc_in(st, GL_ALPHA, GL_VARIABLE_A_NV + i, (aicw >> (24 - 8 * i)) & 0xFF);
+        }
+        nvrc_output(st, GL_RGB, rc->color_ocw[s]);
+        nvrc_output(st, GL_ALPHA, rc->alpha_ocw[s]);
+    }
+    {
+        GLfloat c[4];
+        nvrc_color(rc->final_c0, c);
+        p_glCombinerParameterfvNV(GL_CONSTANT_COLOR0_NV, c);
+        nvrc_color(rc->final_c1, c);
+        p_glCombinerParameterfvNV(GL_CONSTANT_COLOR1_NV, c);
+    }
+    if (rc->final0 || rc->final1) {
+        uint32_t f0 = rc->final0, f1 = rc->final1;
+        if (f1 & 0x60)
+            s_nvrc_approx++;                    /* complements in the v1 + r0 sum */
+        p_glCombinerParameteriNV(GL_COLOR_SUM_CLAMP_NV, (f1 & 0x80) ? GL_TRUE : GL_FALSE);
+        for (i = 0; i < 4; i++)
+            nvrc_final_in(GL_VARIABLE_A_NV + i, (f0 >> (24 - 8 * i)) & 0xFF);
+        nvrc_final_in(GL_VARIABLE_E_NV, (f1 >> 24) & 0xFF);
+        nvrc_final_in(GL_VARIABLE_F_NV, (f1 >> 16) & 0xFF);
+        nvrc_final_in(GL_VARIABLE_G_NV, (f1 >> 8) & 0xFF);
+    } else {
+        /* No final combiner: the output is r0. */
+        p_glFinalCombinerInputNV(GL_VARIABLE_A_NV, GL_ZERO, GL_UNSIGNED_IDENTITY_NV, GL_RGB);
+        p_glFinalCombinerInputNV(GL_VARIABLE_A_NV + 1, GL_ZERO, GL_UNSIGNED_IDENTITY_NV, GL_RGB);
+        p_glFinalCombinerInputNV(GL_VARIABLE_A_NV + 2, GL_ZERO, GL_UNSIGNED_IDENTITY_NV, GL_RGB);
+        p_glFinalCombinerInputNV(GL_VARIABLE_A_NV + 3, GL_SPARE0_NV, GL_UNSIGNED_IDENTITY_NV, GL_RGB);
+        p_glFinalCombinerInputNV(GL_VARIABLE_G_NV, GL_SPARE0_NV, GL_UNSIGNED_IDENTITY_NV, GL_ALPHA);
+    }
+    {
+        GLenum e = glGetError();
+        if (e != GL_NO_ERROR) {
+            if (s_nvrc_errors++ < 8)
+                fprintf(stderr, "  [NV2A-GL] register combiners refused (GL error %04X): control "
+                        "%08X stages %08X final %08X/%08X icw0 %08X/%08X ocw0 %08X/%08X\n", e,
+                        rc->control, rc->stage_program, rc->final0, rc->final1, rc->color_icw[0],
+                        rc->alpha_icw[0], rc->color_ocw[0], rc->alpha_ocw[0]);
+            glDisable(GL_REGISTER_COMBINERS_NV);
+            glDisable(GL_PER_STAGE_CONSTANTS_NV);
+            glDisable(GL_FOG);
+            if (s_nvts)
+                glDisable(GL_TEXTURE_SHADER_NV);
+            for (i = 1; i < 4; i++) {
+                p_glActiveTextureARB(GL_TEXTURE0_ARB + i);
+                glDisable(GL_TEXTURE_2D);
+                if (s_rect_tex)
+                    glDisable(GL_TEXTURE_RECTANGLE);
+            }
+            p_glActiveTextureARB(GL_TEXTURE0_ARB);
+            s_nvrc_have = 0;                    /* not the last draw's set-up any more */
+            return 0;
+        }
+    }
+    {
+        static DWORD diag_ms, diag_t0;
+        static int diag_init;
+        uint32_t k, pass = 0;
+        if (!diag_init) {
+            const char *v = getenv("RECOMP_NV2A_GL_NVRC_DIAG");
+            diag_init = 1;
+            diag_ms = v && atoi(v) > 0 ? (DWORD)atoi(v) * 1000u : 0;
+            diag_t0 = GetTickCount();
+        }
+        if (diag_ms) {
+            s_nvrc_diag = (int)(((GetTickCount() - diag_t0) / diag_ms) & 3);
+            for (k = 0; k < 4; k++)
+                if (((rc->stage_program >> (5 * k)) & 0x1F) == 4)
+                    pass = 1;
+            if (pass && s_nvrc_diag) {
+                GLenum src = s_nvrc_diag == 1 ? GL_TEXTURE0_ARB
+                             : s_nvrc_diag == 2 ? GL_TEXTURE0_ARB + 1 : GL_SPARE0_NV;
+                p_glFinalCombinerInputNV(GL_VARIABLE_A_NV, GL_ZERO, GL_UNSIGNED_INVERT_NV, GL_RGB);
+                p_glFinalCombinerInputNV(GL_VARIABLE_A_NV + 1, src, GL_UNSIGNED_IDENTITY_NV, GL_RGB);
+                p_glFinalCombinerInputNV(GL_VARIABLE_A_NV + 2, GL_ZERO, GL_UNSIGNED_IDENTITY_NV, GL_RGB);
+                p_glFinalCombinerInputNV(GL_VARIABLE_A_NV + 3, GL_ZERO, GL_UNSIGNED_IDENTITY_NV, GL_RGB);
+                p_glFinalCombinerInputNV(GL_VARIABLE_G_NV, GL_ZERO, GL_UNSIGNED_INVERT_NV, GL_ALPHA);
+                s_nvrc_have = 0;                /* the next draw sets the final combiner again */
+            }
+        }
+    }
+    s_nvrc_draws++;
+    return 1;
+}
+
+static void nvrc_end(int on)
+{
+    uint32_t i;
+    if (!on)
+        return;
+    glDisable(GL_REGISTER_COMBINERS_NV);
+    glDisable(GL_PER_STAGE_CONSTANTS_NV);
+    glDisable(GL_FOG);
+    if (s_nvts)
+        glDisable(GL_TEXTURE_SHADER_NV);
+    for (i = 1; i < 4; i++) {
+        p_glActiveTextureARB(GL_TEXTURE0_ARB + i);
+        glDisable(GL_TEXTURE_2D);
+        if (s_rect_tex)
+            glDisable(GL_TEXTURE_RECTANGLE);
+    }
+    p_glActiveTextureARB(GL_TEXTURE0_ARB);
+}
+
 /* ---- the back end ---------------------------------------------------------- */
 
-/* RECOMP_NV2A_GL_TRACE=<hex address>[:frame]: every clear and draw into that
- * target during that frame (default 2000), with its state and the target's
- * centre pixel after it (diagnosis). */
+/* RECOMP_NV2A_GL_TRACE=<hex address>[:frame | :@seconds]: every clear and
+ * draw into that target during that frame (default 2000), or during the
+ * first frame that starts that many seconds after the first draw, with its
+ * state and the target's centre pixel after it (diagnosis). */
 static int trace_on(uint32_t va)
 {
     static int on = -1;
-    static unsigned long tva, tframe = 2000;
+    static unsigned long tva, tframe = 2000, tsecs;
+    static DWORD t0;
     static uint32_t lines;
     if (on < 0) {
         const char *e = getenv("RECOMP_NV2A_GL_TRACE");
@@ -1533,11 +2231,18 @@ static int trace_on(uint32_t va)
         if (e) {
             char *end;
             tva = strtoul(e, &end, 16);
-            if (*end == ':')
+            if (end[0] == ':' && end[1] == '@') {
+                tsecs = strtoul(end + 2, NULL, 10);
+                tframe = 0;
+            } else if (*end == ':') {
                 tframe = strtoul(end + 1, NULL, 10);
+            }
         }
+        t0 = GetTickCount();
     }
-    return on && va == (uint32_t)tva && s_frame_no == tframe && lines++ < 400;
+    if (on && !tframe && GetTickCount() - t0 >= tsecs * 1000u)
+        tframe = s_frame_no + 1;
+    return on && tframe && va == (uint32_t)tva && s_frame_no == tframe && lines++ < 400;
 }
 
 static uint32_t centre_pixel(const GlTarget *t)
@@ -1593,13 +2298,15 @@ static void trace_draw(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d, const GlTa
     if (!trace_on(s->color_va))
         return;
     fprintf(stderr, "  [GL-TRACE] draw %s prim %u idx %u fp %d#%u zeta %08X; depth %u/%X/w%u blend %u "
-            "%X/%X/%X mask %08X atest %u/%X/%u stencil %u; tex %08X %08X %08X %08X -> centre %08X\n",
+            "%X/%X/%X mask %08X atest %u/%X/%u stencil %u; tex %08X %08X %08X %08X; vp %08X -> centre %08X\n",
             path, d->primitive, d->index_count, fp, s_last_fp, s->zeta_va,
             r ? r->depth_test_enable : 0, r ? r->depth_func : 0, r ? r->depth_write : 0,
             r ? r->blend_enable : 0, r ? r->blend_src : 0, r ? r->blend_dst : 0, r ? r->blend_eq : 0,
             r ? r->color_mask : 0, r ? r->alpha_test_enable : 0, r ? r->alpha_func : 0,
             r ? r->alpha_ref : 0, r ? r->stencil_enable : 0, d->tex[0].offset, d->tex[1].offset,
-            d->tex[2].offset, d->tex[3].offset, centre_pixel(t));
+            d->tex[2].offset, d->tex[3].offset,
+            d->xf.program ? nv2a_vs11_hash(d->xf.program, NV2A_GPU_PROGRAM_SLOTS, d->xf.program_start) : 0u,
+            centre_pixel(t));
 }
 
 static void gl_draw(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
@@ -1611,10 +2318,11 @@ static void gl_draw(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     uint32_t n, need, i;
     float sx, sy, zmax, su, sv;
     GLenum target;
-    int textured, use_fp, magenta = 0;
+    int textured, use_fp, use_rc = 0, magenta = 0;
 
     if (!s || !d || (t = target_get(s)) == NULL)
         return;
+    alt_update();
     s_draws++;
     s_last_draw_va = s->color_va;
     need = 3 * d->index_count + 6;
@@ -1633,6 +2341,8 @@ static void gl_draw(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     use_fp = fp_begin(d, t);
     if (use_fp) {
         su = sv = 1.0f;                         /* the program scales each stage */
+    } else if ((use_rc = nvrc_begin(d, t, &su, &sv)) != 0) {
+        /* the combiners read the stages they bound */
     } else {
         target = bind_stage0(d, t, &su, &sv);
         textured = target != 0;
@@ -1648,6 +2358,7 @@ static void gl_draw(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     }
     if (draw_vp(d, s, t, su, sv)) {
         fp_end(use_fp);
+        nvrc_end(use_rc);
         trace_draw(s, d, t, "vp", use_fp);
         return;
     }
@@ -1664,7 +2375,8 @@ static void gl_draw(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
         magenta = mark && d->xf.mode == NV2A_GPU_XF_PROGRAM;
         if (magenta) {
             fp_end(use_fp);
-            use_fp = 0;
+            nvrc_end(use_rc);
+            use_fp = use_rc = 0;
             glDisable(GL_TEXTURE_2D);
             if (s_rect_tex)
                 glDisable(GL_TEXTURE_RECTANGLE);
@@ -1678,6 +2390,7 @@ static void gl_draw(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     s_tris += n / 3;
     if (!n) {
         fp_end(use_fp);
+        nvrc_end(use_rc);
         return;
     }
     glBegin(GL_TRIANGLES);
@@ -1694,6 +2407,7 @@ static void gl_draw(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     }
     glEnd();
     fp_end(use_fp);
+    nvrc_end(use_rc);
     trace_draw(s, d, t, "cpu", use_fp);
 }
 
@@ -1715,25 +2429,248 @@ static void stats(void)
             "textures: %u textured draws, %u decodes, %u sampled a GPU target, %u shadow maps "
             "lit, combiners approximated in %u draws; vertex programs: %u draws on the GPU, %u on the "
             "CPU, %u made, %u refused; combiner programs: %u draws, %u made, %u refused, %u "
-            "stage modes approximated\n", s_flips, s_clears, s_draws, s_tris,
+            "stage modes approximated; register combiners: %u draws, %u parts approximated, %u "
+            "refused\n", s_flips, s_clears, s_draws, s_tris,
             s_num_targets, s_tex_draws, s_decodes, s_rt_samples, s_shadow_lit, s_rc_approx,
             s_vp_draws, s_vp_cpu_draws, s_vp_made, s_vp_refused, s_fp_draws, s_fp_made,
-            s_fp_refused, s_fp_approx_modes);
+            s_fp_refused, s_fp_approx_modes, s_nvrc_draws, s_nvrc_approx, s_nvrc_errors);
+    {
+        LARGE_INTEGER f;
+        int k;
+        QueryPerformanceFrequency(&f);
+        fprintf(stderr, "  [NV2A-GL] 10 s cost (ms wall/ms CPU/count):");
+        for (k = 0; k < GLC_COUNT; k++)
+            fprintf(stderr, " %s %.0f/%.0f/%u", s_glc_name[k],
+                    (double)s_glc_ticks[k] * 1000.0 / (double)f.QuadPart,
+                    (double)s_glc_cpu[k] / 10000.0, s_glc_n[k]);
+        fprintf(stderr, "; overlay frames %u\n", s_ov_frames);
+        if (s_perf_phase >= 0)
+            fprintf(stderr, "  [NV2A-GL] perf phases in these 10 s, flips per second: as usual %.2f"
+                    " (%.0f s), no pixels %.2f (%.0f s), no draws %.2f (%.0f s)\n",
+                    s_perf_ms[0] ? s_perf_flips[0] * 1000.0 / s_perf_ms[0] : 0.0, s_perf_ms[0] / 1000.0,
+                    s_perf_ms[1] ? s_perf_flips[1] * 1000.0 / s_perf_ms[1] : 0.0, s_perf_ms[1] / 1000.0,
+                    s_perf_ms[2] ? s_perf_flips[2] * 1000.0 / s_perf_ms[2] : 0.0, s_perf_ms[2] / 1000.0);
+        memset(s_perf_flips, 0, sizeof s_perf_flips);
+        memset(s_perf_ms, 0, sizeof s_perf_ms);
+        memset(s_glc_ticks, 0, sizeof s_glc_ticks);
+        memset(s_glc_cpu, 0, sizeof s_glc_cpu);
+        memset(s_glc_n, 0, sizeof s_glc_n);
+    }
     s_stats_tick = now;
     s_flips = s_clears = s_draws = s_tris = s_tex_draws = s_decodes = s_rt_samples = 0;
     s_shadow_lit = s_rc_approx = s_vp_draws = s_vp_cpu_draws = 0;
     s_fp_draws = s_fp_approx_modes = 0;
+    s_nvrc_draws = s_nvrc_approx = 0;
 }
 
 /* Show the swap's framebuffer (else the last draw's surface, else the
  * frame's largest) in the window, row 0 at the top. */
+/* ---- the video overlay (PVIDEO) -------------------------------------------
+ * Titles play movies through the NV2A's video overlay (Bink's Xbox player
+ * does): a YUY2 image in guest memory that the console scales over the
+ * framebuffer at scanout, behind a colour key. Here, while it is live, the
+ * frame is read back, the overlay laid over it on the CPU with the same
+ * stepping, key and YUV conversion as the software path (pvideo_scanout.h),
+ * and the result shown instead of the target. GeForce3/4-class parts have no
+ * shader to convert YUV, and a movie frame is one 640x480 read and upload. */
+
+static uint32_t *s_ov_rgb;              /* the composed frame, t->width x t->height */
+static size_t    s_ov_rgb_px;
+static uint8_t  *s_ov_src;              /* the last bank shown, kept for a frame without a new one */
+static size_t    s_ov_src_bytes;
+static unsigned  s_ov_bank;
+static uint32_t  s_ov_regs[0x1000 / 4];
+static GLuint    s_ov_tex;
+static uint32_t  s_ov_tw, s_ov_th;      /* its size (powers of two) */
+static uint32_t  s_ov_frames;
+
+/* Lay the overlay over t's image into s_ov_rgb. 1 when it is live and the
+ * frame there is the one to show. */
+static int overlay_compose(GlTarget *t)
+{
+    uint32_t regs[0x1000 / 4];
+    unsigned bank;
+    int shown = 0;
+    size_t px = (size_t)t->width * t->height;
+
+    if (!nv2a_hook_pvideo_snapshot(regs))
+        return 0;
+    if ((regs[NV_PVIDEO_STOP / 4] & 1u)
+        || (s_ov_src && regs[(NV_PVIDEO_SIZE_IN + s_ov_bank * 4) / 4] == UINT32_MAX)) {
+        free(s_ov_src);
+        s_ov_src = NULL;
+        if (regs[NV_PVIDEO_STOP / 4] & 1u)
+            return 0;
+    }
+    if (px > s_ov_rgb_px) {
+        uint32_t *n = (uint32_t *)realloc(s_ov_rgb, px * 4);
+        if (!n)
+            return 0;
+        s_ov_rgb = n;
+        s_ov_rgb_px = px;
+    }
+    for (bank = 0; bank < 2; ++bank) {
+        uint64_t physical = (uint64_t)regs[(NV_PVIDEO_BASE + bank * 4) / 4]
+                            + regs[(NV_PVIDEO_OFFSET + bank * 4) / 4];
+        unsigned pitch = regs[(NV_PVIDEO_FORMAT + bank * 4) / 4] & NV_PVIDEO_FORMAT_PITCH;
+        unsigned height = (regs[(NV_PVIDEO_SIZE_IN + bank * 4) / 4] >> 16) & 0x7ff;
+        uint64_t bytes = (uint64_t)pitch * height;
+        uint8_t *copy;
+
+        if (!(regs[NV_PVIDEO_BUFFER / 4] & (1u << (bank * 4u))))
+            continue;
+        if (!bytes || physical + bytes > g_xbox_contig_size)
+            continue;
+        copy = (uint8_t *)malloc((size_t)bytes);
+        if (!copy)
+            continue;
+        memcpy(copy, (const void *)xbox_GuestHostAddress(0x80000000u + (uint32_t)physical),
+               (size_t)bytes);
+        if (!shown && nv2a_gl_read_surface(t->color_va, 0, 0, t->width, t->height, s_ov_rgb) != 0) {
+            free(copy);
+            return 0;
+        }
+        if (!pvideo_scanout(regs, copy, (size_t)bytes, s_ov_rgb, t->width, t->height, bank)) {
+            free(copy);
+            continue;
+        }
+        free(s_ov_src);
+        s_ov_src = copy;
+        s_ov_src_bytes = (size_t)bytes;
+        s_ov_bank = bank;
+        memcpy(s_ov_regs, regs, sizeof(s_ov_regs));
+        shown = 1;
+        nv2a_hook_pvideo_consume(bank);
+    }
+    if (!shown && s_ov_src) {
+        /* No new bank this frame: the last one again over this frame. */
+        if (nv2a_gl_read_surface(t->color_va, 0, 0, t->width, t->height, s_ov_rgb) != 0)
+            return 0;
+        shown = pvideo_scanout(s_ov_regs, s_ov_src, s_ov_src_bytes, s_ov_rgb,
+                               t->width, t->height, s_ov_bank);
+    }
+    if (shown && s_ov_frames++ == 0)
+        fprintf(stderr, "  [NV2A-GL] video overlay on (PVIDEO, composed on the CPU)\n");
+    if (shown && (s_ov_frames == 60 || s_ov_frames == 600)) {
+        /* RECOMP_NV2A_GL_OV_DUMP=<file.bmp>: the composed frame, once at
+         * the 60th and the 600th overlay frame (diagnosis). */
+        const char *path = getenv("RECOMP_NV2A_GL_OV_DUMP");
+        FILE *f = path && *path ? fopen(path, "wb") : NULL;
+        if (f) {
+            uint32_t w = t->width, h = t->height, y, img = w * h * 4;
+            uint8_t hd[54] = { 'B', 'M' };
+            uint32_t v[] = { 54 + img, 0, 54, 40, w, 0u - h, 1 | (32u << 16), 0, img };
+            memcpy(hd + 2, v, sizeof v);
+            fwrite(hd, 1, 54, f);
+            for (y = 0; y < h; y++)
+                fwrite(s_ov_rgb + (size_t)y * w, 4, w, f);
+            fclose(f);
+        }
+    }
+    return shown;
+}
+
+/* Upload s_ov_rgb (w x h) and bind it; *u1, *v1 the image's corner. */
+static int overlay_bind(uint32_t w, uint32_t h, float *u1, float *v1)
+{
+    uint32_t tw = 1, th = 1;
+
+    while (tw < w) tw <<= 1;
+    while (th < h) th <<= 1;
+    if (!s_ov_tex)
+        glGenTextures(1, &s_ov_tex);
+    glBindTexture(GL_TEXTURE_2D, s_ov_tex);
+    if (tw != s_ov_tw || th != s_ov_th) {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)tw, (GLsizei)th, 0, GL_BGRA,
+                     GL_UNSIGNED_BYTE, NULL);
+        s_ov_tw = tw;
+        s_ov_th = th;
+    }
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)w, (GLsizei)h, GL_BGRA, GL_UNSIGNED_BYTE,
+                    s_ov_rgb);
+    *u1 = (float)w / (float)tw;
+    *v1 = (float)h / (float)th;
+    return 1;
+}
+
+/* RECOMP_NV2A_GL_SHOTS=<folder>: the frame shown (with the overlay when it
+ * is on) saved there as shot-<seconds since start>.bmp every
+ * RECOMP_NV2A_GL_SHOT_SECS seconds (default 30): what a remote machine's
+ * screen showed, for its log. One 640x480 readback per shot. */
+static void frame_shot(GlTarget *t, int ov)
+{
+    static const char *dir;
+    static int inited;
+    static DWORD start, every_ms, next_ms;
+    static uint32_t *buf;
+    static size_t buf_px;
+    DWORD now = GetTickCount();
+    uint32_t w = t->width, h = t->height, y;
+    const uint32_t *img;
+    char path[MAX_PATH];
+    FILE *f;
+
+    if (!inited) {
+        const char *s = getenv("RECOMP_NV2A_GL_SHOT_SECS");
+        dir = getenv("RECOMP_NV2A_GL_SHOTS");
+        if (dir && !*dir)
+            dir = NULL;
+        every_ms = (s && atoi(s) > 0 ? (DWORD)atoi(s) : 30u) * 1000u;
+        start = now;
+        next_ms = every_ms;
+        inited = 1;
+        if (dir)
+            CreateDirectoryA(dir, NULL);
+    }
+    if (!dir || now - start < next_ms || !w || !h)
+        return;
+    next_ms = now - start + every_ms;
+    if (ov) {
+        img = s_ov_rgb;
+    } else {
+        if ((size_t)w * h > buf_px) {
+            uint32_t *n = (uint32_t *)realloc(buf, (size_t)w * h * 4);
+            if (!n)
+                return;
+            buf = n;
+            buf_px = (size_t)w * h;
+        }
+        if (nv2a_gl_read_surface(t->color_va, 0, 0, w, h, buf) != 0)
+            return;
+        img = buf;
+    }
+    if (s_nvrc_diag >= 0 || s_alt >= 0)
+        snprintf(path, sizeof path, "%s\\shot-%05lu-p%d.bmp", dir, (unsigned long)((now - start) / 1000u),
+                 s_alt >= 0 ? s_alt : s_nvrc_diag);
+    else
+        snprintf(path, sizeof path, "%s\\shot-%05lu.bmp", dir, (unsigned long)((now - start) / 1000u));
+    f = fopen(path, "wb");
+    if (!f)
+        return;
+    {
+        uint32_t bytes = w * h * 4;
+        uint8_t hd[54] = { 'B', 'M' };
+        uint32_t v[] = { 54 + bytes, 0, 54, 40, w, 0u - h, 1 | (32u << 16), 0, bytes };
+        memcpy(hd + 2, v, sizeof v);
+        fwrite(hd, 1, 54, f);
+        for (y = 0; y < h; y++)
+            fwrite(img + (size_t)y * w, 4, w, f);
+    }
+    fclose(f);
+}
+
 static void gl_flip(const Nv2aGpuSurface *front)
 {
     GlTarget *t;
     RECT rc;
+    int ov;
     const char *why = "the swap's framebuffer";
 
     s_flips++;
+    perf_phase_update();
+    if (s_perf_phase >= 0)
+        s_perf_flips[s_perf_phase]++;
     s_frame_no++;
     if (!s_inited || !front) {
         stats();
@@ -1767,7 +2704,17 @@ static void gl_flip(const Nv2aGpuSurface *front)
         fprintf(stderr, "  [NV2A-GL] flip %u shows 0x%08X %ux%u (%s), window %s\n", s_frame_no,
                 t ? t->color_va : 0u, t ? t->width : 0u, t ? t->height : 0u, why,
                 s_window ? "set" : "none");
-    if (t && s_window && wglMakeCurrent(s_wdc, s_wrc)) {
+    /* Composed (read back from the pbuffer) before the window is current. */
+    ov = t && s_window && overlay_compose(t);
+    if (t)
+        frame_shot(t, ov);
+    BOOL win_ok = FALSE;
+    if (t && s_window) {
+        GLC_BEGIN();
+        win_ok = wglMakeCurrent(s_wdc, s_wrc);
+        GLC_END(GLC_MAKECURRENT);
+    }
+    if (win_ok) {
         float u1 = (float)t->width / (float)t->pw, v1 = (float)t->height / (float)t->ph;
         s_current = NULL;
         GetClientRect(s_window, &rc);
@@ -1783,10 +2730,16 @@ static void gl_flip(const Nv2aGpuSurface *front)
         glDisable(GL_SCISSOR_TEST);
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glEnable(GL_TEXTURE_2D);
-        glBindTexture(GL_TEXTURE_2D, t->tex);
-        if (!t->bound) {
-            p_wglBindTexImageARB(t->pb, WGL_FRONT_LEFT_ARB);
-            t->bound = 1;
+        if (ov) {
+            overlay_bind(t->width, t->height, &u1, &v1);
+        } else {
+            glBindTexture(GL_TEXTURE_2D, t->tex);
+            if (!t->bound) {
+                GLC_BEGIN();
+                p_wglBindTexImageARB(t->pb, WGL_FRONT_LEFT_ARB);
+                GLC_END(GLC_BIND);
+                t->bound = 1;
+            }
         }
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -1798,7 +2751,11 @@ static void gl_flip(const Nv2aGpuSurface *front)
         glTexCoord2f(0.0f, 0.0f); glVertex2f(-1.0f, 1.0f);
         glEnd();
         glDisable(GL_TEXTURE_2D);
-        SwapBuffers(s_wdc);
+        {
+            GLC_BEGIN();
+            SwapBuffers(s_wdc);
+            GLC_END(GLC_SWAP);
+        }
         s_presenting = 1;
     }
     stats();
@@ -1811,9 +2768,13 @@ int nv2a_gl_read_surface(uint32_t color_va, uint32_t x, uint32_t y, uint32_t w, 
     if (!t || w > t->width || h > t->height || x > t->width - w || y > t->height - h
         || !target_draw_on(t))
         return -1;
-    glFinish();
-    glPixelStorei(GL_PACK_ALIGNMENT, 4);
-    glReadPixels((GLint)x, (GLint)y, (GLsizei)w, (GLsizei)h, GL_BGRA, GL_UNSIGNED_BYTE, argb);
+    {
+        GLC_BEGIN();
+        glFinish();
+        glPixelStorei(GL_PACK_ALIGNMENT, 4);
+        glReadPixels((GLint)x, (GLint)y, (GLsizei)w, (GLsizei)h, GL_BGRA, GL_UNSIGNED_BYTE, argb);
+        GLC_END(GLC_READBACK);
+    }
     return 0;
 }
 

@@ -33,6 +33,7 @@
 #if defined(_WIN32)
 #define COBJMACROS
 #include <windows.h>
+#include "../platform/host_dll.h"   /* optional DLLs on older Windows */
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <dxgi1_4.h>
@@ -2021,6 +2022,8 @@ int nv2a_d3d11_init(int warp)
 
     if (s_dev)
         return 1;
+    if (!host_dll_present("d3d11.dll") || !host_dll_present("d3dcompiler_47.dll"))
+        return 0;
     hr = D3D11CreateDevice(NULL, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_HARDWARE,
                            NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT,   /* the overlay's Direct2D */
                            levels, 3, D3D11_SDK_VERSION, &s_dev, NULL, &s_ctx);

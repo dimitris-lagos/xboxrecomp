@@ -103,6 +103,10 @@ typedef struct ApuHwVoiceIn {
     float    rate;           /* output / source ratio, as voice_process uses */
     uint32_t cbo, lbo, ebo;  /* play, loop start and last frame (inclusive) */
     bool     muted;          /* solo/mute diagnostics: leave to software */
+    bool     no_peq;         /* the VP leaves the parametric EQ out (RECOMP_APU_PEQ=0) */
+    uint8_t  list;           /* the voice list it is on: 0 2D, 1 3D, 2 multipass */
+    uint8_t  hrtf_headroom;  /* a 3D voice's headroom on its four HRTF submixes */
+    uint32_t mp_bins;        /* bins a multipass voice read in the last frame */
 } ApuHwVoiceIn;
 
 typedef enum ApuHwReject {
@@ -124,13 +128,43 @@ typedef enum ApuHwReject {
 
 const char *apu_hwmix_reject_name(ApuHwReject r);
 
-/* Phase 1 takes a 2D voice that plays 8-bit unsigned or 16-bit signed PCM
- * (mono, or interleaved stereo) from a buffer in memory, with no filter,
- * routed only to mixbins 0 and 1 (front left and right), mono to either or
- * both, stereo left to 0 and right to 1. Everything else stays on the
- * software mix, and a voice can move between the two at a frame boundary.
- * The level check (apu_hwmix_source_gain) comes on top of this. */
+/* Takes a 2D voice that plays 8-bit unsigned or 16-bit signed PCM, or
+ * ADPCM (mono, or interleaved stereo), from a buffer in memory, with no
+ * filter (the EQ does not count when the VP leaves it out), routed either
+ * only to mixbins 0 and 1 (front left and right), mono to either or both,
+ * stereo left to 0 and right to 1 -- or, on the multipass list, only to one
+ * bin a multipass voice read in the last frame (a "group": the sounds a
+ * multipass voice places, as DirectSound's 3D voices are built; see
+ * apu_hwmix_group_bin). Everything else stays on the software mix, and a
+ * voice can move between the two at a frame boundary. The level check
+ * (apu_hwmix_source_gain) comes on top of this for a front-pair voice. */
 ApuHwReject apu_hwmix_classify(const ApuHwVoiceIn *in);
+
+/* The bin a voice on the multipass list sends all its audible volumes to,
+ * when that is one bin above 1 that a multipass voice read in the last frame
+ * (in->mp_bins); -1 otherwise. */
+int apu_hwmix_group_bin(const ApuHwVoiceIn *in);
+
+/* The level a group voice puts into its bin: ea * 10^(-vol/1280) /
+ * 2^headroom, summed over the volumes routed there. */
+float apu_hwmix_group_gain(const ApuHwVoiceIn *in, int bin);
+
+/* Where a multipass voice puts what it reads, as the front pair hears it:
+ * bins 0/1 at full level, the 3D front bins 6/7 through the crosstalk level
+ * (APU_HWMIX_XTALK_GAIN, as apu_fx's fold). A 3D voice's first four
+ * volumes use the HRTF headroom. The rear pair and the centre are not in
+ * the stereo output (as in the fold). */
+void apu_hwmix_place_gains(const ApuHwVoiceIn *placer, float *left, float *right);
+
+#define APU_HWMIX_XTALK_GAIN 0.70710678f
+
+/* A mono source for a voice heard at levels left/right on the front pair:
+ * the gain and a head-relative position (x, z) on the horizontal plane,
+ * for a device that pans with equal power (the centre at -3 dB a side):
+ * gain = sqrt(l^2 + r^2), azimuth from atan2(r, l), hard left/right at
+ * +-max_deg. */
+void apu_hwmix_pan(float left, float right, float max_deg, float *gain,
+                   float *x, float *z);
 
 /* Linear gains of the voice's left and right output (source channel 0 and
  * 1 for stereo; the one channel to each side for mono): the sum over the
@@ -234,6 +268,11 @@ int apu_hwring_next(ApuHwRing *r, uint32_t target, ApuHwChunk *c);
 typedef struct ApuHwVoiceIo {
     void *ctx;
     void (*read)(void *ctx, uint32_t linear, void *dst, uint32_t len);
+    /* An ADPCM voice: n frames from source frame `frame` of the buffer at
+     * `ba`, decoded as the VP decodes them, to 16-bit (channels
+     * interleaved). */
+    void (*read_adpcm)(void *ctx, uint32_t ba, uint32_t channels, uint32_t frame,
+                       uint32_t n, int16_t *dst);
 } ApuHwVoiceIo;
 
 typedef struct ApuHwMixOps {
@@ -245,6 +284,10 @@ typedef struct ApuHwMixOps {
      * the software mix (a source it had is released). */
     int  (*voice)(const ApuHwVoiceIn *in, uint32_t ba, bool restart,
                   const ApuHwVoiceIo *io, uint32_t *cbo, bool *ended);
+    /* A multipass voice is about to read `bin`: it places the group voices
+     * the host mixer took since the last placer of that bin (their level
+     * and direction follow its volumes). */
+    void (*place)(const ApuHwVoiceIn *placer, int bin);
     /* End of a VP frame: a voice not offered in it (off, paused, gone from
      * the lists) stops on the host mixer too. */
     void (*frame_end)(void);

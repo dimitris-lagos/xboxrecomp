@@ -387,6 +387,62 @@ static void *layout_commit_at(void *addr, size_t size)
     return VirtualAlloc(addr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 }
 
+#if defined(_WIN32) && !defined(_WIN64) && defined(RECOMP_ADDR_MASK)
+/* Is [addr, addr + size) one free region of the address space? */
+static int x86_range_free(uintptr_t addr, size_t size)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+
+    if (addr + size < addr)
+        return 0;
+    if (!VirtualQuery((LPCVOID)addr, &mbi, sizeof mbi))
+        return 0;
+    return mbi.State == MEM_FREE
+        && (uintptr_t)mbi.BaseAddress + mbi.RegionSize >= addr + size;
+}
+
+/* 32-bit host, folded addresses: map RAM at the lowest 64 KB-aligned base
+ * where base + [0, 256 MB) (RAM and its folded mirrors) and base +
+ * XBOX_CONTIG_BASE + [0, XBOX_CONTIG_SIZE_MAX) are both free. Nothing is held
+ * between the check and the mappings that follow (no placeholders before
+ * Windows 10), which is safe this early in the process. NULL if no base fits,
+ * as in a 2 GB user space; the caller then falls back to the fixed list. */
+static void *map_base_in_free_hole_x86(HANDLE mapping, size_t ram_size)
+{
+    const size_t fold = (size_t)0x10000000u;      /* 256 MB: the folded RAM range */
+    SYSTEM_INFO si;
+    uintptr_t a, top;
+    void *v;
+
+    GetSystemInfo(&si);
+    top = (uintptr_t)si.lpMaximumApplicationAddress;
+    for (a = 0x00010000u; a + XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE_MAX <= top
+                          && a + XBOX_CONTIG_BASE > a; a += 0x00010000u) {
+        MEMORY_BASIC_INFORMATION mbi;
+
+        if (!VirtualQuery((LPCVOID)a, &mbi, sizeof mbi))
+            break;
+        if (mbi.State != MEM_FREE || (uintptr_t)mbi.BaseAddress + mbi.RegionSize < a + fold) {
+            /* Skip to the next region (aligned up to 64 KB). */
+            uintptr_t next = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+            next = (next + 0xFFFFu) & ~(uintptr_t)0xFFFFu;
+            if (next <= a)
+                break;
+            a = next - 0x00010000u;
+            continue;
+        }
+        if (!x86_range_free(a + XBOX_CONTIG_BASE, XBOX_CONTIG_SIZE_MAX))
+            continue;
+        v = MapViewOfFileEx(mapping, FILE_MAP_ALL_ACCESS, 0, 0, ram_size, (LPVOID)a);
+        if (v) {
+            g_win_reserve_method = "x86 free-hole search (RAM + folded mirrors + contiguous window)";
+            return v;
+        }
+    }
+    return NULL;
+}
+#endif
+
 #if defined(_WIN32)
 /* Reserve the guest window and map RAM at its base. Returns the RAM view, or
  * NULL. On NULL the caller falls back to the fixed try_bases list.
@@ -671,6 +727,8 @@ static const struct { uint32_t offset; uint32_t idle_mask; } NV2A_IDLE[] = {
 
 static void *g_ac97_page = NULL;      /* host address of the trapped page */
 static void *g_ac97_veh  = NULL;
+/* 1: no trap; xbox_MmioWrite clears RR after a write to the page. */
+static int g_ac97_by_call = 0;
 static RECOMP_TLS int s_ac97_stepping = 0;
 
 static void ac97_clear_reset_bits(void)
@@ -829,6 +887,21 @@ static void ac97_arm_write_trap(void)
     return;
 #endif
     g_ac97_page = (char *)g_mcpx_memory + AC97_NABM_OFFSET;
+#if defined(_WIN32) && !defined(_WIN64) && defined(RECOMP_ADDR_MASK)
+    /* On a 32-bit host the MCPX aperture is not at base + VA: lifted code
+     * reaches it only through xbox_MmioWrite (directly, or from the fold
+     * handler), so the write is seen without a fault and RR is cleared
+     * there. The trap cost two exceptions per write: with the title's audio
+     * DMA updates, thousands a second, a large part of a single-core CPU on
+     * Windows XP. */
+    if (g_mcpx_memory != (void *)((uintptr_t)g_memory_offset + XBOX_MCPX_BASE)) {
+        (void)old;
+        g_ac97_by_call = 1;
+        fprintf(stderr, "  AC97: bus-master writes seen in xbox_MmioWrite"
+                        " (channel reset completes on write)\n");
+        return;
+    }
+#endif
 #if !defined(_WIN32) && defined(__aarch64__)
     (void)old;
     g_ac97_hsize = (size_t)sysconf(_SC_PAGESIZE);
@@ -1059,13 +1132,47 @@ int xbox_HostGuestVa(uintptr_t host, uint32_t *va)
     return 1;
 }
 
+/* A guest loop that reads one device register until it changes (D3D waiting
+ * for the vblank bit in PMC_INTR) waits for a host thread to change it: the
+ * clock, the GPU executor, the APU. On a single-core host it keeps the
+ * processor for its whole quantum, so that thread runs only between quanta
+ * (the vblank came at ~10 Hz on Windows XP, and the title's loading with it).
+ * After a run of identical reads, give the processor away once per read; a
+ * multi-core host returns at once. */
+#ifdef _MSC_VER
+#define RECOMP_TLS_MMIO __declspec(thread)
+#else
+#define RECOMP_TLS_MMIO _Thread_local
+#endif
+static void mmio_poll_yield(uint32_t va, uint64_t v)
+{
+#ifdef _WIN32
+    static RECOMP_TLS_MMIO uint32_t last_va;
+    static RECOMP_TLS_MMIO uint64_t last_v;
+    static RECOMP_TLS_MMIO unsigned same;
+
+    if (va == last_va && v == last_v) {
+        if (++same >= 64)
+            SwitchToThread();
+    } else {
+        last_va = va;
+        last_v = v;
+        same = 0;
+    }
+#else
+    (void)va; (void)v;
+#endif
+}
+
 uint64_t xbox_MmioRead(uint32_t va, int size)
 {
     uint64_t v = 0;
     uintptr_t p;
 
-    if (mmio_direct(va, size, 0, &v))
+    if (mmio_direct(va, size, 0, &v)) {
+        mmio_poll_yield(va, v);
         return v;
+    }
     p = xbox_GuestHostAddress(va);
     switch (size) {
     case 1:  return *(volatile uint8_t *)p;
@@ -1088,6 +1195,10 @@ void xbox_MmioWrite(uint32_t va, int size, uint64_t value)
     case 4:  *(volatile uint32_t *)p = (uint32_t)value; break;
     default: *(volatile uint64_t *)p = value; break;
     }
+    if (va == 0xFD600100u)                  /* PCRTC_INTR_0: a vblank ack */
+        xbox_VblankAckWrite();
+    else if (g_ac97_by_call && p - (uintptr_t)g_ac97_page < AC97_TRAP_BYTES)
+        ac97_clear_reset_bits();
 }
 
 #if defined(RECOMP_ADDR_MASK) && defined(_WIN32)
@@ -4025,6 +4136,17 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
         }
 #endif
 
+#if defined(_WIN32) && !defined(_WIN64) && defined(RECOMP_ADDR_MASK)
+        /* 32-bit host with folded addresses: every folded RAM access lands in
+         * base + [0, 256 MB) (the base view and the mirrors right above it),
+         * and the contiguous window at base + 0x80000000. In a 2-3 GB user
+         * space the fixed bases above are taken by the executable and the
+         * OS-chosen one sits just below DLLs and heaps, so the mirrors fail
+         * (error 487) and the first folded access past 64 MB faults. Look for
+         * a hole that holds both ranges, before anything else fills it. */
+        if (!g_memory_base)
+            g_memory_base = map_base_in_free_hole_x86(g_mapping_handle, g_memory_size);
+#endif
         const size_t n_bases = sizeof(try_bases) / sizeof(try_bases[0]);
         for (size_t i = 0; !g_memory_base && i < n_bases; i++) {
             LPVOID hint = try_bases[i] ? (LPVOID)try_bases[i] : NULL;

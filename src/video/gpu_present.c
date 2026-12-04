@@ -17,6 +17,7 @@
 #if defined(_WIN32)
 #define COBJMACROS
 #include <windows.h>
+#include "../platform/host_dll.h"   /* optional DLLs on older Windows */
 #include <d3d11.h>
 #include <dxgi.h>
 #include <d3dcompiler.h>
@@ -117,6 +118,9 @@ int gpu_present_init(HWND hwnd, uint32_t width, uint32_t height)
     sd.Windowed          = TRUE;
     sd.SwapEffect        = DXGI_SWAP_EFFECT_DISCARD;
 
+    if (!host_dll_present("d3d11.dll") || !host_dll_present("d3dcompiler_47.dll"))
+        hr = E_FAIL;
+    else
     hr = D3D11CreateDeviceAndSwapChain(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0,
                                        NULL, 0, D3D11_SDK_VERSION, &sd,
                                        &s_chain, &s_dev, NULL, &s_ctx);

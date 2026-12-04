@@ -89,6 +89,49 @@ if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 4)
     endif()
 endif()
 
+# Windows XP as the host (32-bit MSVC only). Current toolsets (v142) target
+# Vista and later in three ways, all fixed here: the PE subsystem version
+# (6.00; XP loads 5.01 only), the CRT (the UCRT and VCRUNTIME140 DLLs are not
+# on XP, so it is linked statically) and Vista-or-later imports, made by the
+# static CRT and by the runtime itself (SRW locks, condition variables,
+# InitOnce, GetTickCount64, ...). Those come from a thunk object named by
+# XBOXRECOMP_XP_THUNKS_OBJ, such as YY_Thunks_for_WinXP.obj from YY-Thunks
+# (MIT, https://github.com/Chuyu-Team/YY-Thunks), which resolves each one at
+# run time and falls back to an XP implementation. DLLs that XP lacks are
+# delay-loaded; the code asks for them first (src/platform/host_dll.h), so
+# their features turn off instead of the process failing to start.
+option(XBOXRECOMP_XP_TARGET "32-bit build that loads on Windows XP" OFF)
+set(XBOXRECOMP_XP_THUNKS_OBJ "" CACHE FILEPATH
+    "With XBOXRECOMP_XP_TARGET: object file providing Vista+ API thunks for XP")
+set(_xbr_xp_link_opts)
+if(XBOXRECOMP_XP_TARGET)
+    if(NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
+        message(FATAL_ERROR "XBOXRECOMP_XP_TARGET needs a 32-bit MSVC build")
+    endif()
+    if(NOT XBOXRECOMP_XP_THUNKS_OBJ OR NOT EXISTS "${XBOXRECOMP_XP_THUNKS_OBJ}")
+        message(FATAL_ERROR
+            "XBOXRECOMP_XP_TARGET needs XBOXRECOMP_XP_THUNKS_OBJ (e.g. YY_Thunks_for_WinXP.obj)")
+    endif()
+    # A cache entry, so that it also reaches the targets of a game project
+    # that add_subdirectory()s this root.
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>" CACHE STRING
+        "MSVC runtime library" FORCE)
+    list(APPEND _xbr_xp_link_opts
+        "$<IF:$<BOOL:$<TARGET_PROPERTY:WIN32_EXECUTABLE>>,/SUBSYSTEM:WINDOWS$<COMMA>5.01,/SUBSYSTEM:CONSOLE$<COMMA>5.01>"
+        "${XBOXRECOMP_XP_THUNKS_OBJ}"
+        delayimp.lib
+        /DELAYLOAD:d3d11.dll
+        /DELAYLOAD:dxgi.dll
+        /DELAYLOAD:d2d1.dll
+        /DELAYLOAD:dwrite.dll
+        /DELAYLOAD:d3dcompiler_47.dll
+        /DELAYLOAD:mfplat.dll
+        /DELAYLOAD:mfreadwrite.dll
+        /DELAYLOAD:windowscodecs.dll
+        /IGNORE:4199)   # "no imports found from <dll>" when a target does not use one
+    add_link_options(${_xbr_xp_link_opts})
+endif()
+
 # ── Runtime Libraries ─────────────────────────────────────────
 
 # Platform: Win32/NT type vocabulary + POSIX implementation of generic
@@ -157,6 +200,10 @@ if(_xbr_x86_arch_opt)
     # into a consuming game project's scope, so /arch:SSE (or /arch:IA32)
     # must ride along as an INTERFACE compile option on xboxrecomp.
     target_compile_options(xboxrecomp INTERFACE ${_xbr_x86_arch_opt})
+endif()
+if(_xbr_xp_link_opts)
+    # Same reason as /LARGEADDRESSAWARE above: a game project's executable.
+    target_link_options(xboxrecomp INTERFACE ${_xbr_xp_link_opts})
 endif()
 if(RECOMP_PROFILE)
     target_compile_definitions(xboxrecomp INTERFACE RECOMP_PROFILE=1)

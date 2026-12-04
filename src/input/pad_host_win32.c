@@ -112,6 +112,41 @@ static int take_rumble(int port, unsigned short *lo, unsigned short *hi)
 
 /* ---- XInput ------------------------------------------------------------- */
 
+/* XInput is resolved at run time rather than imported: xinput1_4.dll ships
+ * with Windows 8 and later only, xinput1_3.dll with the DirectX
+ * redistributable (the only one on Windows XP), xinput9_1_0.dll with Vista
+ * and 7. Without any of them the pads simply stay disconnected. */
+typedef DWORD (WINAPI *XInputGetStateFn)(DWORD, XINPUT_STATE *);
+typedef DWORD (WINAPI *XInputSetStateFn)(DWORD, XINPUT_VIBRATION *);
+static XInputGetStateFn s_xi_get;
+static XInputSetStateFn s_xi_set;
+
+static int load_xinput(void)
+{
+    static const char *const dlls[] = { "xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll" };
+    static int tried;
+    size_t i;
+
+    if (tried)
+        return s_xi_get != NULL;
+    tried = 1;
+    for (i = 0; i < sizeof dlls / sizeof dlls[0] && !s_xi_get; i++) {
+        HMODULE m = LoadLibraryA(dlls[i]);
+        if (!m)
+            continue;
+        s_xi_get = (XInputGetStateFn)(void (*)(void))GetProcAddress(m, "XInputGetState");
+        s_xi_set = (XInputSetStateFn)(void (*)(void))GetProcAddress(m, "XInputSetState");
+        if (!s_xi_get || !s_xi_set) {
+            s_xi_get = NULL;
+            s_xi_set = NULL;
+            FreeLibrary(m);
+        }
+    }
+    if (!s_xi_get)
+        fprintf(stderr, "  [PAD] no XInput DLL found: XInput controllers unavailable\n");
+    return s_xi_get != NULL;
+}
+
 static void read_xinput(void)
 {
     static const struct { WORD bit; int src; } k[] = {
@@ -125,15 +160,27 @@ static void read_xinput(void)
         { XINPUT_GAMEPAD_DPAD_UP, INPUT_SRC_DPAD_UP }, { XINPUT_GAMEPAD_DPAD_DOWN, INPUT_SRC_DPAD_DOWN },
         { XINPUT_GAMEPAD_DPAD_LEFT, INPUT_SRC_DPAD_LEFT }, { XINPUT_GAMEPAD_DPAD_RIGHT, INPUT_SRC_DPAD_RIGHT },
     };
+    static DWORD asked[PAD_PORTS];
+    static int absent[PAD_PORTS];
     DWORD i;
     size_t j;
 
+    if (!load_xinput())
+        return;
     for (i = 0; i < PAD_PORTS; i++) {
         XINPUT_STATE st;
         InputRaw raw;
         unsigned short lo, hi;
+        DWORD now = GetTickCount();
 
-        if (XInputGetState(i, &st) != ERROR_SUCCESS) {
+        /* A port without a controller is asked once a second: XInput then
+         * enumerates devices (SetupAPI, RPC), and asking four empty ports
+         * 500 times a second took 8 % of an Athlon XP. */
+        if (absent[i] && now - asked[i] < 1000)
+            continue;
+        asked[i] = now;
+        absent[i] = s_xi_get(i, &st) != ERROR_SUCCESS;
+        if (absent[i]) {
             publish((int)i, 0, NULL, NULL);
             continue;
         }
@@ -151,7 +198,7 @@ static void read_xinput(void)
             XINPUT_VIBRATION v;
             v.wLeftMotorSpeed = lo;
             v.wRightMotorSpeed = hi;
-            XInputSetState(i, &v);
+            s_xi_set(i, &v);
         }
     }
 }
