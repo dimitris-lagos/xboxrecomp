@@ -18,6 +18,11 @@
  *                                 threads whose name contains a <text>, beside
  *                                 the marks (host_sampler_mark: each flip),
  *                                 to see what a thread did during a long frame
+ *   RECOMP_SAMPLE_SPIKE_MS=<ms>   spike mode (with RECOMP_SAMPLE_STACK): sample
+ *   RECOMP_SAMPLE_LOW_FPS=<fps>   the whole session, keep the last minute, and
+ *                                 write <out>-spike-NN.txt around each frame
+ *                                 over <ms> or second under <fps>
+ *   RECOMP_SAMPLE_SPIKE_FILES=<n> at most this many spike files (40)
  *
  * Nothing allocates while a thread is stopped: the tables are reserved up
  * front, so a thread stopped inside the heap's lock cannot stall the
@@ -39,6 +44,10 @@ void host_sampler_start_from_env(void);
 /* A timestamped event (`tag`) on the timeline while sampling; a load and a
  * branch otherwise. */
 void host_sampler_mark(uint32_t tag);
+
+/* The time of the frame that just ended (each flip): in spike mode, a slow
+ * one sets off a spike file; otherwise a load and a branch. */
+void host_sampler_frame(double ms);
 
 /* The call stacks of the process's threads, one "[STACKS] <tag>" line each
  * on stderr: the thread `focus_tid` only, or every thread but the caller's

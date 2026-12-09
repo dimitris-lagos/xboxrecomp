@@ -71,7 +71,7 @@ static PathSetting s_paths[] = {
                         " language='*'\"")
 #endif
 
-enum { S_API, S_RES, S_ASPECT, S_DISPLAY, S_AA, S_ANISO, S_ATEST, S_SNAP, S_FPS, S_VSYNC, S_PRECACHE, S_AUDIO,
+enum { S_API, S_RES, S_ASPECT, S_DISPLAY, S_AA, S_ANISO, S_ATEST, S_SNAP, S_TEXCACHE, S_FPS, S_VSYNC, S_PRECACHE, S_AUDIO,
        S_AUDIO_MIX,
        S_LOG_ALL, S_RUN_LOG, S_LOG_GFX, S_LOG_AUDIO, S_LOG_SYS, S_LOG_GAME, S_OVERLAY, S_SPIKES,
        S_INCIDENT, S_SAMPLE, S_AUDIO_HOST, S_DEBUG_WIN, S_PIPELINE,
@@ -114,8 +114,20 @@ static Setting s_set[S_COUNT] = {
     { "HUD and text edges", "hud_edges",
       { "Clean (as on the console)", "Unclamped (may show thin lines)" },
       { "on", "off" }, 2, 0, NULL },
-    { "Frame rate", "framerate", { "30 FPS (original)", "Unlocked" },
-      { "30", "unlocked" }, 2, 0, NULL },
+    /* RECOMP_NV2A_D3D11_TEX_CACHE (nv2a_d3d11.c): how many textures the
+     * renderer keeps on the GPU. A scene with many cars at high detail can
+     * use more than 2048; the renderer then makes hundreds again every frame
+     * (the [TEX-CACHE] line counts the evictions). More takes video memory. */
+    { "Texture cache", "tex_cache",
+      { "2048 textures", "4096 textures", "8192 textures (many cars, more video memory)" },
+      { "2048", "4096", "8192" }, 3, 0, NULL },
+    /* 30 is the console's pace. Any other entry unlocks the game's time step
+     * (FZ_TIME_STEP=measured) and caps the presented frames at that rate
+     * (RECOMP_FPS_CAP); Uncapped keeps the old value "unlocked". */
+    { "Frame rate", "framerate",
+      { "30 FPS (original)", "60 FPS", "90 FPS", "120 FPS", "144 FPS", "160 FPS", "180 FPS",
+        "Uncapped" },
+      { "30", "60", "90", "120", "144", "160", "180", "unlocked" }, 8, 0, NULL },
     { "VSync", "vsync", { "On", "Off" }, { "on", "off" }, 2, 0, NULL },
     /* RECOMP_SHADER_PRECACHE (nv2a_d3d11.c): at start every shader the disk
      * cache holds is created on the GPU in the background, so an effect seen
@@ -334,6 +346,8 @@ static void load(void)
                 e = *e == '0' ? "off" : "on";
             if (i == S_SNAP && (e = getenv("RECOMP_NV2A_D3D11_QUAD_EDGE")) != NULL)
                 e = *e == '0' ? "off" : "on";
+            if (i == S_TEXCACHE && (e = getenv("RECOMP_NV2A_D3D11_TEX_CACHE")) != NULL)
+                e = atoi(e) >= 8192 ? "8192" : atoi(e) >= 4096 ? "4096" : "2048";
             if (i == S_ATEST && (e = getenv("RECOMP_NV2A_D3D11_ATEST_LOD")) != NULL)
                 e = _stricmp(e, "console") ? "screen" : "console";
             if (i == S_OVERLAY && (e = getenv("RECOMP_PERF_OVERLAY")) != NULL)
@@ -519,7 +533,7 @@ static void run_log_start(void)
 static void apply(void)
 {
     const char *res = s_set[S_RES].values[s_set[S_RES].sel];
-    int unlocked = s_set[S_FPS].sel == 1;
+    int unlocked = s_set[S_FPS].sel != 0;
     int log_all = s_set[S_LOG_ALL].sel == 0;
 
     if (!log_all) {
@@ -550,6 +564,7 @@ static void apply(void)
     _putenv_s("RECOMP_NV2A_D3D11_ANISO", s_set[S_ANISO].values[s_set[S_ANISO].sel]);
     _putenv_s("RECOMP_NV2A_D3D11_ATEST_LOD", s_set[S_ATEST].values[s_set[S_ATEST].sel]);
     _putenv_s("RECOMP_NV2A_D3D11_QUAD_EDGE", s_set[S_SNAP].sel == 0 ? "1" : "0");
+    _putenv_s("RECOMP_NV2A_D3D11_TEX_CACHE", s_set[S_TEXCACHE].values[s_set[S_TEXCACHE].sel]);
     _putenv_s("RECOMP_NV2A_D3D11_VSYNC", s_set[S_VSYNC].sel == 0 ? "1" : "0");
     _putenv_s("RECOMP_SHADER_PRECACHE", s_set[S_PRECACHE].sel == 0 ? "1" : "0");
     _putenv_s("RECOMP_APU_GP", s_set[S_AUDIO].sel == 1 ? "1" : "0");
@@ -571,6 +586,8 @@ static void apply(void)
     }
     if (unlocked)
         _putenv_s("RECOMP_FLIP_PACING", "0");
+    _putenv_s("RECOMP_FPS_CAP", unlocked && strcmp(s_set[S_FPS].values[s_set[S_FPS].sel], "unlocked")
+                                ? s_set[S_FPS].values[s_set[S_FPS].sel] : "0");
     s_unlocked = unlocked;
     {
         int i;

@@ -10,7 +10,8 @@
  * the sampler only ever sees it as "in ntdll".
  *
  * RECOMP_THREAD_CPU=1 turns it on; xbox_HostThreadCpuReport() prints one
- * line set (called from the 600-vblank report).
+ * line set (called from the 600-vblank report; the work runs on a thread of
+ * its own).
  */
 #if defined(_WIN32)
 #include <windows.h>
@@ -75,7 +76,7 @@ static int by_busy(const void *a, const void *b)
     return bx < by ? 1 : bx > by ? -1 : 0;
 }
 
-void xbox_HostThreadCpuReport(void)
+static void report_now(void)
 {
     static NtQueryInformationThreadFn query;
     static int looked_up;
@@ -145,6 +146,43 @@ void xbox_HostThreadCpuReport(void)
     }
     fprintf(stderr, "\n");
     fflush(stderr);
+}
+
+/* The snapshot lists every thread of the system and opens each of ours: tens
+ * of ms on a busy desktop. Done on the vblank thread it held back the title's
+ * vblank (a 30-65 ms frame every 10 s in a race), so the caller only wakes a
+ * thread of its own, below normal priority. */
+static HANDLE s_wake;
+
+static DWORD WINAPI report_thread(LPVOID unused)
+{
+    (void)unused;
+    for (;;) {
+        WaitForSingleObject(s_wake, INFINITE);
+        report_now();
+    }
+}
+
+void xbox_HostThreadCpuReport(void)
+{
+    static LONG started;
+    HANDLE t;
+
+    if (!enabled())
+        return;
+    if (InterlockedCompareExchange(&started, 1, 0) == 0) {
+        s_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+        t = s_wake ? CreateThread(NULL, 64 * 1024, report_thread, NULL, 0, NULL) : NULL;
+        if (t) {
+            SetThreadPriority(t, THREAD_PRIORITY_BELOW_NORMAL);
+            CloseHandle(t);
+        } else if (s_wake) {
+            CloseHandle(s_wake);
+            s_wake = NULL;
+        }
+    }
+    if (s_wake)
+        SetEvent(s_wake);
 }
 #else
 void xbox_HostThreadCpuReport(void) {}

@@ -2140,6 +2140,15 @@ static void voice_process(MCPXAPUState *d,
     } else {
         lpf = stereo ? (fmode == 1) : (fmode & 1) != 0;
     }
+    /* RECOMP_APU_DLS2=0 leaves the DLS2 lowpass out; =flat keeps it without
+     * its resonance (Q 1). Diagnostics: which voice filter colours a sound. */
+    static int dls2_mode = -1;
+    if (dls2_mode < 0) {
+        const char *e = getenv("RECOMP_APU_DLS2");
+        dls2_mode = !e ? 1 : e[0] == '0' ? 0 : e[0] == 'f' ? 2 : 1;
+    }
+    if (dls2_mode == 0)
+        lpf = false;
     if (lpf) {
         s_flt.voice_frames++;
         for (int ch = 0; ch < 2; ch++) {
@@ -2151,6 +2160,8 @@ static void voice_process(MCPXAPUState *d,
                 d, v, NV_PAVS_VOICE_TAR_FCA + (ch % channels) * 4,
                 NV_PAVS_VOICE_TAR_FCA_FC1);
             float q_f = clampf(q / (1.0f * 0x8000), 0.079407f, 1.0f);
+            if (dls2_mode == 2)
+                q_f = 1.0f;
             sv_filter *filter = &d->vp.filters[v].svf[ch];
             setup_svf(filter, fc_f, q_f, F_LP);
             if (fc_f > s_flt.fc_max) s_flt.fc_max = fc_f;

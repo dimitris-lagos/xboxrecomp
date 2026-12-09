@@ -88,6 +88,8 @@ typedef struct {
     float bin_peak[8], out_peak; /* since the last levels line */
     unsigned bin_clipped, out_full;
     uint32_t limited, overflowed;  /* the core's counts at the last line */
+    double ch_energy[6];       /* output channels, since the last levels line */
+    double ch_samples;
 } GpState;
 
 static GpState s_gp;
@@ -120,6 +122,32 @@ static int gp_enabled(void)
         on = e && *e == '1';
     }
     return on && !s_gp_bypass;
+}
+
+/* RECOMP_APU_GP_FOLD: 1 (default) folds the program's six output channels
+ * to stereo, 0 keeps its front pair only (the output before 2026-12-09). */
+static int gp_fold_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_APU_GP_FOLD");
+        on = !(e && *e == '0');
+    }
+    return on;
+}
+
+/* RECOMP_APU_GP_LFE: the LFE channel's gain in the stereo fold (default
+ * 0.7071: the subwoofer's part, which a stereo pair has no other way to
+ * play; 0 leaves it out as a film downmix does). */
+static float gp_lfe_gain(void)
+{
+    static float g = -1.0f;
+    if (g < 0.0f) {
+        const char *e = getenv("RECOMP_APU_GP_LFE");
+        g = e && *e ? (float)atof(e) : 0.7071f;
+        if (g < 0.0f) g = 0.0f;
+    }
+    return g;
 }
 
 /* ---- scratch and FIFO memory ------------------------------------------- */
@@ -689,6 +717,31 @@ int mcpx_apu_gp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PE
     s_gp.frames++;
     if (s_gp.frames % 1500 == 0)
         gp_memdump_poll();
+    /* The program's output is six channels: it ends each frame by moving
+     * mix bins 0-5 (front left, front right, centre, LFE, back left, back
+     * right) to the encode processor's input in scratch ($8000-$AFFF, one
+     * circular buffer a channel). The EP turns those into the console's
+     * output; for a stereo output they fold to two channels here, the
+     * centre and back at -3 dB (the usual stereo downmix) and the LFE at
+     * gp_lfe_gain(). RECOMP_APU_GP_FOLD=0 keeps the front pair only. */
+    if (gp_fold_on()) {
+        const float lfe = gp_lfe_gain();
+        for (i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+            float ch[6];
+            for (b = 0; b < 6; b++) {
+                int32_t v = (int32_t)(s_gp.mixbuf[b * NUM_SAMPLES_PER_FRAME + i] << 8) >> 8;
+                ch[b] = (float)v / 8388608.0f;
+                s_gp.ch_energy[b] += (double)ch[b] * ch[b];
+            }
+            out[0][i] = ch[0] + 0.7071f * (ch[2] + ch[4]) + lfe * ch[3];
+            out[1][i] = ch[1] + 0.7071f * (ch[2] + ch[5]) + lfe * ch[3];
+            if (fabsf(out[0][i]) >= 1.0f || fabsf(out[1][i]) >= 1.0f)
+                s_gp.out_full++;
+            if (fabsf(out[0][i]) > s_gp.out_peak) s_gp.out_peak = fabsf(out[0][i]);
+            if (fabsf(out[1][i]) > s_gp.out_peak) s_gp.out_peak = fabsf(out[1][i]);
+        }
+        s_gp.ch_samples += NUM_SAMPLES_PER_FRAME;
+    } else
     for (i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
         int32_t l = (int32_t)(s_gp.mixbuf[i] << 8) >> 8;
         int32_t r = (int32_t)(s_gp.mixbuf[NUM_SAMPLES_PER_FRAME + i] << 8) >> 8;
@@ -713,6 +766,16 @@ int mcpx_apu_gp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PE
                 d->vp.submix_headroom[0], d->vp.submix_headroom[1], d->vp.submix_headroom[2],
                 d->vp.submix_headroom[3], d->vp.submix_headroom[4], d->vp.submix_headroom[5],
                 d->vp.submix_headroom[6], d->vp.submix_headroom[7]);
+        if (s_gp.ch_samples > 0.0) {
+            double n = s_gp.ch_samples;
+            fprintf(stderr, "[APU-GP] output rms FL %.4f FR %.4f C %.4f LFE %.4f BL %.4f BR %.4f"
+                            " (folded to stereo, LFE x%.2f)\n",
+                    sqrt(s_gp.ch_energy[0] / n), sqrt(s_gp.ch_energy[1] / n),
+                    sqrt(s_gp.ch_energy[2] / n), sqrt(s_gp.ch_energy[3] / n),
+                    sqrt(s_gp.ch_energy[4] / n), sqrt(s_gp.ch_energy[5] / n), gp_lfe_gain());
+            memset(s_gp.ch_energy, 0, sizeof s_gp.ch_energy);
+            s_gp.ch_samples = 0.0;
+        }
         memset(s_gp.bin_peak, 0, sizeof s_gp.bin_peak);
         s_gp.out_peak = 0.0f;
         s_gp.bin_clipped = s_gp.out_full = 0;

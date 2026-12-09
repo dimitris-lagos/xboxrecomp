@@ -10,7 +10,15 @@
  *   stack <us> <thread index> <pc> <pc>...   (RECOMP_SAMPLE_STACK; hex pcs,
  *                                             innermost first)
  *   mark <us> <tag>                          (host_sampler_mark)
+ *   spike <us> <reason>                      (a spike file: what set it off)
  * Times are microseconds since sampling began.
+ *
+ * Spike mode (RECOMP_SAMPLE_SPIKE_MS and/or RECOMP_SAMPLE_LOW_FPS): sampling
+ * runs for the whole session, the stack timeline and the marks are rings of
+ * the last ~minute, and a frame over the limit (or a second under the fps)
+ * writes <out>-spike-NN.txt with the stacks and flips of the seconds around
+ * it, a few seconds after it, for sample_report.py --stalls. The stacked
+ * threads' innermost frames there are its "sample" lines.
  */
 
 #include "host_sampler.h"
@@ -51,14 +59,15 @@ typedef struct {
 } SampledThread;
 
 typedef struct {
-    uint32_t us;
+    uint64_t us;
     uint16_t thread;
     uint8_t n, pad;
     uint64_t pc[SAMPLER_STACK_DEPTH];
 } StackSample;
 
 typedef struct {
-    uint32_t us, tag;
+    uint64_t us;
+    uint32_t tag;
 } SampleMark;
 
 static SampleEntry *s_table;
@@ -74,12 +83,19 @@ static SampleMark *s_marks;
 static volatile LONG s_nmarks;
 static volatile LONG s_running;     /* between the first sample and the write */
 static LARGE_INTEGER s_t0, s_freq;
+/* Spike mode: rings, and a file per spike. */
+static int s_ring;
+static DWORD s_spike_ms, s_low_fps, s_spike_before_s = 8, s_spike_after_s = 3, s_spike_max = 40;
+static volatile LONG s_spike_pending;
+static uint64_t s_spike_us, s_spike_last_us;
+static char s_spike_why[96];
+static unsigned s_spikes;
 
-static uint32_t sampler_now_us(void)
+static uint64_t sampler_now_us(void)
 {
     LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
-    return (uint32_t)((t.QuadPart - s_t0.QuadPart) * 1000000 / s_freq.QuadPart);
+    return (uint64_t)((t.QuadPart - s_t0.QuadPart) * 1000000 / s_freq.QuadPart);
 }
 
 static void sampler_add(uint32_t t, uint64_t addr)
@@ -293,17 +309,120 @@ static void sampler_write(DWORD seconds)
                     (unsigned long long)s_table[i].addr, s_table[i].count);
     for (i = 0; s_stacks && i < s_nstacks && i < SAMPLER_STACKS; i++) {
         const StackSample *s = &s_stacks[i];
-        fprintf(f, "stack %u %u", s->us, s->thread);
+        fprintf(f, "stack %llu %u", (unsigned long long)s->us, s->thread);
         for (k = 0; k < s->n; k++)
             fprintf(f, " %llx", (unsigned long long)s->pc[k]);
         fputc('\n', f);
     }
     nmarks = (uint32_t)s_nmarks;
     for (i = 0; s_marks && i < nmarks && i < SAMPLER_MARKS; i++)
-        fprintf(f, "mark %u %u\n", s_marks[i].us, s_marks[i].tag);
+        fprintf(f, "mark %llu %u\n", (unsigned long long)s_marks[i].us, s_marks[i].tag);
     fclose(f);
     fprintf(stderr, "[SAMPLE] %lu s of samples from %d threads written to %s (%u stacks, %u marks)\n",
             (unsigned long)seconds, s_nthr, s_out, s_nstacks, nmarks);
+}
+
+/* Spike mode: the window around s_spike_us into <out>-spike-NN.txt. Runs
+ * on the sampler thread, so the stack ring does not move meanwhile; marks
+ * may (a flip or two), which only adds flips at the window's end. */
+static void sampler_write_spike(void)
+{
+    HMODULE mods[512];
+    DWORD need = 0, m;
+    char path[MAX_PATH + 32];
+    const char *dot = strrchr(s_out, '.');
+    uint64_t lo = s_spike_us > (uint64_t)s_spike_before_s * 1000000 ?
+                  s_spike_us - (uint64_t)s_spike_before_s * 1000000 : 0;
+    uint64_t hi = s_spike_us + (uint64_t)s_spike_after_s * 1000000;
+    uint32_t i, k, first, n, nm, mfirst, written = 0;
+    FILE *f;
+    int t;
+
+    if (dot && !strchr(dot, '\\') && !strchr(dot, '/'))
+        snprintf(path, sizeof path, "%.*s-spike-%02u%s", (int)(dot - s_out), s_out, s_spikes, dot);
+    else
+        snprintf(path, sizeof path, "%s-spike-%02u", s_out, s_spikes);
+    f = fopen(path, "w");
+    if (!f) {
+        fprintf(stderr, "[SAMPLE] cannot write %s\n", path);
+        return;
+    }
+    fprintf(f, "# xboxrecomp host samples 2\n");
+    fprintf(f, "period_ms %lu seconds %lu dropped %llu\n", (unsigned long)s_period_ms,
+            (unsigned long)(s_spike_before_s + s_spike_after_s), (unsigned long long)s_dropped);
+    fprintf(f, "spike %llu %s\n", (unsigned long long)s_spike_us, s_spike_why);
+    if (K32EnumProcessModules(GetCurrentProcess(), mods, sizeof mods, &need)) {
+        for (m = 0; m < need / sizeof(HMODULE) && m < 512; m++) {
+            MODULEINFO mi;
+            char mp[MAX_PATH];
+            if (K32GetModuleInformation(GetCurrentProcess(), mods[m], &mi, sizeof mi) &&
+                GetModuleFileNameA(mods[m], mp, sizeof mp))
+                fprintf(f, "module %llx %lx %s\n", (unsigned long long)(uintptr_t)mi.lpBaseOfDll,
+                        (unsigned long)mi.SizeOfImage, mp);
+        }
+    }
+    for (t = 0; t < s_nthr; t++)
+        fprintf(f, "thread %d %lu %u %s\n", t, (unsigned long)s_thr[t].tid, s_thr[t].samples,
+                s_thr[t].name[0] ? s_thr[t].name : "-");
+    n = s_nstacks < SAMPLER_STACKS ? s_nstacks : SAMPLER_STACKS;
+    first = s_nstacks - n;
+    for (i = 0; s_stacks && i < n; i++) {
+        const StackSample *s = &s_stacks[(first + i) % SAMPLER_STACKS];
+        if (s->us < lo || s->us > hi || !s->n)
+            continue;
+        fprintf(f, "sample %u %llx 1\n", s->thread, (unsigned long long)s->pc[0]);
+        fprintf(f, "stack %llu %u", (unsigned long long)s->us, s->thread);
+        for (k = 0; k < s->n; k++)
+            fprintf(f, " %llx", (unsigned long long)s->pc[k]);
+        fputc('\n', f);
+        written++;
+    }
+    nm = (uint32_t)s_nmarks;
+    n = nm < SAMPLER_MARKS ? nm : SAMPLER_MARKS;
+    mfirst = nm - n;
+    for (i = 0; s_marks && i < n; i++) {
+        const SampleMark *mk = &s_marks[(mfirst + i) % SAMPLER_MARKS];
+        if (mk->us >= lo && mk->us <= hi)
+            fprintf(f, "mark %llu %u\n", (unsigned long long)mk->us, mk->tag);
+    }
+    fclose(f);
+    fprintf(stderr, "[SAMPLE] spike %u (%s) at %.1f s: %u stacks of %lu s around it in %s\n",
+            s_spikes, s_spike_why, s_spike_us / 1e6, written,
+            (unsigned long)(s_spike_before_s + s_spike_after_s), path);
+}
+
+/* Called for every flip (spike_log): sets off a spike file in spike mode. */
+void host_sampler_frame(double ms)
+{
+    static uint64_t w0;
+    static uint32_t wn;
+    uint64_t now;
+    char why[96];
+
+    if (!s_ring || !s_running || s_spikes >= s_spike_max)
+        return;
+    now = sampler_now_us();
+    why[0] = 0;
+    if (s_spike_ms && ms >= s_spike_ms)
+        snprintf(why, sizeof why, "frame %.0f ms", ms);
+    if (!w0)
+        w0 = now;
+    wn++;
+    if (now - w0 >= 1000000) {
+        double fps = wn * 1e6 / (double)(now - w0);
+        if (!why[0] && s_low_fps && fps < s_low_fps)
+            snprintf(why, sizeof why, "%.0f fps over %.1f s", fps, (now - w0) / 1e6);
+        w0 = now;
+        wn = 0;
+    }
+    /* One file per stretch: the next at least the window's length later. */
+    if (!why[0] || s_spike_pending ||
+        (s_spike_last_us && now - s_spike_last_us < (uint64_t)(s_spike_before_s + s_spike_after_s) * 1000000))
+        return;
+    snprintf(s_spike_why, sizeof s_spike_why, "%s", why);
+    s_spike_us = now;
+    s_spike_last_us = now;
+    InterlockedExchange(&s_spike_pending, 1);
 }
 
 static DWORD WINAPI sampler_thread(LPVOID arg)
@@ -320,7 +439,7 @@ static DWORD WINAPI sampler_thread(LPVOID arg)
     fprintf(stderr, "[SAMPLE] sampling every %lu ms for %lu s%s%s\n",
             (unsigned long)s_period_ms, (unsigned long)s_secs,
             s_stack_name[0] ? ", stacks of threads named *" : "", s_stack_name);
-    while (GetTickCount64() - start < (ULONGLONG)s_secs * 1000) {
+    while (s_ring || GetTickCount64() - start < (ULONGLONG)s_secs * 1000) {
         int t;
         if (GetTickCount64() >= next_refresh) {
             sampler_refresh_threads();
@@ -344,8 +463,8 @@ static DWORD WINAPI sampler_thread(LPVOID arg)
             sampler_add((uint32_t)t, addr);
             s_thr[t].samples++;
 #ifdef _MSC_VER
-            if (s_thr[t].stack && s_stacks && s_nstacks < SAMPLER_STACKS) {
-                StackSample *s = &s_stacks[s_nstacks++];
+            if (s_thr[t].stack && s_stacks && (s_ring || s_nstacks < SAMPLER_STACKS)) {
+                StackSample *s = &s_stacks[s_nstacks++ % SAMPLER_STACKS];
                 s->us = sampler_now_us();
                 s->thread = (uint16_t)t;
                 s->n = (uint8_t)sampler_unwind(&c, s->pc, SAMPLER_STACK_DEPTH);
@@ -354,9 +473,15 @@ static DWORD WINAPI sampler_thread(LPVOID arg)
         }
         /* What there is so far, every 30 s: a run closed before the window
          * ends keeps its samples. */
-        if (GetTickCount64() >= next_write) {
+        if (!s_ring && GetTickCount64() >= next_write) {
             sampler_write((DWORD)((GetTickCount64() - start) / 1000));
             next_write = GetTickCount64() + 30000;
+        }
+        if (s_ring && s_spike_pending &&
+            sampler_now_us() >= s_spike_us + (uint64_t)s_spike_after_s * 1000000) {
+            s_spikes++;
+            sampler_write_spike();
+            InterlockedExchange(&s_spike_pending, 0);
         }
         Sleep(s_period_ms);
     }
@@ -372,9 +497,10 @@ void host_sampler_mark(uint32_t tag)
     if (!s_marks || !s_running)
         return;
     i = InterlockedIncrement(&s_nmarks) - 1;
-    if (i < (LONG)SAMPLER_MARKS) {
-        s_marks[i].us = sampler_now_us();
-        s_marks[i].tag = tag;
+    if (s_ring || i < (LONG)SAMPLER_MARKS) {
+        SampleMark *mk = &s_marks[(uint32_t)i % SAMPLER_MARKS];
+        mk->us = sampler_now_us();
+        mk->tag = tag;
     }
 }
 
@@ -396,6 +522,13 @@ void host_sampler_start_from_env(void)
         s_period_ms = (DWORD)strtoul(v, NULL, 10) ? (DWORD)strtoul(v, NULL, 10) : 1;
     if ((v = getenv("RECOMP_SAMPLE_STACK")) && *v)
         snprintf(s_stack_name, sizeof s_stack_name, "%s", v);
+    if ((v = getenv("RECOMP_SAMPLE_SPIKE_MS")) && *v)
+        s_spike_ms = (DWORD)strtoul(v, NULL, 10);
+    if ((v = getenv("RECOMP_SAMPLE_LOW_FPS")) && *v)
+        s_low_fps = (DWORD)strtoul(v, NULL, 10);
+    if ((v = getenv("RECOMP_SAMPLE_SPIKE_FILES")) && *v)
+        s_spike_max = (DWORD)strtoul(v, NULL, 10);
+    s_ring = (s_spike_ms || s_low_fps) && s_stack_name[0];
     s_table = (SampleEntry *)calloc(SAMPLER_TABLE_SIZE, sizeof(SampleEntry));
     if (!s_table)
         return;
@@ -533,6 +666,11 @@ void host_sampler_start_from_env(void)
 void host_sampler_mark(uint32_t tag)
 {
     (void)tag;
+}
+
+void host_sampler_frame(double ms)
+{
+    (void)ms;
 }
 
 #endif

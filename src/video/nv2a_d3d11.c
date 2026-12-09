@@ -36,7 +36,7 @@
 #include "../platform/host_dll.h"   /* optional DLLs on older Windows */
 #include <d3d11.h>
 #include <d3dcompiler.h>
-#include <dxgi1_4.h>
+#include <dxgi1_5.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -3024,9 +3024,16 @@ static int draw_state(const Nv2aRenderState *r, const Nv2aGpuSurface *s)
 /* ---- textures ----------------------------------------------------------- */
 
 /* A race samples several hundred textures a frame; with fewer entries they
- * evicted each other and ~160 were uploaded again every frame. */
-#define MAX_TEXTURES 2048
-#define TEX_BUCKETS  4096
+ * evicted each other and ~160 were uploaded again every frame. A scene with
+ * many cars at high detail can sample more than 2048 (hundreds of BC
+ * textures created again every frame): RECOMP_NV2A_D3D11_TEX_CACHE sets
+ * the entries used, 2048 (default), 4096 or 8192 (MAX_TEXTURES). */
+#define MAX_TEXTURES 8192
+#define TEX_BUCKETS  8192
+static int s_tex_max = 2048;
+/* Entries given up for a new texture while used in the last 2 frames: the
+ * cache is smaller than what the scene samples (the [TEX-CACHE] line). */
+static uint32_t s_tex_evict, s_tex_evict_hot;
 
 typedef struct {
     uint32_t offset, color, width, height, pitch, palette, depth, levels;
@@ -3050,6 +3057,71 @@ static TexEntry s_tex[MAX_TEXTURES];
 static int16_t s_tex_head[TEX_BUCKETS], s_tex_next[MAX_TEXTURES];
 static int s_tex_index_stale = 1;
 
+static void tex_cache_init(void)
+{
+    static int done;
+    const char *e;
+    int n;
+    if (done)
+        return;
+    done = 1;
+    e = getenv("RECOMP_NV2A_D3D11_TEX_CACHE");
+    n = e && *e ? atoi(e) : 2048;
+    s_tex_max = n >= 8192 ? 8192 : n >= 4096 ? 4096 : 2048;
+    fprintf(stderr, "  [TEX-CACHE] %d texture entries (RECOMP_NV2A_D3D11_TEX_CACHE)\n", s_tex_max);
+}
+
+/* For the [PERF] line's companion: entries in use, and evictions since the
+ * previous call (those of entries used in the last 2 frames apart). */
+/* RECOMP_FPS_CAP=<n>: present at most n frames a second (0 or unset: no
+ * cap). Each frame has a deadline one period after the last; the wait sleeps
+ * on a high-resolution timer to about 1 ms before it, then spins. A frame that
+ * is already late resets the deadline instead of rushing the next ones. */
+static int s_chain_tearing;   /* the swap chain was made with ALLOW_TEARING */
+
+static void fps_cap_wait(void)
+{
+    static int init;
+    static double period_ms, next_ms;
+    static HANDLE timer;
+    double now;
+    if (!init) {
+        const char *e = getenv("RECOMP_FPS_CAP");
+        int n = e ? atoi(e) : 0;
+        init = 1;
+        if (n > 0) {
+            period_ms = 1000.0 / n;
+            timer = CreateWaitableTimerExW(NULL, NULL, 0x00000002 /* HIGH_RESOLUTION */,
+                                           TIMER_ALL_ACCESS);
+            if (!timer) timer = CreateWaitableTimerW(NULL, TRUE, NULL);
+            fprintf(stderr, "  [FPS-CAP] %d frames a second\n", n);
+        }
+    }
+    if (period_ms <= 0) return;
+    now = qpc_ms();
+    if (next_ms <= 0 || now - next_ms > period_ms) next_ms = now;
+    if (next_ms - now > 1.5 && timer) {
+        LARGE_INTEGER due;
+        due.QuadPart = -(LONGLONG)((next_ms - now - 1.0) * 10000.0);
+        if (SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE))
+            WaitForSingleObject(timer, 100);
+    }
+    while (qpc_ms() < next_ms) YieldProcessor();
+    next_ms += period_ms;
+}
+
+static void tex_cache_report(void)
+{
+    int i, used = 0;
+    for (i = 0; i < s_tex_max; i++)
+        if (s_tex[i].srv)
+            used++;
+    fprintf(stderr, "  [TEX-CACHE] %d of %d entries in use; %u evicted since the last line, %u of them"
+                    " used in the last 2 frames\n", used, s_tex_max, s_tex_evict, s_tex_evict_hot);
+    s_tex_evict = s_tex_evict_hot = 0;
+}
+
+
 static uint32_t tex_bucket(uint32_t offset)
 {
     return ((offset >> 7) ^ (offset >> 19)) & (TEX_BUCKETS - 1);
@@ -3059,8 +3131,9 @@ static void tex_index_rebuild(void)
 {
     int i;
 
+    tex_cache_init();
     memset(s_tex_head, 0xFF, sizeof s_tex_head);
-    for (i = 0; i < MAX_TEXTURES; i++) {
+    for (i = 0; i < s_tex_max; i++) {
         uint32_t b;
         if (!s_tex[i].srv)
             continue;
@@ -3272,11 +3345,17 @@ static TexEntry *tex_slot_take(void)
     TexEntry *e = NULL;
     int i;
 
-    for (i = 0; i < MAX_TEXTURES; i++) {
+    tex_cache_init();
+    for (i = 0; i < s_tex_max; i++) {
         if (!s_tex[i].srv) { e = &s_tex[i]; break; }
         if (s_tex[i].draw == s_draws && s_tex[i].checked == s_frame)
             continue;
         if (!e || s_tex[i].last_used < e->last_used) e = &s_tex[i];
+    }
+    if (e && e->srv) {
+        s_tex_evict++;
+        if (e->last_used + 2 >= s_frame)
+            s_tex_evict_hot++;
     }
     if (e)
         tex_slot_free(e);
@@ -3899,10 +3978,14 @@ static ID3D11SamplerState *sampler_for(const Nv2aGpuTexture *t)
  * (2D; BC alpha read in place, other formats through the level decoder),
  * kept by address and the first bytes of the data.
  * RECOMP_NV2A_D3D11_ATEST_COVERAGE=0 leaves the levels free, =log prints each
- * decision. */
-#define ATC_SLOTS 4096
+ * decision. The table holds RECOMP_NV2A_D3D11_ATEST_SLOTS entries (a power of
+ * two, default 32768): a scene with thousands of alpha-tested textures (a
+ * city track) overran the 4096 it had, and every replaced entry measured its
+ * texture again on the next draw. s_atc_measured counts the measurements. */
+#define ATC_SLOTS_MAX 65536
 typedef struct { uint32_t va, key, check0, check1; int8_t level; uint8_t used; } AtcEntry;
-static AtcEntry s_atc[ATC_SLOTS];
+static AtcEntry s_atc[ATC_SLOTS_MAX];
+static uint32_t s_atc_mask, s_atc_measured;
 static int s_atc_on = -1;
 static int s_atc_dbg;
 
@@ -3949,6 +4032,14 @@ static int atest_max_level(const Nv2aGpuTexture *t, uint32_t func, uint32_t ref)
     if (s_atc_on < 0) {
         const char *v = getenv("RECOMP_NV2A_D3D11_ATEST_COVERAGE");
         s_atc_on = !(v && v[0] == '0');
+        v = getenv("RECOMP_NV2A_D3D11_ATEST_SLOTS");
+        s_atc_mask = 32768;
+        if (v && atoi(v) > 0) {
+            uint32_t n = 1;
+            while (n < (uint32_t)atoi(v) && n < ATC_SLOTS_MAX) n <<= 1;
+            s_atc_mask = n;
+        }
+        s_atc_mask--;
     }
     {
         /* RECOMP_NV2A_D3D11_ATEST_COVERAGE=log: why textures were left free. */
@@ -3989,12 +4080,12 @@ static int atest_max_level(const Nv2aGpuTexture *t, uint32_t func, uint32_t ref)
           ^ (func << 24);
     h = (t->offset * 0x9E3779B1u) ^ key;
     for (slot = 0; slot < 8; slot++) {
-        e = &s_atc[(h + slot) & (ATC_SLOTS - 1)];
+        e = &s_atc[(h + slot) & s_atc_mask];
         if (!e->used || (e->va == t->offset && e->key == key))
             break;
     }
     if (slot == 8)
-        e = &s_atc[h & (ATC_SLOTS - 1)];     /* full: replace */
+        e = &s_atc[h & s_atc_mask];          /* full: replace */
     {
         uint32_t c0, c1;
         memcpy(&c0, base, 4);
@@ -4002,6 +4093,7 @@ static int atest_max_level(const Nv2aGpuTexture *t, uint32_t func, uint32_t ref)
         if (e->used && e->va == t->offset && e->key == key && e->check0 == c0 && e->check1 == c1)
             return e->level;
         e->va = t->offset; e->key = key; e->check0 = c0; e->check1 = c1; e->used = 1;
+        s_atc_measured++;
     }
     for (lv = 0; lv < levels; lv++) {
         uint32_t w = t->width >> lv ? t->width >> lv : 1;
@@ -4897,8 +4989,10 @@ static int rc_setup(const Nv2aGpuDraw *d, const Target *c, ID3D11ShaderResourceV
             if (GetTickCount64() >= next) {
                 if (next)
                     fprintf(stderr, "  [NV2A-D3D11] alpha-tested texture uses in 10 s: %u held to"
-                                    " a level, %u with levels left free, %u with one level\n",
-                            n_lim, n_free, n_other);
+                                    " a level, %u with levels left free, %u with one level;"
+                                    " coverage measured %u times (table %u)\n",
+                            n_lim, n_free, n_other, s_atc_measured, s_atc_mask + 1);
+                s_atc_measured = 0;
                 next = GetTickCount64() + 10000;
                 n_lim = n_free = n_other = 0;
             }
@@ -6861,6 +6955,26 @@ static int present_target(Target *t, uint32_t lw, uint32_t lh)
         if (SUCCEEDED(ID3D11Device_QueryInterface(s_dev, &IID_IDXGIDevice, (void **)&dd))
             && SUCCEEDED(IDXGIDevice_GetAdapter(dd, &ad))
             && SUCCEEDED(IDXGIAdapter_GetParent(ad, &IID_IDXGIFactory, (void **)&f))) {
+            /* VSync off in a window: a flip-model chain presented with
+             * interval 0 still waits for the compositor, so the frame rate
+             * stopped at the display's refresh rate. Tearing has to be asked
+             * for (swap chain flag and Present flag) where the system
+             * supports it (Windows 10 1607 and later with a WDDM 2.1+
+             * driver); elsewhere it stays as before. */
+            static const IID iid_factory5 =
+                { 0x7632e1f5, 0xee65, 0x4dca, { 0x87, 0xfd, 0x84, 0xcd, 0x75, 0xf8, 0x83, 0x8d } };
+            IDXGIFactory5 *f5 = NULL;
+            if (!vsync && SUCCEEDED(IDXGIFactory_QueryInterface(f, &iid_factory5, (void **)&f5))) {
+                BOOL ok = FALSE;
+                if (SUCCEEDED(IDXGIFactory5_CheckFeatureSupport(f5, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                                                                &ok, sizeof ok)) && ok) {
+                    const char *e = getenv("RECOMP_NV2A_D3D11_TEARING");
+                    s_chain_tearing = !(e && e[0] == '0');
+                }
+                IDXGIFactory5_Release(f5);
+            }
+            if (s_chain_tearing)
+                sd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
             hr = IDXGIFactory_CreateSwapChain(f, (IUnknown *)s_dev, &sd, &s_chain);
             IDXGIFactory_MakeWindowAssociation(f, hwnd, DXGI_MWA_NO_ALT_ENTER);
             {
@@ -6886,15 +7000,17 @@ static int present_target(Target *t, uint32_t lw, uint32_t lh)
             return 0;
         }
         s_chain_w = cw; s_chain_h = ch;
-        fprintf(stderr, "  [NV2A-D3D11] presenting through a swap chain (%ux%u window, vsync %s)\n",
-                cw, ch, vsync ? "on" : "off");
+        fprintf(stderr, "  [NV2A-D3D11] presenting through a swap chain (%ux%u window, vsync %s%s)\n",
+                cw, ch, vsync ? "on" : "off",
+                vsync ? "" : s_chain_tearing ? ", tearing allowed" : ", held to the refresh rate");
     }
     if (cw != s_chain_w || ch != s_chain_h) {
         if (s_chain_rtv) ID3D11RenderTargetView_Release(s_chain_rtv);
         s_chain_rtv = NULL;
         ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 0, NULL, NULL);
         perf_overlay_release_target();
-        if (FAILED(IDXGISwapChain_ResizeBuffers(s_chain, 0, cw, ch, DXGI_FORMAT_UNKNOWN, 0)))
+        if (FAILED(IDXGISwapChain_ResizeBuffers(s_chain, 0, cw, ch, DXGI_FORMAT_UNKNOWN,
+                                                 s_chain_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0)))
             return 0;
         s_chain_w = cw; s_chain_h = ch;
     }
@@ -6928,9 +7044,11 @@ static int present_target(Target *t, uint32_t lw, uint32_t lh)
     overlay_draw(t->srv, lw, lh, x, y, w, h);
     perf_overlay_frame(s_dev, s_chain);
     frame_timer(0);
+    fps_cap_wait();
     {
         double p0 = qpc_ms();
-        HRESULT hr = IDXGISwapChain_Present(s_chain, (UINT)vsync, 0);
+        HRESULT hr = IDXGISwapChain_Present(s_chain, (UINT)vsync,
+                                            !vsync && s_chain_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
         s_st.t_present += qpc_ms() - p0;
         if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
             /* The driver reset the GPU (a TDR, Event 4101): every later call
@@ -6978,6 +7096,8 @@ static void spike_log(void)
     ms = prev ? now - prev : 0.0;
     prev = now;
     frames++;
+    if (ms > 0.0 && frames > 30)
+        host_sampler_frame(ms);         /* RECOMP_SAMPLE's spike mode */
     if (ms > 0.0) {
         if (avg > 0.0 && ms > avg * 2.0 && ms > 8.0 && frames > 30)
             fprintf(stderr, "  [SPIKE] flip %u: %.1f ms (avg %.1f): draws %u, textures decoded %u"
@@ -7054,6 +7174,7 @@ static void spike_log(void)
                         (s_st.t_present - pr0) / wn, (s_st.draws - wd0) / wn,
                         (uint32_t)((s_sc.sent - sc_sent0) / wn), (uint32_t)((s_sc.skipped - sc_skip0) / wn),
                         s_latency);
+                tex_cache_report();
                 quiet = 0;
             }
             w0 = now; wn = 0; wmax = 0.0;
