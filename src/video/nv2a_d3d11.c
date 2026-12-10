@@ -5275,7 +5275,7 @@ static const char *const s_prof_name[PROF_N] = {
     "transform", "targets+state", "geometry", "frame consts", "diagnostics",
     "texture+pix", "binds", "combiners", "Draw"
 };
-static int s_prof_on;
+static int s_prof_on, s_spike_steps = -1;
 static double s_prof[PROF_N], s_prof_t;
 #define PROF(k) do { if (s_prof_on) { double t_ = qpc_ms(); s_prof[k] += t_ - s_prof_t; \
                                       s_prof_t = t_; } } while (0)
@@ -5593,7 +5593,15 @@ static void be_draw_inner(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     /* draw_ms feeds the always-on [PERF] and [SPIKE] lines. */
     double t0;
     int same;
-    s_prof_on = stats_on() || s_spike_on == 1;
+    /* The steps of each draw (PROF_*): nine more clock reads a draw, 7% of
+     * the submit thread with the spike log on. The spike log keeps each
+     * draw's total (the slowest draw of a long frame); its steps only with
+     * RECOMP_NV2A_D3D11_SPIKE_STEPS=1, or with the stats. */
+    if (s_spike_steps < 0) {
+        const char *e = getenv("RECOMP_NV2A_D3D11_SPIKE_STEPS");
+        s_spike_steps = e && e[0] == '1';
+    }
+    s_prof_on = stats_on() || (s_spike_on == 1 && s_spike_steps);
     /* draw_ms (the [PERF] line's be_draw): two clock reads a draw, ~5% of
      * the submit thread in a race. Only while someone reads it: the
      * graphics lines of the run log, or the spike and stats diagnoses. */
@@ -7122,7 +7130,7 @@ static void spike_log(void)
                             " first draws with a worker's program %u, shaders from the precache %u\n",
                     s_frame, s_slow_draw, s_slow_ms, evs, s_rc_loaded - rl0,
                     s_rc_load_ms - rlms0, s_rc_first - rf0, s_precache_hits - ph0);
-            if (s_slow_ms >= 5.0) {
+            if (s_slow_ms >= 5.0 && s_prof_on) {
                 /* Its steps over 1 ms (be_draw's PROF_* split). */
                 int k;
                 fprintf(stderr, "  [SPIKE-DRAW] flip %u: draw #%u steps:", s_frame, s_slow_draw);

@@ -3734,7 +3734,32 @@ static uint32_t tex_face_stride(const Texture *t)
 
 /* The same without the face alignment: the bytes of all of t's levels. With
  * levels 1 it is the step from one mip level to the next. */
+static uint32_t tex_face_stride_raw_calc(const Texture *t);
+/* The last answer per thread: a draw asks the same few textures' sizes again
+ * and again (2.7% of the executor in a busy scene). RECOMP_TEX_STRIDE_MEMO=0
+ * computes every time. */
 static uint32_t tex_face_stride_raw(const Texture *t)
+{
+    static __declspec(thread) uint32_t key[6], val, have;
+    static int on = -1;
+    uint32_t k[6];
+    if (on < 0) {
+        const char *e = getenv("RECOMP_TEX_STRIDE_MEMO");
+        on = !(e && e[0] == '0');
+    }
+    if (!on)
+        return tex_face_stride_raw_calc(t);
+    k[0] = t->width; k[1] = t->height; k[2] = t->levels; k[3] = t->color;
+    k[4] = t->depth; k[5] = t->pitch;
+    if (have && !memcmp(k, key, sizeof k))
+        return val;
+    memcpy(key, k, sizeof k);
+    val = tex_face_stride_raw_calc(t);
+    have = 1;
+    return val;
+}
+
+static uint32_t tex_face_stride_raw_calc(const Texture *t)
 {
     uint32_t w = t->width, h = t->height, lv, total = 0;
     uint32_t block = d3d8_format_dxt_block_bytes(t->color);
