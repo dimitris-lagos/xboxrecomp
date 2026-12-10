@@ -184,18 +184,6 @@ static void sc_ib(ID3D11DeviceContext *c, ID3D11Buffer *b, DXGI_FORMAT f, UINT o
     s_sc.ib = b; s_sc.ib_fmt = f; s_sc.ib_off = off; s_sc.ib_ok = 1; s_sc.sent++;
 }
 
-/* A range of slots: skipped when every slot is known and the same. */
-static int sc_same(void *const *have, uint16_t ok, UINT start, UINT n, void *const *want)
-{
-    UINT i;
-    if (!sc_on() || start + n > SC_SLOTS)
-        return 0;
-    for (i = 0; i < n; i++)
-        if (!(ok & (1u << (start + i))) || have[start + i] != (want ? want[i] : NULL))
-            return 0;
-    return 1;
-}
-
 static uint16_t sc_note(void **have, uint16_t ok, UINT start, UINT n, void *const *want)
 {
     UINT i;
@@ -206,15 +194,49 @@ static uint16_t sc_note(void **have, uint16_t ok, UINT start, UINT n, void *cons
     return ok;
 }
 
+/* The slots of a range that differ from what is bound, as [*lo, *hi) within
+ * it; 0 when none does. A range call sends only that span: a texture change
+ * of one stage resent all twelve shader-resource slots (a quarter of the
+ * submit thread's time in d3d11.dll). RECOMP_NV2A_D3D11_SC_SPAN=0 sends the
+ * whole range. */
+static int sc_span(void *const *have, uint16_t ok, UINT start, UINT n, void *const *want,
+                   UINT *lo, UINT *hi)
+{
+    static int span = -1;
+    UINT i, a = n, b = 0;
+    if (span < 0) {
+        const char *e = getenv("RECOMP_NV2A_D3D11_SC_SPAN");
+        span = !(e && e[0] == '0');
+    }
+    *lo = 0;
+    *hi = n;
+    if (!sc_on() || start + n > SC_SLOTS)
+        return 1;
+    for (i = 0; i < n; i++)
+        if (!(ok & (1u << (start + i))) || have[start + i] != (want ? want[i] : NULL)) {
+            if (a == n) a = i;
+            b = i + 1;
+        }
+    if (a == n)
+        return 0;
+    if (span && want) {
+        *lo = a;
+        *hi = b;
+    }
+    return 1;
+}
+
 #define SC_RANGE(name, call, arr, okf, T)                                            \
 static void name(ID3D11DeviceContext *c, UINT start, UINT n, T *const *v)             \
 {                                                                                     \
-    if (sc_same((void *const *)s_sc.arr, s_sc.okf, start, n, (void *const *)v)) {     \
+    UINT lo, hi;                                                                      \
+    if (!sc_span((void *const *)s_sc.arr, s_sc.okf, start, n, (void *const *)v, &lo, &hi)) { \
         s_sc.skipped++;                                                               \
         return;                                                                       \
     }                                                                                 \
-    c->lpVtbl->call(c, start, n, v);                                                  \
-    s_sc.okf = sc_note((void **)s_sc.arr, s_sc.okf, start, n, (void *const *)v);      \
+    c->lpVtbl->call(c, start + lo, hi - lo, v ? v + lo : v);                          \
+    s_sc.okf = sc_note((void **)s_sc.arr, s_sc.okf, start + lo, hi - lo,              \
+                       (void *const *)(v ? v + lo : v));                              \
     s_sc.sent++;                                                                      \
 }
 SC_RANGE(sc_vcb, VSSetConstantBuffers, vcb, vcb_ok, ID3D11Buffer)
