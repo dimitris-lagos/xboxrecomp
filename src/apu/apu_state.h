@@ -232,20 +232,22 @@ static inline void hrtf_filter_clear_history(HrtfFilter *f) {
     memset(f->ch[1].buf, 0, sizeof(f->ch[1].buf));
 }
 
-/* One scale for every entry and both ears. The coefficients arrive as s.7
- * bytes (HRIR / 128): a title's DirectSound impulse responses then have
- * gains of 3-4 for a source straight ahead and up to about 8-12 at the near
- * ear of one to the side, about 6 on average over the directions (250 Hz-1
- * kHz). The XDK's audio papers say HRTF processing attenuates a 3D voice by
- * roughly 6 dB: a further 1/12 puts that average there. (1/8, the frontal
- * response at -6 dB, drove a racing title's 3D bins past full scale.)
- * Dividing each ear by the sum of its own magnitudes (as this did) kept
- * every response under 1, but it scaled the two ears differently, and at
- * low frequencies the far ear of a source to one side came out louder than
- * the near ear. */
-#define HRTF_COEFF_SCALE (1.0f / 12.0f)
+/* One scale for every entry and both ears. The coefficients arrive as
+ * sign-magnitude s.7 bytes (HRIR / 128): a title's DirectSound impulse
+ * responses then have gains of 1.4-4.5 between 250 Hz and 1 kHz, about 3
+ * on average over the directions and ears. The XDK says HRTF processing
+ * attenuates a 3D voice by roughly 6 dB (its 3D buffers default to no
+ * headroom where 2D ones get 6 dB): 1/6 puts the average there. 1/12 was
+ * chosen while the taps were read as two's complement, with gains twice
+ * these; with the right decode it left 3D voices 12 dB down and a racing
+ * title's engine and turbo blow-off barely audible. At 1/6 the 3D bins of
+ * a race peak at 0.95; 1/4 drives them past full scale. Dividing each ear
+ * by the sum of its own magnitudes (an older choice) scaled the two ears
+ * differently, and at low frequencies the far ear of a source to one side
+ * came out louder than the near ear. */
+#define HRTF_COEFF_SCALE (1.0f / 6.0f)
 
-/* RECOMP_APU_HRTF_SCALE=<n> divides by n instead of 12 (diagnostics: the
+/* RECOMP_APU_HRTF_SCALE=<n> divides by n instead of 6 (diagnostics: the
  * level of the 3D voices against the rest of the mix). */
 static inline float hrtf_coeff_scale(void)
 {
