@@ -345,13 +345,23 @@ static void shader_time_note(const char *what, double compile_ms, double create_
  * slowest one by source line. */
 #define map_timed(ctx, res, sub, type, flags, m) map_timed_(ctx, res, sub, type, flags, m, __LINE__)
 static int s_time_on = 1;   /* per-draw and per-Map clocks (be_draw_inner) */
+static int s_draw_timed;    /* be_draw times the draw for the spike log: one clock */
 
 static HRESULT map_timed_(ID3D11DeviceContext *ctx, ID3D11Resource *res, UINT sub, D3D11_MAP type,
                           UINT flags, D3D11_MAPPED_SUBRESOURCE *m, int line)
 {
+    static int all = -1;
     double t0, dt;
     HRESULT hr;
-    if (!s_time_on)
+    /* A NO_OVERWRITE Map (the vertex and index rings, two a draw) never
+     * waits for the GPU by its contract: not timed, its four clock reads a
+     * draw were 4% of the submit thread. RECOMP_NV2A_D3D11_MAP_TIME_ALL=1
+     * times them too. */
+    if (all < 0) {
+        const char *e = getenv("RECOMP_NV2A_D3D11_MAP_TIME_ALL");
+        all = e && e[0] == '1';
+    }
+    if (!s_time_on || (type == D3D11_MAP_WRITE_NO_OVERWRITE && !all))
         return ID3D11DeviceContext_Map(ctx, res, sub, type, flags, m);
     t0 = qpc_ms();
     hr = ID3D11DeviceContext_Map(ctx, res, sub, type, flags, m);
@@ -5569,8 +5579,12 @@ static void be_draw(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     ev_snap(&e0);
     memcpy(p0, s_prof, sizeof p0);
     t0 = qpc_ms();
+    s_draw_timed = 1;
     be_draw_inner(s, d);
+    s_draw_timed = 0;
     t0 = qpc_ms() - t0;
+    if (s_time_on && !s_prof_on)
+        s_st.draw_ms += t0;             /* be_draw_inner left it to this clock */
     ev = ev_since(&e0);
     i = s_ft_cur % FRAME_TIMER_N;
     if (ev) {
@@ -5592,7 +5606,7 @@ static void be_draw_inner(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
 {
     /* draw_ms feeds the always-on [PERF] and [SPIKE] lines. */
     double t0;
-    int same;
+    int same, own;
     /* The steps of each draw (PROF_*): nine more clock reads a draw, 7% of
      * the submit thread with the spike log on. The spike log keeps each
      * draw's total (the slowest draw of a long frame); its steps only with
@@ -5606,7 +5620,8 @@ static void be_draw_inner(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
      * the submit thread in a race. Only while someone reads it: the
      * graphics lines of the run log, or the spike and stats diagnoses. */
     s_time_on = s_prof_on || recomp_log_on(RECOMP_LOG_GRAPHICS);
-    t0 = s_time_on ? qpc_ms() : 0.0;
+    own = s_time_on && (s_prof_on || !s_draw_timed);
+    t0 = own ? qpc_ms() : 0.0;
     s_prof_t = t0;
     if (s_same_mode < 0) {
         const char *e = getenv("RECOMP_NV2A_D3D11_SAME_STATE");
@@ -5636,7 +5651,7 @@ static void be_draw_inner(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
             s_same_surf = *s;
         }
     }
-    if (s_time_on)
+    if (own)
         s_st.draw_ms += qpc_ms() - t0;
 }
 
