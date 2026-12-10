@@ -291,6 +291,7 @@ int apu_fx_route(const ApuFxImage *img, const uint32_t *x, uint32_t x_words,
         for (j = 0; j < 2; j++) {
             int o = apu_fx_bin_of(st[RV_OUT + j]), m = o, mixers = 0;
             float g = 1.0f;
+            uint32_t gx = 0;
             if (o < 0)
                 return WHY("reverb %u's front output %u is on no mixbin", k, j);
             rv_out[k][j] = o;
@@ -304,14 +305,16 @@ int apu_fx_route(const ApuFxImage *img, const uint32_t *x, uint32_t x_words,
                         mixers++;
                         m = apu_fx_bin_of(mx[MIX_OUT]);
                         g = s23(mx[MIX_GAIN + q]);
+                        gx = img->fx[i].x + MIX_GAIN + q;
                     }
             }
             if (mixers > 1)
                 return WHY("reverb %u's output bin %d feeds two mixers", k, o);
+            r->gain_x[k][j] = gx;
             if (m == (int)j)
-                out_gain[j] = g;
+                out_gain[j] = g, r->gain_k[k][j] = in_gain;
             else if (m == 6 + (int)j && r->xtalk > 0.0f)
-                out_gain[j] = g * r->xtalk;
+                out_gain[j] = g * r->xtalk, r->gain_k[k][j] = in_gain * r->xtalk;
             else
                 return WHY("reverb %u's %s output reaches bin %d, not the front %s",
                            k, j ? "right" : "left", m, j ? "right" : "left");
@@ -371,6 +374,24 @@ int apu_fx_route(const ApuFxImage *img, const uint32_t *x, uint32_t x_words,
     (void)rv_out;
     why[0] = 0;
     return 1;
+}
+
+int apu_fx_route_gains(ApuFxRoute *r, const uint32_t *x)
+{
+    float g[APU_FX_MAX_REVERBS];
+    int changed = 0;
+    for (uint32_t k = 0; k < r->reverbs; k++) {
+        g[k] = 0.0f;
+        for (uint32_t j = 0; j < 2; j++)
+            g[k] += r->gain_k[k][j] * (r->gain_x[k][j] ? s23(x[r->gain_x[k][j]]) : 1.0f);
+        g[k] *= 0.5f;
+        if (fabsf(g[k] - r->rv_gain[k]) > 0.03f * fmaxf(r->rv_gain[k], 1e-3f)) /* ~0.25 dB */
+            changed = 1;
+    }
+    /* Kept until a change is big enough, so a slow drift still adds up. */
+    for (uint32_t k = 0; changed && k < r->reverbs; k++)
+        r->rv_gain[k] = g[k];
+    return changed;
 }
 
 /* ============================================================

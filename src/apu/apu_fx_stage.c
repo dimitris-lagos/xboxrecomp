@@ -53,6 +53,7 @@ static struct {
     unsigned   poll, param_lines;
     /* since the last line */
     unsigned   frames, fx_frames, updates, commands;
+    unsigned   gain_updates, gains_applied; /* mixer gain changes seen, applied */
     double     dry_e, wet_e;
 } s_fx;
 
@@ -267,6 +268,10 @@ static void poll_params(void)
 
     if (!x)
         return;
+    /* The mixers' gains: a title crossfades its two reverbs with them (one
+     * word each, so a single read is whole). */
+    if (apu_fx_route_gains(&s_fx.route, x))
+        changed = 1, s_fx.gain_updates++;
     for (unsigned k = 0; k < s_fx.route.reverbs; k++) {
         h[k] = apu_fx_i3dl2_state_hash(x + s_fx.route.rv_x[k]);
         if (!s_fx.have_applied || h[k] != s_fx.applied[k])
@@ -277,7 +282,8 @@ static void poll_params(void)
     }
     /* The CPU writes these words while we read: take a change once two
      * reads agree (or at once, the first time). */
-    if (changed && (stable || !s_fx.have_applied)) {
+    if (changed && (stable || !s_fx.have_applied || s_fx.gain_updates != s_fx.gains_applied)) {
+        s_fx.gains_applied = s_fx.gain_updates;
         apply_params(x);
         memcpy(s_fx.applied, h, sizeof(h));
         s_fx.have_applied = 1;

@@ -264,6 +264,24 @@ static void routing(void)
     CHECK(NEAR(r.rv_gain[0], APU_FX_XTALK_GAIN, 1e-5) && NEAR(r.rv_gain[1], r.rv_gain[0], 1e-7),
           "unit splitter and mixers, then the crosstalk level: %f", r.rv_gain[0]);
 
+    /* A title crossfades the reverbs with the front mixers' gains while it
+     * runs (input 0: reverb 0, input 1: reverb 1); they are read again. */
+    CHECK(!apu_fx_route_gains(&r, s_x), "the gains the route read: no change");
+    s_x[0x553 + 8] = 0x100000u;     /* front left, reverb 0: 0.125 */
+    s_x[0x56F + 8] = 0x200000u;     /* front right, reverb 0: 0.25 */
+    s_x[0x553 + 9] = 0x400000u;     /* reverb 1: 0.5 both sides */
+    s_x[0x56F + 9] = 0x400000u;
+    CHECK(apu_fx_route_gains(&r, s_x), "crossfade: a change");
+    CHECK(NEAR(r.rv_gain[0], APU_FX_XTALK_GAIN * 0.1875f, 1e-5) &&
+          NEAR(r.rv_gain[1], APU_FX_XTALK_GAIN * 0.5f, 1e-5),
+          "crossfade gains: %f %f", r.rv_gain[0], r.rv_gain[1]);
+    s_x[0x553 + 8] = 0x101000u;     /* well under 0.25 dB */
+    CHECK(!apu_fx_route_gains(&r, s_x) && NEAR(r.rv_gain[0], APU_FX_XTALK_GAIN * 0.1875f, 1e-5),
+          "a tiny change is not a change");
+    s_x[0x553 + 9] = 0xC00000u;     /* a negative gain: -0.5 */
+    CHECK(apu_fx_route_gains(&r, s_x) && NEAR(r.rv_gain[1], 0.0f, 1e-5),
+          "signed 24-bit gains: %f", r.rv_gain[1]);
+
     /* Without the crosstalk effect the 3D bins reach no front speaker. */
     stock_graph(0);
     CHECK(!route_of(&r, why, sizeof(why)), "no crosstalk: refused");

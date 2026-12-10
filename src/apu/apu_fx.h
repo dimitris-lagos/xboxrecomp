@@ -150,7 +150,17 @@ typedef struct ApuFxRoute {
     float    rv_gain[APU_FX_MAX_REVERBS]; /* input gain x output gain to the front pair */
     int      src_bin;                   /* the bin they all reverberate */
     float    xtalk;                     /* bins 6/7 into the front pair, 0 without */
+    /* Per reverb and front side: the X address of the 2x1 mixer gain its
+     * output goes through (0: no mixer) and the fixed rest of the path
+     * (splitter gain, crosstalk). A title crossfades its reverbs by writing
+     * those gains while it runs (SetEffectData), so they are read again. */
+    uint32_t gain_x[APU_FX_MAX_REVERBS][2];
+    float    gain_k[APU_FX_MAX_REVERBS][2];
 } ApuFxRoute;
+
+/* rv_gain from the mixer gains as X memory holds them now; returns 1 when
+ * a gain moved by more than about 0.25 dB (each change is device calls). */
+int apu_fx_route_gains(ApuFxRoute *r, const uint32_t *x);
 
 /* Works out the routing from the effects' states in X memory, for the
  * shapes the stock effects make: a reverb reads a VP send bin, directly or
