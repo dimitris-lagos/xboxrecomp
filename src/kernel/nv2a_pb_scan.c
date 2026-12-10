@@ -49,14 +49,13 @@ extern int nv2a_pb_exec_fast_word(uint32_t method, uint32_t param);
 extern int nv2a_pb_exec_run(uint32_t method, const uint32_t *p, uint32_t n);
 extern void nv2a_pb_exec_report(void);
 
-/* One word to the executor. Transform constants and program words and
- * immediate vertex data, the bulk of the words that are not indices, take
- * the executor's short path (see nv2a_pb_exec_fast_word). */
+/* One word to the executor. The words with no case of their own in the
+ * dispatcher (transform constants and program, immediate vertex data,
+ * combiner stages, vertex array setup), the bulk of the words that are not
+ * indices, take the executor's short path (see nv2a_pb_exec_fast_word). */
 static void exec_word(uint32_t subch, uint32_t method, uint32_t param)
 {
-    if (subch == 0 && ((method >= 0x0B00u && method < 0x0C00u) || (method >= 0x1500u && method < 0x1700u)
-                       || (method >= 0x1880u && method < 0x1B00u))
-            && nv2a_pb_exec_fast_word(method, param))
+    if (subch == 0 && nv2a_pb_exec_fast_word(method, param))
         return;
     nv2a_pb_exec_method(subch, method, param);
 }

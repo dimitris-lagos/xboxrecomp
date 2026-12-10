@@ -6224,42 +6224,104 @@ int nv2a_pb_exec_run(uint32_t method, const uint32_t *p, uint32_t n)
     return 1;
 }
 
-/* Vertex-program words (TRANSFORM_PROGRAM, 0x0B00-0x0B7C) and immediate
- * vertex data (0x1500-0x16FC, 0x1880-0x1AFC), with the constants above the
- * bulk of the words that are not indices: about 50 000 a frame in a busy
- * race, each through every early check of nv2a_pb_exec_method and the range
- * ladder of its default case. None of them has a case of its own there; the
- * dispatcher stores the register and calls nv2a_vsh_program_word or
- * imm_vertex_method, which is what this does. Back to the dispatcher (0)
- * before its one-time setup, while a frame trace prints every method, and
- * with the same-value statistics on. RECOMP_PB_METHOD_FAST=0 sends every
- * word through the dispatcher. */
+/* Method words with no case of their own in nv2a_pb_exec_method, the bulk
+ * of the words that are not indices: vertex-program words (0x0B00-0x0B7C),
+ * immediate vertex data (0x1500-0x16FC, 0x1880-0x1AFC), the register
+ * combiners' per-stage words (0x0260, 0x0A60-0x0ADC, 0x1E40) and the vertex
+ * array offsets and formats (0x1720-0x179C); with the constants about 75 000
+ * a frame in a busy race. Each went through every early check of the
+ * dispatcher and the range ladder of its default case. This does what that
+ * default case does: the register store with its change marking (and, for
+ * a state method, the draw-state mark), then the handler. Back to the
+ * dispatcher (0) before its one-time setup, while a frame trace prints every
+ * method, and with the same-value statistics on. RECOMP_PB_METHOD_FAST=0
+ * sends every word through the dispatcher; =1 leaves the combiner and
+ * vertex array words to it. */
+enum { FW_NONE, FW_CONST, FW_PROG, FW_IMM, FW_RC, FW_AOFF, FW_AFMT };
+static uint8_t s_fw_class[0x2000 / 4];
+static int s_fw_on = -1;
+
+static void fw_init(void)
+{
+    const char *e = getenv("RECOMP_PB_METHOD_FAST");
+    uint32_t m;
+    for (m = 0; m < 0x2000; m += 4) {
+        uint8_t c = FW_NONE;
+        if (m >= 0x0B80 && m < 0x0C00) c = FW_CONST;
+        else if (m >= 0x0B00 && m < 0x0B80) c = FW_PROG;
+        else if ((m >= 0x1500 && m < 0x1700) || (m >= 0x1880 && m < 0x1B00)) c = FW_IMM;
+        else if ((m >= 0x0260 && m < 0x0280) || (m >= 0x0A60 && m < 0x0AE0)
+                 || (m >= 0x1E40 && m < 0x1E60)) c = FW_RC;
+        else if (m >= NV097_SET_VERTEX_DATA_ARRAY_OFFSET
+                 && m < NV097_SET_VERTEX_DATA_ARRAY_OFFSET + NV_VERTEX_ATTRS * 4) c = FW_AOFF;
+        else if (m >= NV097_SET_VERTEX_DATA_ARRAY_FORMAT
+                 && m < NV097_SET_VERTEX_DATA_ARRAY_FORMAT + NV_VERTEX_ATTRS * 4) c = FW_AFMT;
+        if (e && e[0] == '1' && c >= FW_RC)     /* =1: program and immediate data only */
+            c = FW_NONE;
+        s_fw_class[m / 4] = c;
+    }
+    s_fw_on = !(e && e[0] == '0');
+}
+
 extern int g_nv2a_pb_same_stats;
 int nv2a_pb_exec_fast_word(uint32_t method, uint32_t param)
 {
-    static int on = -1;
-    uint32_t k = (method & 0x1FFCu) / 4;
+    uint32_t k, c;
 
-    if (method >= 0x0B80u && method < 0x0C00u)
-        return nv2a_pb_exec_constant_word(method, param);
-    if (!((method >= 0x0B00u && method < 0x0B80u) || (method >= 0x1500u && method < 0x1700u)
-          || (method >= 0x1880u && method < 0x1B00u)))
+    if (s_fw_on < 0)
+        fw_init();
+    if (method >= 0x2000u)
         return 0;
-    if (on < 0) {
-        const char *e = getenv("RECOMP_PB_METHOD_FAST");
-        on = !(e && e[0] == '0');
-    }
-    if (!on || !s_exec_inited || s_ftrace == 2 || g_nv2a_pb_same_stats > 0)
+    k = method / 4;
+    c = s_fw_class[k];
+    if (c == FW_NONE)
+        return 0;
+    if (c == FW_CONST)
+        return nv2a_pb_exec_constant_word(method, param);
+    if (!s_fw_on || !s_exec_inited || s_ftrace == 2 || g_nv2a_pb_same_stats > 0)
         return 0;
     if (s_reg[k] != param) {
+        if (c == FW_RC || c == FW_AFMT)        /* state_method() of these */
+            state_dirty(k);
         s_reg[k] = param;
         reg_changed(k);
         s_reg_gen++;
     }
-    if (method < 0x0C00u)
+    switch (c) {
+    case FW_PROG:
         nv2a_vsh_program_word(param);
-    else if (!imm_vertex_method(method, param))
-        note_unhandled(method, param);
+        break;
+    case FW_IMM:
+        if (!imm_vertex_method(method, param))
+            note_unhandled(method, param);
+        break;
+    case FW_RC:
+        if (method < 0x0280u)
+            s_gpu.rc.alpha_icw[(method - 0x0260u) / 4] = param;
+        else if (method < 0x0A80u)
+            s_gpu.rc.factor0[(method - 0x0A60u) / 4] = param;
+        else if (method < 0x0AA0u)
+            s_gpu.rc.factor1[(method - 0x0A80u) / 4] = param;
+        else if (method < 0x0AC0u)
+            s_gpu.rc.alpha_ocw[(method - 0x0AA0u) / 4] = param;
+        else if (method < 0x0AE0u)
+            s_gpu.rc.color_icw[(method - 0x0AC0u) / 4] = param;
+        else
+            s_gpu.rc.color_ocw[(method - 0x1E40u) / 4] = param;
+        break;
+    case FW_AOFF:
+        s_gpu.attr[(method - NV097_SET_VERTEX_DATA_ARRAY_OFFSET) / 4].offset = dma_resolve(param);
+        break;
+    default: {                                 /* FW_AFMT */
+        VertexAttr *a = &s_gpu.attr[(method - NV097_SET_VERTEX_DATA_ARRAY_FORMAT) / 4];
+        a->type = param & 0x0F;
+        a->size = (param >> 4) & 0x0F;
+        if (a->size == 7)                      /* SIZE_3W */
+            a->size = 3;
+        a->stride = (param >> 8) & 0xFF;
+        break;
+    }
+    }
     return 1;
 }
 
