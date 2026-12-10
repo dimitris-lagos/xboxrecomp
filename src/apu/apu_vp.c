@@ -361,8 +361,24 @@ static bool is_voice_locked(MCPXAPUState *d, uint16_t v)
 static void set_hrir_coeff_tar(MCPXAPUState *d, int channel, int coeff_idx,
                                int8_t value)
 {
+    /* The taps are sign-magnitude bytes (bit 7 the sign, bits 0-6 the
+     * magnitude / 128), not two's complement: read that way, a title's
+     * impulse responses decay smoothly and the frontal ones are flat to
+     * about 1 kHz and roll off above. Read as two's complement every
+     * negative tap became -(128 - magnitude): the responses never decayed,
+     * peaked near 1 kHz and kept the top octaves -- thin bass, a honk in
+     * the mids and every high tone (an engine's whine) pushed forward.
+     * RECOMP_APU_HRIR_SM=0 reads them as two's complement again. */
+    static int sm = -1;
+    if (sm < 0) {
+        const char *e = getenv("RECOMP_APU_HRIR_SM");
+        sm = !(e && e[0] == '0');
+    }
     int entry = d->vp.hrtf.current_entry;
-    d->vp.hrtf.entries[entry].hrir[channel][coeff_idx] = int8_to_float(value);
+    float x = int8_to_float(value);
+    if (sm && value < 0)
+        x = -((uint8_t)value & 0x7F) / 128.0f;
+    d->vp.hrtf.entries[entry].hrir[channel][coeff_idx] = x;
 }
 
 /* ============================================================

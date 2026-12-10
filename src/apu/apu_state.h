@@ -21,6 +21,7 @@
 
 #pragma once
 
+#include <stdlib.h>
 #include "apu_shim.h"
 #include "apu_regs.h"
 #include "apu_debug.h"
@@ -244,6 +245,19 @@ static inline void hrtf_filter_clear_history(HrtfFilter *f) {
  * the near ear. */
 #define HRTF_COEFF_SCALE (1.0f / 12.0f)
 
+/* RECOMP_APU_HRTF_SCALE=<n> divides by n instead of 12 (diagnostics: the
+ * level of the 3D voices against the rest of the mix). */
+static inline float hrtf_coeff_scale(void)
+{
+    static float s = 0.0f;
+    if (s == 0.0f) {
+        const char *e = getenv("RECOMP_APU_HRTF_SCALE");
+        float n = e ? (float)atof(e) : 0.0f;
+        s = n > 0.0f ? 1.0f / n : HRTF_COEFF_SCALE;
+    }
+    return s;
+}
+
 static inline void
 hrtf_filter_set_target_params(HrtfFilter *f, float hrir_coeff[2][HRTF_NUM_TAPS],
                               float itd) {
@@ -251,7 +265,7 @@ hrtf_filter_set_target_params(HrtfFilter *f, float hrir_coeff[2][HRTF_NUM_TAPS],
                         fminf(itd, (float)HRTF_MAX_DELAY_SAMPLES));
     for (int ch = 0; ch < 2; ch++)
         for (int k = 0; k < HRTF_NUM_TAPS; k++)
-            f->ch[ch].hrir_coeff_tar[k] = hrir_coeff[ch][k] * HRTF_COEFF_SCALE;
+            f->ch[ch].hrir_coeff_tar[k] = hrir_coeff[ch][k] * hrtf_coeff_scale();
 }
 
 static inline float hrtf_filter_smooth_param(float cur, float tar) {
