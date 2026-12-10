@@ -6224,6 +6224,45 @@ int nv2a_pb_exec_run(uint32_t method, const uint32_t *p, uint32_t n)
     return 1;
 }
 
+/* Vertex-program words (TRANSFORM_PROGRAM, 0x0B00-0x0B7C) and immediate
+ * vertex data (0x1500-0x16FC, 0x1880-0x1AFC), with the constants above the
+ * bulk of the words that are not indices: about 50 000 a frame in a busy
+ * race, each through every early check of nv2a_pb_exec_method and the range
+ * ladder of its default case. None of them has a case of its own there; the
+ * dispatcher stores the register and calls nv2a_vsh_program_word or
+ * imm_vertex_method, which is what this does. Back to the dispatcher (0)
+ * before its one-time setup, while a frame trace prints every method, and
+ * with the same-value statistics on. RECOMP_PB_METHOD_FAST=0 sends every
+ * word through the dispatcher. */
+extern int g_nv2a_pb_same_stats;
+int nv2a_pb_exec_fast_word(uint32_t method, uint32_t param)
+{
+    static int on = -1;
+    uint32_t k = (method & 0x1FFCu) / 4;
+
+    if (method >= 0x0B80u && method < 0x0C00u)
+        return nv2a_pb_exec_constant_word(method, param);
+    if (!((method >= 0x0B00u && method < 0x0B80u) || (method >= 0x1500u && method < 0x1700u)
+          || (method >= 0x1880u && method < 0x1B00u)))
+        return 0;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_PB_METHOD_FAST");
+        on = !(e && e[0] == '0');
+    }
+    if (!on || !s_exec_inited || s_ftrace == 2 || g_nv2a_pb_same_stats > 0)
+        return 0;
+    if (s_reg[k] != param) {
+        s_reg[k] = param;
+        reg_changed(k);
+        s_reg_gen++;
+    }
+    if (method < 0x0C00u)
+        nv2a_vsh_program_word(param);
+    else if (!imm_vertex_method(method, param))
+        note_unhandled(method, param);
+    return 1;
+}
+
 int g_nv2a_pb_same_stats = -1;          /* -1 unknown, then RECOMP_NV2A_D3D11_STATS > 0 */
 uint64_t g_nv2a_pb_methods, g_nv2a_pb_same;
 uint32_t g_nv2a_pb_same_by[0x800];
