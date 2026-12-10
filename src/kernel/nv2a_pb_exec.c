@@ -947,7 +947,7 @@ static const Nv2aGpuBackend *s_gpu_backend;
  * Default off until verified; RECOMP_PB_PIPELINE=1 turns it on. */
 #if defined(_WIN32)
 #define PL_RING_BYTES (64u << 20)
-enum { PL_DRAW = 1, PL_CLEAR, PL_FLIP, PL_SEM, PL_LATCH, PL_SWM, PL_WRAP };
+enum { PL_DRAW = 1, PL_CLEAR, PL_FLIP, PL_SEM, PL_LATCH, PL_SWM, PL_WRAP, PL_DRAWD };
 
 typedef struct PlSnap {
     volatile LONG refs;
@@ -976,6 +976,41 @@ typedef struct {
     uint32_t nregs;
     /* indices and inline arrays follow */
 } PlDraw;
+
+/* A draw's state as one flat block: what a PlDraw carries by value. With
+ * RECOMP_PB_DRAW_DELTA (default on) a draw record carries only the 64-byte
+ * blocks of it that differ from the previous draw's (PL_DRAWD, a bit per
+ * block in `mask`); the submit thread keeps its own copy and applies them.
+ * The full record wrote ~1.8 KB a draw, ~9 MB a frame at 5000 draws, into a
+ * ring too large to stay in the caches. Pointers are left out (NULL) or, for
+ * inline arrays, replaced by their offset in the record's data, so that a
+ * block only differs when the state does. =verify also sends the whole
+ * block and counts differences. */
+typedef struct {
+    Nv2aGpuSurface surf;
+    Nv2aGpuDraw d;
+    Nv2aRenderState rs;
+    Nv2aCombiner rc;
+    float composite[16];
+    uint32_t has;                   /* PL_HAS_* */
+    uint32_t inl;                   /* attributes whose data is in the record */
+} PlBody;
+enum { PL_HAS_STATE = 1, PL_HAS_COMBINER = 2, PL_HAS_COMPOSITE = 4, PL_HAS_REGS = 8 };
+#define PL_BLK 64u
+#define PL_BODY_BLKS ((uint32_t)((sizeof(PlBody) + PL_BLK - 1) / PL_BLK))
+typedef union {
+    PlBody b;
+    uint8_t raw[PL_BODY_BLKS * PL_BLK];
+} PlBodyU;
+typedef char pl_body_fits_mask[PL_BODY_BLKS <= 32 ? 1 : -1];
+
+typedef struct {
+    PlHead h;
+    uint32_t mask, nregs;
+    PlSnap *prog, *cons, *regs, *vregs;
+    /* nregs (index, value) pairs, the changed blocks, with =verify the whole
+     * body, then indices and inline arrays follow */
+} PlDrawD;
 
 typedef struct {
     PlHead h;
@@ -1026,6 +1061,19 @@ static int pl_reg_delta(void)
     return on;
 }
 static volatile LONG64 s_pl_vdraws, s_pl_vbad;
+static int pl_draw_delta(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_PB_DRAW_DELTA");
+        on = (e && e[0] == '0') ? 0 : (e && e[0] == 'v') ? 2 : 1;
+    }
+    return on;
+}
+static PlBodyU s_pl_body[2];        /* the decoder's: current and previous */
+static int s_pl_body_cur;
+static PlBodyU s_pl_sbody;          /* the submit thread's */
+static volatile LONG64 s_pl_dd_n, s_pl_dd_blocks, s_pl_dd_bad;
 /* nv2a_vsh_*_generation when the program and constant snapshots were taken */
 static uint32_t s_pl_prog_gen, s_pl_cons_gen;
 
@@ -1137,6 +1185,16 @@ static void pipe_report(void)
             fprintf(stderr, "  [PIPE] fence waits slept: %lld (%lld past their limit), %.1f ms in all,"
                     " longest %.2f ms\n", n, to, us / 1000.0, mx / 1000.0);
     }
+    {
+        long long n = InterlockedExchange64(&s_pl_dd_n, 0), bl = InterlockedExchange64(&s_pl_dd_blocks, 0),
+                  bad = InterlockedExchange64(&s_pl_dd_bad, 0);
+        if (n)
+            fprintf(stderr, "  [PIPE] draw state: %.1f of %u blocks a draw sent (%.0f bytes)%s\n",
+                    (double)bl / (double)n, PL_BODY_BLKS, (double)bl * PL_BLK / (double)n,
+                    pl_draw_delta() == 2 ? (bad ? ", verify: DIFFERENCES" : ", verify: same") : "");
+        if (bad)
+            fprintf(stderr, "  [PIPE] draw state verify: %lld draws differ\n", bad);
+    }
     rec0 = rec;
     full0 = full;
     s_ps_swm_n = s_ps_drain_us = s_ps_raise_us = 0;
@@ -1157,6 +1215,127 @@ static uint32_t pl_round(uint32_t n)
     return (n + 15u) & ~15u;
 }
 
+typedef struct { const uint8_t *lo, *hi; uint32_t off; } PlRange;
+
+/* The changed registers of a draw (pl_reg_delta) into the record at q;
+ * the snapshots of program, constants and (without deltas) registers. */
+static void pl_draw_refs(const Nv2aGpuDraw *d, uint32_t nreg, uint32_t *q, PlSnap **prog,
+                         PlSnap **cons, PlSnap **regs, PlSnap **vregs)
+{
+    /* A new copy when the store changed since the last one, by its
+     * generation (every write that changes a value raises it), not by
+     * a 2-3 KB compare on every draw. */
+    uint32_t pg = nv2a_vsh_program_generation(), cg = nv2a_vsh_constant_generation();
+    *prog = d->xf.program ? pl_snap(&s_pl_prog, d->xf.program, NV2A_GPU_PROGRAM_SLOTS * 16u,
+                                    pg != s_pl_prog_gen) : NULL;
+    *cons = d->xf.constants ? pl_snap(&s_pl_cons, d->xf.constants, NV2A_GPU_CONSTANTS * 16u,
+                                      cg != s_pl_cons_gen) : NULL;
+    s_pl_prog_gen = pg;
+    s_pl_cons_gen = cg;
+    *vregs = NULL;
+    if (d->regs && pl_reg_delta()) {
+        uint32_t k;
+        *regs = NULL;
+        for (k = 0; k < nreg; k++) {
+            uint32_t j = s_reg_dirty_list[k];
+            q[2 * k] = j;
+            q[2 * k + 1] = s_reg[j];
+            s_reg_dirty[j] = 0;
+        }
+        s_reg_ndirty = 0;
+        if (pl_reg_delta() == 2) {
+            *vregs = pl_snap(&s_pl_regs, d->regs, sizeof s_reg, s_pl_regs_gen != s_reg_gen);
+            s_pl_regs_gen = s_reg_gen;
+        }
+    } else {
+        *regs = d->regs ? pl_snap(&s_pl_regs, d->regs, sizeof s_reg, s_pl_regs_gen != s_reg_gen) : NULL;
+        s_pl_regs_gen = s_reg_gen;
+    }
+}
+
+/* One 64-byte block of two bodies differs: eight word compares, inlined
+ * (a memcmp call per block cost the decoder more than the ring writes it
+ * saved; no SSE2, which an Athlon XP lacks). */
+static __forceinline int pl_blk_differs(const uint8_t *a, const uint8_t *b)
+{
+    const uint64_t *x = (const uint64_t *)a, *y = (const uint64_t *)b;
+    return ((x[0] ^ y[0]) | (x[1] ^ y[1]) | (x[2] ^ y[2]) | (x[3] ^ y[3])
+            | (x[4] ^ y[4]) | (x[5] ^ y[5]) | (x[6] ^ y[6]) | (x[7] ^ y[7])) != 0;
+}
+
+/* pl_draw with RECOMP_PB_DRAW_DELTA: a PL_DRAWD record (see PlBody). */
+static void pl_draw_d(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d, uint32_t nreg,
+                      uint32_t nr, PlRange *rg, const uint8_t *in_rg)
+{
+    PlBodyU *c = &s_pl_body[s_pl_body_cur], *pv = &s_pl_body[s_pl_body_cur ^ 1];
+    uint32_t ib = d->index_count * 4u, hb = pl_round(sizeof(PlDrawD)), rb = pl_round(nreg * 8u);
+    uint32_t mask = 0, nb = 0, k, a, b, da = 0, bytes, ver = pl_draw_delta() == 2;
+    PlDrawD *x;
+    uint8_t *q;
+
+    for (b = 0; b < nr; b++) {
+        rg[b].off = da;
+        da += pl_round((uint32_t)(rg[b].hi - rg[b].lo));
+    }
+    c->b.surf = *s;
+    c->b.d = *d;
+    c->b.has = 0;
+    c->b.inl = 0;
+    if (d->state) { c->b.rs = *d->state; c->b.has |= PL_HAS_STATE; }
+    if (d->combiner) { c->b.rc = *d->combiner; c->b.has |= PL_HAS_COMBINER; }
+    if (d->xf.composite) {
+        memcpy(c->b.composite, d->xf.composite, sizeof c->b.composite);
+        c->b.has |= PL_HAS_COMPOSITE;
+    }
+    if (d->regs)
+        c->b.has |= PL_HAS_REGS;
+    c->b.d.state = NULL;
+    c->b.d.combiner = NULL;
+    c->b.d.xf.composite = NULL;
+    c->b.d.xf.program = NULL;
+    c->b.d.xf.constants = NULL;
+    c->b.d.indices = NULL;
+    c->b.d.regs = NULL;
+    for (a = 0; a < NV2A_GPU_ATTRS; a++)
+        if (in_rg[a] != 0xFF) {
+            c->b.inl |= 1u << a;
+            c->b.d.attr[a].data = (const uint8_t *)(uintptr_t)
+                (rg[in_rg[a]].off + (uint32_t)(d->attr[a].data - rg[in_rg[a]].lo));
+        }
+    for (k = 0; k < PL_BODY_BLKS; k++)
+        if (pl_blk_differs(c->raw + k * PL_BLK, pv->raw + k * PL_BLK)) {
+            mask |= 1u << k;
+            nb++;
+        }
+    bytes = hb + rb + nb * PL_BLK + (ver ? (uint32_t)sizeof c->raw : 0) + pl_round(ib) + da;
+    x = (PlDrawD *)pl_alloc(bytes);
+    x->h.type = PL_DRAWD;
+    x->h.bytes = bytes;
+    x->mask = mask;
+    x->nregs = d->regs && pl_reg_delta() ? nreg : 0;
+    pl_draw_refs(d, nreg, (uint32_t *)((uint8_t *)x + hb), &x->prog, &x->cons, &x->regs, &x->vregs);
+    q = (uint8_t *)x + hb + rb;
+    for (k = 0; k < PL_BODY_BLKS; k++)
+        if (mask & (1u << k)) {
+            memcpy(q, c->raw + k * PL_BLK, PL_BLK);
+            q += PL_BLK;
+        }
+    if (ver) {
+        memcpy(q, c->raw, sizeof c->raw);
+        q += sizeof c->raw;
+    }
+    if (ib) {
+        memcpy(q, d->indices, ib);
+        q += pl_round(ib);
+    }
+    for (b = 0; b < nr; b++)
+        memcpy(q + rg[b].off, rg[b].lo, (size_t)(rg[b].hi - rg[b].lo));
+    s_pl_body_cur ^= 1;
+    InterlockedIncrement64(&s_pl_dd_n);
+    InterlockedExchangeAdd64(&s_pl_dd_blocks, nb);
+    pl_publish(bytes);
+}
+
 static void pl_draw(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
 {
     uint32_t bytes = pl_round(sizeof(PlDraw)), a, b, ib = d->index_count * 4u, nr = 0, nreg = 0;
@@ -1164,7 +1343,7 @@ static void pl_draw(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
      * stream lie in the same bytes: ranges that overlap or touch share one
      * copy (copying each attribute's range on its own copied the stream once
      * per attribute). */
-    struct { const uint8_t *lo, *hi; uint32_t off; } rg[NV2A_GPU_ATTRS];
+    PlRange rg[NV2A_GPU_ATTRS];
     uint8_t in_rg[NV2A_GPU_ATTRS];
     PlDraw *r;
     uint8_t *p;
@@ -1229,6 +1408,10 @@ static void pl_draw(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
         nreg = s_reg_ndirty;
         bytes += pl_round(nreg * 8u);
     }
+    if (pl_draw_delta()) {
+        pl_draw_d(s, d, nreg, nr, rg, in_rg);
+        return;
+    }
     bytes += pl_round(ib);
     for (b = 0; b < nr; b++) {          /* offsets after the indices */
         rg[b].off = bytes - pl_round(sizeof(PlDraw)) - pl_round(nreg * 8u) - pl_round(ib);
@@ -1245,39 +1428,9 @@ static void pl_draw(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
         memcpy(r->composite, d->xf.composite, sizeof r->composite);
         r->d.xf.composite = r->composite;
     }
-    {
-        /* A new copy when the store changed since the last one, by its
-         * generation (every write that changes a value raises it), not by
-         * a 2-3 KB compare on every draw. */
-        uint32_t pg = nv2a_vsh_program_generation(), cg = nv2a_vsh_constant_generation();
-        r->prog = d->xf.program ? pl_snap(&s_pl_prog, d->xf.program, NV2A_GPU_PROGRAM_SLOTS * 16u,
-                                          pg != s_pl_prog_gen) : NULL;
-        r->cons = d->xf.constants ? pl_snap(&s_pl_cons, d->xf.constants, NV2A_GPU_CONSTANTS * 16u,
-                                            cg != s_pl_cons_gen) : NULL;
-        s_pl_prog_gen = pg;
-        s_pl_cons_gen = cg;
-    }
-    r->nregs = 0;
-    r->vregs = NULL;
-    if (d->regs && pl_reg_delta()) {
-        uint32_t k, *q = (uint32_t *)((uint8_t *)r + pl_round(sizeof(PlDraw)));
-        r->regs = NULL;
-        r->nregs = nreg;
-        for (k = 0; k < nreg; k++) {
-            uint32_t j = s_reg_dirty_list[k];
-            q[2 * k] = j;
-            q[2 * k + 1] = s_reg[j];
-            s_reg_dirty[j] = 0;
-        }
-        s_reg_ndirty = 0;
-        if (pl_reg_delta() == 2) {
-            r->vregs = pl_snap(&s_pl_regs, d->regs, sizeof s_reg, s_pl_regs_gen != s_reg_gen);
-            s_pl_regs_gen = s_reg_gen;
-        }
-    } else {
-        r->regs = d->regs ? pl_snap(&s_pl_regs, d->regs, sizeof s_reg, s_pl_regs_gen != s_reg_gen) : NULL;
-        s_pl_regs_gen = s_reg_gen;
-    }
+    r->nregs = d->regs && pl_reg_delta() ? nreg : 0;
+    pl_draw_refs(d, nreg, (uint32_t *)((uint8_t *)r + pl_round(sizeof(PlDraw))), &r->prog, &r->cons,
+                 &r->regs, &r->vregs);
     if (r->prog) r->d.xf.program = (const uint32_t (*)[4])r->prog->data;
     if (r->cons) r->d.xf.constants = (const float (*)[4])r->cons->data;
     if (r->regs) r->d.regs = (const uint32_t *)r->regs->data;
@@ -1330,6 +1483,33 @@ static void pl_op(uint32_t type, uint32_t a, uint32_t b, uint32_t c, volatile ui
     pl_publish(bytes);
 }
 
+/* The submit thread's register file after a record's (index, value) pairs;
+ * with RECOMP_PB_REG_DELTA=verify compared with the full copy. */
+static const uint32_t *pl_sub_regs_apply(const uint32_t *q, uint32_t n, PlSnap *vregs)
+{
+    uint32_t k;
+    for (k = 0; k < n; k++)
+        s_pl_sub_regs[q[2 * k] & 0x7FFu] = q[2 * k + 1];
+    if (vregs) {
+        const uint32_t *v = (const uint32_t *)vregs->data;
+        uint32_t bad = 0;
+        for (k = 0; k < 0x2000 / 4; k++)
+            if ((k < 0x1500 / 4 || k >= 0x1B00 / 4) && v[k] != s_pl_sub_regs[k]) {
+                if (bad++ < 3 && s_pl_vbad < 20)
+                    fprintf(stderr, "[PIPE] register delta: 0x%04X is %08X,"
+                            " the full copy %08X\n", k * 4, s_pl_sub_regs[k], v[k]);
+            }
+        InterlockedIncrement64(&s_pl_vdraws);
+        if (bad)
+            InterlockedIncrement64(&s_pl_vbad);
+        if ((s_pl_vdraws & 0xFFFF) == 0)
+            fprintf(stderr, "[PIPE] register delta verify: %lld draws, %lld differ\n",
+                    (long long)s_pl_vdraws, (long long)s_pl_vbad);
+        pl_snap_release(vregs);
+    }
+    return s_pl_sub_regs;
+}
+
 static DWORD WINAPI pl_submit_thread(LPVOID unused)
 {
     uint64_t rd = 0;
@@ -1360,34 +1540,58 @@ static DWORD WINAPI pl_submit_thread(LPVOID unused)
             switch (h->type) {
             case PL_DRAW: {
                 PlDraw *r = (PlDraw *)h;
-                if (r->d.regs && !r->regs) {
-                    const uint32_t *q = (const uint32_t *)((uint8_t *)r + pl_round(sizeof(PlDraw)));
-                    uint32_t k;
-                    for (k = 0; k < r->nregs; k++)
-                        s_pl_sub_regs[q[2 * k] & 0x7FFu] = q[2 * k + 1];
-                    r->d.regs = s_pl_sub_regs;
-                    if (r->vregs) {
-                        const uint32_t *v = (const uint32_t *)r->vregs->data;
-                        uint32_t bad = 0;
-                        for (k = 0; k < 0x2000 / 4; k++)
-                            if ((k < 0x1500 / 4 || k >= 0x1B00 / 4) && v[k] != s_pl_sub_regs[k]) {
-                                if (bad++ < 3 && s_pl_vbad < 20)
-                                    fprintf(stderr, "[PIPE] register delta: 0x%04X is %08X,"
-                                            " the full copy %08X\n", k * 4, s_pl_sub_regs[k], v[k]);
-                            }
-                        InterlockedIncrement64(&s_pl_vdraws);
-                        if (bad)
-                            InterlockedIncrement64(&s_pl_vbad);
-                        if ((s_pl_vdraws & 0xFFFF) == 0)
-                            fprintf(stderr, "[PIPE] register delta verify: %lld draws, %lld differ\n",
-                                    (long long)s_pl_vdraws, (long long)s_pl_vbad);
-                        pl_snap_release(r->vregs);
-                    }
-                }
+                if (r->d.regs && !r->regs)
+                    r->d.regs = pl_sub_regs_apply((const uint32_t *)((uint8_t *)r + pl_round(sizeof(PlDraw))),
+                                                  r->nregs, r->vregs);
                 s_pl_real->draw(&r->surf, &r->d);
                 pl_snap_release(r->prog);
                 pl_snap_release(r->cons);
                 pl_snap_release(r->regs);
+                break;
+            }
+            case PL_DRAWD: {
+                PlDrawD *x = (PlDrawD *)h;
+                const uint8_t *q = (const uint8_t *)x + pl_round(sizeof(PlDrawD));
+                const uint32_t *rq = (const uint32_t *)q;
+                uint32_t m = x->mask, a;
+                unsigned long k;
+                Nv2aGpuDraw dd;
+                q += pl_round(x->nregs * 8u);
+                while (m) {
+                    _BitScanForward(&k, m);
+                    m &= m - 1;
+                    memcpy(s_pl_sbody.raw + k * PL_BLK, q, PL_BLK);
+                    q += PL_BLK;
+                }
+                if (pl_draw_delta() == 2) {
+                    if (memcmp(q, s_pl_sbody.raw, sizeof s_pl_sbody.raw)) {
+                        if (s_pl_dd_bad < 3)
+                            fprintf(stderr, "[PIPE] draw state delta differs from the full copy\n");
+                        InterlockedIncrement64(&s_pl_dd_bad);
+                        memcpy(s_pl_sbody.raw, q, sizeof s_pl_sbody.raw);
+                    }
+                    q += sizeof s_pl_sbody.raw;
+                }
+                dd = s_pl_sbody.b.d;
+                if (s_pl_sbody.b.has & PL_HAS_STATE) dd.state = &s_pl_sbody.b.rs;
+                if (s_pl_sbody.b.has & PL_HAS_COMBINER) dd.combiner = &s_pl_sbody.b.rc;
+                if (s_pl_sbody.b.has & PL_HAS_COMPOSITE) dd.xf.composite = s_pl_sbody.b.composite;
+                if (x->prog) dd.xf.program = (const uint32_t (*)[4])x->prog->data;
+                if (x->cons) dd.xf.constants = (const float (*)[4])x->cons->data;
+                if (s_pl_sbody.b.has & PL_HAS_REGS)
+                    dd.regs = x->regs ? (const uint32_t *)x->regs->data
+                                      : pl_sub_regs_apply(rq, x->nregs, x->vregs);
+                if (dd.index_count) {
+                    dd.indices = (const uint32_t *)q;
+                    q += pl_round(dd.index_count * 4u);
+                }
+                for (a = 0; a < NV2A_GPU_ATTRS; a++)
+                    if (s_pl_sbody.b.inl & (1u << a))
+                        dd.attr[a].data = q + (uintptr_t)dd.attr[a].data;
+                s_pl_real->draw(&s_pl_sbody.b.surf, &dd);
+                pl_snap_release(x->prog);
+                pl_snap_release(x->cons);
+                pl_snap_release(x->regs);
                 break;
             }
             case PL_CLEAR: {
@@ -1451,7 +1655,7 @@ static DWORD s_pl_sub_tid;
 static const char *pl_type_name(uint32_t t)
 {
     static const char *const n[] = { "?", "draw", "clear", "flip", "semaphore", "latch",
-                                     "software method", "wrap" };
+                                     "software method", "wrap", "draw" };
     return t < sizeof n / sizeof n[0] ? n[t] : "?";
 }
 
