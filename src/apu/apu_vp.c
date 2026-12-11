@@ -826,16 +826,6 @@ static bool fe_trapped(MCPXAPUState *d)
            == NV_PAPU_FECTL_FEMETHMODE_TRAPPED;
 }
 
-/* Run the queued methods, in order. Call with s_fe_lock held. */
-static void fe_drain(MCPXAPUState *d)
-{
-    int i;
-
-    for (i = 0; i < s_feq_n; i++)
-        fe_method(d, s_feq[i][0], s_feq[i][1]);
-    s_feq_n = 0;
-}
-
 void mcpx_apu_vp_write(void *opaque, hwaddr addr, uint64_t val,
                         unsigned int size)
 {
@@ -843,11 +833,6 @@ void mcpx_apu_vp_write(void *opaque, hwaddr addr, uint64_t val,
     (void)size;
 
     AcquireSRWLockExclusive(&s_fe_lock);
-    /* The FECTL write stores "running" before mcpx_apu_fe_resumed takes the
-     * lock. A method that lands in between drains the queue first, so it
-     * cannot run ahead of the methods sent before it. */
-    if (s_feq_n && !fe_trapped(d))
-        fe_drain(d);
     if (fe_trapped(d) && s_feq_n < FE_QUEUE_MAX) {
         s_feq[s_feq_n][0] = (uint32_t)addr;
         s_feq[s_feq_n][1] = (uint32_t)val;
@@ -871,9 +856,14 @@ void mcpx_apu_vp_write(void *opaque, hwaddr addr, uint64_t val,
  * sent while it was trapped run now, in order. */
 void mcpx_apu_fe_resumed(MCPXAPUState *d)
 {
+    int i;
+
     AcquireSRWLockExclusive(&s_fe_lock);
-    if (s_feq_n && !fe_trapped(d))
-        fe_drain(d);
+    if (s_feq_n && !fe_trapped(d)) {
+        for (i = 0; i < s_feq_n; i++)
+            fe_method(d, s_feq[i][0], s_feq[i][1]);
+        s_feq_n = 0;
+    }
     ReleaseSRWLockExclusive(&s_fe_lock);
 }
 
