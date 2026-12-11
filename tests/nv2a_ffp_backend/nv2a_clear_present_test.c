@@ -78,7 +78,7 @@ static void draw_triangle(void)
 /* Runtime services nv2a_pb_exec.c reaches (guest memory window, the stall
  * snapshot, the software-method interrupt, host spin policy): not linked
  * here. */
-uint32_t g_xbox_contig_size;
+uint32_t g_xbox_contig_size = 64u << 20;   /* the 64 MB console's window */
 ptrdiff_t g_xbox_mem_offset;     /* set from xbox_GetMemoryOffset in main */
 void host_stacks_log(const char *tag, unsigned long focus_tid, int all)
 { (void)tag; (void)focus_tid; (void)all; }

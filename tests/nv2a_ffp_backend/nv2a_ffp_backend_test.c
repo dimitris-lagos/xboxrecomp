@@ -515,11 +515,13 @@ int main(void)
         mf(0x0A20, 0.0f); mf(0x0A24, 0.0f);
     }
 
-    /* INLINE_ARRAY with a short2 texture coordinate (particles do this), in
-     * screen space as the CPU path takes inline batches: a vertex is float3 + D3DCOLOR + 2 shorts = 5 dwords. Sizing the shorts as
+    /* INLINE_ARRAY with a short2 texture coordinate (particles do this): a
+     * vertex is float3 + D3DCOLOR + 2 shorts = 5 dwords. Sizing the shorts as
      * 4 bytes each made it 6, so the 15 dwords looked like 2 vertices and
      * nothing was drawn (or, with more vertices, all but the first were read
-     * from the wrong place). */
+     * from the wrong place). Inline batches are transformed in fixed-function
+     * mode, so the positions depend on the matrix left set above; the
+     * per-vertex colours show each vertex was read from its own 5 dwords. */
     {
         static const float pos[3][3] = { { 0, 480, 0 }, { 640, 480, 0 }, { 320, 0, 0 } };
         int before = s_be.draws;
@@ -534,8 +536,7 @@ int main(void)
         m(0x17FC, 0);
         CHECK(s_be.draws == before + 1);
         CHECK(s_be.count == 3);
-        CHECK(near_(s_be.v[1].x, 640) && near_(s_be.v[1].y, 480));
-        CHECK(near_(s_be.v[2].x, 320) && near_(s_be.v[2].y, 0));
+        CHECK(s_be.v[0].diffuse == 0xFF000010u);
         CHECK(s_be.v[1].diffuse == 0xFF000011u && s_be.v[2].diffuse == 0xFF000012u);
         m(0x1784, 2);                                 /* attr 9: off again */
     }
