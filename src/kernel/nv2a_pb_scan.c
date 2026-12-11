@@ -43,8 +43,6 @@ static uint32_t s_tot_calls;
 /* Executing is opt-in separately from surveying: a survey is read-only, while
  * the executor writes to guest memory. */
 extern void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param);
-extern int nv2a_pb_exec_bulk(uint32_t subch, uint32_t method, const uint32_t *p,
-                             uint32_t n);
 extern int nv2a_pb_exec_fast_word(uint32_t method, uint32_t param);
 extern int nv2a_pb_exec_run(uint32_t method, const uint32_t *p, uint32_t n);
 extern void nv2a_pb_exec_report(void);
@@ -115,12 +113,6 @@ static void note(uint32_t subch, uint32_t method, uint32_t words)
         s_seen_count++;
         *slot = (uint16_t)s_seen_count;
     }
-}
-
-/* note() for a run of n parameters of one method. */
-static void note_n(uint32_t subch, uint32_t method, uint32_t n)
-{
-    note(subch, method, n);
 }
 
 /* NV097 (Kelvin 3D class) methods worth naming. The point of the survey is to
@@ -318,26 +310,6 @@ static uint32_t exec_run(uint32_t subch, uint32_t method, int noninc, const uint
  * executor, up to PUT. */
 static void pb_consume(const uint8_t *mem, uint32_t put, uint32_t *words)
 {
-    /* A non-incrementing vertex-data method (indices, inline vertices) goes
-     * to the executor as one run: up to PUT, or the end of the parameters.
-     * The words are contiguous -- only a header redirects the walk. */
-    if (s_exec_enabled && s_pend_noninc && s_pend_left
-            && s_get < PB_RAM_BYTES && s_get != put) {
-        uint32_t n = s_pend_left;
-
-        if (put > s_get && (put - s_get) / 4u < n)
-            n = (put - s_get) / 4u;
-        if ((PB_RAM_BYTES - s_get) / 4u < n)
-            n = (PB_RAM_BYTES - s_get) / 4u;
-        if (n > 1 && nv2a_pb_exec_bulk(s_pend_subch, s_pend_method,
-                         (const uint32_t *)(mem + (0x80000000u | s_get)), n)) {
-            note_n(s_pend_subch, s_pend_method, n);
-            s_get = (s_get + 4u * n) & PB_PHYS_MASK;
-            s_pend_i += n;
-            s_pend_left -= n;
-            *words += n;
-        }
-    }
     while (s_pend_left && s_get < PB_RAM_BYTES && s_get != put) {
         uint32_t m = s_pend_noninc ? s_pend_method : s_pend_method + s_pend_i * 4;
         const uint32_t *p = (const uint32_t *)(mem + (0x80000000u | s_get));

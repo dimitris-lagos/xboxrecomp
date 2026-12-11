@@ -6107,60 +6107,6 @@ static void flip_hold_report(void)
     h->held_ns = 0;
 }
 
-/* A run of parameters of one non-incrementing vertex-data method, taken in
- * one call: the index and inline-vertex streams are most of the words a frame
- * carries (Forza Motorsport: ~400,000), and one nv2a_pb_exec_method call per
- * word, through every check that precedes its switch, was a third of the
- * executor thread. Does exactly what those calls would: the same buffers, the
- * same limits, the register file left holding the last parameter. Returns 0
- * for a method it does not take, which the caller then feeds word by word. */
-int nv2a_pb_exec_bulk(uint32_t subch, uint32_t method, const uint32_t *p,
-                      uint32_t n)
-{
-    uint32_t i, room;
-
-    if (subch != 0 || !n || s_ftrace == 2)
-        return 0;
-    switch (method) {
-    case NV097_ARRAY_ELEMENT16:
-        if (!s_gpu.prim)
-            break;
-        room = (NV_MAX_INDICES - s_gpu.idx_count) / 2;
-        if (room > n)
-            room = n;
-        for (i = 0; i < room; i++) {
-            s_gpu.idx[s_gpu.idx_count + 2 * i]     = (uint16_t)(p[i] & 0xFFFF);
-            s_gpu.idx[s_gpu.idx_count + 2 * i + 1] = (uint16_t)(p[i] >> 16);
-        }
-        s_gpu.idx_count += 2 * room;
-        break;
-    case 0x1808:                            /* ARRAY_ELEMENT32 */
-        if (!s_gpu.prim)
-            break;
-        room = NV_MAX_INDICES - s_gpu.idx_count;
-        if (room > n)
-            room = n;
-        memcpy(&s_gpu.idx[s_gpu.idx_count], p, room * sizeof *p);
-        s_gpu.idx_count += room;
-        break;
-    case NV097_INLINE_ARRAY:
-        if (!s_gpu.prim)
-            break;
-        room = NV_MAX_INLINE - s_gpu.inline_count;
-        if (room > n)
-            room = n;
-        memcpy(&s_gpu.inline_buf[s_gpu.inline_count], p, room * sizeof *p);
-        s_gpu.inline_count += room;
-        break;
-    default:
-        return 0;
-    }
-    /* Draw data, not state: no new register snapshot for it (see the
-     * trigger methods in nv2a_pb_exec_method). */
-    s_reg[method / 4] = p[n - 1];
-    return 1;
-}
-
 static int s_exec_inited;
 
 /* SET_TRANSFORM_CONSTANT(i), 0x0B80..0x0BFC on the 3D subchannel, without
