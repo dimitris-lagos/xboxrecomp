@@ -191,7 +191,9 @@ static void vol_forget(HANDLE h)
     LeaveCriticalSection(&s_vol_lock);
 }
 
-/* SectorsPerAllocationUnit for a handle: its partition's, else 16 KB's. */
+/* SectorsPerAllocationUnit for a handle: what its partition's FATX header
+ * says; for an unformatted cache partition (3-5) the size the title's init
+ * flags chose (xbox_utility_sectors_per_cluster); else 16 KB's. */
 static ULONG vol_sectors_per_cluster(HANDLE h)
 {
     int i, part = 0;
@@ -203,7 +205,10 @@ static ULONG vol_sectors_per_cluster(HANDLE h)
         if (s_vol_handles[i].h == h) { part = s_vol_handles[i].part; break; }
     LeaveCriticalSection(&s_vol_lock);
     bytes = part ? xbox_partition_cluster_bytes(part) : 0;
-    return bytes ? bytes / XBOX_BYTES_PER_SECTOR : XBOX_SECTORS_PER_CLUSTER;
+    if (bytes)
+        return bytes / XBOX_BYTES_PER_SECTOR;
+    return part >= 3 && part <= 5 ? xbox_utility_sectors_per_cluster()
+                                  : XBOX_SECTORS_PER_CLUSTER;
 }
 
 uint32_t xbox_LastFileError(void)
