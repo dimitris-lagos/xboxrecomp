@@ -89,6 +89,12 @@ static uint8_t *alloc_with_guard(void)
     return p;
 }
 
+uint32_t g_xbox_contig_size = 64u << 20;   /* the 64 MB console's window */
+/* The executor's short path for single words: declined, so every word
+ * reaches nv2a_pb_exec_method. */
+int nv2a_pb_exec_fast_word(uint32_t method, uint32_t param)
+{ (void)method; (void)param; return 0; }
+
 int main(void)
 {
 #ifdef _WIN32

@@ -134,8 +134,18 @@ static int gray(uint32_t color_at, int x, int y)
     return (int)(pixel(color_at, x, y) & 0xFFu);
 }
 
+/* Runtime services nv2a_pb_exec.c reaches (guest memory window, the stall
+ * snapshot, the software-method interrupt, host spin policy): not linked
+ * here. */
+ptrdiff_t g_xbox_mem_offset;     /* set from xbox_GetMemoryOffset in main */
+void host_stacks_log(const char *tag, unsigned long focus_tid, int all)
+{ (void)tag; (void)focus_tid; (void)all; }
+unsigned long recomp_snapshot_frames(void) { return 0; }
+int xbox_HostSpinAllowed(void) { return 1; }
+
 int main(int argc, char **argv)
 {
+    g_xbox_mem_offset = xbox_GetMemoryOffset();
     static const float I[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
     const char *mode = argc > 1 ? argv[1] : "nearest";
     const char *variant = argc > 2 ? argv[2] : "2d";
