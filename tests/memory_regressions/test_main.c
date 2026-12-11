@@ -42,7 +42,8 @@
  *      and freed come back writable and zeroed, reused by the allocator or
  *      asked for by physical range. Zeroing them faulted.
  *  10. (default too) NtAllocateVirtualMemory with no base returns a 64 KB-
- *      aligned address, as on the console. It returned page-aligned ones.
+ *      aligned address for a reservation of 64 KB or more. It returned
+ *      page-aligned ones.
  *  11. (every mode) A file read into the tiled aperture (0xF0000000) gets
  *      past the bridge's buffer check, and one just past its end does not.
  *      Titles read textures straight into it -- Forza Motorsport loads its
@@ -511,8 +512,12 @@ int main(int argc, char **argv)
         }
     }
 
-    /* 8. Kernel-chosen virtual memory is 64 KB-aligned. A page-sized block
-     * first, so the next request would land on a page boundary. */
+    /* 8. A kernel-chosen reservation of 64 KB or more starts on a 64 KB
+     * granule, so no smaller block ever shares one of its granules. Smaller
+     * ones stay packed at page alignment: giving every block a granule of
+     * its own ran a title that takes a page per allocation (Forza
+     * Motorsport's small-block pool) out of heap. A page-sized block first,
+     * so the large request would otherwise land on a page boundary. */
     if (!ext) {
         uint32_t b1 = 0, b2 = 0, b3 = 0;
 
@@ -520,8 +525,8 @@ int main(int argc, char **argv)
         nt_alloc(0x3000, &b2);
         nt_alloc(0x11000, &b3);
         snprintf(d, sizeof d, "got 0x%08X, 0x%08X, 0x%08X", b1, b2, b3);
-        check(b1 && b2 && b3 && !(b1 & 0xFFFF) && !(b2 & 0xFFFF) && !(b3 & 0xFFFF),
-              "NtAllocateVirtualMemory addresses are 64 KB-aligned", d);
+        check(b1 && b2 && b3 && !(b1 & 0xFFF) && !(b2 & 0xFFF) && !(b3 & 0xFFFF),
+              "a reservation of 64 KB or more is granule-aligned, smaller ones page-aligned", d);
     }
 
     /* 4. Above the RAM mirrors: [0x74000000, 0x7FFE0000) at 64 MB. */
