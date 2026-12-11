@@ -178,8 +178,18 @@ static void draw_to_first_surface(void)
     method(0x0210, 0x9000);
 }
 
+/* Runtime services nv2a_pb_exec.c reaches (guest memory window, the stall
+ * snapshot, the software-method interrupt, host spin policy): not linked
+ * here. */
+ptrdiff_t g_xbox_mem_offset;     /* set from xbox_GetMemoryOffset in main */
+void host_stacks_log(const char *tag, unsigned long focus_tid, int all)
+{ (void)tag; (void)focus_tid; (void)all; }
+unsigned long recomp_snapshot_frames(void) { return 0; }
+int xbox_HostSpinAllowed(void) { return 1; }
+
 int main(int argc, char **argv)
 {
+    g_xbox_mem_offset = xbox_GetMemoryOffset();
     if (argc != 2) {
         fprintf(stderr, "expected the framebuffer dump prefix\n");
         return 2;

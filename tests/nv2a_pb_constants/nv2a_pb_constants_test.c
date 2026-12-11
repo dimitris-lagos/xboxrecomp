@@ -96,8 +96,14 @@ static void upload(uint32_t at, uint32_t rows, float base, int fast)
     }
 }
 
+/* Runtime services nv2a_pb_exec.c reaches (guest memory window, the stall
+ * snapshot, the software-method interrupt, host spin policy): not linked
+ * here. */
+ptrdiff_t g_xbox_mem_offset;     /* set from xbox_GetMemoryOffset in main */
+
 int main(void)
 {
+    g_xbox_mem_offset = xbox_GetMemoryOffset();
     uint32_t r, k;
 
     /* Nothing has reached the dispatcher yet: the short path declines. */

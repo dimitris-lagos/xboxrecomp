@@ -75,8 +75,24 @@ static void draw_triangle(void)
     method(0x17FC, 0);
 }
 
+/* Runtime services nv2a_pb_exec.c reaches (guest memory window, the stall
+ * snapshot, the software-method interrupt, host spin policy): not linked
+ * here. */
+uint32_t g_xbox_contig_size;
+ptrdiff_t g_xbox_mem_offset;     /* set from xbox_GetMemoryOffset in main */
+void host_stacks_log(const char *tag, unsigned long focus_tid, int all)
+{ (void)tag; (void)focus_tid; (void)all; }
+unsigned long recomp_snapshot_frames(void) { return 0; }
+void recomp_snapshot_note_frame(void) {}
+int xbox_HostSpinAllowed(void) { return 1; }
+int xbox_Nv2aSwMethodEnabled(void) { return 0; }
+int xbox_Nv2aSwMethodRaise(uint32_t subch, uint32_t method, uint32_t param,
+                           uint32_t timeout_ms)
+{ (void)subch; (void)method; (void)param; (void)timeout_ms; return 0; }
+
 int main(void)
 {
+    g_xbox_mem_offset = xbox_GetMemoryOffset();
     method(0x0208, 0x0008);     /* A8R8G8B8 */
     method(0x0200, 1u << 16);   /* 1x1 clip */
     method(0x0204, 1u << 16);
