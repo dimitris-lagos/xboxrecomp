@@ -358,13 +358,14 @@ int main(void)
         check(g_eax == 0xC0u && apc_runs == 1 && GetTickCount64() - t0 < 2000
               && *(uint32_t *)(mem + IOSB_VA) == 0 && *(uint32_t *)(mem + IOSB_VA + 4) == 4,
               "write: the alertable wait runs its completion", detail);
-        /* Read back on the same handle, synchronously: neither an event nor
-         * an APC. */
+        /* Read back on the same handle with neither an event nor an APC: the
+         * read completes at once, and on an asynchronous handle answers
+         * STATUS_PENDING all the same (tests/kernel_async_read). */
         rargs[0] = wh;
         memset(mem + BUF2_VA, 0, 4);
         call(1, rargs, 8);
         snprintf(detail, sizeof detail, "status 0x%08X", g_eax);
-        check(g_eax == 0 && memcmp(mem + BUF2_VA, "DATA", 4) == 0,
+        check((g_eax == 0 || g_eax == 0x103u) && memcmp(mem + BUF2_VA, "DATA", 4) == 0,
               "write: the bytes are in the file", detail);
 
         /* The bridge keeps the file's size for the end-of-file check: an

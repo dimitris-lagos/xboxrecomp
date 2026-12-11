@@ -5672,6 +5672,24 @@ static void bridge_NtReadFile(void)
     bridge_write_iostatus(iostatus, ios.Status, (uint32_t)ios.Information);
     bridge_complete_file_io(STACK_ARG(1), STACK_ARG(2), STACK_ARG(3),
                             iostatus);
+
+    /* An asynchronous request returns STATUS_PENDING, even when the data was
+     * already there.
+     *
+     * A caller that asked to be told later is told later on Windows: the read
+     * returns 0x00000103 and the status block carries the result once the
+     * handle signals. Returning STATUS_SUCCESS instead is not a harmless
+     * shortcut, it is a different contract, and code written against the real
+     * one takes the branch that says nothing is in flight.
+     *
+     * The read itself stays synchronous here: the status block is already
+     * written and the event already signalled, so a caller that waits is
+     * satisfied immediately. Only the answer changes.
+     *
+     * An event or APC alone does not make a read asynchronous: on a
+     * synchronous handle the kernel waits and returns the final status. */
+    if (bridge_async_io_enabled() && bridge_handle_is_async(STACK_ARG(0)))
+        g_eax = 0x00000103u;                    /* STATUS_PENDING */
 }
 
 /* ── NtWriteFile (ordinal 236, 8 args = 32 bytes) ─────── */
