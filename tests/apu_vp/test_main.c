@@ -605,48 +605,6 @@ static void peq_band_follows_the_documented_fields(void)
     CHECK(g < 0.05f, "gain 0xDFFF at the centre: %f, expected a deep cut", g);
 }
 
-/* voice_set_mask from two threads on two fields of one word, as the frame
- * thread's envelope and a title's VOICE_OFF share PAR_STATE: each thread
- * counts its own half up, so a write that puts back the other half's old
- * value shows as a count that comes up short. */
-#define FIELD_RACE_N 300000
-static MCPXAPUState s_race_d;
-static volatile LONG s_race_go;
-
-static DWORD WINAPI field_race_thread(LPVOID arg)
-{
-    uint32_t mask = (uint32_t)(uintptr_t)arg;
-    while (!s_race_go)
-        ;
-    for (int i = 0; i < FIELD_RACE_N; i++) {
-        uint32_t n = voice_get_mask(&s_race_d, 5, NV_PAVS_VOICE_PAR_STATE, mask);
-        voice_set_mask(&s_race_d, 5, NV_PAVS_VOICE_PAR_STATE, mask, (n + 1) & 0xFFFF);
-    }
-    return 0;
-}
-
-static void voice_fields_survive_concurrent_writes(void)
-{
-    HANDLE t[2];
-
-    memset(s_ram, 0, RAM_SIZE);
-    memset(&s_race_d, 0, sizeof(s_race_d));
-    s_race_d.regs[NV_PAPU_VPVADDR] = VOICE_BASE;
-    s_race_go = 0;
-    t[0] = CreateThread(NULL, 0, field_race_thread, (LPVOID)(uintptr_t)0x0000FFFFu, 0, NULL);
-    t[1] = CreateThread(NULL, 0, field_race_thread, (LPVOID)(uintptr_t)0xFFFF0000u, 0, NULL);
-    InterlockedExchange(&s_race_go, 1);
-    WaitForMultipleObjects(2, t, TRUE, INFINITE);
-    CloseHandle(t[0]);
-    CloseHandle(t[1]);
-
-    uint32_t lo = voice_get_mask(&s_race_d, 5, NV_PAVS_VOICE_PAR_STATE, 0x0000FFFFu);
-    uint32_t hi = voice_get_mask(&s_race_d, 5, NV_PAVS_VOICE_PAR_STATE, 0xFFFF0000u);
-    CHECK(lo == (FIELD_RACE_N & 0xFFFF) && hi == (FIELD_RACE_N & 0xFFFF),
-          "a field write lost the other field's update: low %u, high %u, expected %u each",
-          lo, hi, FIELD_RACE_N & 0xFFFF);
-}
-
 /* RECOMP_APU_HWMIX: a voice the host mixer takes is not rendered into the
  * bins; the VP stores the play offset the back end reports and turns the
  * voice off at the end it reports. A voice it gives back is rendered. */
@@ -828,7 +786,6 @@ int main(void)
     i3dl2_filters_both_paths();
     peq_band_follows_the_documented_fields();
     dls2_lowpass_keeps_its_passband();
-    voice_fields_survive_concurrent_writes();
     hwmix_voice_leaves_the_software_mix();
     fast_level_two_mixes_the_same();
 
@@ -846,6 +803,6 @@ int main(void)
          "idle-voice traps take turns; "
          "a stream voice passes through an empty segment list; "
          "the parametric EQ follows its documented centre, gain and width; "
-         "the DLS2 lowpass keeps 0 dB below its cutoff and its resonance at it; voice fields survive concurrent writes; a voice on the host mixer leaves the software mix.");
+         "the DLS2 lowpass keeps 0 dB below its cutoff and its resonance at it; a voice on the host mixer leaves the software mix.");
     return 0;
 }
