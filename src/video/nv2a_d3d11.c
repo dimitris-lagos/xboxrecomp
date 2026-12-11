@@ -74,7 +74,7 @@
  * waited on the executor, so CPU and GPU never overlapped. Two lets the next
  * frame's commands be translated while the GPU draws this one; three (the
  * D3D default) once starved the desktop compositor when GPU-bound.
- * Default 1: the user rejected the added input delay of 2 (2026-11-17).
+ * Default 1: two adds a frame of input delay.
  * RECOMP_NV2A_D3D11_LATENCY=1..3 (default 1); "alt": 1 and 2 by turns, a
  * second each, for an A/B in one run ([PERF] says which). */
 static int s_latency = -1, s_latency_alt;
