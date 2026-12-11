@@ -554,8 +554,17 @@ static uint32_t wbuffer_centre(uint32_t control0)
     return s_gpu[(H / 2) * W + W / 2] & 0x00FFFFFFu;
 }
 
+/* Runtime services the executor and back end reach (guest memory window,
+ * the frame sampler, the PGRAPH trap): not linked here. */
+ptrdiff_t g_xbox_mem_offset;     /* set from xbox_GetMemoryOffset in main */
+void host_sampler_frame(double ms) { (void)ms; }
+int xbox_Nv2aPgraphRaise(uint32_t trapped_addr, uint32_t data)
+{ (void)trapped_addr; (void)data; return 0; }
+int xbox_Nv2aPgraphWaitAck(uint32_t timeout_ms) { (void)timeout_ms; return 1; }
+
 int main(void)
 {
+    g_xbox_mem_offset = xbox_GetMemoryOffset();
     uint32_t draws, dropped, programs;
 
     if (!nv2a_d3d11_init(1)) {

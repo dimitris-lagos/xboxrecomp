@@ -189,6 +189,21 @@ static void check(const char *what, int ok)
     s_fail |= !ok;
 }
 
+/* Runtime services the back end reaches (guest memory, write tracking, the
+ * video overlay registers): not linked here. No range is tracked, so the back
+ * end compares bytes; there is no overlay. */
+#include <stdbool.h>
+#include <stddef.h>
+uint32_t g_xbox_contig_size = 64u << 20;
+ptrdiff_t xbox_GetMemoryOffset(void) { return 0; }
+uintptr_t xbox_GuestHostAddress(uint32_t va) { return (uintptr_t)va; }
+int guest_dirty_watch(const void *p, size_t n, uint64_t *sig)
+{ (void)p; (void)n; (void)sig; return 0; }
+int guest_dirty_changed(const void *p, size_t n, uint64_t sig)
+{ (void)p; (void)n; (void)sig; return 1; }
+bool nv2a_hook_pvideo_snapshot(uint32_t regs[0x1000 / 4]) { (void)regs; return false; }
+void nv2a_hook_pvideo_consume(unsigned bank) { (void)bank; }
+
 int main(void)
 {
     const Nv2aGpuBackend *b;
