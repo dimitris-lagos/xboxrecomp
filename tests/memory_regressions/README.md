@@ -20,7 +20,7 @@ One test per mode, one process each, because the switches are read once and cach
 | `memory_regressions_heap_reclaim` | `RECOMP_HEAP_RECLAIM=1`. The first table below. |
 | `memory_regressions_contig_avoid_image` | `RECOMP_CONTIG_AVOID_IMAGE=1`: a contiguous block lands outside the loaded image. The default and heap-reclaim modes check that a block still fills from the bottom. |
 | `memory_regressions_ext_vma` | `RECOMP_EXT_VMA=1`. The second table. |
-| `memory_regressions_ext_vma_128` | `RECOMP_EXT_VMA=1` on a 128 MB map. The tracker stays off. |
+| `memory_regressions_ext_vma_128` | `RECOMP_EXT_VMA=1` on a 128 MB map. The mirrors stop where they stop at 64 MB, and the tracker runs above them. |
 
 ## `RECOMP_HEAP_RECLAIM`
 
@@ -52,9 +52,11 @@ fails, and touching the address it asked for faults.
 | `base = 0` still comes from the heap | (unchanged) |
 | Release, then query, then reserve again works, and the memory is zero | (n/a) |
 
-The 128 MB mode guards the case where the mirrors already reach past user space
-(`128 MB * 29` is 3.7 GB): there is nothing above them to track, and a tracker
-that subtracted anyway would ask for a range of negative size. It cannot fail on
+The 128 MB mode guards the case where the mirrors would reach past user space
+(`128 MB * 29` is 3.7 GB): with the tracker on, the layout maps fewer mirrors
+(they end where they end at 64 MB), so the tracker has its range above them and
+small reservations keep their granules. A tracker that subtracted past the top
+would ask for a range of negative size. It cannot fail on
 v0.12.0, which has no tracker; it exists for this tracker.
 
 The tracker reserves host memory at guest address plus the layout's offset, and

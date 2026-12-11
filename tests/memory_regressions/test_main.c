@@ -63,9 +63,10 @@
  *                 above the RAM mirrors gets it, can commit inside it and use
  *                 the memory, is told the truth when it asks, and is refused
  *                 cleanly for an address that would alias live memory.
- *   ext-vma-128   The same switch on a 128 MB map, where the mirrors already
- *                 reach past user space. The tracker must stay out of the way
- *                 rather than reserve a range of negative size.
+ *   ext-vma-128   The same switch on a 128 MB map. At 64 MB's mirror count
+ *                 the mirrors would reach past user space; with the switch on
+ *                 they stop where they stop at 64 MB, and the tracker runs
+ *                 above them.
  */
 #include "kernel.h"
 #include "xbox_memory_layout.h"
@@ -535,8 +536,11 @@ int main(int argc, char **argv)
         uint32_t base, size, st, mbi[7];
 
         if (ext128) {
-            check(!guest_vmem_active(),
-                  "128 MB: the mirrors reach past user space, tracker stays off", NULL);
+            /* With the tracker on, the mirrors stop where they stop at 64 MB
+             * (layout_num_mirrors), so a 128 MB layout keeps room above them
+             * and small reservations keep their granules. */
+            check(guest_vmem_active(),
+                  "128 MB: the mirrors stop below user space's top, tracker on", NULL);
         } else if (!ext && !reclaim) {
             base = hi; size = 0x100000;
             st = nt_alloc_at(&base, &size, 0x2000);
