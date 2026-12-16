@@ -574,10 +574,11 @@ static int target_create(GlTarget *t, uint32_t w, uint32_t h)
  * kernel (a context switch, a pbuffer bind, an upload, a read back) costs
  * far more on an old card's driver than a draw that stays in user mode. */
 enum { GLC_DRAW, GLC_MAKECURRENT, GLC_BIND, GLC_RELEASE, GLC_UPLOAD, GLC_READBACK, GLC_SWAP, GLC_FBO,
+       GLC_CLEAR, GLC_ALL_DRAW, GLC_ALL_FLIP, /* the last two hold the others inside them */
        GLC_COUNT };
 static const char *const s_glc_name[GLC_COUNT] = {
     "draws", "context switches", "pbuffer binds", "pbuffer releases", "texture uploads",
-    "read backs", "swaps", "framebuffer binds" };
+    "read backs", "swaps", "framebuffer binds", "clears", "draw calls in all", "flips in all" };
 static uint64_t s_glc_ticks[GLC_COUNT];
 static uint64_t s_glc_cpu[GLC_COUNT];   /* the thread's own CPU time in them, 100 ns */
 static uint32_t s_glc_n[GLC_COUNT];
@@ -633,6 +634,8 @@ static void perf_phase_update(void)
  * twice for each of 70000 draws a second that was a cost of its own. */
 #define GLC_BEGIN_DRAW() uint64_t glc_t0_ = glc_now()
 #define GLC_END_DRAW() (s_glc_ticks[GLC_DRAW] += glc_now() - glc_t0_, s_glc_n[GLC_DRAW]++)
+/* Any kind, wall time only: the thread's CPU time is a kernel call. */
+#define GLC_END_WALL(k) (s_glc_ticks[k] += glc_now() - glc_t0_, s_glc_n[k]++)
 #define GLC_BEGIN() uint64_t glc_t0_ = glc_now(), glc_c0_ = glc_cpu()
 #define GLC_END(k) (s_glc_ticks[k] += glc_now() - glc_t0_, s_glc_cpu[k] += glc_cpu() - glc_c0_, \
                     s_glc_n[k]++)
@@ -2591,8 +2594,11 @@ static void gl_clear(const Nv2aGpuSurface *s, const Nv2aRenderState *rs, const N
         glClearStencil((GLint)(c->zstencil & 0xFF));
         bits |= GL_STENCIL_BUFFER_BIT;
     }
-    if (bits)
+    if (bits) {
+        GLC_BEGIN();
         glClear(bits);
+        GLC_END(GLC_CLEAR);
+    }
     glDisable(GL_SCISSOR_TEST);
     if (trace_on(s->color_va))
         fprintf(stderr, "  [GL-TRACE] clear flags %02X argb %08X z/s %08X rect %u,%u-%u,%u zeta %08X "
@@ -2798,7 +2804,10 @@ static void stats(void)
  * frame is read back, the overlay laid over it on the CPU with the same
  * stepping, key and YUV conversion as the software path (pvideo_scanout.h),
  * and the result shown instead of the target. GeForce3/4-class parts have no
- * shader to convert YUV, and a movie frame is one 640x480 read and upload. */
+ * shader to convert YUV, and a movie frame is one 640x480 read and upload.
+ * The read is the dear part there (~0.6 s of 640x480 from a GeForce4's
+ * pbuffer), and a full-screen movie without a colour key hides the whole
+ * frame, so it is left out then. */
 
 static uint32_t *s_ov_rgb;              /* the composed frame, t->width x t->height */
 static size_t    s_ov_rgb_px;
@@ -2809,6 +2818,26 @@ static uint32_t  s_ov_regs[0x1000 / 4];
 static GLuint    s_ov_tex;
 static uint32_t  s_ov_tw, s_ov_th;      /* its size (powers of two) */
 static uint32_t  s_ov_frames;
+
+/* Does any of the frame under bank's overlay show? Through the colour key, or
+ * around a picture that does not cover the surface. */
+static int overlay_shows_frame(const uint32_t *regs, unsigned bank, uint32_t w, uint32_t h)
+{
+    uint32_t at = regs[(NV_PVIDEO_POINT_OUT + bank * 4) / 4];
+    uint32_t size = regs[(NV_PVIDEO_SIZE_OUT + bank * 4) / 4];
+
+    return (regs[(NV_PVIDEO_FORMAT + bank * 4) / 4] & NV_PVIDEO_FORMAT_DISPLAY) || (at & 0x0FFF0FFFu)
+        || (size & 0xFFFu) < w || ((size >> 16) & 0xFFFu) < h;
+}
+
+/* The picture the overlay goes on: the target's, or black when it is hidden. */
+static int overlay_under(GlTarget *t, const uint32_t *regs, unsigned bank)
+{
+    if (overlay_shows_frame(regs, bank, t->width, t->height))
+        return nv2a_gl_read_surface(t->color_va, 0, 0, t->width, t->height, s_ov_rgb) == 0;
+    memset(s_ov_rgb, 0, (size_t)t->width * t->height * 4);
+    return 1;
+}
 
 /* Lay the overlay over t's image into s_ov_rgb. 1 when it is live and the
  * frame there is the one to show. */
@@ -2852,7 +2881,7 @@ static int overlay_compose(GlTarget *t)
             continue;
         memcpy(copy, (const void *)xbox_GuestHostAddress(0x80000000u + (uint32_t)physical),
                (size_t)bytes);
-        if (!shown && nv2a_gl_read_surface(t->color_va, 0, 0, t->width, t->height, s_ov_rgb) != 0) {
+        if (!shown && !overlay_under(t, regs, bank)) {
             free(copy);
             return 0;
         }
@@ -2870,13 +2899,20 @@ static int overlay_compose(GlTarget *t)
     }
     if (!shown && s_ov_src) {
         /* No new bank this frame: the last one again over this frame. */
-        if (nv2a_gl_read_surface(t->color_va, 0, 0, t->width, t->height, s_ov_rgb) != 0)
+        if (!overlay_under(t, s_ov_regs, s_ov_bank))
             return 0;
         shown = pvideo_scanout(s_ov_regs, s_ov_src, s_ov_src_bytes, s_ov_rgb,
                                t->width, t->height, s_ov_bank);
     }
     if (shown && s_ov_frames++ == 0)
-        fprintf(stderr, "  [NV2A-GL] video overlay on (PVIDEO, composed on the CPU)\n");
+        fprintf(stderr, "  [NV2A-GL] video overlay on (PVIDEO, composed on the CPU): colour key %s, picture %ux%u at"
+                " %u,%u on %ux%u, frame %s\n",
+                s_ov_regs[(NV_PVIDEO_FORMAT + s_ov_bank * 4) / 4] & NV_PVIDEO_FORMAT_DISPLAY ? "on" : "off",
+                s_ov_regs[(NV_PVIDEO_SIZE_OUT + s_ov_bank * 4) / 4] & 0xFFFu,
+                (s_ov_regs[(NV_PVIDEO_SIZE_OUT + s_ov_bank * 4) / 4] >> 16) & 0xFFFu,
+                s_ov_regs[(NV_PVIDEO_POINT_OUT + s_ov_bank * 4) / 4] & 0xFFFu,
+                (s_ov_regs[(NV_PVIDEO_POINT_OUT + s_ov_bank * 4) / 4] >> 16) & 0xFFFu, t->width, t->height,
+                overlay_shows_frame(s_ov_regs, s_ov_bank, t->width, t->height) ? "read back" : "hidden");
     if (shown && (s_ov_frames == 60 || s_ov_frames == 600)) {
         /* RECOMP_NV2A_GL_OV_DUMP=<file.bmp>: the composed frame, once at
          * the 60th and the 600th overlay frame (diagnosis). */
@@ -3120,7 +3156,23 @@ int nv2a_gl_presenting(void)
     return s_registered && s_presenting;
 }
 
-static const Nv2aGpuBackend s_vtbl = { gl_clear, gl_draw, gl_flip };
+/* The whole of a draw and of a flip, for the cost line: what is left over
+ * the driver calls timed inside them is our own work or a call not timed. */
+static void gl_draw_timed(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
+{
+    GLC_BEGIN_DRAW();
+    gl_draw(s, d);
+    GLC_END_WALL(GLC_ALL_DRAW);
+}
+
+static void gl_flip_timed(const Nv2aGpuSurface *front)
+{
+    GLC_BEGIN_DRAW();
+    gl_flip(front);
+    GLC_END_WALL(GLC_ALL_FLIP);
+}
+
+static const Nv2aGpuBackend s_vtbl = { gl_clear, gl_draw_timed, gl_flip_timed };
 
 const Nv2aGpuBackend *nv2a_gl_backend(void)
 {
