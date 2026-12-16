@@ -12,8 +12,9 @@
  *
  * Driven here on a plain copy of the 4 KB page, the way the trap serves
  * it: the trap fills it (other registers left alone), the handler's access
- * sequence is replayed, and the write that clears PGRAPH_INTR is the one
- * that reports the ack. Also: a partial ack does not end it, a write to
+ * sequence is replayed, and the trap ends when PGRAPH_INTR is clear and the
+ * handler lets the FIFO go on: between the two it reads GPU state the push
+ * buffer loaded, so the executor must not run yet. Also: a partial ack does not end it, a write to
  * another register is plain, byte accesses land where they should, and a
  * trap taken down unserved leaves no trace of itself.
  */
@@ -42,19 +43,20 @@ static int fails;
 static int xdk_service_gr(uint32_t *page, uint32_t *sw_method_param, uint32_t *returned)
 {
     uint32_t intr, addr, nsrc;
-    int acked;
+    int over;
 
     xbox_Nv2aSwRegWrite(page, FIFO, 0, 4);
     intr = xbox_Nv2aSwRegRead(page, INTR, 4);
     addr = xbox_Nv2aSwRegRead(page, TRAP_ADDR, 4);
     nsrc = xbox_Nv2aSwRegRead(page, NSOURCE, 4);
-    acked = xbox_Nv2aSwRegWrite(page, INTR, intr, 4);
+    CHECK(xbox_Nv2aSwRegWrite(page, INTR, intr, 4) == 0,
+          "the ack alone does not end the trap: the FIFO is stopped");
     *sw_method_param = 0;
     if (nsrc && (intr & 0x100001u) && !(nsrc & 0x40u) && (addr & 0x1FFCu) == 0x100u)
         *sw_method_param = xbox_Nv2aSwRegRead(page, TRAP_DATA, 4);
-    xbox_Nv2aSwRegWrite(page, FIFO, 1, 4);
+    over = xbox_Nv2aSwRegWrite(page, FIFO, 1, 4);
     *returned = xbox_Nv2aSwRegRead(page, INTR, 4);
-    return acked;
+    return over;
 }
 
 int main(void)
@@ -74,7 +76,7 @@ int main(void)
     CHECK(xbox_Nv2aSwRegRead(page, LATCH, 4) == 0x12345678u, "other registers kept");
 
     /* The XDK handler, once: it finds method 5, acks, and reads zero after. */
-    CHECK(xdk_service_gr(page, &param, &ret) == 1, "the ack is reported");
+    CHECK(xdk_service_gr(page, &param, &ret) == 1, "restarting the FIFO after the ack ends the trap");
     CHECK(param == 5, "the handler sees software method 5 (got %u)", param);
     CHECK(ret == 0, "PGRAPH_INTR reads 0 after the ack, so the DPC loop ends (got 0x%08X)", ret);
     CHECK(xbox_Nv2aSwRegRead(page, FIFO, 4) == 1, "FIFO write is plain");
@@ -88,6 +90,7 @@ int main(void)
     /* Write-1-to-clear: only the named bits go, and only the last one acks. */
     memset(page, 0, sizeof page);
     page[INTR / 4] = 0x00100001u;
+    page[FIFO / 4] = 1;                        /* a handler that leaves the FIFO alone */
     CHECK(xbox_Nv2aSwRegWrite(page, INTR, 0x00000001u, 4) == 0, "partial ack is not the ack");
     CHECK(xbox_Nv2aSwRegRead(page, INTR, 4) == 0x00100000u, "NOTIFY cleared, ERROR kept");
     CHECK(xbox_Nv2aSwRegWrite(page, INTR, 0, 4) == 0, "writing 0 clears nothing");
@@ -95,6 +98,15 @@ int main(void)
     CHECK(xbox_Nv2aSwRegWrite(page, INTR + 2, 0x10, 1) == 1, "byte write to bit 20 acks");
     CHECK(xbox_Nv2aSwRegRead(page, INTR, 4) == 0, "cleared by the byte write");
     CHECK(xbox_Nv2aSwRegWrite(page, INTR, 0xFFFFFFFFu, 4) == 0, "nothing pending: no second ack");
+
+    /* Stopping and restarting the FIFO without an ack ends nothing, and a
+     * second restart after the end is not a second end. */
+    memset(page, 0, sizeof page);
+    xbox_Nv2aSwTrapFill(page, 0, 0x0100, 9);
+    CHECK(xbox_Nv2aSwRegWrite(page, FIFO, 0, 4) == 0, "stopping the FIFO");
+    CHECK(xbox_Nv2aSwRegWrite(page, FIFO, 1, 4) == 0, "restarted without an ack: still pending");
+    CHECK(xbox_Nv2aSwRegWrite(page, INTR, 0x00100000u, 4) == 1, "ack with the FIFO running ends it");
+    CHECK(xbox_Nv2aSwRegWrite(page, FIFO, 1, 4) == 0, "no second end");
 
     /* Byte and word accesses to plain registers. */
     memset(page, 0, sizeof page);

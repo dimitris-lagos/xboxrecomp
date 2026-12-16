@@ -30,11 +30,18 @@
  * executor and the vblank write it directly. So the trap is only for its
  * own length: the PGRAPH page (0x400000-0x400FFF) is filled into a copy,
  * the trap registers are set in the copy, the page is made PAGE_NOACCESS and
- * the title's accesses are emulated against the copy (mmio_decode.h). The
- * write that clears PGRAPH_INTR ends it: the copy goes back into the page,
- * the page becomes plain memory again and PMC_INTR_0's PGRAPH bit drops, all
- * before the handler's next access. The executor waits meanwhile, as the
- * GPU's FIFO does while its interrupt is pending.
+ * the title's accesses are emulated against the copy (mmio_decode.h). It ends
+ * when PGRAPH_INTR is clear and the FIFO runs: the copy goes back into the
+ * page, the page becomes plain memory again and PMC_INTR_0's PGRAPH bit drops,
+ * all before the handler's next access. The executor waits meanwhile, as the
+ * GPU's FIFO does while its interrupt is pending or PGRAPH_FIFO is 0.
+ *
+ * PGRAPH_FIFO matters because the handler acks first and looks at the GPU's
+ * state afterwards: software methods 7 and 9 take a register's offset and value
+ * from the two clear-value registers (0x401A88, 0x40186C) the push buffer
+ * loaded just before. Let go at the ack, the executor can have loaded the next
+ * clear value by then, and the handler writes to a wild address. One
+ * processor is enough to see it: waking the executor preempts the handler.
  *
  * The interrupt itself is delivered by the kernel timer thread, the way a
  * vblank is (kernel_bridge.c): it has a guest stack and runs the DPCs.
@@ -69,6 +76,8 @@
 #define PGRAPH_NSOURCE_NOTIFICATION 1u
 #define PGRAPH_TRAPPED_ADDR    0x704u
 #define PGRAPH_TRAPPED_DATA    0x708u
+#define PGRAPH_FIFO            0x720u
+#define PGRAPH_FIFO_ACCESS     1u
 
 /* ---- The register semantics, on a copy of the page (no platform code) ---- */
 
@@ -79,6 +88,9 @@ void xbox_Nv2aSwTrapFill(uint32_t *page, uint32_t subch, uint32_t method,
     page[PGRAPH_TRAPPED_DATA / 4] = param;
     page[PGRAPH_NSOURCE / 4] = PGRAPH_NSOURCE_NOTIFICATION;
     page[PGRAPH_INTR / 4] |= PGRAPH_INTR_ERROR;
+    /* Running until the handler stops it: a handler that never touches it
+     * ends the trap with its ack. */
+    page[PGRAPH_FIFO / 4] |= PGRAPH_FIFO_ACCESS;
 }
 
 /* The trap's registers taken down again: what a timed-out trap leaves. */
@@ -101,7 +113,8 @@ uint32_t xbox_Nv2aSwRegRead(const uint32_t *page, uint32_t off, int size)
     return v;
 }
 
-/* Returns 1 when this write cleared PGRAPH_INTR: the handler has acked. */
+/* Returns 1 when this write ends the trap: PGRAPH_INTR is clear and the FIFO
+ * runs, and it was this write that made it so. */
 int xbox_Nv2aSwRegWrite(uint32_t *page, uint32_t off, uint32_t val, int size)
 {
     off &= 0xFFFu;
@@ -111,7 +124,13 @@ int xbox_Nv2aSwRegWrite(uint32_t *page, uint32_t off, uint32_t val, int size)
         if (size != 4)
             val = (val & (size == 1 ? 0xFFu : 0xFFFFu)) << ((off & 3u) * 8u);
         page[PGRAPH_INTR / 4] &= ~val;
-        return was && !page[PGRAPH_INTR / 4];
+        return was && !page[PGRAPH_INTR / 4] && (page[PGRAPH_FIFO / 4] & PGRAPH_FIFO_ACCESS);
+    }
+    if (size == 4 && off == PGRAPH_FIFO) {
+        uint32_t was = page[PGRAPH_FIFO / 4];
+
+        page[PGRAPH_FIFO / 4] = val;
+        return !(was & PGRAPH_FIFO_ACCESS) && (val & PGRAPH_FIFO_ACCESS) && !page[PGRAPH_INTR / 4];
     }
     if (size == 4 && !(off & 3u))
         page[off / 4] = val;
@@ -129,7 +148,7 @@ static volatile LONG s_state = SWM_IDLE;
 static SRWLOCK s_lock = SRWLOCK_INIT;
 static HANDLE s_done;
 static INIT_ONCE s_once = INIT_ONCE_STATIC_INIT;
-static int s_acked;                 /* set by the write callback, under s_lock */
+static int s_over;                  /* set by the write callback, under s_lock */
 static volatile LONG s_served, s_timeouts;
 
 static uint32_t *pgraph_page(void)
@@ -161,15 +180,15 @@ static BOOL CALLBACK swm_init(PINIT_ONCE o, PVOID p, PVOID *c)
 }
 
 /* Put the copy back and make the page plain memory again. Caller holds
- * s_lock. acked: the handler cleared PGRAPH_INTR; otherwise the trap's own
- * registers are taken out first. */
-static void swm_release_locked(int acked)
+ * s_lock. served: the handler is through; otherwise the trap's own registers
+ * are taken out first. */
+static void swm_release_locked(int served)
 {
     DWORD old;
 
     if (s_state == SWM_IDLE)
         return;
-    if (!acked)
+    if (!served)
         xbox_Nv2aSwTrapClear(s_copy);
     VirtualProtect(pgraph_page(), 0x1000, PAGE_READWRITE, &old);
     memcpy(pgraph_page(), s_copy, sizeof s_copy);
@@ -221,7 +240,7 @@ int xbox_Nv2aSwMethodRaise(uint32_t subch, uint32_t method, uint32_t param,
 }
 
 /* Raised or being served: PMC_INTR_0's PGRAPH bit and the PGRAPH page belong
- * to the trap until the handler's write-back ends it. A thread that keeps the
+ * to the trap until the handler is through with it. A thread that keeps the
  * interrupt registers clear (nv2a_ack_busy_bits) leaves them alone meanwhile;
  * it did not need to while only the executor raised software methods and
  * waited inside the raise, but the pipeline's submit thread raises them now
@@ -274,7 +293,7 @@ static void swm_write(void *dev, uint32_t off, uint64_t val, int size)
 {
     (void)dev;
     if (xbox_Nv2aSwRegWrite(s_copy, off, (uint32_t)val, size))
-        s_acked = 1;
+        s_over = 1;
 }
 
 int xbox_Nv2aSwMethodFault(void *context, uint32_t va)
@@ -291,9 +310,9 @@ int xbox_Nv2aSwMethodFault(void *context, uint32_t va)
         ReleaseSRWLockExclusive(&s_lock);
         return 1;
     }
-    s_acked = 0;
+    s_over = 0;
     ok = mmio_emulate((PCONTEXT)context, off, NULL, swm_read, swm_write);
-    if (ok && s_acked)
+    if (ok && s_over)
         swm_release_locked(1);
     ReleaseSRWLockExclusive(&s_lock);
     return ok;

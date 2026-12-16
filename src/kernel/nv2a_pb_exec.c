@@ -6543,9 +6543,15 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             fprintf(stderr, "[FTRACE] color offset -> %08X%c", param, 10);
         s_gpu.color_offset = param;
         break;
-    case NV097_SET_COLOR_CLEAR_VALUE:
+    case NV097_SET_COLOR_CLEAR_VALUE: {
+        /* Latched in PGRAPH 0x40186C: D3D's software-method handler takes a
+         * register's value from it (its offset from ZSTENCIL_CLEAR_VALUE's). */
+        volatile uint32_t *r = xbox_Nv2aRegPtr(0x40186C);
         s_gpu.clear_color = param;
+        if (r)
+            *r = param;
         break;
+    }
     case NV097_SET_BLEND_ENABLE:
         s_gpu.blend_enable = param;
         break;
