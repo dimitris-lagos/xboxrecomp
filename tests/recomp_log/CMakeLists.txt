@@ -20,6 +20,6 @@ enable_testing()
 set(dir ${CMAKE_CURRENT_BINARY_DIR})
 
 # Each case sends stderr to its own file, writes, reads it back.
-foreach(c tags all_on category master continuation reload streams game ini)
+foreach(c tags all_on category master continuation reload streams game ini async)
     add_test(NAME recomp_log_${c} COMMAND recomp_log_test ${c} ${dir}/${c}.log)
 endforeach()

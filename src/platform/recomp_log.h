@@ -27,6 +27,11 @@
  * saved (RECOMP_SETTINGS, [graphics] log_all, log_graphics, log_audio,
  * log_system, log_game; Windows), so the lines written before the window
  * opens and while it is open follow the last choice. All on otherwise.
+ *
+ * Writing to the disk can take tens of ms when the disk is busy, and the
+ * periodic reports are written by the threads that make the frame and the
+ * sound. recomp_log_async() puts a queue in memory and a thread of its own
+ * between them and the file (Windows; RECOMP_LOG_ASYNC=0 leaves it out).
  */
 #ifndef RECOMP_LOG_H
 #define RECOMP_LOG_H
@@ -49,6 +54,22 @@ enum {
 
 /* Read RECOMP_LOG and RECOMP_LOG_<category> again. */
 void recomp_log_reload(void);
+
+/* A queue in front of a file, written by a thread of its own. A write copies
+ * into memory and returns; only when the queue is full does it wait, up to a
+ * second, then drops the write. NULL where there are no such threads: write
+ * the file directly. */
+typedef struct RecompLogQueue RecompLogQueue;
+RecompLogQueue *recomp_log_queue_open(FILE *f, size_t bytes);
+void recomp_log_queue_write(RecompLogQueue *q, const void *p, size_t n);
+/* Waits until everything queued is in the file, at most ms. */
+void recomp_log_queue_flush(RecompLogQueue *q, unsigned ms);
+
+/* From here on stderr goes through a queue. Call it once stderr has its
+ * final file. recomp_log_flush() before the process ends by a way that stops
+ * the other threads (ExitProcess, a crash); it does nothing without a queue. */
+void recomp_log_async(void);
+void recomp_log_flush(void);
 
 /* Whether a line of this category would be written now. */
 int recomp_log_on(int cat);

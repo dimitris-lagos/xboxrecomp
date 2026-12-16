@@ -188,11 +188,173 @@ static int ends_with_newline(const char *s)
     return n && s[n - 1] == '\n';
 }
 
+/* ---- the queue ---- */
+
+static RecompLogQueue *volatile s_err_q;
+
+#ifdef _WIN32
+struct RecompLogQueue {
+    CRITICAL_SECTION lock;      /* the ring's counters and bytes; never held over a file write */
+    HANDLE wake;                /* auto reset: something was queued */
+    FILE *f;
+    char *buf;
+    size_t size, head, used;    /* head: the oldest byte */
+    int writing;
+    unsigned long dropped;
+};
+
+static DWORD WINAPI queue_thread(LPVOID arg)
+{
+    RecompLogQueue *q = (RecompLogQueue *)arg;
+    static const DWORD chunk = 65536;
+    char *out = (char *)malloc(chunk);
+
+    for (;;) {
+        size_t n, first;
+        EnterCriticalSection(&q->lock);
+        n = q->used < chunk ? q->used : chunk;
+        first = n < q->size - q->head ? n : q->size - q->head;
+        memcpy(out, q->buf + q->head, first);
+        memcpy(out + first, q->buf, n - first);
+        q->head = (q->head + n) % q->size;
+        q->used -= n;
+        q->writing = n != 0;
+        LeaveCriticalSection(&q->lock);
+        if (n) {
+            fwrite(out, 1, n, q->f);
+            fflush(q->f);
+        } else {
+            WaitForSingleObject(q->wake, INFINITE);
+        }
+    }
+}
+
+RecompLogQueue *recomp_log_queue_open(FILE *f, size_t bytes)
+{
+    RecompLogQueue *q = (RecompLogQueue *)calloc(1, sizeof *q);
+    HANDLE t;
+
+    if (!f || !q || !(q->buf = (char *)malloc(bytes))) {
+        free(q);
+        return NULL;
+    }
+    q->f = f;
+    q->size = bytes;
+    InitializeCriticalSection(&q->lock);
+    q->wake = CreateEventA(NULL, FALSE, FALSE, NULL);
+    t = q->wake ? CreateThread(NULL, 0, queue_thread, q, 0, NULL) : NULL;
+    if (!t) {
+        if (q->wake)
+            CloseHandle(q->wake);
+        DeleteCriticalSection(&q->lock);
+        free(q->buf);
+        free(q);
+        return NULL;
+    }
+    CloseHandle(t);
+    return q;
+}
+
+void recomp_log_queue_write(RecompLogQueue *q, const void *p, size_t n)
+{
+    int tries;
+
+    if (!q || !n)
+        return;
+    for (tries = 0; tries < 1000; tries++) {
+        size_t at, first;
+        EnterCriticalSection(&q->lock);
+        if (n <= q->size - q->used) {
+            at = (q->head + q->used) % q->size;
+            first = n < q->size - at ? n : q->size - at;
+            memcpy(q->buf + at, p, first);
+            memcpy(q->buf, (const char *)p + first, n - first);
+            q->used += n;
+            LeaveCriticalSection(&q->lock);
+            SetEvent(q->wake);
+            return;
+        }
+        LeaveCriticalSection(&q->lock);
+        if (n > q->size)
+            break;
+        Sleep(1);
+    }
+    q->dropped++;
+}
+
+void recomp_log_queue_flush(RecompLogQueue *q, unsigned ms)
+{
+    DWORD t0 = GetTickCount();
+
+    while (q) {
+        int busy;
+        EnterCriticalSection(&q->lock);
+        busy = q->used || q->writing;
+        LeaveCriticalSection(&q->lock);
+        if (!busy || GetTickCount() - t0 >= ms)
+            break;
+        Sleep(1);
+    }
+}
+
+void recomp_log_async(void)
+{
+    const char *e = getenv("RECOMP_LOG_ASYNC");
+
+    if (!s_err_q && !(e && *e == '0')) {
+        fflush(stderr);
+        s_err_q = recomp_log_queue_open(stderr, 1u << 20);
+    }
+}
+#else
+RecompLogQueue *recomp_log_queue_open(FILE *f, size_t bytes) { (void)f; (void)bytes; return NULL; }
+void recomp_log_queue_write(RecompLogQueue *q, const void *p, size_t n) { (void)q; (void)p; (void)n; }
+void recomp_log_queue_flush(RecompLogQueue *q, unsigned ms) { (void)q; (void)ms; }
+void recomp_log_async(void) {}
+#endif
+
+void recomp_log_flush(void)
+{
+    recomp_log_queue_flush(s_err_q, 2000);
+}
+
+static int put_v(FILE *f, const char *fmt, va_list ap)
+{
+    RecompLogQueue *q = f == stderr ? s_err_q : NULL;
+    char line[2048], *big;
+    va_list again;
+    int n;
+
+    if (!q)
+        return vfprintf(f, fmt, ap);
+    va_copy(again, ap);
+    n = vsnprintf(line, sizeof line, fmt, ap);
+    if (n > 0 && (size_t)n < sizeof line) {
+        recomp_log_queue_write(q, line, (size_t)n);
+    } else if (n > 0 && (big = (char *)malloc((size_t)n + 1)) != NULL) {
+        vsnprintf(big, (size_t)n + 1, fmt, again);
+        recomp_log_queue_write(q, big, (size_t)n);
+        free(big);
+    }
+    va_end(again);
+    return n;
+}
+
+static size_t put_bytes(FILE *f, const void *p, size_t size, size_t n)
+{
+    RecompLogQueue *q = f == stderr ? s_err_q : NULL;
+
+    if (!q)
+        return fwrite(p, size, n, f);
+    recomp_log_queue_write(q, p, size * n);
+    return n;
+}
+
 int recomp_log_vfprintf(int tu_cat, FILE *f, const char *fmt, va_list ap)
 {
     if (is_log(f) && !line_on(tu_cat, fmt, ends_with_newline(fmt)))
         return 0;
-    return vfprintf(f, fmt, ap);
+    return put_v(f, fmt, ap);
 }
 
 int recomp_log_fprintf(int tu_cat, FILE *f, const char *fmt, ...)
@@ -203,7 +365,7 @@ int recomp_log_fprintf(int tu_cat, FILE *f, const char *fmt, ...)
     if (is_log(f) && !line_on(tu_cat, fmt, ends_with_newline(fmt)))
         return 0;
     va_start(ap, fmt);
-    r = vfprintf(f, fmt, ap);
+    r = put_v(f, fmt, ap);
     va_end(ap);
     return r;
 }
@@ -212,7 +374,10 @@ int recomp_log_fputs(int tu_cat, const char *s, FILE *f)
 {
     if (is_log(f) && !line_on(tu_cat, s, ends_with_newline(s)))
         return 0;
-    return fputs(s, f);
+    if (f != stderr)
+        return fputs(s, f);
+    put_bytes(f, s, 1, strlen(s));
+    return 0;
 }
 
 int recomp_log_fputc(int tu_cat, int c, FILE *f)
@@ -221,6 +386,10 @@ int recomp_log_fputc(int tu_cat, int c, FILE *f)
         char one[2] = { (char)c, 0 };
         if (!line_on(tu_cat, one, c == '\n'))
             return c;
+        if (f == stderr) {
+            put_bytes(f, one, 1, 1);
+            return c;
+        }
     }
     return fputc(c, f);
 }
@@ -237,7 +406,7 @@ size_t recomp_log_fwrite(int tu_cat, const void *p, size_t size, size_t n, FILE 
         if (!line_on(tu_cat, head, len ? b[len - 1] == '\n' : -1))
             return n;
     }
-    return fwrite(p, size, n, f);
+    return put_bytes(f, p, size, n);
 }
 
 int recomp_log_printf(int tu_cat, const char *fmt, ...)

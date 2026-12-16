@@ -45,7 +45,7 @@ static void all_on(void)
     recomp_log_reload();
 }
 
-static char s_text[8192];
+static char s_text[1 << 19];
 
 /* stderr back to nothing, then the file's text into s_text. */
 static const char *read_back(const char *path)
@@ -240,6 +240,36 @@ int main(int argc, char **argv)
         remove(ini);
 #endif
         read_back(path);
+    } else if (!strcmp(c, "async")) {
+        /* Through the queue: everything arrives, whole and in order. */
+        int i;
+        char want[40];
+        recomp_log_async();
+        for (i = 0; i < 20000; i++)
+            fprintf(stderr, "[GPU] line %d\n", i);
+        fputs("[APU] puts\n", stderr);
+        fwrite("[APU] write\n", 1, 12, stderr);
+        fprintf(stderr, "[GPU] %03000d end\n", 7);      /* longer than the line buffer */
+        recomp_log_flush();
+        t = read_back(path);
+        {
+            /* the text stream wrote CR LF on Windows */
+            char *d = s_text;
+            const char *at = t, *p;
+            for (p = s_text; *p; p++)
+                if (*p != '\r')
+                    *d++ = *p;
+            *d = 0;
+            for (i = 0; i < 20000 && at; i++) {
+                snprintf(want, sizeof want, "[GPU] line %d\n", i);
+                if (strncmp(at, want, strlen(want)))
+                    break;
+                at += strlen(want);
+            }
+            CHECK(i == 20000);
+            CHECK(at && !strncmp(at, "[APU] puts\n[APU] write\n[GPU] 000", 32));
+        }
+        CHECK(has(t, "0007 end"));
     } else {
         printf("unknown case %s\n", c);
         return 2;
