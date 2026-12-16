@@ -128,6 +128,17 @@ static uint32_t rnd_in(uint32_t *st, int final)
     return r | ((rnd(st) & 1) << 4) | ((final ? (rnd(st) & 1) : (rnd(st) % 8)) << 5);
 }
 
+/* v1 read as v0: OpenGL's secondary colour has alpha 1 without a vertex
+ * program, where the evaluator is given 0. */
+static uint32_t without_v1(uint32_t w)
+{
+    uint32_t i;
+    for (i = 0; i < 32; i += 8)
+        if (((w >> i) & 0xF) == 5)
+            w ^= 1u << i;
+    return w;
+}
+
 static uint32_t rnd_out(uint32_t *st)
 {
     static const uint8_t regs[] = { 0, 0, 12, 13, 12, 4, 8 };
@@ -199,10 +210,13 @@ static void check(const char *what, int ok)
 uint32_t g_xbox_contig_size = 64u << 20;
 ptrdiff_t xbox_GetMemoryOffset(void) { return 0; }
 uintptr_t xbox_GuestHostAddress(uint32_t va) { return (uintptr_t)va; }
+static int s_tracked;                   /* write tracking as a check sets it */
+static uint32_t s_writes;
 int guest_dirty_watch(const void *p, size_t n, uint64_t *sig)
-{ (void)p; (void)n; (void)sig; return 0; }
+{ (void)p; (void)n; *sig = s_writes; return s_tracked; }
 int guest_dirty_changed(const void *p, size_t n, uint64_t sig)
-{ (void)p; (void)n; (void)sig; return 1; }
+{ (void)p; (void)n; return !s_tracked || sig != s_writes; }
+uint32_t guest_dirty_epoch(void) { return s_writes; }
 bool nv2a_hook_pvideo_snapshot(uint32_t regs[0x1000 / 4]) { (void)regs; return false; }
 void nv2a_hook_pvideo_consume(unsigned bank) { (void)bank; }
 
@@ -384,6 +398,46 @@ int main(void)
         }
         d.tex[0].cube = 0; d.tex[0].format_raw = 0;
         check("cube map: faces the title draws on the card", ok);
+        /* All six drawn by the card, sampled twice (the second time from a
+         * cube map pbuffer, where there is one), then one drawn again. */
+        for (ok = 1, i = 0; i < 6; i++) {
+            Nv2aGpuSurface a = surface(0x00300000 + i * 64, 0, 4, 4);
+            c = clear_of(0xF0, 0xFF000000u | (i + 1) * 0x101020u, 0, 0, 4, 4);
+            b->clear(&a, NULL, &c);
+        }
+        for (f = 0; f < 12; f++) {
+            uint32_t want = 0xFF000000u | ((f & 3) + 1) * 0x101020u;
+            float tc[8];
+            if (f == 8) {                       /* its top half only */
+                Nv2aGpuSurface a = surface(0x00300000 + 64, 0, 4, 4);
+                c = clear_of(0xF0, 0xFF00FF00u, 0, 0, 4, 2);
+                b->clear(&a, NULL, &c);
+            }
+            for (i = 0; i < 8; i++)
+                tc[i] = dir[f & 3][i & 1];
+            quad(&d, pos, tc, 10, 10, 50, 40, white);
+            d.textured = 1;
+            d.tex[0].valid = 1; d.tex[0].enabled = 1; d.tex[0].normalized = 1;
+            d.tex[0].width = 4; d.tex[0].height = 4; d.tex[0].color = 0x06;
+            d.tex[0].offset = 0x00300000; d.tex[0].addr_u = 3; d.tex[0].addr_v = 3;
+            d.tex[0].levels = 1; d.tex[0].cube = 1; d.tex[0].format_raw = 4;
+            c = clear_of(0xF0, 0xFF000000u, 0, 0, 64, 48);
+            b->clear(&s2, NULL, &c);
+            b->draw(&s2, &d);
+            nv2a_gl_read_surface(0x9000, 0, 0, 64, 48, px);
+            if (f != 9 && px[25 * 64 + 30] != want) {
+                /* (draw 9 samples between the face's halves: checked below) */
+                printf("  draw %d: 0x%08X, expected 0x%08X\n", f, px[25 * 64 + 30], want);
+                ok = 0;
+            }
+        }
+        nv2a_gl_read_surface(0x00300000 + 64, 0, 0, 4, 4, px);
+        if (px[0] != 0xFF00FF00u || px[15] != 0xFF202040u) {
+            printf("  face 1 rows: 0x%08X 0x%08X\n", px[0], px[15]);
+            ok = 0;
+        }
+        d.tex[0].cube = 0; d.tex[0].format_raw = 0;
+        check("cube map: all six faces drawn, drawn again and read back", ok);
     }
 
     {
@@ -621,6 +675,127 @@ int main(void)
             }
             check("packed 11:11:10 attribute, dense and sparse batches", good == 2);
         }
+        {
+            /* Arrays in guest memory whose writes are tracked: drawn four
+             * times from buffers on the card, written before the last; the
+             * colour once packed (decoded for the buffer), once as it is. */
+            static struct { float p[3]; uint32_t c; } vtx[4];
+            uint32_t v, pass, good = 0;
+            s_tracked = 1;
+            for (pass = 0; pass < 8; pass++) {
+                uint32_t kind = pass >> 2, step = pass & 3, want;
+                for (v = 0; v < 4; v++) {
+                    memcpy(vtx[v].p, (const uint8_t *)pos + v * 12, 12);
+                    vtx[v].c = kind ? (step == 3 ? 0xFF00FF00u : 0xFFFF0000u)
+                                    : (step == 3 ? 1023u << 11 : 1023u);
+                }
+                want = step == 3 ? 0xFF00FF00u : 0xFFFF0000u;
+                if (step == 3)
+                    s_writes++;
+                d.indices = idx;
+                d.vertex_count = 4;
+                d.attr[0].type = 2; d.attr[0].size = 3; d.attr[0].stride = 16;
+                d.attr[0].data = (const uint8_t *)vtx; d.attr[0].span = 60; d.attr[0].guest_va = 0x1000;
+                d.attr[3].type = kind ? 0 : 6; d.attr[3].size = kind ? 4 : 3; d.attr[3].stride = 16;
+                d.attr[3].data = (const uint8_t *)&vtx[0].c; d.attr[3].span = 52; d.attr[3].guest_va = 0x100C;
+                b->clear(&s2, NULL, &c);
+                b->draw(&s2, &d);
+                nv2a_gl_read_surface(0x9000, 0, 0, 64, 48, px);
+                if (px[25 * 64 + 30] == want && px[5 * 64 + 5] == 0xFF000000u)
+                    good++;
+                else
+                    printf("  pass %u inside 0x%08X (expected 0x%08X)\n", pass, px[25 * 64 + 30], want);
+            }
+            s_tracked = 0;
+            d.attr[0].guest_va = d.attr[3].guest_va = 0;
+            check("tracked vertex arrays, drawn again and written in between", good == 8);
+        }
+        {
+            /* A program that writes only oPos.xy: w stays 0, drawn at w = 1. */
+            set_field(prog[0], 3, 12, 4, 0xC);
+            quad(&d, pos, NULL, 10, 10, 50, 40, red);
+            d.state = &rs;
+            d.indices = idx;
+            d.attr[0].current[3] = 1.0f;
+            d.xf.mode = NV2A_GPU_XF_PROGRAM;
+            d.xf.program = (const uint32_t (*)[4])prog;
+            d.xf.constants = (const float (*)[4])consts;
+            b->clear(&s2, NULL, &c);
+            b->draw(&s2, &d);
+            nv2a_gl_read_surface(0x9000, 0, 0, 64, 48, px);
+            ok = px[25 * 64 + 30] == 0xFFFF0000u && px[5 * 64 + 5] == 0xFF000000u;
+            if (!ok)
+                printf("  inside 0x%08X outside 0x%08X\n", px[25 * 64 + 30], px[5 * 64 + 5]);
+            check("vertex program that leaves oPos.w unwritten", ok);
+        }
+        {
+            /* Stage 1 a surface addressed in texels: oT1 = v9, MOV and then
+             * MUL by c[5] = 1 (a scale that needs a temporary). Surface 1 is
+             * 64x48 in a 64x64 pbuffer: green with a red block top left. */
+            static uint32_t p3[NV2A_GPU_PROGRAM_SLOTS][4];
+            static Nv2aCombiner rc;
+            float tc[8] = { 0, 0, 64, 0, 64, 48, 0, 48 };
+            uint32_t pass, good = 0;
+            memset(&rc, 0, sizeof rc);
+            rc.control = 1;
+            rc.stage_program = 1u << 5;
+            rc.color_icw[0] = 0x09200000u;       /* r0 = t1 * 1 */
+            rc.color_ocw[0] = 0x00000C00u;
+            rc.alpha_icw[0] = 0x19300000u;
+            rc.alpha_ocw[0] = 0x00000C00u;
+            rc.final0 = 0x0000000Cu;
+            rc.final1 = 0x00001C80u;
+            c = clear_of(0xF0, 0xFF00FF00u, 0, 0, 64, 48);
+            b->clear(&s1, NULL, &c);
+            c = clear_of(0xF0, 0xFFFF0000u, 0, 0, 16, 12);
+            b->clear(&s1, NULL, &c);
+            c = clear_of(0xF0, 0xFF000000u, 0, 0, 64, 48);
+            for (pass = 0; pass < 2; pass++) {
+                memset(p3, 0, sizeof p3);
+                set_field(p3[0], 1, 21, 4, 1);          /* MOV oPos, v0 */
+                set_field(p3[0], 2, 26, 2, 2);
+                set_field(p3[0], 1, 0, 8, 0x1B);
+                set_field(p3[0], 3, 12, 4, 0xF);
+                set_field(p3[0], 3, 11, 1, 1);
+                set_field(p3[1], 1, 21, 4, pass ? 2 : 1);   /* MOV / MUL oT1, v9 (, c[5]) */
+                set_field(p3[1], 2, 26, 2, 2);
+                set_field(p3[1], 1, 9, 4, 9);
+                set_field(p3[1], 1, 0, 8, 0x1B);
+                if (pass) {
+                    set_field(p3[1], 1, 13, 8, 5);
+                    set_field(p3[1], 2, 17, 8, 0x1B);
+                    set_field(p3[1], 2, 11, 2, 3);
+                }
+                set_field(p3[1], 3, 12, 4, 0xF);
+                set_field(p3[1], 3, 11, 1, 1);
+                set_field(p3[1], 3, 3, 8, 10);
+                set_field(p3[1], 3, 0, 1, 1);
+                for (i = 0; i < 4; i++)
+                    consts[5][i] = 1.0f;
+                quad(&d, pos, tc, 0, 0, 64, 48, white);
+                d.state = &rs;
+                d.indices = idx;
+                d.attr[0].current[3] = 1.0f;
+                d.xf.mode = NV2A_GPU_XF_PROGRAM;
+                d.xf.program = (const uint32_t (*)[4])p3;
+                d.xf.constants = (const float (*)[4])consts;
+                d.combiner = &rc;
+                d.combiner_active = 1;
+                d.tex[1].valid = 1; d.tex[1].enabled = 1; d.tex[1].normalized = 0;
+                d.tex[1].width = 64; d.tex[1].height = 48; d.tex[1].color = 0x12;
+                d.tex[1].offset = 0x1000; d.tex[1].addr_u = 3; d.tex[1].addr_v = 3;
+                b->clear(&s2, NULL, &c);
+                b->draw(&s2, &d);
+                nv2a_gl_read_surface(0x9000, 0, 0, 64, 48, px);
+                if (px[4 * 64 + 4] == 0xFFFF0000u && px[30 * 64 + 40] == 0xFF00FF00u
+                    && px[9 * 64 + 14] == 0xFFFF0000u && px[14 * 64 + 4] == 0xFF00FF00u)
+                    good++;
+                else
+                    printf("  pass %u: 0x%08X 0x%08X 0x%08X 0x%08X\n", pass, px[4 * 64 + 4],
+                           px[30 * 64 + 40], px[9 * 64 + 14], px[14 * 64 + 4]);
+            }
+            check("stage 1 sampled from a surface through a vertex program", good == 2);
+        }
     }
 
     {
@@ -629,6 +804,12 @@ int main(void)
         static const float fog0[4] = { 0, 0, 0, 1 }, zero4[4] = { 0, 0, 0, 0 };   /* fog: none */
         static const uint8_t scales[] = { 0x00, 0x08, 0x10, 0x18, 0x20, 0x30 };
         uint32_t st = 12345u, cfg, differ = 0, worst = 0;
+        /* the register combiners of a GeForce3/4: what they cannot do is left
+         * out (the LSB mux, blue to alpha, a sum beside a dot product, a
+         * later output over an earlier one, complements in the final sum, the
+         * final alpha biased) */
+        const char *path = getenv("RECOMP_NV2A_GL_NVRC");
+        int nv = path && !strcmp(path, "emu");
         Nv2aGpuSurface sc = surface(0x5000, 0, 16, 16);
         nv2a_gl_set_texture_decoder(stage_colours);
         for (cfg = 0; cfg < 300; cfg++) {
@@ -657,12 +838,24 @@ int main(void)
                                 | (rnd_in(&st, 0) << 8) | rnd_in(&st, 0);
                 rc.color_ocw[k] = (fl << 12) | (rnd_out(&st) << 8) | (rnd_out(&st) << 4) | rnd_out(&st);
                 rc.alpha_ocw[k] = (afl << 12) | (rnd_out(&st) << 8) | (rnd_out(&st) << 4) | rnd_out(&st);
+                if (nv) {
+                    rc.control |= 0x100;
+                    rc.color_icw[k] = without_v1(rc.color_icw[k]);
+                    rc.alpha_icw[k] = without_v1(rc.alpha_icw[k]);
+                    rc.color_ocw[k] &= ~0xC0000u;
+                    if ((fl & 3) && (rc.color_ocw[k] & 0xF00))
+                        rc.color_ocw[k] &= ~0x3000u;
+                }
             }
             if (rnd(&st) & 1) {
                 rc.final0 = (rnd_in(&st, 1) << 24) | (rnd_in(&st, 1) << 16) | (rnd_in(&st, 1) << 8)
                           | rnd_in(&st, 1);
                 rc.final1 = ((rnd_in(&st, 0) & 0x1F) << 24) | ((rnd_in(&st, 0) & 0x1F) << 16)
                           | (rnd_in(&st, 0) << 8) | (rnd(&st) & 0xE0);
+                if (nv) {
+                    rc.final0 = without_v1(rc.final0);
+                    rc.final1 = without_v1(rc.final1 & ~0xC060u);
+                }
                 rc.final_c0 = rnd(&st) | (rnd(&st) << 24);
                 rc.final_c1 = rnd(&st) | (rnd(&st) << 24);
             }
@@ -695,7 +888,7 @@ int main(void)
                 uint32_t dd = (uint32_t)(got > exp ? got - exp : exp - got);
                 if (dd > worst) worst = dd;
                 if (dd > 3) {
-                    if (differ == 0 && getenv("GLTEST_DUMP")) {
+                    if (getenv("GLTEST_DUMP")) {
                         static char txt[65536];
                         uint8_t kinds[4] = { 1, 1, 0, 0 };
                         uint32_t q;

@@ -115,6 +115,10 @@ The executor is itself opt-in: set `RECOMP_PB_EXEC=1` to execute the pushbuffer.
 | `RECOMP_FRAME_TRACE_METHODS` | off | With the above: every method of the traced frame, less the bulk uploads. | `nv2a_pb_exec.c` |
 | `RECOMP_FRAME_TIMES=<path>` | off | Writes every flip interval in ms, one per line, from any GPU back end (for percentiles in benchmarks). | `frame_times.c` |
 | `RECOMP_NV2A_GL_FBO=0` | on where the card has it | OpenGL back end: one pbuffer per render target, as cards without framebuffer objects get, instead of one framebuffer object each in a single context. | `nv2a_gl.c` |
+| `RECOMP_NV2A_GL_CUBE=copy` | drawn in place | OpenGL back end with pbuffers: a cube map whose faces the title draws is copied from them, instead of being drawn into directly. | `nv2a_gl.c` |
+| `RECOMP_NV2A_GL_VBO=0` | on where the card has it | OpenGL back end: every draw sends its vertices from memory instead of from buffers on the card. | `nv2a_gl.c` |
+| `RECOMP_NV2A_GL_VBO_MB=N` | 32 | OpenGL back end: the most those buffers may hold. | `nv2a_gl.c` |
+| `RECOMP_NV2A_GL_NVRC=emu` | off | OpenGL back end: takes the NV_register_combiners path of a GeForce3/4 on any card, the extension emulated by a fragment program (for tests). | `nv2a_gl_nvemu.c` |
 | `RECOMP_NV2A_GL_S3TC=0` | on where the card has it | OpenGL back end: decodes DXT textures on the CPU instead of handing them to the card compressed. | `nv2a_gl.c` |
 | `RECOMP_NV2A_GL_WDEPTH=0` | on | OpenGL back end: w-buffered draws keep the title's z / w as their depth instead of one computed from w. | `nv2a_gl.c` |
 | `RECOMP_TEX_STATE` | off | Texture state per report. | `nv2a_pb_exec.c` |

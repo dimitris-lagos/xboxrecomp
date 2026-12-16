@@ -16,6 +16,7 @@ static uint8_t *s_prot;             /* per page: read-only now */
 static SRWLOCK s_lock = SRWLOCK_INIT;
 static PVOID s_veh;
 static volatile LONG64 s_faults;
+static volatile LONG s_epoch;
 
 /* RECOMP_DIRTY_TRACE=<lo>-<hi> (diagnosis, guest addresses in the tracked
  * window, hex): every protect, fault and touch of a page in the range, with
@@ -89,6 +90,7 @@ static void mark_written(size_t a, size_t b)
         set_prot(i, j - i, PAGE_READWRITE);
         i = j;
     }
+    InterlockedIncrement(&s_epoch);             /* after the generations */
     trace("written", a, b);
 }
 
@@ -296,6 +298,11 @@ void guest_dirty_touch(void *p, size_t n)
     ReleaseSRWLockExclusive(&s_lock);
 }
 
+uint32_t guest_dirty_epoch(void)
+{
+    return (uint32_t)s_epoch;
+}
+
 uint64_t guest_dirty_faults(void)
 {
     return (uint64_t)s_faults;
@@ -345,6 +352,7 @@ uint32_t guest_dirty_page_gen(size_t page) { (void)page; return 0; }
 void guest_dirty_watch_pages(size_t first, size_t last) { (void)first; (void)last; }
 const uint8_t *guest_dirty_base(void) { return NULL; }
 size_t guest_dirty_size(void) { return 0; }
+uint32_t guest_dirty_epoch(void) { return 0; }
 uint64_t guest_dirty_faults(void) { return 0; }
 unsigned guest_dirty_page_state(size_t page) { (void)page; return 0; }
 

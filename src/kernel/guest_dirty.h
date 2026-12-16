@@ -61,6 +61,10 @@ const uint8_t *guest_dirty_base(void);
 /* The window's size in bytes (0 when nothing is tracked). */
 size_t guest_dirty_size(void);
 
+/* Moves whenever any tracked page is counted as written. Read it before
+ * looking at ranges: while it stands still, none of them changed. */
+uint32_t guest_dirty_epoch(void);
+
 /* Faults served since init: the cost of tracking. */
 uint64_t guest_dirty_faults(void);
 /* Diagnosis: bit 0 the page is watched, bit 1 it is writable now. A watched

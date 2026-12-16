@@ -814,9 +814,10 @@ uint32_t nv2a_vs11_translate_ex(const uint32_t (*program)[4], uint32_t slots,
         /* oPos.w == 0 (a program that writes only oPos.xy, as text and 2D
          * quads do): x, y, z are already surface units and the vertex is
          * drawn at w = 1, as the executor's CPU path does. Without it every
-         * such vertex collapsed to the origin. -0 is taken as +0 here (the
-         * shader models cannot tell them apart).
-         *   e = (w >= 0) * (-w >= 0);  w += e */
+         * such vertex collapsed to the origin. The test squares w first: a
+         * GeForce4 seems to take -0 as below +0: w >= 0 and -w >= 0 did not hold
+         * together there, and the menus' text was not drawn.
+         *   e = (0 >= w * w);  w += e */
         c.busy = 1u << p;
         for (e = 0; e < 4; e++)
             c.scratch[e] = -1;
@@ -825,15 +826,11 @@ uint32_t nv2a_vs11_translate_ex(const uint32_t (*program)[4], uint32_t slots,
             return 0;
         d = temp_dst(e, 1);
         m[0] = temp_src(p, swz_rep(3));
-        m[1].type = RT_CONST; m[1].num = info->c_conv + 1; m[1].swz = swz_rep(3); m[1].neg = 0;
-        instr(&c, OP_SGE, &d, m, 2);                      /* e.x = w >= 0 */
-        d = temp_dst(e, 2);
-        m[0].neg = 1;
-        instr(&c, OP_SGE, &d, m, 2);                      /* e.y = -w >= 0 */
-        d = temp_dst(e, 1);
-        m[0] = temp_src(e, swz_rep(0));
-        m[1] = temp_src(e, swz_rep(1));
-        instr(&c, OP_MUL, &d, m, 2);
+        m[1] = m[0];
+        instr(&c, OP_MUL, &d, m, 2);                      /* e.x = w * w */
+        m[0].type = RT_CONST; m[0].num = info->c_conv + 1; m[0].swz = swz_rep(3); m[0].neg = 0;
+        m[1] = temp_src(e, swz_rep(0));
+        instr(&c, OP_SGE, &d, m, 2);                      /* e.x = 0 >= w * w */
         d = temp_dst(p, 8);
         m[0] = temp_src(p, swz_rep(3));
         m[1] = temp_src(e, swz_rep(0));
