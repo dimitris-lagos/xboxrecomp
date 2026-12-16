@@ -207,6 +207,8 @@ typedef struct {
     GLuint      tex;                    /* the texture its image binds to */
     int         bound;                  /* its image is bound to tex */
     uint64_t    last_used;
+    uint64_t    drawn;                  /* when it was last drawn or cleared (s_clock) */
+    uint32_t    drawn_frame;            /* and in which frame */
 } GlTarget;
 
 #define MAX_TARGETS 64
@@ -574,11 +576,11 @@ static int target_create(GlTarget *t, uint32_t w, uint32_t h)
  * kernel (a context switch, a pbuffer bind, an upload, a read back) costs
  * far more on an old card's driver than a draw that stays in user mode. */
 enum { GLC_DRAW, GLC_MAKECURRENT, GLC_BIND, GLC_RELEASE, GLC_UPLOAD, GLC_READBACK, GLC_SWAP, GLC_FBO,
-       GLC_CLEAR, GLC_ALL_DRAW, GLC_ALL_FLIP, /* the last two hold the others inside them */
+       GLC_CLEAR, GLC_CUBE, GLC_ALL_DRAW, GLC_ALL_FLIP, /* the last two hold the others inside them */
        GLC_COUNT };
 static const char *const s_glc_name[GLC_COUNT] = {
     "draws", "context switches", "pbuffer binds", "pbuffer releases", "texture uploads",
-    "read backs", "swaps", "framebuffer binds", "clears", "draw calls in all", "flips in all" };
+    "read backs", "swaps", "framebuffer binds", "clears", "cube faces copied", "draw calls in all", "flips in all" };
 static uint64_t s_glc_ticks[GLC_COUNT];
 static uint64_t s_glc_cpu[GLC_COUNT];   /* the thread's own CPU time in them, 100 ns */
 static uint32_t s_glc_n[GLC_COUNT];
@@ -750,6 +752,7 @@ typedef struct {
     uint64_t last_used;
     uint64_t sig, psig;                 /* guest_dirty signatures at the decode */
     int      watched;                   /* sig/psig are live */
+    uint64_t face_drawn[6];             /* a cube's faces taken from a target: its `drawn` then */
 } GlTex;
 
 #define TEXCACHE 4096
@@ -798,6 +801,59 @@ static int upload_cube(const Nv2aGpuTexture *tx, uint32_t *scratch, int filled)
     return 1;
 }
 
+/* The target a title draws face `f` of the cube into (a car's reflections are
+ * six small views around it, at the faces' addresses), NULL when there is
+ * none. The card holds those pixels and guest memory never sees them. One not
+ * drawn for CUBE_FACE_FRAMES is left over from another scene: the memory may
+ * hold a plain texture by then. */
+#define CUBE_FACE_FRAMES 120
+static GlTarget *cube_face_target(const Nv2aGpuTexture *tx, uint32_t f, const GlTarget *cur)
+{
+    uint32_t k, va = tx->offset + f * nv2a_gpu_texture_face_stride(tx);
+    for (k = 0; k < s_num_targets; k++) {
+        GlTarget *t = &s_targets[k];
+        if (t->color_va == va && t != cur && t->tex && t->drawn && t->width == tx->width
+            && t->height == tx->height && s_frame_no - t->drawn_frame <= CUBE_FACE_FRAMES)
+            return t;
+    }
+    return NULL;
+}
+
+/* Copy the faces drawn since the last time into the bound cube map. The
+ * targets share one context, so only the drawable changes, and back. */
+static void cube_faces_from_targets(const Nv2aGpuTexture *tx, GlTex *e, const GlTarget *cur)
+{
+    uint32_t f;
+    int moved = 0;
+    for (f = 0; f < 6; f++) {
+        GlTarget *t = cube_face_target(tx, f, cur);
+        if (!t || t->drawn == e->face_drawn[f])
+            continue;
+        {
+            GLC_BEGIN();
+            if (t->bound) {
+                p_wglReleaseTexImageARB(t->pb, WGL_FRONT_LEFT_ARB);
+                t->bound = 0;
+            }
+            if (s_fbo)
+                p_glBindFramebuffer(FBO_FRAMEBUFFER, t->fbo);
+            else if (!wglMakeCurrent(t->dc, s_prc))
+                continue;
+            moved = 1;
+            glCopyTexSubImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, 0, 0, 0, 0, 0, (GLsizei)tx->width,
+                                (GLsizei)tx->height);
+            GLC_END(GLC_CUBE);
+        }
+        e->face_drawn[f] = t->drawn;
+    }
+    if (moved) {
+        if (s_fbo)
+            p_glBindFramebuffer(FBO_FRAMEBUFFER, cur->fbo);
+        else
+            wglMakeCurrent(cur->dc, s_prc);
+    }
+}
+
 static GLuint lit_texture(void)
 {
     static const uint32_t white = 0xFFFFFFFFu;
@@ -814,7 +870,7 @@ static GLuint lit_texture(void)
 /* Bind the texture for stage `tx`; returns its GL target (GL_TEXTURE_2D, or
  * GL_TEXTURE_RECTANGLE for a linear texture, which addresses texels and may
  * be any size), 0 when it cannot be decoded. */
-static GLenum texcache_bind(const Nv2aGpuTexture *tx)
+static GLenum texcache_bind(const Nv2aGpuTexture *tx, const GlTarget *cur)
 {
     static uint32_t *scratch;
     static size_t scratch_n;
@@ -921,6 +977,7 @@ static GLenum texcache_bind(const Nv2aGpuTexture *tx)
             e->frame = s_frame_no;
             s_decodes++;
             s_cube_uploads++;
+            memset(e->face_drawn, 0, sizeof e->face_drawn);
             goto bound;
         }
         if (!(s_tex_decoder ? s_tex_decoder(tx, scratch) : nv2a_gpu_decode_texture(tx, scratch)))
@@ -986,6 +1043,8 @@ static GLenum texcache_bind(const Nv2aGpuTexture *tx)
         s_decodes++;
     }
 bound:
+    if (cube && cur)
+        cube_faces_from_targets(tx, e, cur);
     return e->target;
 }
 
@@ -1072,7 +1131,7 @@ static GLenum bind_stage_tex(const Nv2aGpuTexture *tx, const GlTarget *cur, floa
         break;
     }
     if (!target) {
-        target = texcache_bind(tx);
+        target = texcache_bind(tx, cur);
         if (!target)
             return 0;
     }
@@ -2650,6 +2709,10 @@ static void gl_clear(const Nv2aGpuSurface *s, const Nv2aRenderState *rs, const N
     }
     if (bits) {
         GLC_BEGIN();
+        if (bits & GL_COLOR_BUFFER_BIT) {
+            t->drawn = ++s_clock;
+            t->drawn_frame = s_frame_no;
+        }
         if (clear_by_quad())
             clear_quad(c, bits, depth);
         else
@@ -2711,6 +2774,8 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     s_draw_wnear = wdepth_near(d->state, t->zeta_va, t->zeta_format);
     if (!target_draw_on(t) || !apply_state(d->state, t))
         return;
+    t->drawn = ++s_clock;
+    t->drawn_frame = s_frame_no;
     /* The surface clip: a title draws a small view (a track map) whose
      * geometry reaches past it. */
     if (s->clip_w && (s->clip_x || s->clip_y || s->clip_x + s->clip_w < t->pw

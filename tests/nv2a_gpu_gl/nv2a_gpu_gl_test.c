@@ -215,6 +215,8 @@ static uint32_t face_colour(uint32_t f)
     return 0xFF000000u | (f + 1) * 0x002010u | (f & 1 ? 0xFFu : 0);
 }
 
+uint32_t nv2a_gpu_texture_face_stride(const Nv2aGpuTexture *tex) { return tex->width * tex->height * 4; }
+
 int nv2a_gpu_decode_texture_face(const Nv2aGpuTexture *tex, uint32_t face, uint32_t *argb_out)
 {
     uint32_t k;
@@ -351,8 +353,37 @@ int main(void)
                 ok = 0;
             }
         }
-        d.tex[0].cube = 0; d.tex[0].format_raw = 0;
         check("cube map: each direction its face", ok);
+        /* Faces 0 and 3 drawn by the card: what the title drew, not the bytes
+         * in memory, the latest drawing each time, and the surface being drawn
+         * still the destination afterwards. */
+        for (ok = 1, f = 0; f < 8; f++) {
+            static const uint32_t drawn[2][4] = { { 0xFF102030u, 0, 0, 0xFF807060u },
+                                                  { 0xFFA0B0C0u, 0, 0, 0xFF203040u } };
+            int face = f & 3, pass = f >> 2;
+            uint32_t want = drawn[pass][face] ? drawn[pass][face] : face_colour(face);
+            float tc[8];
+            if (!face) {
+                Nv2aGpuSurface a = surface(0x00200000, 0, 4, 4), z = surface(0x00200000 + 3 * 64, 0, 4, 4);
+                c = clear_of(0xF0, drawn[pass][0], 0, 0, 4, 4);
+                b->clear(&a, NULL, &c);
+                c = clear_of(0xF0, drawn[pass][3], 0, 0, 4, 4);
+                b->clear(&z, NULL, &c);
+            }
+            for (i = 0; i < 8; i++)
+                tc[i] = dir[face][i & 1];
+            d.attr[9].data = (const uint8_t *)tc;
+            c = clear_of(0xF0, 0xFF000000u, 0, 0, 64, 48);
+            b->clear(&s2, NULL, &c);
+            b->draw(&s2, &d);
+            nv2a_gl_read_surface(0x9000, 0, 0, 64, 48, px);
+            if (px[25 * 64 + 30] != want) {
+                printf("  pass %d face %d: 0x%08X, expected 0x%08X\n", pass, face, px[25 * 64 + 30], want);
+                ok = 0;
+            }
+        }
+        d.tex[0].cube = 0; d.tex[0].format_raw = 0;
+        check("cube map: faces the title draws on the card", ok);
     }
 
     {
