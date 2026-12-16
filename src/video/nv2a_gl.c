@@ -232,6 +232,7 @@ typedef struct {
     struct GlCube *cube;                /* a face of a cube map pbuffer (its pb, dc, tex) */
     uint32_t    face;
     uint32_t    tparm, tborder;         /* tex's parameters as set last (tex_params) */
+    uint32_t    draws, indices;         /* drawn into it since the last cost lines */
 } GlTarget;
 
 /* The six surfaces a title draws a cube map's faces into, as one pbuffer whose
@@ -2975,6 +2976,9 @@ static int s_nvts;
 static int s_nvrc_diag = -1;
 static uint32_t s_nvrc_gen, s_nvrc_fog;  /* the set-up programmed last */
 static int s_nvrc_have;
+static Nv2aCombiner s_nvrc_set;         /* what the combiners hold, while s_nvrc_ok */
+static int s_nvrc_ok;
+static uint32_t s_nvrc_full, s_nvrc_const;  /* set-ups: whole, constants only */
 
 static void nvrc_load(const char *ext)
 {
@@ -3240,6 +3244,45 @@ static void nvrc_fog(uint32_t fog, uint32_t fogc, float p0, float p1)
     }
 }
 
+/* The combiners already hold rc's set-up: send the constants that differ. A
+ * state change is mostly a texture or a constant, and a whole set-up is some
+ * 40 calls. Returns 0 when the set-up itself differs. */
+static int nvrc_reuse(const Nv2aCombiner *rc, uint32_t n)
+{
+    Nv2aCombiner *was = &s_nvrc_set;
+    uint32_t flags = rc->control >> 8, s;
+    GLfloat c[4];
+
+    if (!s_nvrc_ok || rc->control != was->control || rc->final0 != was->final0 || rc->final1 != was->final1
+        || memcmp(rc->color_icw, was->color_icw, sizeof rc->color_icw)
+        || memcmp(rc->alpha_icw, was->alpha_icw, sizeof rc->alpha_icw)
+        || memcmp(rc->color_ocw, was->color_ocw, sizeof rc->color_ocw)
+        || memcmp(rc->alpha_ocw, was->alpha_ocw, sizeof rc->alpha_ocw))
+        return 0;
+    for (s = 0; s < n; s++) {
+        uint32_t a = (flags & 0x010) ? s : 0, b = (flags & 0x100) ? s : 0;
+        if (rc->factor0[a] != was->factor0[a]) {
+            nvrc_color(rc->factor0[a], c);
+            p_glCombinerStageParameterfvNV(GL_COMBINER0_NV + s, GL_CONSTANT_COLOR0_NV, c);
+        }
+        if (rc->factor1[b] != was->factor1[b]) {
+            nvrc_color(rc->factor1[b], c);
+            p_glCombinerStageParameterfvNV(GL_COMBINER0_NV + s, GL_CONSTANT_COLOR1_NV, c);
+        }
+    }
+    if (rc->final_c0 != was->final_c0) {
+        nvrc_color(rc->final_c0, c);
+        p_glCombinerParameterfvNV(GL_CONSTANT_COLOR0_NV, c);
+    }
+    if (rc->final_c1 != was->final_c1) {
+        nvrc_color(rc->final_c1, c);
+        p_glCombinerParameterfvNV(GL_CONSTANT_COLOR1_NV, c);
+    }
+    *was = *rc;
+    s_nvrc_const++;
+    return 1;
+}
+
 /* Bind the stages and program the combiners for the draw; returns 1 when in
  * use, with stage 0's coordinate scale in *su, *sv. */
 static int nvrc_begin(const Nv2aGpuDraw *d, const GlTarget *cur, float *su, float *sv)
@@ -3310,16 +3353,24 @@ static int nvrc_begin(const Nv2aGpuDraw *d, const GlTarget *cur, float *su, floa
         s_nvrc_have = 1;
     }
     {
+        static uint32_t fog_was[4];
+        static int fog_ok;
+        uint32_t now[4];
         float p0 = 0.0f, p1 = 0.0f;
         uint32_t fogc = d->regs ? d->regs[0x02A8 / 4] : 0;      /* SET_FOG_COLOR */
         if (d->regs) {
             memcpy(&p0, &d->regs[0x09C0 / 4], 4);                /* SET_FOG_PARAMS */
             memcpy(&p1, &d->regs[0x09C4 / 4], 4);
         }
-        nvrc_fog(fog, fogc, p0, p1);
+        now[0] = fog;
+        now[1] = fogc;
+        memcpy(&now[2], &p0, 4);
+        memcpy(&now[3], &p1, 4);
+        if (!fog_ok || memcmp(now, fog_was, sizeof now))
+            nvrc_fog(fog, fogc, p0, p1);
+        memcpy(fog_was, now, sizeof now);
+        fog_ok = 1;
     }
-    while (nv_error() != GL_NO_ERROR)
-        ;
     n = rc->control & 0xFF;
     flags = rc->control >> 8;
     if (n > 8)
@@ -3328,6 +3379,14 @@ static int nvrc_begin(const Nv2aGpuDraw *d, const GlTarget *cur, float *su, floa
         n = (uint32_t)s_nvrc_max;
         s_nvrc_approx++;
     }
+    if (nvrc_reuse(rc, n)) {
+        s_nvrc_draws++;
+        return 1;
+    }
+    s_nvrc_full++;
+    s_nvrc_ok = 0;
+    while (nv_error() != GL_NO_ERROR)
+        ;
     if ((rc->color_ocw[0] | rc->alpha_ocw[0]) && !(flags & 1))
         for (s = 0; s < n; s++)
             if (((rc->color_ocw[s] | rc->alpha_ocw[s]) >> 12) & 4)
@@ -3397,6 +3456,8 @@ static int nvrc_begin(const Nv2aGpuDraw *d, const GlTarget *cur, float *su, floa
             s_nvrc_have = 0;                    /* not the last draw's set-up any more */
             return 0;
         }
+        s_nvrc_set = *rc;
+        s_nvrc_ok = 1;
     }
     {
         static DWORD diag_ms, diag_t0;
@@ -3421,7 +3482,7 @@ static int nvrc_begin(const Nv2aGpuDraw *d, const GlTarget *cur, float *su, floa
                 p_glFinalCombinerInputNV(GL_VARIABLE_A_NV + 2, GL_ZERO, GL_UNSIGNED_IDENTITY_NV, GL_RGB);
                 p_glFinalCombinerInputNV(GL_VARIABLE_A_NV + 3, GL_ZERO, GL_UNSIGNED_IDENTITY_NV, GL_RGB);
                 p_glFinalCombinerInputNV(GL_VARIABLE_G_NV, GL_ZERO, GL_UNSIGNED_INVERT_NV, GL_ALPHA);
-                s_nvrc_have = 0;                /* the next draw sets the final combiner again */
+                s_nvrc_have = s_nvrc_ok = 0;    /* the next draw sets the final combiner again */
             }
         }
     }
@@ -3614,6 +3675,8 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
         return;
     alt_update();
     s_draws++;
+    t->draws++;
+    t->indices += d->index_count;
     s_last_draw_va = s->color_va;
     need = 3 * d->index_count + 6;
     if (cap < need) {
@@ -3756,8 +3819,9 @@ static void stats(void)
             s_fp_refused, s_fp_approx_modes, s_nvrc_draws, s_nvrc_approx, s_nvrc_errors);
     fprintf(stderr, "  [NV2A-GL] 10 s geometry: %u draws from the card's buffers (%u filled, %u KB; "
             "%u KB held), %u from memory; %u draws with the last one's state, cube map pbuffer "
-            "bound %u times\n", s_vb_hits, s_vb_uploads, s_geom_bytes >> 10, s_vb_total >> 10,
-            s_vb_clients, s_same_state, s_cube_binds);
+            "bound %u times; combiner set-ups: %u whole, %u constants\n", s_vb_hits, s_vb_uploads, s_geom_bytes >> 10, s_vb_total >> 10,
+            s_vb_clients, s_same_state, s_cube_binds, s_nvrc_full, s_nvrc_const);
+    s_nvrc_full = s_nvrc_const = 0;
     s_vb_hits = s_vb_uploads = s_geom_bytes = s_vb_clients = s_same_state = s_cube_binds = 0;
     {
         LARGE_INTEGER f;
@@ -3769,6 +3833,18 @@ static void stats(void)
                     (double)s_glc_ticks[k] * 1000.0 / (double)f.QuadPart,
                     (double)s_glc_cpu[k] / 10000.0, s_glc_n[k]);
         fprintf(stderr, "; overlay frames %u\n", s_ov_frames);
+        {
+            uint32_t flips = s_flips ? s_flips : 1;
+            fprintf(stderr, "  [NV2A-GL] draws a frame by target (draws/triangles):");
+            for (k = 0; k < (int)s_num_targets; k++) {
+                GlTarget *q = &s_targets[k];
+                if (q->draws)
+                    fprintf(stderr, " %08X %ux%u %.1f/%.0f", q->color_va, q->width, q->height, (double)q->draws / flips,
+                            (double)q->indices / 3 / flips);
+                q->draws = q->indices = 0;
+            }
+            fprintf(stderr, "\n");
+        }
         fprintf(stderr, "  [NV2A-GL] 10 s draws by part (ms, from one in 16):");
         for (k = 0; k < PART_COUNT; k++)
             fprintf(stderr, "%s %s %.0f", k ? "," : "", s_part_name[k],
