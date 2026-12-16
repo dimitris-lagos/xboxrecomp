@@ -473,22 +473,40 @@ static void fold(void)
 {
     static float bins[APU_FX_BINS][APU_FX_FRAME];
     float out[2][APU_FX_FRAME], wet[APU_FX_FRAME];
+    static float half[APU_FX_BINS][APU_FX_FRAME];
     ApuFxRoute r;
+    ApuFxXtalk x;
+    double mid = 0.0, side = 0.0;
+    float send[APU_FX_FRAME];
 
+    memset(&x, 0, sizeof(x));
     memset(&r, 0, sizeof(r));
     r.src_bin = 10;
     r.xtalk = APU_FX_XTALK_GAIN;
     for (int b = 0; b < APU_FX_BINS; b++)
         for (int i = 0; i < APU_FX_FRAME; i++)
             bins[b][i] = (float)(b + 1) * 0.01f + (float)i * 1e-4f;
-    apu_fx_fold(&r, bins, out, wet);
-    CHECK(NEAR(out[0][5], bins[0][5] + APU_FX_XTALK_GAIN * bins[6][5], 1e-6) &&
-          NEAR(out[1][5], bins[1][5] + APU_FX_XTALK_GAIN * bins[7][5], 1e-6),
-          "front pair plus the 3D front bins");
+    apu_fx_fold(&r, &x, bins, out, wet);
+    CHECK(NEAR(out[0][5], bins[0][5] + bins[6][5], 1e-6) && NEAR(out[1][5], bins[1][5] + bins[7][5], 1e-6),
+          "3D front bins pass at once at full level");
+    CHECK(NEAR(out[0][11], bins[0][11] + bins[6][11] - 0.0585f * bins[7][0], 1e-6),
+          "the other side is taken away 11 frames late");
+    /* Steady levels: 1 / (1 + g) for a sound in the middle, 1 / (1 - g) for
+     * one with its sides opposite, g = 0.0585 / (1 - 0.924). */
+    for (int k = 0; k < 2; k++) {
+        memset(&x, 0, sizeof(x));
+        for (int i = 0; i < APU_FX_FRAME; i++)
+            half[6][i] = 0.1f, half[7][i] = k ? -0.1f : 0.1f;
+        for (int f = 0; f < 400; f++)
+            apu_fx_fold(&r, &x, half, out, send);
+        *(k ? &side : &mid) = out[0][APU_FX_FRAME - 1] / 0.1;
+    }
+    CHECK(NEAR(mid, 1.0 / (1.0 + 0.0585 / 0.076), 2e-3), "bass in the middle: %f", mid);
+    CHECK(NEAR(side, 1.0 / (1.0 - 0.0585 / 0.076), 2e-2), "bass at the sides: %f", side);
     CHECK(wet[7] == bins[10][7], "send is the source bin");
     r.src_bin = -1;
     r.xtalk = 0.0f;
-    apu_fx_fold(&r, bins, out, wet);
+    apu_fx_fold(&r, &x, bins, out, wet);
     CHECK(out[0][3] == bins[0][3] && wet[3] == 0.0f, "no crosstalk, no source");
 }
 

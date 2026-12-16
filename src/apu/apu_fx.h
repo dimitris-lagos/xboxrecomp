@@ -139,10 +139,37 @@ int apu_fx_parse_image(const ApuFxScratch *s, const ApuFxCmd *load,
  * Routing
  * ============================================================ */
 
-/* The crosstalk canceller's level from the 3D front bins (6, 7) to the
- * front pair, measured on the title's own program (bins 6/7 in, the front
- * pair out: about -3 dB). Its filters are not reproduced. */
+/* The crosstalk canceller's broadband level from the 3D front bins (6, 7) to
+ * the front pair, for the paths that can only scale (the reverbs' outputs,
+ * voices a sound card mixes). Dry sound goes through apu_fx_xtalk. */
 #define APU_FX_XTALK_GAIN 0.70710678f
+
+/* The crosstalk canceller, one frame of the 3D front pair in place. Each side
+ * has the other side's output taken away, 11 frames late and through a
+ * one-pole low-pass: what that speaker would leak to the wrong ear. A sound
+ * in the middle loses 5 dB of bass and gains up to 3 dB at 1-2 kHz, which
+ * offsets the head-related filter before it; without it such sounds are dull
+ * thuds. Measured from the impulse response of a title's own program. */
+#define APU_FX_XTALK_DELAY 11
+typedef struct ApuFxXtalk {
+    float    y[2][APU_FX_XTALK_DELAY];  /* the outputs of the last frames, a ring */
+    float    lp[2];
+    unsigned at;
+} ApuFxXtalk;
+static inline void apu_fx_xtalk(ApuFxXtalk *x, float *l, float *r)
+{
+    float lp0 = 0.0585f * x->y[1][x->at] + 0.924f * x->lp[0];
+    float lp1 = 0.0585f * x->y[0][x->at] + 0.924f * x->lp[1];
+    if (lp0 < 1e-20f && lp0 > -1e-20f) lp0 = 0.0f;  /* no denormals */
+    if (lp1 < 1e-20f && lp1 > -1e-20f) lp1 = 0.0f;
+    x->lp[0] = lp0;
+    x->lp[1] = lp1;
+    *l -= lp0;
+    *r -= lp1;
+    x->y[0][x->at] = *l;
+    x->y[1][x->at] = *r;
+    x->at = x->at + 1 < APU_FX_XTALK_DELAY ? x->at + 1 : 0;
+}
 
 typedef struct ApuFxRoute {
     uint32_t reverbs;                   /* I3DL2 effects (1 or 2) */
@@ -255,10 +282,10 @@ int apu_fx_efx_same(const ApuFxEfx *a, const ApuFxEfx *b);
  * ============================================================ */
 
 /* The dry front pair as the image leaves it -- bins 0/1 plus the 3D front
- * bins 6/7 through the crosstalk level (the image's rear pair and centre
+ * bins 6/7 through the crosstalk canceller, if it has one (the image's rear pair and centre
  * are not part of its stereo output) -- and the reverb send: the route's
  * source bin, unscaled. */
-void apu_fx_fold(const ApuFxRoute *r,
+void apu_fx_fold(const ApuFxRoute *r, ApuFxXtalk *x,
                  float bins[APU_FX_BINS][APU_FX_FRAME],
                  float out[2][APU_FX_FRAME], float wet[APU_FX_FRAME]);
 

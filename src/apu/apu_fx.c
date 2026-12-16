@@ -542,16 +542,21 @@ int apu_fx_efx_same(const ApuFxEfx *a, const ApuFxEfx *b)
  * The fold
  * ============================================================ */
 
-void apu_fx_fold(const ApuFxRoute *r,
+void apu_fx_fold(const ApuFxRoute *r, ApuFxXtalk *x,
                  float bins[APU_FX_BINS][APU_FX_FRAME],
                  float out[2][APU_FX_FRAME], float wet[APU_FX_FRAME])
 {
-    float xt = r->xtalk;
     int src = r->src_bin;
 
     for (int i = 0; i < APU_FX_FRAME; i++) {
-        out[0][i] = bins[0][i] + xt * bins[6][i];
-        out[1][i] = bins[1][i] + xt * bins[7][i];
+        float a = 0.0f, b = 0.0f;
+        if (r->xtalk > 0.0f) {
+            a = bins[6][i];
+            b = bins[7][i];
+            apu_fx_xtalk(x, &a, &b);
+        }
+        out[0][i] = bins[0][i] + a;
+        out[1][i] = bins[1][i] + b;
         wet[i] = src >= 0 && src < APU_FX_BINS ? bins[src][i] : 0.0f;
     }
 }

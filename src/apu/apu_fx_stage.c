@@ -327,7 +327,8 @@ int apu_fx_frame(MCPXAPUState *d, float bins[APU_FX_BINS][APU_FX_FRAME],
             s_fx.poll = 0;
             poll_params();
         }
-        apu_fx_fold(&s_fx.route, bins, out, wet);
+        static ApuFxXtalk xtalk;
+        apu_fx_fold(&s_fx.route, &xtalk, bins, out, wet);
         for (int i = 0; i < APU_FX_FRAME; i++) {
             s_fx.dry_e += (double)out[0][i] * out[0][i] + (double)out[1][i] * out[1][i];
             s_fx.wet_e += (double)wet[i] * wet[i];
