@@ -2564,10 +2564,63 @@ static uint32_t centre_pixel(const GlTarget *t)
     return c;
 }
 
+/* RECOMP_NV2A_GL_CLEAR=quad|clear: how a clear is made. A quad by default on
+ * pbuffers: a GeForce4's driver took 13 ms or more for each glClear there,
+ * nearly all of it CPU, about a fifth of the time in a race. */
+static int clear_by_quad(void)
+{
+    static int mode = -1;
+    if (mode < 0) {
+        const char *e = getenv("RECOMP_NV2A_GL_CLEAR");
+        mode = e && !strcmp(e, "quad") ? 1 : e && !strcmp(e, "clear") ? 0 : !s_fbo;
+        fprintf(stderr, "  [NV2A-GL] clears by %s\n", mode ? "quad" : "glClear");
+    }
+    return mode;
+}
+
+/* The clear as a quad over its rectangle, the scissor and the colour mask set
+ * by the caller. Every draw sets the state it needs (apply_state), so only
+ * what no draw touches is put back. */
+static void clear_quad(const Nv2aGpuClear *c, GLbitfield bits, double depth)
+{
+    unit_off();
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_BLEND);
+    glDisable(GL_ALPHA_TEST);
+    glDisable(GL_POLYGON_OFFSET_FILL);
+    if (!(bits & GL_COLOR_BUFFER_BIT))
+        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    if (bits & GL_DEPTH_BUFFER_BIT) {
+        glEnable(GL_DEPTH_TEST);                /* writes need the test on */
+        glDepthFunc(GL_ALWAYS);
+        glDepthMask(GL_TRUE);
+        glDepthRange(depth, depth);             /* exact, and never clipped */
+    } else {
+        glDisable(GL_DEPTH_TEST);
+    }
+    if (bits & GL_STENCIL_BUFFER_BIT) {
+        glEnable(GL_STENCIL_TEST);
+        glStencilFunc(GL_ALWAYS, (GLint)(c->zstencil & 0xFF), 0xFF);
+        glStencilMask(0xFF);
+        glStencilOp(GL_REPLACE, GL_REPLACE, GL_REPLACE);
+    } else {
+        glDisable(GL_STENCIL_TEST);
+    }
+    glColor4ub((GLubyte)(c->argb >> 16), (GLubyte)(c->argb >> 8), (GLubyte)c->argb, (GLubyte)(c->argb >> 24));
+    glBegin(GL_QUADS);
+    glVertex3f((float)c->x0, (float)c->y0, 0.5f);
+    glVertex3f((float)c->x1, (float)c->y0, 0.5f);
+    glVertex3f((float)c->x1, (float)c->y1, 0.5f);
+    glVertex3f((float)c->x0, (float)c->y1, 0.5f);
+    glEnd();
+    glDepthRange(0.0, 1.0);
+}
+
 static void gl_clear(const Nv2aGpuSurface *s, const Nv2aRenderState *rs, const Nv2aGpuClear *c)
 {
     GlTarget *t;
     GLbitfield bits = 0;
+    double depth = 1.0;
     (void)rs;
     if (!s || !c || (t = target_get(s)) == NULL || !target_draw_on(t))
         return;
@@ -2585,8 +2638,9 @@ static void gl_clear(const Nv2aGpuSurface *s, const Nv2aRenderState *rs, const N
     }
     if ((c->flags & 0x1) && t->zeta_va) {
         glDepthMask(GL_TRUE);
-        glClearDepth(t->zeta_format == 1 ? (double)(c->zstencil & 0xFFFF) / 65535.0
-                                         : (double)(c->zstencil >> 8) / 16777215.0);
+        depth = t->zeta_format == 1 ? (double)(c->zstencil & 0xFFFF) / 65535.0
+                                    : (double)(c->zstencil >> 8) / 16777215.0;
+        glClearDepth(depth);
         bits |= GL_DEPTH_BUFFER_BIT;
     }
     if ((c->flags & 0x2) && t->zeta_va && t->zeta_format == 2) {
@@ -2596,7 +2650,10 @@ static void gl_clear(const Nv2aGpuSurface *s, const Nv2aRenderState *rs, const N
     }
     if (bits) {
         GLC_BEGIN();
-        glClear(bits);
+        if (clear_by_quad())
+            clear_quad(c, bits, depth);
+        else
+            glClear(bits);
         GLC_END(GLC_CLEAR);
     }
     glDisable(GL_SCISSOR_TEST);
