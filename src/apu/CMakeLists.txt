@@ -14,6 +14,7 @@ add_library(xbox_apu STATIC
     apu_dsp.c
     apu_mmio_hook.c
     apu_xaudio2.c
+    apu_waveout.c
     apu_sdl2.c
     apu_wav.c
     apu_hwmix.c

@@ -86,6 +86,9 @@ typedef struct Xa2Backend {
 
 #if defined(_WIN32)
 void xa2_set_backend(const Xa2Backend *b);
+
+/* waveOut (apu_waveout.c): what xa2_init turns to where XAudio2 is missing. */
+extern const Xa2Backend g_waveout_backend;
 #endif
 
 #endif /* APU_XAUDIO2_H */

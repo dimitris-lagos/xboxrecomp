@@ -24,21 +24,40 @@
 
 /* XAudio2 2.8 comes with Windows 8 and later. It is loaded when it is first
  * needed, not linked, so the program also starts where it is missing
- * (Windows XP and 7, where RECOMP_APU_HWMIX=fx can send the output through
- * OpenAL instead): xaudio2_8.dll, as linked before, else xaudio2_9.dll. */
+ * (Windows XP and 7, where the output goes to waveOut, or with
+ * RECOMP_APU_HWMIX=fx to OpenAL): xaudio2_8.dll, as linked before, else
+ * xaudio2_9.dll. */
 #if !defined(XAudio2Create)          /* tests/xaudio2 puts a fake in */
 typedef HRESULT (__stdcall *Xa2CreateFn)(IXAudio2 **, UINT32, XAUDIO2_PROCESSOR);
 
-static HRESULT xa2_create(IXAudio2 **out, UINT32 flags, XAUDIO2_PROCESSOR proc)
+static HMODULE xa2_library(void)
 {
     static HMODULE lib;
+
+    if (!lib)
+        lib = LoadLibraryA("xaudio2_8.dll");
+    if (!lib)
+        lib = LoadLibraryA("xaudio2_9.dll");
+    return lib;
+}
+
+/* RECOMP_AUDIO_BACKEND=waveout, or no XAudio2 on this system. */
+static int xa2_use_waveout(void)
+{
+    const char *e = getenv("RECOMP_AUDIO_BACKEND");
+
+    if (e && !_stricmp(e, "waveout"))
+        return 1;
+    return xa2_library() == NULL;
+}
+
+static HRESULT xa2_create(IXAudio2 **out, UINT32 flags, XAUDIO2_PROCESSOR proc)
+{
     static Xa2CreateFn create;
 
     if (!create) {
-        if (!lib)
-            lib = LoadLibraryA("xaudio2_8.dll");
-        if (!lib)
-            lib = LoadLibraryA("xaudio2_9.dll");
+        HMODULE lib = xa2_library();
+
         if (!lib) {
             fprintf(stderr, "[XA2] no xaudio2_8.dll or xaudio2_9.dll (XAudio2 needs"
                             " Windows 8 or later)\n");
@@ -51,6 +70,7 @@ static HRESULT xa2_create(IXAudio2 **out, UINT32 flags, XAUDIO2_PROCESSOR proc)
     return create(out, flags, proc);
 }
 #define XAudio2Create xa2_create
+#define XA2_HAVE_WAVEOUT 1
 #endif
 
 /* Another device behind this contract (xa2_set_backend): every xa2_*
@@ -125,6 +145,13 @@ int xa2_init(void)
 
     if (g_xa2_alt) return g_xa2_alt->init();
     if (g_xa2_initialized) return 1;
+#if defined(XA2_HAVE_WAVEOUT)
+    if (xa2_use_waveout()) {
+        if (!g_waveout_backend.init()) return 0;
+        g_xa2_alt = &g_waveout_backend;
+        return 1;
+    }
+#endif
 
     g_xa2_buf_samples = xa2_env_int("RECOMP_AUDIO_BUF_SAMPLES",
                                     XA2_BUF_SAMPLES_DEFAULT,
