@@ -2149,9 +2149,11 @@ static void voice_process(MCPXAPUState *d,
      * word (the same octave code as the DLS2 cutoff: 4096 * log2(2 sin(pi f
      * / 48000))), the gain in its high word and the width in CFG_MISC bits
      * 18-20. As the XDK documents them: the width code n gives Q = 2^-n (0
-     * narrowest, 7 widest); 0x0000-0x7FFF boosts (0x4000 taken as +1, the
-     * scale is not documented) and 0xC000-0xDFFF cuts, from none at 0xC000
-     * to the deepest at 0xDFFF; other values do nothing here. The band
+     * narrowest, 7 widest); 0x0000-0x7FFF boosts and 0xC000-0xDFFF cuts,
+     * from none at 0xC000 to the deepest at 0xDFFF; other values do nothing
+     * here. XACT documents the two as one signed number, -8192 to 32767, so
+     * they share a scale: the deepest cut takes the whole band out (-1 at
+     * -8192), which makes 8192 a boost of +1 and 32767 one of +4. The band
      * comes from a trapezoidal state-variable filter, stable at every width.
      * Without it a title that shapes a sound with the EQ -- an engine whose
      * layers are boosted as the revs change -- loses that boost and follows
@@ -2160,7 +2162,7 @@ static void voice_process(MCPXAPUState *d,
         uint32_t fcb = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_FCB, 0xFFFFFFFF);
         uint32_t misc = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_MISC, 0xFFFFFFFF);
         uint16_t gw = (uint16_t)(fcb >> 16);
-        float gain = gw < 0x8000 ? gw / 16384.0f
+        float gain = gw < 0x8000 ? gw / 8192.0f
                    : (gw >= 0xC000 && gw < 0xE000) ? -(gw - 0xC000) / 8192.0f : 0.0f;
         if (gain != 0.0f) {
             float half = 0.5f * powf(2.0f, (int16_t)(fcb & 0xFFFF) / 4096.0f);

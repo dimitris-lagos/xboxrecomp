@@ -586,18 +586,21 @@ static void peq_band_follows_the_documented_fields(void)
     const uint32_t c = peq_centre(1000.0f);
     float g;
 
-    g = peq_gain_at(0x4000u << 16 | c, 0, 1000.0f);
-    CHECK(fabsf(g - 2.0f) < 0.06f, "gain 0x4000 at the centre: %f, expected 2", g);
-    g = peq_gain_at(0x4000u << 16 | c, 0, 8000.0f);
-    CHECK(g < 1.1f, "gain 0x4000 three octaves above the centre: %f, expected near 1", g);
+    g = peq_gain_at(0x2000u << 16 | c, 0, 1000.0f);
+    CHECK(fabsf(g - 2.0f) < 0.06f, "gain 0x2000 at the centre: %f, expected 2", g);
+    g = peq_gain_at(0x2000u << 16 | c, 0, 8000.0f);
+    CHECK(g < 1.1f, "gain 0x2000 three octaves above the centre: %f, expected near 1", g);
     /* Width code 0 is the narrowest (Q 1), 7 the widest (Q 1/128). */
-    CHECK(peq_gain_at(0x4000u << 16 | c, 1, 2000.0f) >
-              peq_gain_at(0x4000u << 16 | c, 0, 2000.0f) + 0.1f,
+    CHECK(peq_gain_at(0x2000u << 16 | c, 1, 2000.0f) >
+              peq_gain_at(0x2000u << 16 | c, 0, 2000.0f) + 0.1f,
           "width code 1 is not wider than code 0");
-    g = peq_gain_at(0x4000u << 16 | c, 7, 4000.0f);
+    g = peq_gain_at(0x2000u << 16 | c, 7, 4000.0f);
     CHECK(g > 1.8f, "width code 7 two octaves away: %f, expected near 2", g);
-    g = peq_gain_at(0x4000u << 16 | c, 7, 250.0f);
+    g = peq_gain_at(0x2000u << 16 | c, 7, 250.0f);
     CHECK(g > 1.8f, "width code 7 two octaves below: %f, expected near 2", g);
+    /* One scale for both: -8192 (a full cut) to 32767. */
+    g = peq_gain_at(0x6000u << 16 | c, 0, 1000.0f);
+    CHECK(fabsf(g - 4.0f) < 0.1f, "gain 0x6000 at the centre: %f, expected 4", g);
     /* Cuts run from none at 0xC000 to the deepest at 0xDFFF. */
     g = peq_gain_at(0xC000u << 16 | c, 0, 1000.0f);
     CHECK(fabsf(g - 1.0f) < 0.03f, "gain 0xC000 at the centre: %f, expected 1", g);
