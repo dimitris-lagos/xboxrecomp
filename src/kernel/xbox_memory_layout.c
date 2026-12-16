@@ -403,10 +403,14 @@ static int x86_range_free(uintptr_t addr, size_t size)
 
 /* 32-bit host, folded addresses: map RAM at the lowest 64 KB-aligned base
  * where base + [0, 256 MB) (RAM and its folded mirrors) and base +
- * XBOX_CONTIG_BASE + [0, XBOX_CONTIG_SIZE_MAX) are both free. Nothing is held
- * between the check and the mappings that follow (no placeholders before
- * Windows 10), which is safe this early in the process. NULL if no base fits,
- * as in a 2 GB user space; the caller then falls back to the fixed list. */
+ * XBOX_CONTIG_BASE + [0, XBOX_CONTIG_SIZE_MAX) are both free. The folded
+ * mirrors are mapped here, together with RAM: the device windows, heaps and
+ * thread stacks allocated before the other mirrors go to the lowest free
+ * addresses, which are the ones right above RAM, and a folded guest access
+ * would then land in them. The contiguous window is not held (no placeholders
+ * before Windows 10); it lies high enough to stay free this early in the
+ * process. NULL if no base fits, as in a 2 GB user space; the caller then
+ * falls back to the fixed list. */
 static void *map_base_in_free_hole_x86(HANDLE mapping, size_t ram_size)
 {
     const size_t fold = (size_t)0x10000000u;      /* 256 MB: the folded RAM range */
@@ -435,6 +439,22 @@ static void *map_base_in_free_hole_x86(HANDLE mapping, size_t ram_size)
             continue;
         v = MapViewOfFileEx(mapping, FILE_MAP_ALL_ACCESS, 0, 0, ram_size, (LPVOID)a);
         if (v) {
+            int m, n = (int)(fold / ram_size) - 1;
+
+            for (m = 0; m < n; m++) {
+                g_mirror_views[m] = MapViewOfFileEx(mapping, FILE_MAP_ALL_ACCESS, 0, 0, ram_size,
+                                                    (LPVOID)(a + (uintptr_t)(m + 1) * ram_size));
+                if (!g_mirror_views[m])
+                    break;
+            }
+            if (m < n) {        /* taken since the check: try the next hole */
+                while (m-- > 0) {
+                    UnmapViewOfFile(g_mirror_views[m]);
+                    g_mirror_views[m] = NULL;
+                }
+                UnmapViewOfFile(v);
+                continue;
+            }
             g_win_reserve_method = "x86 free-hole search (RAM + folded mirrors + contiguous window)";
             return v;
         }
@@ -4990,9 +5010,10 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
              * munmap could take out another thread's mapping in the gap. */
             if (g_span_base && !g_span_whole_window)
                 VirtualFree((LPVOID)mirror_base, g_memory_size, MEM_RELEASE);
-            g_mirror_views[m] = layout_map_view(g_mapping_handle,
-                                                g_memory_size,
-                                                (LPVOID)mirror_base);
+            if (!g_mirror_views[m])     /* else mapped together with RAM */
+                g_mirror_views[m] = layout_map_view(g_mapping_handle,
+                                                    g_memory_size,
+                                                    (LPVOID)mirror_base);
             if (g_mirror_views[m]) {
                 mirrors_ok++;
                 if (m + 1 < 32)

@@ -1201,6 +1201,7 @@ VOID __stdcall xbox_KeBugCheck(ULONG BugCheckCode)
      * the report's lock, so the summary's list write may take it. */
     xbox_missing_summary("bugcheck");
     RECOMP_PROFILE_DUMP("bugcheck");
+    recomp_log_flush();
     ExitProcess(BugCheckCode);
 }
 
@@ -1224,6 +1225,7 @@ VOID __stdcall xbox_KeBugCheckEx(
      * the report's lock, so the summary's list write may take it. */
     xbox_missing_summary("bugcheck");
     RECOMP_PROFILE_DUMP("bugcheck");
+    recomp_log_flush();
     ExitProcess(BugCheckCode);
 }
 
@@ -1272,6 +1274,7 @@ VOID __stdcall xbox_HalReturnToFirmware(ULONG Routine)
     /* stderr too: the kernel log file is rewritten on every run, so a title
      * that ends itself otherwise leaves no trace in the run's own log. */
     fprintf(stderr, "[EXIT] HalReturnToFirmware routine=%u\n", (unsigned)Routine);
+    recomp_log_flush();
     ExitProcess(0);
 }
 
@@ -1279,6 +1282,7 @@ VOID __stdcall xbox_HalInitiateShutdown(void)
 {
     xbox_log(XBOX_LOG_INFO, XBOX_LOG_HAL, "HalInitiateShutdown (exiting)");
     fprintf(stderr, "[EXIT] HalInitiateShutdown\n");
+    recomp_log_flush();
     ExitProcess(0);
 }
 

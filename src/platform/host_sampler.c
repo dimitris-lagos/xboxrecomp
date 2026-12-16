@@ -248,17 +248,24 @@ static int sampler_unwind(CONTEXT *c, uint64_t *pc, int max)
 /* x86 has no unwind tables to consult, so the walk follows the EBP frame
  * chain instead: each frame keeps the caller's frame pointer at [fp] and
  * the return address at [fp + 4]. Only aligned, above-the-current reads
- * are taken, and the SEH clause catches the rest -- a bad read just ends
- * the walk, as above. */
+ * are taken, inside the stack's committed pages: code built without frame
+ * pointers leaves any value in EBP, and reading through it raised hundreds
+ * of faults a session, each logged as a crash. The SEH clause stays for a
+ * stack that goes away meanwhile. */
 static int sampler_unwind(CONTEXT *c, uint64_t *pc, int max)
 {
     int n = 0;
-    DWORD p = c->Eip, fp = c->Ebp;
+    DWORD p = c->Eip, fp = c->Ebp, top;
+    MEMORY_BASIC_INFORMATION mi;
+
+    if (!VirtualQuery((LPCVOID)(ULONG_PTR)c->Esp, &mi, sizeof mi))
+        return 0;
+    top = (DWORD)(ULONG_PTR)mi.BaseAddress + (DWORD)mi.RegionSize;
     __try {
         while (n < max && p) {
             DWORD next;
             pc[n++] = p;
-            if (!fp || (fp & 3))
+            if (fp < c->Esp || fp > top - 8 || (fp & 3))
                 break;
             next = ((DWORD *)fp)[0];
             if (next <= fp)

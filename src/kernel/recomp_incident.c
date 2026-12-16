@@ -137,6 +137,7 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep)
         Sleep(1500);                    /* the snapshot thread's turn */
     }
     fflush(stderr);
+    recomp_log_flush();
     return EXCEPTION_CONTINUE_SEARCH;
 }
 

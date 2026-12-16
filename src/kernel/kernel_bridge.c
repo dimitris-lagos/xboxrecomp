@@ -775,6 +775,7 @@ static void bridge_no_thread_stack(const char *who, uint32_t start_routine)
             "cap %d); stopping\n", who, start_routine,
             live >= cap ? "cap reached" : "heap exhausted", live, cap);
     fflush(stderr);
+    recomp_log_flush();
     ExitProcess(1);
 }
 

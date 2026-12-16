@@ -295,7 +295,7 @@ static int allocate_locked(uint32_t *base, uint32_t *size, uint32_t alloc_type,
 static int alias_place_locked(uint32_t phys, uint32_t bytes, uint32_t alloc_type,
                               uint32_t *va_out)
 {
-    uint32_t kmax = (s_top - 1) / s_ram, k, n, va;
+    uint32_t kmax = (s_top - 1) / s_ram, k, n, n_fold, va;
     int found = 0;
 
     for (n = 1; n <= kmax && !found; n++) {
@@ -304,6 +304,11 @@ static int alias_place_locked(uint32_t phys, uint32_t bytes, uint32_t alloc_type
         if (k >= 32 || !(s_mirrors >> k & 1u))
             continue;
         va = k * s_ram + phys;
+        /* Lifted code reaches the page at its folded address, which can be in
+         * another mirror: that one must be mapped, not some host memory. */
+        n_fold = (va & (uint32_t)(RECOMP_ADDR_MASK)) / s_ram;
+        if (n_fold && !(s_mirrors >> n_fold & 1u))
+            continue;
         lo = va & ~(uint64_t)(VMEM_GRANULE - 1);
         hi = ((uint64_t)va + bytes + VMEM_GRANULE - 1) & ~(uint64_t)(VMEM_GRANULE - 1);
         if (lo < s_lo || hi > s_top)
