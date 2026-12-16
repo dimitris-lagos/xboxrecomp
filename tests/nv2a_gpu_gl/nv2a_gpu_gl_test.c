@@ -24,6 +24,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <windows.h>
+#include <GL/gl.h>
 
 #include "nv2a_gl.h"
 #include "nv2a_gpu_backend.h"
@@ -204,6 +206,23 @@ int guest_dirty_changed(const void *p, size_t n, uint64_t sig)
 bool nv2a_hook_pvideo_snapshot(uint32_t regs[0x1000 / 4]) { (void)regs; return false; }
 void nv2a_hook_pvideo_consume(unsigned bank) { (void)bank; }
 
+/* frame_times.c reports each flip to the host sampler, which the tests leave out. */
+void host_sampler_mark(uint32_t tag) { (void)tag; }
+void host_sampler_frame(double ms) { (void)ms; }
+
+static uint32_t face_colour(uint32_t f)
+{
+    return 0xFF000000u | (f + 1) * 0x002010u | (f & 1 ? 0xFFu : 0);
+}
+
+int nv2a_gpu_decode_texture_face(const Nv2aGpuTexture *tex, uint32_t face, uint32_t *argb_out)
+{
+    uint32_t k;
+    for (k = 0; k < tex->width * tex->height; k++)
+        argb_out[k] = face_colour(face);
+    return 1;
+}
+
 int main(void)
 {
     const Nv2aGpuBackend *b;
@@ -272,6 +291,68 @@ int main(void)
             printf("  (15,15) 0x%08X (45,15) 0x%08X (15,35) 0x%08X\n", px[15 * 64 + 15],
                    px[15 * 64 + 45], px[35 * 64 + 15]);
         check("textured quad: texel rows from the top", ok);
+
+        /* A DXT1 and a DXT5 image of one block each, handed over as stored:
+         * the same picture. The stub decoder fails, so a card without S3TC
+         * draws nothing here and the check is skipped. */
+        {
+            static const uint8_t colour[8] = { 0xFF, 0xFF, 0x1F, 0x00, 0x50, 0x50, 0x55, 0x55 };
+            uint8_t *blk = (uint8_t *)VirtualAlloc((void *)0x30000000, 4096, MEM_RESERVE | MEM_COMMIT,
+                                                   PAGE_READWRITE);
+            const char *ext = (const char *)glGetString(GL_EXTENSIONS);
+            int k;
+            nv2a_gl_set_texture_decoder(NULL);
+            if (!blk || !ext || !strstr(ext, "GL_EXT_texture_compression_s3tc")) {
+                printf("SKIP: DXT images as stored\n");
+            } else {
+                memcpy(blk, colour, 8);
+                memset(blk + 16, 0xFF, 2);            /* DXT5: alpha 255 throughout */
+                memcpy(blk + 24, colour, 8);
+                for (k = 0; k < 2; k++) {
+                    d.tex[0].color = k ? 0x0F : 0x0C;
+                    d.tex[0].offset = (uint32_t)(uintptr_t)blk + (k ? 16 : 0);
+                    d.tex[0].bytes = k ? 16 : 8;
+                    b->clear(&s2, NULL, &c);
+                    b->draw(&s2, &d);
+                    nv2a_gl_read_surface(0x9000, 0, 0, 64, 48, px);
+                    ok = px[15 * 64 + 15] == 0xFFFFFFFFu && px[15 * 64 + 45] == 0xFF0000FFu
+                         && px[35 * 64 + 15] == 0xFF0000FFu;
+                    if (!ok)
+                        printf("  (15,15) 0x%08X (45,15) 0x%08X (15,35) 0x%08X\n", px[15 * 64 + 15],
+                               px[15 * 64 + 45], px[35 * 64 + 15]);
+                    check(k ? "DXT5 image as stored" : "DXT1 image as stored", ok);
+                }
+            }
+        }
+    }
+
+    {
+        /* A cube map, one colour per face: each direction reads its own face
+         * (face 0 for all of them when a cube is taken for a 2D image). */
+        static const float dir[4][2] = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } };
+        int f;
+        nv2a_gl_set_texture_decoder(NULL);
+        for (ok = 1, f = 0; f < 4; f++) {
+            float tc[8];
+            for (i = 0; i < 8; i++)
+                tc[i] = dir[f][i & 1];
+            quad(&d, pos, tc, 10, 10, 50, 40, white);
+            d.textured = 1;
+            d.tex[0].valid = 1; d.tex[0].enabled = 1; d.tex[0].normalized = 1;
+            d.tex[0].width = 4; d.tex[0].height = 4; d.tex[0].color = 0x06;
+            d.tex[0].offset = 0x00200000; d.tex[0].addr_u = 3; d.tex[0].addr_v = 3;
+            d.tex[0].levels = 1; d.tex[0].cube = 1; d.tex[0].format_raw = 4;
+            c = clear_of(0xF0, 0xFF000000u, 0, 0, 64, 48);
+            b->clear(&s2, NULL, &c);
+            b->draw(&s2, &d);
+            nv2a_gl_read_surface(0x9000, 0, 0, 64, 48, px);
+            if (px[25 * 64 + 30] != face_colour(f)) {
+                printf("  face %d: 0x%08X, expected 0x%08X\n", f, px[25 * 64 + 30], face_colour(f));
+                ok = 0;
+            }
+        }
+        d.tex[0].cube = 0; d.tex[0].format_raw = 0;
+        check("cube map: each direction its face", ok);
     }
 
     {
@@ -353,6 +434,80 @@ int main(void)
     }
 
     {
+        /* W-buffered draws (MOV oPos, v0; MOV oD0, v3), 24-bit depth: a quad
+         * 30 units of w behind another stays behind, a polygon offset of -200
+         * brings one 100 units behind to the front and not one 1000 behind;
+         * and a draw stays inside the surface clip. The programs' z comes
+         * from a near plane at 1/300000 of the range. */
+        static uint32_t prog[NV2A_GPU_PROGRAM_SLOTS][4];
+        static float consts[NV2A_GPU_CONSTANTS][4];
+        static const uint32_t idx[4] = { 0, 1, 2, 3 };
+        static const struct { float w, units; uint32_t argb, expect; } q[] = {
+            { 223000.0f, 0.0f, 0xFF00FF00u, 0xFF00FF00u }, { 223030.0f, 0.0f, 0xFFFF0000u, 0xFF00FF00u },
+            { 224000.0f, -200.0f, 0xFFFF0000u, 0xFF00FF00u }, { 223100.0f, -200.0f, 0xFF0000FFu, 0xFF0000FFu },
+            { 222000.0f, 0.0f, 0xFFFFFFFFu, 0xFFFFFFFFu } };
+        Nv2aGpuSurface clip = s1;
+        Nv2aRenderState rs;
+        uint32_t k, argb[4];
+        float p4[16];
+        memset(prog, 0, sizeof prog);
+        memset(consts, 0, sizeof consts);
+        for (k = 0; k < 2; k++) {
+            set_field(prog[k], 1, 21, 4, 1);
+            set_field(prog[k], 2, 26, 2, 2);
+            set_field(prog[k], 1, 9, 4, k ? 3 : 0);
+            set_field(prog[k], 1, 0, 8, 0x1B);
+            set_field(prog[k], 3, 12, 4, 0xF);
+            set_field(prog[k], 3, 11, 1, 1);
+            set_field(prog[k], 3, 3, 8, k ? 3 : 0);
+        }
+        set_field(prog[1], 3, 0, 1, 1);
+        memset(&rs, 0, sizeof rs);
+        rs.color_mask = 0x01010101u;
+        rs.z_perspective = 1; rs.depth_test_enable = 1; rs.depth_write = 1; rs.depth_func = 0x203;
+        rs.depth_clip = 1; rs.depth_max = 16777215.0f;
+        c = clear_of(0xF3, 0xFF000000u, 0, 0, 64, 48);
+        c.zstencil = 0xFFFFFF00u;
+        b->clear(&s1, NULL, &c);
+        for (ok = 1, k = 0; k < sizeof q / sizeof q[0]; k++) {
+            quad(&d, pos, NULL, 10, 10, 50, 40, white);
+            for (i = 0; i < 4; i++) {
+                p4[4 * i] = i == 1 || i == 2 ? 50.0f : 10.0f;
+                p4[4 * i + 1] = i >= 2 ? 40.0f : 10.0f;
+                p4[4 * i + 2] = 16777215.0f * (1.0f - 55.9f / q[k].w);
+                p4[4 * i + 3] = q[k].w;
+                argb[i] = q[k].argb;
+            }
+            rs.poly_offset_fill = q[k].units != 0.0f;
+            rs.poly_offset_units = q[k].units;
+            d.state = &rs;
+            d.indices = idx;
+            d.attr[0].type = 2; d.attr[0].size = 4; d.attr[0].stride = 16;
+            d.attr[0].data = (const uint8_t *)p4; d.attr[0].span = 64;
+            d.attr[3].type = 0; d.attr[3].size = 4; d.attr[3].stride = 4;
+            d.attr[3].data = (const uint8_t *)argb; d.attr[3].span = 16;
+            d.xf.mode = NV2A_GPU_XF_PROGRAM;
+            d.xf.program = (const uint32_t (*)[4])prog;
+            d.xf.program_start = 0;
+            d.xf.constants = (const float (*)[4])consts;
+            if (k == 4) {
+                clip.clip_x = 12; clip.clip_y = 12; clip.clip_w = 8; clip.clip_h = 8;
+                clip.width = clip.height = 20;
+            }
+            b->draw(k == 4 ? &clip : &s1, &d);
+            nv2a_gl_read_surface(0x1000, 0, 0, 64, 48, px);
+            if (px[15 * 64 + 15] != q[k].expect) {
+                printf("  quad %u: 0x%08X, expected 0x%08X\n", k, px[15 * 64 + 15], q[k].expect);
+                ok = 0;
+            }
+        }
+        check("w-buffered depth and its polygon offset", ok);
+        check("a draw stays inside the surface clip", px[25 * 64 + 30] == 0xFF0000FFu
+              && px[11 * 64 + 15] == 0xFF0000FFu && px[15 * 64 + 21] == 0xFF0000FFu);
+        c = clear_of(0xF0, 0xFF000000u, 0, 0, 64, 48);
+    }
+
+    {
         /* A 2-slot MOV program: MOV oPos, v0; MOV oD0, v3 (final). Attribute 3
          * is a D3DCOLOR array; without GL_EXT/ARB_vertex_array_bgra the bytes
          * arrive as B,G,R,A -> x,y,z,w and the back end swaps x and z in the
@@ -401,6 +556,40 @@ int main(void)
             printf("  inside 0x%08X (expected 0xFF0000FF) outside 0x%08X\n", px[25 * 64 + 30],
                    px[5 * 64 + 5]);
         check("vertex program with D3DCOLOR attribute (no BGRA ext)", ok);
+
+        {
+            /* The same program, the colour a packed 11:11:10 normal: every
+             * vertex decoded (as many indices as vertices), then a batch
+             * whose four vertices lie far apart in their array. */
+            static const uint32_t far_idx[4] = { 0, 70, 140, 210 };
+            static float fpos[211][3];
+            static uint32_t n11[211];
+            uint32_t v, pass, good = 0;
+            for (pass = 0; pass < 2; pass++) {
+                uint32_t step = pass ? 70 : 1, got;
+                memset(fpos, 0, sizeof fpos);
+                memset(n11, 0, sizeof n11);
+                for (v = 0; v < 4; v++) {
+                    memcpy(fpos[v * step], (const uint8_t *)pos + v * 12, 12);
+                    n11[v * step] = 1023u | (614u << 11);   /* 1, 0.6, 0 */
+                }
+                d.indices = pass ? far_idx : idx;
+                d.vertex_count = 3 * step + 1;
+                d.attr[0].data = (const uint8_t *)fpos; d.attr[0].span = sizeof fpos;
+                d.attr[3].type = 6; d.attr[3].size = 3; d.attr[3].stride = 4;
+                d.attr[3].data = (const uint8_t *)n11; d.attr[3].span = sizeof n11;
+                b->clear(&s2, NULL, &c);
+                b->draw(&s2, &d);
+                nv2a_gl_read_surface(0x9000, 0, 0, 64, 48, px);
+                got = px[25 * 64 + 30];
+                if ((got & 0xFFFF00FFu) == 0xFFFF0000u && ((got >> 8) & 0xFF) >= 152
+                    && ((got >> 8) & 0xFF) <= 154 && px[5 * 64 + 5] == 0xFF000000u)
+                    good++;
+                else
+                    printf("  pass %u inside 0x%08X (expected 0xFFFF9900)\n", pass, got);
+            }
+            check("packed 11:11:10 attribute, dense and sparse batches", good == 2);
+        }
     }
 
     {

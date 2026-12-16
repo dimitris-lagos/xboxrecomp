@@ -176,6 +176,10 @@ static Nv2aGpuClear make_clear(uint32_t flags, uint32_t argb,
     return c;
 }
 
+/* frame_times.c reports each flip to the host sampler, which the tests leave out. */
+void host_sampler_mark(uint32_t tag) { (void)tag; }
+void host_sampler_frame(double ms) { (void)ms; }
+
 int main(void)
 {
     const Nv2aGpuBackend *b;

@@ -849,6 +849,21 @@ uint32_t nv2a_vs11_translate_ex(const uint32_t (*program)[4], uint32_t slots,
         m[1].type = RT_CONST; m[1].num = info->c_conv + 1; m[1].swz = SWZ_XYZW; m[1].neg = 0;
         m[2] = temp_src(p, SWZ_XYZW);
         instr(&c, OP_MAD, &o, m, 3);                      /* xy: + P.w * c_conv1 */
+        if (c.flags & NV2A_VS11_GL_WDEPTH) {
+            d = temp_dst(p, 1);                           /* P.x is free from here */
+            m[0] = temp_src(p, swz_rep(3));
+            m[1].type = RT_CONST; m[1].num = info->c_conv + 1; m[1].swz = swz_rep(2); m[1].neg = 0;
+            instr(&c, OP_MAX, &d, m, 2);
+            m[0] = temp_src(p, swz_rep(0));
+            instr(&c, OP_RCP, &d, m, 1);
+            m[1].num = info->c_conv; m[1].swz = swz_rep(3);
+            m[2].type = RT_CONST; m[2].num = info->c_conv; m[2].swz = swz_rep(2); m[2].neg = 0;
+            instr(&c, OP_MAD, &d, m, 3);
+            o.mask = 4;
+            m[1] = temp_src(p, swz_rep(3));
+            instr(&c, OP_ADD, &o, m, 2);
+            goto w_out;
+        }
         /* Depth clamp (the NV2A's depth_clip off): z between 0 and w instead
          * of clipping on it. k = c[c_conv].w (1 clamp, 0 clip) mixes the two,
          * in P.x, free once oPos.xy is out:
@@ -879,6 +894,7 @@ uint32_t nv2a_vs11_translate_ex(const uint32_t (*program)[4], uint32_t slots,
             m[0] = temp_src(p, SWZ_XYZW);
             instr(&c, OP_MOV, &o, m, 1);                  /* oPos.z (c_conv1.z is 0) */
         }
+w_out:
         o.mask = 8;
         m[0] = temp_src(p, SWZ_XYZW);
         instr(&c, OP_MOV, &o, m, 1);                      /* oPos.w = P.w */

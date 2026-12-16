@@ -31,6 +31,7 @@ Start here when a title does not run. See [Step 6: Iterative Debugging](../pipel
 | `RECOMP_KERNEL_LOG_BUDGET=N` | 200 | Number of kernel-call log lines kept before the log goes quiet. | `kernel_bridge.c` |
 | `RECOMP_IRQL_TRACE` | off | Prints the first IRQL transitions; a lower from a level the raise did not set is a calling-convention bug. | `kernel_hal.c` |
 | `RECOMP_UNIMPL_TRAP=1` | off | Stops at the first untranslated instruction that is actually reached, instead of logging it. | `templates/new-game/src/recomp_manual.c` |
+| `RECOMP_LOG_ASYNC=0` | on where the host calls `recomp_log_async()` | The run log goes through a 1 MB memory queue and a writer thread, so a slow disk does not stop the thread that logs. `0` writes directly again. | `recomp_log.c` |
 | `RECOMP_STUB_LOG=1` | off | Prints each unresolved stub the first time it runs, with return address and `esp`. Read by the generated stubs file. | `tools/recomp/translator.py` |
 | `RECOMP_TRACE_BUDGET=N` | 400000 | Lines of the call trace kept; a larger file is better than a hole. | `recomp_trace.c` |
 | `RECOMP_TRACE_PROFILE=N` | 20000000 | Prints the call profile every N calls (and at exit). | `recomp_trace.c` |
@@ -112,6 +113,10 @@ The executor is itself opt-in: set `RECOMP_PB_EXEC=1` to execute the pushbuffer.
 | `RECOMP_VSH_DUMP` | off | Vertex-program constant traffic. | `nv2a_vsh_interp.c` |
 | `RECOMP_FRAME_TRACE` | off | Traces one frame in detail. | `nv2a_pb_exec.c` |
 | `RECOMP_FRAME_TRACE_METHODS` | off | With the above: every method of the traced frame, less the bulk uploads. | `nv2a_pb_exec.c` |
+| `RECOMP_FRAME_TIMES=<path>` | off | Writes every flip interval in ms, one per line, from any GPU back end (for percentiles in benchmarks). | `frame_times.c` |
+| `RECOMP_NV2A_GL_FBO=0` | on where the card has it | OpenGL back end: one pbuffer per render target, as cards without framebuffer objects get, instead of one framebuffer object each in a single context. | `nv2a_gl.c` |
+| `RECOMP_NV2A_GL_S3TC=0` | on where the card has it | OpenGL back end: decodes DXT textures on the CPU instead of handing them to the card compressed. | `nv2a_gl.c` |
+| `RECOMP_NV2A_GL_WDEPTH=0` | on | OpenGL back end: w-buffered draws keep the title's z / w as their depth instead of one computed from w. | `nv2a_gl.c` |
 | `RECOMP_TEX_STATE` | off | Texture state per report. | `nv2a_pb_exec.c` |
 | `RECOMP_TEX_DUMP=<prefix>` | off | Writes each distinct texture as a BMP, first use only. | `nv2a_pb_exec.c` |
 | `RECOMP_TEX_DUMP_EVERY=N` | 0 | Dumps every Nth texture bind instead. | `nv2a_pb_exec.c` |
@@ -160,7 +165,8 @@ See the [APU](../../src/apu/README.md) and [DirectSound](../../src/audio/README.
 | `RECOMP_APU_HWMIX` | auto | `auto`/`0`: the Xbox DSP (GP) does the effects (exact). `fx`: the GP stays off and the reverb is done by OpenAL EFX from the parameters the title gave the DSP (approximate, less CPU; needs an `OpenAL32.dll` with `ALC_EXT_EFX`, else the GP runs). `hw`: voices on OpenAL sources (preview). Launcher: Audio effects engine. | `apu_openal.c`, `apu_fx_stage.c` |
 | `RECOMP_APU_MIXDOWN_ALL` | on | `0` limits the mixdown. | `apu_dsp.c` |
 | `RECOMP_APU_DSP_ACK` | auto | DSP doorbell acknowledgement: `auto` derives it, `0`/`off` disables, or a list of addresses. | `apu_dsp.c` |
-| `RECOMP_AUDIO_BUF_COUNT`, `RECOMP_AUDIO_BUF_SAMPLES` | 6 x 512 (XAudio2), 4 x 512 (SDL2) | Device buffer count (2-8) and size in samples (128-4096). | `apu_sdl2.c`, `apu_xaudio2.c` |
+| `RECOMP_AUDIO_BACKEND` | XAudio2, waveOut where it is missing | `waveout` plays through waveOut instead of XAudio2 (Windows only). | `apu_xaudio2.c` |
+| `RECOMP_AUDIO_BUF_COUNT`, `RECOMP_AUDIO_BUF_SAMPLES` | 6 x 512 (XAudio2), 8 x 512 (waveOut), 4 x 512 (SDL2) | Device buffer count (2-8; waveOut 2-16) and size in samples (128-4096). | `apu_sdl2.c`, `apu_waveout.c`, `apu_xaudio2.c` |
 
 ## Input
 

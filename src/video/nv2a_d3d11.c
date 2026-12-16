@@ -43,12 +43,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include "nv2a_d3d11.h"
+#include "frame_times.h"
 #include "guest_dirty.h"
 #include "recomp_incident.h"
 #include "nv2a_vsh_hlsl.h"
 #include "nv2a_vsh_interp.h"
 #include "../platform/host_thread_name.h"
-#include "../platform/host_sampler.h"
 #include "../platform/recomp_log.h"    /* recomp_log_on: who reads the timing */
 #include "perf_overlay.h"
 #include "pvideo_scanout.h"            /* the PVIDEO register layout */
@@ -7141,8 +7141,6 @@ static void spike_log(void)
     ms = prev ? now - prev : 0.0;
     prev = now;
     frames++;
-    if (ms > 0.0 && frames > 30)
-        host_sampler_frame(ms);         /* RECOMP_SAMPLE's spike mode */
     if (ms > 0.0) {
         if (avg > 0.0 && ms > avg * 2.0 && ms > 8.0 && frames > 30)
             fprintf(stderr, "  [SPIKE] flip %u: %.1f ms (avg %.1f): draws %u, textures decoded %u"
@@ -7245,63 +7243,6 @@ static void spike_log(void)
     s_st.t_map_max = 0.0; s_st.t_map_line = 0;
 }
 
-/* RECOMP_FRAME_TIMES: the flip intervals, from the submit thread (one
- * producer) to ft_writer (one consumer). 64 K entries are six minutes at
- * 180 fps; the writer empties the ring every 200 ms. */
-#define FT_RING (1u << 16)
-static FILE *s_ft_file;
-static float s_ft_ring[FT_RING];
-static volatile LONG s_ft_w, s_ft_r, s_ft_lost;
-
-static void ft_put(float ms)
-{
-    LONG w = s_ft_w;
-    if ((ULONG)(w - InterlockedCompareExchange(&s_ft_r, 0, 0)) >= FT_RING) {
-        InterlockedIncrement(&s_ft_lost);   /* the writer is far behind */
-        return;
-    }
-    s_ft_ring[(ULONG)w & (FT_RING - 1)] = ms;
-    InterlockedExchange(&s_ft_w, w + 1);
-}
-
-static DWORD WINAPI ft_writer(LPVOID unused)
-{
-    LONG r = 0, lost = 0;
-    (void)unused;
-    host_thread_name(GetCurrentThread(), L"frame-times");
-    for (;;) {
-        LONG w, l;
-        Sleep(200);
-        w = InterlockedCompareExchange(&s_ft_w, 0, 0);
-        for (; r != w; r++)
-            fprintf(s_ft_file, "%.3f\n", s_ft_ring[(ULONG)r & (FT_RING - 1)]);
-        InterlockedExchange(&s_ft_r, r);
-        l = InterlockedCompareExchange(&s_ft_lost, 0, 0);
-        if (l != lost) {
-            fprintf(stderr, "  [NV2A-D3D11] RECOMP_FRAME_TIMES: %ld flip intervals not written"
-                            " (the file's writer fell behind)\n", (long)(l - lost));
-            lost = l;
-        }
-        fflush(s_ft_file);
-    }
-}
-
-static void ft_start(const char *path)
-{
-    HANDLE t;
-    s_ft_file = fopen(path, "w");
-    if (!s_ft_file)
-        return;
-    fprintf(s_ft_file, "# flip interval ms\n");
-    t = CreateThread(NULL, 0, ft_writer, NULL, 0, NULL);
-    if (!t) {
-        fclose(s_ft_file);
-        s_ft_file = NULL;
-        return;
-    }
-    CloseHandle(t);
-}
-
 static void be_flip_body(const Nv2aGpuSurface *front);
 
 /* The present path and the overlay draw on the context during a flip: the
@@ -7323,33 +7264,8 @@ static void be_flip_body(const Nv2aGpuSurface *front)
     if (largest < 0)
         largest = getenv("RECOMP_NV2A_D3D11_FRONT_LARGEST") != NULL;
     spike_log();
-    host_sampler_mark(1);              /* RECOMP_SAMPLE's timeline: a flip */
     s_frame++;
-    {
-        /* RECOMP_FRAME_TIMES=<file> (benchmarks): every flip interval in ms,
-         * one per line after a "# flip" header, for percentiles (99th, 1 %
-         * low) that the per-second [PERF] averages cannot give. The flip
-         * only stores the interval in a ring; a thread of its own writes
-         * the file five times a second (ft_writer). Writing it here, on the
-         * submit thread, put the disk in the frame: on a busy hard disk the
-         * flush every 32 flips took 30-45 ms. A killed process loses at most
-         * the last 200 ms. */
-        static int ft_init;
-        static double ft_prev;
-        double now;
-        if (!ft_init) {
-            const char *e = getenv("RECOMP_FRAME_TIMES");
-            ft_init = 1;
-            if (e && *e)
-                ft_start(e);
-        }
-        if (s_ft_file) {
-            now = qpc_ms();
-            if (ft_prev)
-                ft_put((float)(now - ft_prev));
-            ft_prev = now;
-        }
-    }
+    frame_times_flip();
     if (stats_on()) {
         static double prev;
         double now = qpc_ms();

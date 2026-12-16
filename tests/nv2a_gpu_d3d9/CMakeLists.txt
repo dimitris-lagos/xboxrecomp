@@ -8,7 +8,7 @@ if(NOT WIN32)
     message(FATAL_ERROR "nv2a_gpu_d3d9 needs Windows (D3D9 / WARP)")
 endif()
 add_executable(nv2a-gpu-d3d9-test nv2a_gpu_d3d9_test.c
-    ../../src/video/nv2a_d3d9.c ../../src/video/nv2a_d3d9_verts.c ../../src/video/nv2a_d3d9_vs11.c ../../src/video/nv2a_d3d9_ps11.c
+    ../../src/video/frame_times.c ../../src/video/nv2a_d3d9.c ../../src/video/nv2a_d3d9_verts.c ../../src/video/nv2a_d3d9_vs11.c ../../src/video/nv2a_d3d9_ps11.c
     ../../src/kernel/nv2a_vsh_interp.c ../../src/kernel/nv2a_combiner.c
     ../../src/kernel/guest_dirty.c)
 target_include_directories(nv2a-gpu-d3d9-test PRIVATE

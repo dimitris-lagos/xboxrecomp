@@ -18,6 +18,7 @@
 #include <string.h>
 #include <math.h>
 #include "nv2a_d3d9.h"
+#include "frame_times.h"
 #include "nv2a_combiner.h"   /* nv2a_rc_eval: stage 0 from the title's combiners */
 #include "nv2a_d3d9_vs11.h"  /* the title's vertex programs as vs_1_1 shaders */
 #include "guest_dirty.h"     /* which guest pages a vertex buffer copy may have missed */
@@ -1798,7 +1799,7 @@ static const D3D9TargetEntry *d3d9_bind_stage(const Nv2aGpuDraw *d, uint32_t i,
     return src;
 }
 
-static void nv2a_d3d9_draw_internal(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
+static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
 {
     if (s_need_reset) return;
     s_draw_count++;
@@ -1853,6 +1854,14 @@ static void nv2a_d3d9_draw_internal(const Nv2aGpuSurface *s, const Nv2aGpuDraw *
 
     IDirect3DDevice9_SetRenderTarget(s_device, 0, t->render_target);
     IDirect3DDevice9_SetDepthStencilSurface(s_device, t->depth_stencil);
+    /* The surface clip: a title draws a small view (a track map) whose
+     * geometry reaches past it. */
+    if (s->clip_w) {
+        RECT rc = { (LONG)s->clip_x, (LONG)s->clip_y, (LONG)(s->clip_x + s->clip_w),
+                    (LONG)(s->clip_y + s->clip_h) };
+        IDirect3DDevice9_SetScissorRect(s_device, &rc);
+        IDirect3DDevice9_SetRenderState(s_device, D3DRS_SCISSORTESTENABLE, TRUE);
+    }
     if (!vs)
         IDirect3DDevice9_SetFVF(s_device, D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1);
 
@@ -2103,6 +2112,13 @@ static void nv2a_d3d9_draw_internal(const Nv2aGpuSurface *s, const Nv2aGpuDraw *
     IDirect3DDevice9_EndScene(s_device);
 }
 
+static void nv2a_d3d9_draw_internal(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
+{
+    draw_in_clip(s, d);
+    if (s_device)
+        IDirect3DDevice9_SetRenderState(s_device, D3DRS_SCISSORTESTENABLE, FALSE);
+}
+
 /* RECOMP_NV2A_D3D9_DUMP=<folder>: the target a flip shows, written as
  * d3d9-<flip>-<va>.bmp, to tell an empty target from a frame that does not
  * reach the window. A diagnostic: off unless the variable is set. */
@@ -2152,6 +2168,7 @@ static void d3d9_dump_target(const D3D9TargetEntry *t, uint32_t flip)
 
 static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
 {
+    frame_times_flip();
     s_flip_count++;
     s_frame_no++;
 

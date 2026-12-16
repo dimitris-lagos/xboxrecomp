@@ -65,6 +65,12 @@ uint32_t nv2a_vs11_translate(const uint32_t (*program)[4], uint32_t slots,
  * c[c_conv + 1] as for D3D9 (an OpenGL target with row 0 at the bottom sets
  * c[c_conv].y = 2 scale_y / height and c[c_conv + 1].y = -1). */
 #define NV2A_VS11_GL_DEPTH 1u
+/* NV2A_VS11_GL_WDEPTH: a w-buffered draw (SET_CONTROL0 Z_PERSPECTIVE). The
+ * program's z is ignored; the depth is 1 - n / w, with n a near distance of
+ * the caller's choice and a polygon offset b given in units of w:
+ *   oPos.z = w - 2 n + 2 n b / max(w, n)
+ * from c[c_conv].z = -2 n, c[c_conv].w = 2 n b, c[c_conv + 1].z = n. */
+#define NV2A_VS11_GL_WDEPTH 2u
 uint32_t nv2a_vs11_translate_ex(const uint32_t (*program)[4], uint32_t slots,
                                 uint32_t start, uint32_t *tok, uint32_t cap,
                                 Nv2aVs11Info *info, uint32_t flags);
