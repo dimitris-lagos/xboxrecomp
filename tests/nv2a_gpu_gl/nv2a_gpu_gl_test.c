@@ -711,7 +711,7 @@ int main(void)
             check("tracked vertex arrays, drawn again and written in between", good == 8);
         }
         {
-            /* Batches kept whole (RECOMP_NV2A_GL_STATIC): two of one layout,
+            /* Batches kept whole: two of one layout,
              * each with vertices of its own, drawn frame after frame, each in
              * its own half; the vertices written half way. */
             static struct { float p[3]; uint32_t c; } vtx[8];

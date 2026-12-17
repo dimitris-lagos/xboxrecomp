@@ -108,7 +108,6 @@ extern ptrdiff_t xbox_GetMemoryOffset(void);
 #define WGL_CUBE_MAP_FACE_ARB       0x207C
 #define WGL_TEXTURE_CUBE_MAP_POSITIVE_X_ARB 0x207D
 #define GL_ARRAY_BUFFER_ARB         0x8892
-#define GL_ELEMENT_ARRAY_BUFFER_ARB 0x8893
 #define GL_STATIC_DRAW_ARB          0x88E4
 #define GL_PROGRAM_UNDER_NATIVE_LIMITS_ARB 0x88B6
 
@@ -174,7 +173,6 @@ static PFNGENOBJ    p_glGenBuffersARB;
 static PFNDELOBJ    p_glDeleteBuffersARB;
 static PFNBINDOBJ   p_glBindBufferARB;
 static PFNBUFFERDATA p_glBufferDataARB;
-static void (APIENTRY *p_glBufferSubDataARB)(GLenum, ptrdiff_t, ptrdiff_t, const void *);
 static int s_vbo;                       /* vertices kept in the card's buffers */
 static PFNFBOTEX    p_glFramebufferTexture2D;
 static PFNFBORB     p_glFramebufferRenderbuffer;
@@ -272,7 +270,7 @@ static struct {
     int      scissor;                   /* -1 unknown, 0 off, 1 the rectangle below */
     uint32_t sx, sy, sw, sh;
     int      vp_on;
-    GLuint   vp, vbo, ebo;
+    GLuint   vp, vbo;
     uint32_t arrays;                    /* vertex attribute arrays enabled */
     struct {
         const void *p;
@@ -481,13 +479,11 @@ static int gl_init(void)
     p_glDeleteBuffersARB = (PFNDELOBJ)wglGetProcAddress("glDeleteBuffersARB");
     p_glBindBufferARB = (PFNBINDOBJ)wglGetProcAddress("glBindBufferARB");
     p_glBufferDataARB = (PFNBUFFERDATA)wglGetProcAddress("glBufferDataARB");
-    *(PROC *)&p_glBufferSubDataARB = wglGetProcAddress("glBufferSubDataARB");
     {
         /* RECOMP_NV2A_GL_VBO=0: every draw's vertices from memory (comparison) */
         const char *e = getenv("RECOMP_NV2A_GL_VBO");
         s_vbo = !(e && e[0] == '0') && has_ext(ext, "GL_ARB_vertex_buffer_object")
-                && p_glGenBuffersARB && p_glDeleteBuffersARB && p_glBindBufferARB && p_glBufferDataARB
-                && p_glBufferSubDataARB;
+                && p_glGenBuffersARB && p_glDeleteBuffersARB && p_glBindBufferARB && p_glBufferDataARB;
     }
     ctx_forget();
     p_glBlendEquation = (PFNBLENDEQ)wglGetProcAddress("glBlendEquation");
@@ -2275,8 +2271,6 @@ typedef struct {
     uint32_t len[16];
     uint64_t sig[16];
     uint32_t epoch, frame, filled, rewrites, rest_until;
-    uint32_t id;                        /* new at every fill: what is in it */
-    uint32_t page, page_base, page_id;  /* its place in a shared page (number + 1, 0 none) */
 } GlVb;
 #define VB_CACHE 8192                   /* a power of two */
 #define VB_PROBE 8
@@ -2289,38 +2283,8 @@ static void vbo_bind(GLuint b)
     s_ctx.vbo = b;
 }
 
-/* ---- shared pages ---------------------------------------------------------
- *
- * A buffer of its own for every batch means new array pointers for every
- * draw, which the driver checks and sends again. A page holds many batches of
- * one vertex layout, each input (or interleaved group) in a region of
- * PAGE_VERTS vertices, so the pointers are the page's: a batch is a range of
- * vertex numbers, added to its kept indices, and draws that follow each other
- * in one page set nothing. */
-#define PAGE_VERTS 4096u
-#define PAGE_MAX 256
-#define PAGE_BYTES (24u << 20)          /* at most, in all pages */
-typedef struct {
-    struct {
-        uint32_t inputs, native, fmt[16], group[16], rel[16];
-    } key;                              /* the layout */
-    GLuint   buf;
-    uint32_t at[16], region[16], bytes; /* each input's array, each group's region */
-    uint32_t used, live;                /* vertices handed out; batches in it */
-} GlPage;
-static GlPage s_page[PAGE_MAX];
-static uint32_t s_npage, s_page_bytes;
-
-static void page_release(GlVb *e)
-{
-    if (e->page && !--s_page[e->page - 1].live)
-        s_page[e->page - 1].used = 0;
-    e->page = e->page_id = 0;
-}
-
 static void vb_drop(GlVb *e)
 {
-    page_release(e);
     if (!e->buf)
         return;
     if (s_ctx.vbo == e->buf)
@@ -2435,124 +2399,11 @@ static int vb_fill(GlVb *e, const Nv2aGpuDraw *d)
     s_vb_uploads++;
     s_geom_bytes += total;
     e->filled = s_frame_no;
-    {
-        static uint32_t ids;
-        e->id = ++ids;
-    }
     return 1;
 }
 
-/* The batch's page, its vertices in it; NULL when it does not fit one. The
- * guest's bytes are those vb_fill watched and vb_get found unchanged. */
-static const GlPage *page_get(GlVb *e, const Nv2aGpuDraw *d)
-{
-    static uint8_t *tmp;
-    static uint32_t cap;
-    GlPage want, *pg = NULL;
-    uint32_t i, g, n, total = 0;
-
-    if (e->page && e->page_id == e->id) {
-        vbo_bind(s_page[e->page - 1].buf);
-        return &s_page[e->page - 1];
-    }
-    if (e->count > PAGE_VERTS)
-        return NULL;
-    memset(&want, 0, sizeof want);
-    want.key.inputs = e->inputs;
-    want.key.native = e->native;
-    for (i = 0; i < 16; i++) {
-        const Nv2aGpuAttr *at = &d->attr[i];
-        if (!(e->inputs & (1u << i)))
-            continue;
-        want.key.fmt[i] = e->fmt[i];
-        if (!(e->native & (1u << i))) {
-            want.key.group[i] = 16u + i;        /* decoded: a region of its own */
-            want.at[i] = total;
-            total += 16u * PAGE_VERTS;
-            continue;
-        }
-        for (g = 0; at->data < e->lo[g] || at->data + at->span > e->lo[g] + e->len[g]; g++)
-            ;
-        want.key.group[i] = g;
-        want.key.rel[i] = (uint32_t)(at->data - e->lo[g]);
-        if (want.key.rel[i] >= at->stride)
-            return NULL;
-        for (n = 0; n < i; n++)
-            if ((e->native & (1u << n)) && want.key.group[n] == g)
-                break;
-        if (n < i) {
-            if (d->attr[n].stride != at->stride)
-                return NULL;
-        } else {
-            want.region[g] = total;
-            total += at->stride * PAGE_VERTS;
-        }
-        want.at[i] = want.region[g] + want.key.rel[i];
-    }
-    if (!e->page) {
-        for (n = 0; n < s_npage && !pg; n++)
-            if (s_page[n].used + e->count <= PAGE_VERTS
-                && !memcmp(&s_page[n].key, &want.key, sizeof want.key))
-                pg = &s_page[n];
-        if (!pg) {
-            for (n = 0; n < s_npage && s_page[n].live; n++)
-                ;
-            if (n == PAGE_MAX)
-                return NULL;
-            pg = &s_page[n];
-            if (s_page_bytes - pg->bytes + total > PAGE_BYTES)
-                return NULL;
-            if (n == s_npage) {
-                s_npage++;
-                p_glGenBuffersARB(1, &want.buf);
-            } else {
-                want.buf = pg->buf;
-                memset(s_ctx.ptr, 0, sizeof s_ctx.ptr);
-            }
-            s_page_bytes += total - pg->bytes;
-            want.bytes = total;
-            *pg = want;
-            vbo_bind(pg->buf);
-            p_glBufferDataARB(GL_ARRAY_BUFFER_ARB, (ptrdiff_t)total, NULL, GL_STATIC_DRAW_ARB);
-        }
-        e->page = (uint32_t)(pg - s_page) + 1;
-        e->page_base = pg->used;
-        pg->used += e->count;
-        pg->live++;
-    }
-    pg = &s_page[e->page - 1];
-    vbo_bind(pg->buf);
-    n = 16u * e->count;
-    if (n > cap) {
-        uint8_t *q = (uint8_t *)_aligned_realloc(tmp, n, 16);
-        if (!q)
-            return NULL;
-        tmp = q;
-        cap = n;
-    }
-    for (i = 0, g = 0; i < 16; i++) {
-        const Nv2aGpuAttr *at = &d->attr[i];
-        if (!(e->inputs & (1u << i)))
-            continue;
-        if (!(e->native & (1u << i))) {
-            for (n = 0; n < e->count; n++)
-                pack_one(at, n, (float *)(tmp + 16u * n));
-            p_glBufferSubDataARB(GL_ARRAY_BUFFER_ARB, (ptrdiff_t)(pg->at[i] + 16u * e->page_base),
-                                 (ptrdiff_t)(16u * e->count), tmp);
-        } else if (!(g & (1u << pg->key.group[i]))) {
-            const uint32_t k = pg->key.group[i], size = at->stride * e->count;
-            g |= 1u << k;
-            p_glBufferSubDataARB(GL_ARRAY_BUFFER_ARB,
-                                 (ptrdiff_t)(pg->region[k] + at->stride * e->page_base),
-                                 (ptrdiff_t)(e->len[k] < size ? e->len[k] : size), e->lo[k]);
-        }
-    }
-    e->page_id = e->id;
-    return pg;
-}
-
 /* The buffer holding the draw's inputs, bound; NULL: draw from memory. */
-static GlVb *vb_get(const Nv2aGpuDraw *d, uint32_t inputs, uint32_t native)
+static const GlVb *vb_get(const Nv2aGpuDraw *d, uint32_t inputs, uint32_t native)
 {
     const uint8_t *data[16] = { 0 };
     uint32_t fmt[16] = { 0 }, h = 2166136261u, i, g, ep;
@@ -2683,167 +2534,6 @@ static uint32_t build_indices(const Nv2aGpuDraw *d, const void **out, GLenum *ty
     return c;
 }
 
-/* ---- batches kept whole ----------------------------------------------------
- *
- * Vertices in the card's memory still leave each draw its indices: narrowed
- * to 16 bits here, then copied into the command stream by the driver. A batch
- * seen again (the same vertex buffer, the same indices) is kept. How it is
- * drawn then, RECOMP_NV2A_GL_STATIC:
- *   0  indices built for every draw (nothing kept)
- *   1  the kept 16-bit indices, from memory
- *   2  the kept indices in an element buffer
- *   3  the kept indices over pages shared by the batches of one layout: draws
- *      that follow each other in a page set no pointers
- * (Display lists were tried: wrong pictures on one driver, hitches of up to
- * 1.6 s while they were built, ten times the cost of a draw.)
- * "cycle" goes through them, two seconds each, and reports the cost of each
- * every 20 s, so that one run on a machine compares them in the same scene.
- * It adds two phases that tell what the card itself costs: 4 is 0 with every
- * draw cut to one pixel (no filling), 5 is 0 without the draw call. */
-#define MESH_CACHE 8192                 /* a power of two */
-#define MESH_PROBE 8
-typedef struct {
-    uint32_t vb, n, first, prim;        /* the key: GlVb.id, index count, first, primitive */
-    uint32_t *raw;                      /* and the indices as they came; */
-    uint16_t *i16;                      /* then those of the draw, from 0 */
-    uint16_t *paged;                    /* with page_base added */
-    uint32_t count, tris, frame, seen;
-    GLenum   mode;
-    GLuint   ebo;
-} GlMesh;
-static GlMesh *s_mesh;
-static uint32_t s_mesh_made;
-static int s_static_mode = -1, s_static_cycle;
-static struct { uint64_t ticks; uint32_t timed, draws, kept, flips; double ms; } s_static_cost[6];
-
-static void ebo_bind(GLuint b)
-{
-    if (s_ctx.ebo != b)
-        p_glBindBufferARB(GL_ELEMENT_ARRAY_BUFFER_ARB, b);
-    s_ctx.ebo = b;
-}
-
-static void static_config(void)
-{
-    const char *e = getenv("RECOMP_NV2A_GL_STATIC");
-    s_static_cycle = e && !strcmp(e, "cycle");
-    s_static_mode = s_static_cycle || !e ? 0 : atoi(e);
-    if (s_static_mode < 0 || s_static_mode > 3)
-        s_static_mode = 0;
-    if (s_static_mode || s_static_cycle)
-        fprintf(stderr, "  [NV2A-GL] kept batches: %s\n", s_static_cycle ? "every way in turn" : e);
-}
-
-/* Once a flip: the way's turn, and the report at the end of a round. */
-static void static_flip(void)
-{
-    static const uint8_t order[10] = { 0, 1, 2, 3, 0, 1, 2, 3, 4, 5 };
-    static uint64_t last, t0, round;
-    uint64_t now, slot;
-    LARGE_INTEGER f;
-    int i;
-
-    if (s_static_mode < 0)
-        static_config();
-    if (!s_static_cycle)
-        return;
-    QueryPerformanceFrequency(&f);
-    now = glc_now();
-    if (!t0)
-        t0 = last = now;
-    s_static_cost[s_static_mode].ms += (double)(now - last) * 1e3 / (double)f.QuadPart;
-    s_static_cost[s_static_mode].flips++;
-    last = now;
-    slot = (now - t0) / (2ull * (uint64_t)f.QuadPart);
-    s_static_mode = order[slot % 10];
-    if (slot / 10 == round)
-        return;
-    round = slot / 10;
-    fprintf(stderr, "  [NV2A-GL] 20 s by way (flips/s, draws a flip, us a draw):");
-    for (i = 0; i < 6; i++) {
-        static const char *const name[6] = { "as before", "kept indices", "element buffers",
-            "shared pages", "one pixel", "no draw call" };
-        fprintf(stderr, "%s %s %.1f %u %.1f", i ? "," : "", name[i],
-                s_static_cost[i].ms > 0.0 ? s_static_cost[i].flips * 1000.0 / s_static_cost[i].ms : 0.0,
-                s_static_cost[i].flips ? s_static_cost[i].draws / s_static_cost[i].flips : 0,
-                s_static_cost[i].timed ? (double)s_static_cost[i].ticks * 1e6 / (double)f.QuadPart
-                                             / s_static_cost[i].timed : 0.0);
-    }
-    fprintf(stderr, "; kept draws %u, batches made %u, %u pages of %u KB\n", s_static_cost[1].kept
-            + s_static_cost[2].kept + s_static_cost[3].kept, s_mesh_made, s_npage, s_page_bytes >> 10);
-    memset(s_static_cost, 0, sizeof s_static_cost);
-    s_mesh_made = 0;
-}
-
-static void mesh_drop(GlMesh *m)
-{
-    if (m->ebo) {
-        if (s_ctx.ebo == m->ebo)
-            ebo_bind(0);
-        p_glDeleteBuffersARB(1, &m->ebo);
-    }
-    free(m->paged);
-    free(m->raw);
-    memset(m, 0, sizeof *m);
-}
-
-/* The draw's batch, when it has been seen before; NULL: build its indices. */
-static GlMesh *mesh_get(const Nv2aGpuDraw *d, const GlVb *vb)
-{
-    const uint32_t n = d->index_count;
-    uint32_t h, i;
-    GlMesh *victim = NULL;
-
-    if (!n || n > 65536 || d->vertex_count > 65536)
-        return NULL;
-    if (!s_mesh && !(s_mesh = (GlMesh *)calloc(MESH_CACHE, sizeof *s_mesh)))
-        return NULL;
-    h = (vb->id * 2654435761u) ^ (n * 40503u) ^ (d->indices[n / 2] * 16777619u) ^ d->indices[n - 1];
-    h ^= h >> 15;
-    for (i = 0; i < MESH_PROBE; i++) {
-        GlMesh *m = &s_mesh[(h + i) & (MESH_CACHE - 1)];
-        if (m->vb == vb->id && m->n == n && m->first == d->first && m->prim == d->primitive
-            && !memcmp(m->raw, d->indices, n * 4u)) {
-            if (m->frame != s_frame_no)
-                m->seen++;
-            m->frame = s_frame_no;
-            return m;
-        }
-        if (!victim || (victim->vb && (!m->vb || m->frame < victim->frame)))
-            victim = m;
-    }
-    if (victim->vb && victim->frame == s_frame_no)
-        return NULL;                            /* every slot in use by this frame */
-    {
-        const void *idx = NULL;
-        GLenum type = 0, mode = 0;
-        const uint32_t tris = s_tris;
-        uint32_t c = build_indices(d, &idx, &type, &mode);
-        const uint32_t made = s_tris - tris;
-
-        s_tris = tris;
-        if (!c || type != GL_UNSIGNED_SHORT)
-            return NULL;
-        mesh_drop(victim);
-        victim->raw = (uint32_t *)malloc(n * 4u + c * 2u);
-        if (!victim->raw)
-            return NULL;
-        victim->i16 = (uint16_t *)(victim->raw + n);
-        memcpy(victim->raw, d->indices, n * 4u);
-        memcpy(victim->i16, idx, c * 2u);
-        victim->vb = vb->id;
-        victim->n = n;
-        victim->first = d->first;
-        victim->prim = d->primitive;
-        victim->count = c;
-        victim->tris = made;
-        victim->mode = mode;
-        victim->frame = s_frame_no;
-        s_mesh_made++;
-    }
-    return victim;
-}
-
 /* A local of the bound vertex program, sent when it is not what it holds. */
 static void vp_local(GlVp *vp, uint32_t i, const float *v)
 {
@@ -2893,60 +2583,24 @@ static int draw_vp(const Nv2aGpuDraw *d, const Nv2aGpuSurface *s, const GlTarget
 {
     GlVp *vp;
     const void *idx = NULL;
-    GlVb *vb;
-    const GlPage *page = NULL;
-    GlMesh *mesh = NULL;
+    const GlVb *vb;
     GLenum itype = 0, mode = 0;
     uint32_t n, i, k, native, konst, arrays = 0;
-    const uint64_t t0 = s_part_on ? glc_now() : 0;
-    int way;
     float *v = NULL, sx, sy, zmax;
     GLfloat cv[4];
 
     if (d->xf.mode != NV2A_GPU_XF_PROGRAM || !d->xf.program || (vp = vp_get(d)) == NULL)
         return 0;
-    if (s_static_mode < 0)
-        static_config();
-    way = s_static_mode > 3 ? 0 : s_static_mode;
+    n = build_indices(d, &idx, &itype, &mode);
+    if (!n)
+        return 1;                               /* nothing drawn either way */
     native = native_inputs(d, vp->info.inputs);
     if (bgra_inputs(d) != vp->bgra)
         return 0;                               /* colours swapped differently: CPU path */
     for (i = 0, konst = 0; i < 16; i++)
         if ((vp->info.inputs & (1u << i)) && !d->attr[i].data)
             konst |= 1u << i;
-    vb = d->index_count ? vb_get(d, vp->info.inputs & ~konst, native) : NULL;
-    if (vb && way)
-        mesh = mesh_get(d, vb);
-    if (mesh) {
-        n = mesh->count;
-        idx = mesh->i16;
-        itype = GL_UNSIGNED_SHORT;
-        mode = mesh->mode;
-        s_tris += mesh->tris;
-        /* a page or a buffer only for a batch that has stood for a while */
-        if (way > 1 && mesh->seen < 4)
-            way = 1;
-        if (way == 3) {
-            page = page_get(vb, d);
-            if (page && !mesh->paged) {
-                mesh->paged = (uint16_t *)malloc(n * 2u);
-                for (i = 0; mesh->paged && i < n; i++)
-                    mesh->paged[i] = (uint16_t)(mesh->i16[i] + vb->page_base);
-            }
-            if (page && mesh->paged) {
-                idx = mesh->paged;
-            } else {
-                page = NULL;
-                way = 1;
-                vbo_bind(vb->buf);
-            }
-        }
-    } else {
-        way = 0;
-        n = build_indices(d, &idx, &itype, &mode);
-        if (!n)
-            return 1;                           /* nothing drawn either way */
-    }
+    vb = vb_get(d, vp->info.inputs & ~konst, native);
     if (!vb) {
         if (s_vbo)
             vbo_bind(0);
@@ -3001,13 +2655,13 @@ static int draw_vp(const Nv2aGpuDraw *d, const Nv2aGpuSurface *s, const GlTarget
                      : at->type == 4 || at->type == 0 ? GL_UNSIGNED_BYTE : GL_SHORT;
                 array_at(i, at->type == 0 && s_attr_bgra ? GL_BGRA : (GLint)at->size, ty,
                          at->type == 0 || at->type == 1 || at->type == 4, (GLsizei)at->stride,
-                         vb ? (const uint8_t *)0 + (page ? page->at[i] : vb->at[i]) : at->data);
+                         vb ? (const uint8_t *)0 + vb->at[i] : at->data);
                 arrays |= 1u << i;
             } else if (konst & (1u << i)) {
                 p_glVertexAttrib4fvARB(i, at->current);  /* every vertex reads it */
             } else {
                 array_at(i, 4, GL_FLOAT, 0, 16,
-                         vb ? (const void *)((const uint8_t *)0 + (page ? page->at[i] : vb->at[i]))
+                         vb ? (const void *)((const uint8_t *)0 + vb->at[i])
                             : (const void *)(v + 4 * (size_t)d->vertex_count * k));
                 arrays |= 1u << i;
                 k++;
@@ -3016,39 +2670,20 @@ static int draw_vp(const Nv2aGpuDraw *d, const Nv2aGpuSurface *s, const GlTarget
     arrays_set(arrays);
     if (s_nvemu)
         nvemu_begin();
-    if (way == 2) {
-        if (!mesh->ebo) {
-            p_glGenBuffersARB(1, &mesh->ebo);
-            ebo_bind(mesh->ebo);
-            p_glBufferDataARB(GL_ELEMENT_ARRAY_BUFFER_ARB, (ptrdiff_t)(n * 2u), idx, GL_STATIC_DRAW_ARB);
-        }
-        ebo_bind(mesh->ebo);
-        idx = NULL;
-    } else if (s_ctx.ebo) {
-        ebo_bind(0);
-    }
     part_done(PART_PROGRAM);
     {
         GLC_BEGIN_DRAW();
-        if (s_perf_phase == 1 || s_static_mode == 4)
+        if (s_perf_phase == 1)
             scissor_on(0, 0, 1, 1);
-        if (s_perf_phase != 2 && s_static_mode != 5) {
+        if (s_perf_phase != 2) {
             if (p_glDrawRangeElements)
-                p_glDrawRangeElements(mode, page ? vb->page_base : 0,
-                                      (page ? vb->page_base : 0) + d->vertex_count - 1, (GLsizei)n,
-                                      itype, idx);
+                p_glDrawRangeElements(mode, 0, d->vertex_count - 1, (GLsizei)n, itype, idx);
             else
                 glDrawElements(mode, (GLsizei)n, itype, idx);
         }
         GLC_END_DRAW();
     }
     part_done(PART_DRIVER);
-    s_static_cost[s_static_mode].draws++;
-    s_static_cost[s_static_mode].kept += way != 0;
-    if (t0) {
-        s_static_cost[s_static_mode].ticks += glc_now() - t0;
-        s_static_cost[s_static_mode].timed++;
-    }
     s_vp_draws++;
     return 1;
 }
@@ -4599,7 +4234,6 @@ static void gl_flip(const Nv2aGpuSurface *front)
     frame_times_flip();
     s_flips++;
     perf_phase_update();
-    static_flip();
     if (s_perf_phase >= 0)
         s_perf_flips[s_perf_phase]++;
     s_frame_no++;
