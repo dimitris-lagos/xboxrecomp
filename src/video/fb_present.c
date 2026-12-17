@@ -660,6 +660,10 @@ static DWORD WINAPI fb_thread(LPVOID unused)
     nv2a_d3d9_set_window(hwnd);
     nv2a_gl_set_window(hwnd);
 
+    /* On one busy processor a key waits for this thread's turn, up to a
+     * tenth of a second, and a release that comes late is a longer press.
+     * With the GPU presenting it only passes messages on. */
+    int above = 0;
     while (InterlockedCompareExchange(&s_fb_running, 1, 1)) {
         MSG msg;
         int paced = 0;
@@ -669,6 +673,9 @@ static DWORD WINAPI fb_thread(LPVOID unused)
         }
         if (nv2a_d3d11_presenting() || nv2a_d3d9_presenting() || nv2a_gl_presenting()) {
             /* The GPU back end presents straight into this window. */
+            if (!above)
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+            above = 1;
         } else if (s_rgb && fb_copy_presented_frame(s_rgb)) {
             /* A finished frame, published by the flip. Copied into s_rgb so
              * the dump path and GDI see one consistent image even if the

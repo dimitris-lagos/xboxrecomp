@@ -29,12 +29,17 @@
 static volatile unsigned char s_key_down[256];
 static volatile long s_key_presses[256];       /* xbox_FramebufferKeyPresses */
 
+void (*volatile xbox_InputOnKey)(void);
+
 void xbox_InputKeySet(int vk, int down)
 {
     if ((unsigned)vk < 256) {
+        const int was = s_key_down[vk];
         if (down && !s_key_down[vk])
             s_key_presses[vk]++;
         s_key_down[vk] = down ? 1 : 0;
+        if (xbox_InputOnKey && was != (down ? 1 : 0))
+            xbox_InputOnKey();
     }
 }
 

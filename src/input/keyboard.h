@@ -87,6 +87,8 @@ extern "C" {
 /* Record a key as held (down != 0) or released. vk outside 0..255 is
  * ignored. */
 void xbox_InputKeySet(int vk, int down);
+/* Called after a key went up or down, by the thread that recorded it. */
+extern void (*volatile xbox_InputOnKey)(void);
 /* Release every key (focus lost). */
 void xbox_InputKeysClear(void);
 

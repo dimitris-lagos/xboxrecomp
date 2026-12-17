@@ -57,6 +57,8 @@ static void keyboard_merge(XBOX_INPUT_STATE *pState)
 #include <xinput.h>
 #include <stdio.h>
 #include "pad_host.h"
+#include "input_latch.h"
+#include "keyboard.h"
 #pragma comment(lib, "xinput.lib")
 
 static BOOL  g_controller_connected[XBOX_MAX_CONTROLLERS] = { FALSE };
@@ -165,6 +167,69 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
         mkb_merge(dwPort, pState);
 
     return ERROR_SUCCESS;
+}
+
+/* ---- presses counted for a title that looks once a frame (input_latch.h) --- */
+
+static SRWLOCK s_latch_lock = SRWLOCK_INIT;
+static InputLatch s_latch;
+static volatile LONG s_latch_on;        /* 0 not asked yet, 1 counting, -1 not possible */
+
+void xbox_InputLatchEvent(void)
+{
+    XBOX_INPUT_STATE st;
+    if (s_latch_on != 1)
+        return;
+    AcquireSRWLockExclusive(&s_latch_lock);
+    if (xbox_InputGetState(0, &st) == ERROR_SUCCESS)
+        xbox_InputLatch_Feed(&s_latch, &st.Gamepad);
+    ReleaseSRWLockExclusive(&s_latch_lock);
+}
+
+int xbox_InputLatchRead(XBOX_GAMEPAD *g)
+{
+    XBOX_INPUT_STATE st;
+    int ok;
+
+    if (!s_latch_on) {
+        /* A script or a recording drives the report the title gets; the
+         * mouse's movement is taken by whoever asks for it. */
+        static const char *const other[] = { "RECOMP_PAD_PRESS", "RECOMP_PAD_SCRIPT", "RECOMP_PAD_LIVE",
+                                             "RECOMP_PAD_MOVIE", "RECOMP_PAD_SYNC", "RECOMP_KEY_SCRIPT" };
+        const char *v = getenv("RECOMP_INPUT_LATCH");
+        LONG on = v && v[0] == '0' ? -1 : 1;
+        size_t i;
+        for (i = 0; i < sizeof other / sizeof other[0]; i++) {
+            const char *o = getenv(other[i]);
+            if (o && *o)
+                on = -1;
+        }
+        if (mkb_enabled())
+            on = -1;
+        xbox_InputOnKey = xbox_InputLatchEvent;
+        InterlockedExchange(&s_latch_on, on);
+        fprintf(stderr, "  [INPUT] %s\n", on == 1 ? "every press is shown to the title once"
+                                                   : "the title sees the pad's reports as they are");
+    }
+    if (s_latch_on != 1)
+        return 0;
+    AcquireSRWLockExclusive(&s_latch_lock);
+    ok = xbox_InputGetState(0, &st) == ERROR_SUCCESS;
+    if (ok) {
+        static int trace = -1;
+        const uint16_t was = s_latch.shown;
+        xbox_InputLatch_Show(&s_latch, &st.Gamepad);
+        *g = st.Gamepad;
+        if (trace < 0) {
+            const char *v = getenv("RECOMP_KEY_TRACE");
+            trace = v && *v && *v != '0';
+        }
+        /* bits: the digital buttons, then the analog ones from A */
+        if (trace && (s_latch.shown & ~was))
+            fprintf(stderr, "  [INPUT] the title sees a press: %04X\n", (unsigned)(s_latch.shown & ~was));
+    }
+    ReleaseSRWLockExclusive(&s_latch_lock);
+    return ok;
 }
 
 DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
@@ -437,6 +502,17 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
     pCaps->Flags   = 0;
     SDL_UnlockJoysticks();
     return ERROR_SUCCESS;
+}
+
+#include "input_latch.h"
+
+/* The press counter is fed by the Windows pad thread and window only. */
+void xbox_InputLatchEvent(void) {}
+
+int xbox_InputLatchRead(XBOX_GAMEPAD *g)
+{
+    (void)g;
+    return 0;
 }
 
 #endif /* _WIN32 */

@@ -7,6 +7,7 @@
  * under a lock, so a guest thread asking for a pad never touches SDL.
  */
 #include "pad_host.h"
+#include "input_latch.h"
 
 #include <windows.h>
 #include <xinput.h>
@@ -71,12 +72,14 @@ static void fill_directions(InputRaw *r)
 static void publish(int port, int connected, const InputRaw *raw, const char *name)
 {
     PadSlot *s = &s_slot[port];
-    int cap = -1, i;
+    int cap = -1, i, changed = 0;
 
     AcquireSRWLockExclusive(&s_lock);
     if (connected) {
-        if (!s->connected || memcmp(&s->raw, raw, sizeof *raw))
+        if (!s->connected || memcmp(&s->raw, raw, sizeof *raw)) {
             s->packet++;
+            changed = 1;
+        }
         s->raw = *raw;
         if (name)
             snprintf(s->name, sizeof s->name, "%s", name);
@@ -96,6 +99,8 @@ static void publish(int port, int connected, const InputRaw *raw, const char *na
             s_cap_source = cap;
     }
     ReleaseSRWLockExclusive(&s_lock);
+    if (changed && port == 0)
+        xbox_InputLatchEvent();
 }
 
 static int take_rumble(int port, unsigned short *lo, unsigned short *hi)
