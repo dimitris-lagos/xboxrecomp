@@ -300,6 +300,7 @@ static void ctx_forget_textures(void)
 {
     memset(s_ctx.target, 0, sizeof s_ctx.target);
     memset(s_ctx.tex, 0, sizeof s_ctx.tex);
+    s_ctx.stages_gen = 0;
 }
 
 static void unit_set(int i)
@@ -825,12 +826,14 @@ static int target_draw_on(GlTarget *t)
         p_wglReleaseTexImageARB(t->pb, WGL_FRONT_LEFT_ARB);
         GLC_END(GLC_RELEASE);
         t->bound = 0;
+        s_ctx.stages_gen = 0;                   /* a stage may have shown it */
     }
     if (t->cube && t->cube->bound) {
         GLC_BEGIN();
         p_wglReleaseTexImageARB(t->pb, WGL_FRONT_LEFT_ARB);
         GLC_END(GLC_RELEASE);
         t->cube->bound = 0;
+        s_ctx.stages_gen = 0;
     }
     if (t->cube && t->cube->face != (int)t->face) {
         const int attr[3] = { WGL_CUBE_MAP_FACE_ARB,
@@ -1030,6 +1033,7 @@ static void cube_faces_from_targets(const Nv2aGpuTexture *tx, GlTex *e, const Gl
             if (t->bound) {
                 p_wglReleaseTexImageARB(t->pb, WGL_FRONT_LEFT_ARB);
                 t->bound = 0;
+                s_ctx.stages_gen = 0;
             }
             if (s_fbo)
                 p_glBindFramebuffer(FBO_FRAMEBUFFER, t->fbo);
@@ -2979,6 +2983,27 @@ static int s_nvrc_have;
 static Nv2aCombiner s_nvrc_set;         /* what the combiners hold, while s_nvrc_ok */
 static int s_nvrc_ok;
 static uint32_t s_nvrc_full, s_nvrc_const;  /* set-ups: whole, constants only */
+/* What was last sent for each piece of the set-up (value | RC_SENT; 0 is
+ * unknown). Most set-ups of a title share most of their inputs and outputs,
+ * and each piece is a driver call. RECOMP_NV2A_GL_NVRC_DIFF=0 sends all. */
+#define RC_SENT (1ull << 32)
+static struct {
+    uint64_t in[8][2][4], out[8][2], c0[8], c1[8], fin[7], fc0, fc1, num, sum_clamp;
+} s_rc_sent;
+static uint32_t s_rc_calls, s_rc_skipped, s_stage_reuse;
+static int s_rc_diff = -1;
+
+/* 1 when the piece has to be sent. */
+static int rc_changed(uint64_t *slot, uint32_t v)
+{
+    if (*slot == (v | RC_SENT) && s_rc_diff) {
+        s_rc_skipped++;
+        return 0;
+    }
+    *slot = v | RC_SENT;
+    s_rc_calls++;
+    return 1;
+}
 
 static void nvrc_load(const char *ext)
 {
@@ -3117,6 +3142,11 @@ static void nvrc_in(GLenum stage, GLenum portion, GLenum var, uint32_t byte)
 {
     int alpha_bit = (byte & 0x10) != 0;
     GLenum reg = nvrc_reg(byte & 0xF, 0);
+
+    if (!rc_changed(&s_rc_sent.in[stage - GL_COMBINER0_NV][portion == GL_ALPHA]
+                                 [var - GL_VARIABLE_A_NV], byte))
+        return;
+    {
     GLenum usage = portion == GL_ALPHA ? (alpha_bit ? GL_ALPHA : GL_BLUE)
                                        : (alpha_bit ? GL_ALPHA : GL_RGB);
     if (reg == GL_FOG && usage == GL_ALPHA) {
@@ -3130,6 +3160,7 @@ static void nvrc_in(GLenum stage, GLenum portion, GLenum var, uint32_t byte)
     }
     p_glCombinerInputNV(stage, portion, var, reg,
                         GL_UNSIGNED_IDENTITY_NV + ((byte >> 5) & 7), usage);
+    }
 }
 
 static GLenum nvrc_out(uint32_t r)
@@ -3152,6 +3183,8 @@ static void nvrc_output(GLenum stage, GLenum portion, uint32_t ocw)
     GLenum scale = GL_NONE, bias = GL_NONE;
     GLboolean abdot = portion == GL_RGB && (fl & 2), cddot = portion == GL_RGB && (fl & 1);
 
+    if (!rc_changed(&s_rc_sent.out[stage - GL_COMBINER0_NV][portion == GL_ALPHA], ocw))
+        return;
     switch (fl & 0x38) {
     case 0x08: bias = GL_BIAS_BY_NEGATIVE_ONE_HALF_NV; break;
     case 0x10: scale = GL_SCALE_BY_TWO_NV; break;
@@ -3176,7 +3209,7 @@ static void nvrc_output(GLenum stage, GLenum portion, uint32_t ocw)
                          (fl & 4) ? GL_TRUE : GL_FALSE);
 }
 
-static void nvrc_final_in(GLenum var, uint32_t byte)
+static void nvrc_final_send(GLenum var, uint32_t byte)
 {
     int where = var <= GL_VARIABLE_A_NV + 3 ? 1 : 2;
     int alpha_bit = (byte & 0x10) != 0;
@@ -3201,6 +3234,24 @@ static void nvrc_final_in(GLenum var, uint32_t byte)
     }
     p_glFinalCombinerInputNV(var, reg, map ? GL_UNSIGNED_INVERT_NV : GL_UNSIGNED_IDENTITY_NV,
                              usage);
+}
+
+static int rc_final_slot(GLenum var)
+{
+    return var >= GL_VARIABLE_E_NV ? 4 + (int)(var - GL_VARIABLE_E_NV) : (int)(var - GL_VARIABLE_A_NV);
+}
+
+static void nvrc_final_in(GLenum var, uint32_t byte)
+{
+    if (rc_changed(&s_rc_sent.fin[rc_final_slot(var)], byte))
+        nvrc_final_send(var, byte);
+}
+
+/* The set-up without a final combiner; a tag no byte value has. */
+static void nvrc_final_plain(GLenum var, GLenum reg, GLenum usage)
+{
+    if (rc_changed(&s_rc_sent.fin[rc_final_slot(var)], 0x100))
+        p_glFinalCombinerInputNV(var, reg, GL_UNSIGNED_IDENTITY_NV, usage);
 }
 
 static void nvrc_color(uint32_t argb, GLfloat o[4])
@@ -3261,20 +3312,20 @@ static int nvrc_reuse(const Nv2aCombiner *rc, uint32_t n)
         return 0;
     for (s = 0; s < n; s++) {
         uint32_t a = (flags & 0x010) ? s : 0, b = (flags & 0x100) ? s : 0;
-        if (rc->factor0[a] != was->factor0[a]) {
+        if (rc_changed(&s_rc_sent.c0[s], rc->factor0[a])) {
             nvrc_color(rc->factor0[a], c);
             p_glCombinerStageParameterfvNV(GL_COMBINER0_NV + s, GL_CONSTANT_COLOR0_NV, c);
         }
-        if (rc->factor1[b] != was->factor1[b]) {
+        if (rc_changed(&s_rc_sent.c1[s], rc->factor1[b])) {
             nvrc_color(rc->factor1[b], c);
             p_glCombinerStageParameterfvNV(GL_COMBINER0_NV + s, GL_CONSTANT_COLOR1_NV, c);
         }
     }
-    if (rc->final_c0 != was->final_c0) {
+    if (rc_changed(&s_rc_sent.fc0, rc->final_c0)) {
         nvrc_color(rc->final_c0, c);
         p_glCombinerParameterfvNV(GL_CONSTANT_COLOR0_NV, c);
     }
-    if (rc->final_c1 != was->final_c1) {
+    if (rc_changed(&s_rc_sent.fc1, rc->final_c1)) {
         nvrc_color(rc->final_c1, c);
         p_glCombinerParameterfvNV(GL_CONSTANT_COLOR1_NV, c);
     }
@@ -3283,13 +3334,56 @@ static int nvrc_reuse(const Nv2aCombiner *rc, uint32_t n)
     return 1;
 }
 
+/* Set-ups the driver has accepted once need no error check again: a check
+ * costs a round into the driver. Keyed by the words that shape the calls. */
+#define RC_KNOWN 256u
+static struct { uint32_t n, control, final0, final1, icw[8], aicw[8], ocw[8], aocw[8]; } s_rc_known[RC_KNOWN];
+
+static uint32_t rc_slot(const Nv2aCombiner *rc, uint32_t n)
+{
+    uint32_t h = rc->control ^ rc->final0 * 31u ^ rc->final1 * 131u, s;
+    for (s = 0; s < n; s++) {
+        h = (h ^ rc->color_icw[s]) * 16777619u;
+        h = (h ^ rc->alpha_icw[s]) * 16777619u;
+        h = (h ^ rc->color_ocw[s] ^ rc->alpha_ocw[s] << 7) * 16777619u;
+    }
+    return (h ^ h >> 15) & (RC_KNOWN - 1);
+}
+
+static int rc_known(const Nv2aCombiner *rc, uint32_t n)
+{
+    const uint32_t k = rc_slot(rc, n);
+    return n && s_rc_known[k].n == n && s_rc_known[k].control == rc->control
+           && s_rc_known[k].final0 == rc->final0 && s_rc_known[k].final1 == rc->final1
+           && !memcmp(s_rc_known[k].icw, rc->color_icw, n * 4)
+           && !memcmp(s_rc_known[k].aicw, rc->alpha_icw, n * 4)
+           && !memcmp(s_rc_known[k].ocw, rc->color_ocw, n * 4)
+           && !memcmp(s_rc_known[k].aocw, rc->alpha_ocw, n * 4);
+}
+
+static void rc_remember(const Nv2aCombiner *rc, uint32_t n)
+{
+    const uint32_t k = rc_slot(rc, n);
+    s_rc_known[k].n = n;
+    s_rc_known[k].control = rc->control;
+    s_rc_known[k].final0 = rc->final0;
+    s_rc_known[k].final1 = rc->final1;
+    memcpy(s_rc_known[k].icw, rc->color_icw, n * 4);
+    memcpy(s_rc_known[k].aicw, rc->alpha_icw, n * 4);
+    memcpy(s_rc_known[k].ocw, rc->color_ocw, n * 4);
+    memcpy(s_rc_known[k].aocw, rc->alpha_ocw, n * 4);
+}
+
 /* Bind the stages and program the combiners for the draw; returns 1 when in
  * use, with stage 0's coordinate scale in *su, *sv. */
+static Nv2aGpuTexture s_stage_tex[4];   /* the stages as bound, while s_ctx.stages_gen */
+static uint32_t s_stage_prog;
+
 static int nvrc_begin(const Nv2aGpuDraw *d, const GlTarget *cur, float *su, float *sv)
 {
     const Nv2aCombiner *rc = d->combiner;
     uint32_t i, s, n, flags, fog;
-    int has_vp;
+    int has_vp, known;
 
     if (s_nvrc_on < 0) {
         const char *v = getenv("RECOMP_NV2A_GL_NVRC");
@@ -3300,6 +3394,11 @@ static int nvrc_begin(const Nv2aGpuDraw *d, const GlTarget *cur, float *su, floa
     if (d->state_gen && d->state_gen == s_ctx.stages_gen && s_ctx.stages_epoch == guest_dirty_epoch()
         && s_ctx.stages_frame == s_frame_no && s_ctx.stages_t == cur) {
         /* the last draw's stages: no state and no tracked memory changed */
+    } else if (s_rc_diff && s_ctx.stages_gen && s_ctx.stages_epoch == guest_dirty_epoch()
+               && s_ctx.stages_frame == s_frame_no && s_ctx.stages_t == cur
+               && s_stage_prog == rc->stage_program && !memcmp(s_stage_tex, d->tex, sizeof s_stage_tex)) {
+        s_ctx.stages_gen = d->state_gen;        /* other state changed, the textures did not */
+        s_stage_reuse++;
     } else {
         uint32_t epoch = guest_dirty_epoch();
         s_scaled = 0;
@@ -3332,6 +3431,8 @@ static int nvrc_begin(const Nv2aGpuDraw *d, const GlTarget *cur, float *su, floa
                 s_scaled |= 1u << i;
         }
         unit_set(0);
+        memcpy(s_stage_tex, d->tex, sizeof s_stage_tex);
+        s_stage_prog = rc->stage_program;
         s_ctx.stages_gen = d->state_gen;
         s_ctx.stages_epoch = epoch;
         s_ctx.stages_frame = s_frame_no;
@@ -3385,13 +3486,20 @@ static int nvrc_begin(const Nv2aGpuDraw *d, const GlTarget *cur, float *su, floa
     }
     s_nvrc_full++;
     s_nvrc_ok = 0;
-    while (nv_error() != GL_NO_ERROR)
-        ;
+    if (s_rc_diff < 0) {
+        const char *v = getenv("RECOMP_NV2A_GL_NVRC_DIFF");
+        s_rc_diff = !(v && v[0] == '0');
+    }
+    known = rc_known(rc, n);
+    if (!known)
+        while (nv_error() != GL_NO_ERROR)
+            ;
     if ((rc->color_ocw[0] | rc->alpha_ocw[0]) && !(flags & 1))
         for (s = 0; s < n; s++)
             if (((rc->color_ocw[s] | rc->alpha_ocw[s]) >> 12) & 4)
                 s_nvrc_approx++;                /* LSB mux: the PC part has MSB only */
-    p_glCombinerParameteriNV(GL_NUM_GENERAL_COMBINERS_NV, n ? (GLint)n : 1);
+    if (rc_changed(&s_rc_sent.num, n ? n : 1))
+        p_glCombinerParameteriNV(GL_NUM_GENERAL_COMBINERS_NV, n ? (GLint)n : 1);
     if (!n) {
         /* No general stage: r0 keeps (0, 0, 0, texture 0's alpha); one stage
          * that writes zero to spare0's colour. */
@@ -3402,15 +3510,22 @@ static int nvrc_begin(const Nv2aGpuDraw *d, const GlTarget *cur, float *su, floa
                              GL_NONE, GL_FALSE, GL_FALSE, GL_FALSE);
         p_glCombinerOutputNV(st, GL_ALPHA, GL_DISCARD_NV, GL_DISCARD_NV, GL_DISCARD_NV, GL_NONE,
                              GL_NONE, GL_FALSE, GL_FALSE, GL_FALSE);
+        memset(s_rc_sent.in[0], 0, sizeof s_rc_sent.in[0]);
+        memset(s_rc_sent.out[0], 0, sizeof s_rc_sent.out[0]);
     }
     for (s = 0; s < n; s++) {
         GLenum st = GL_COMBINER0_NV + s;
         uint32_t icw = rc->color_icw[s], aicw = rc->alpha_icw[s];
         GLfloat c[4];
-        nvrc_color(rc->factor0[(flags & 0x010) ? s : 0], c);
-        p_glCombinerStageParameterfvNV(st, GL_CONSTANT_COLOR0_NV, c);
-        nvrc_color(rc->factor1[(flags & 0x100) ? s : 0], c);
-        p_glCombinerStageParameterfvNV(st, GL_CONSTANT_COLOR1_NV, c);
+        uint32_t f0 = rc->factor0[(flags & 0x010) ? s : 0], f1 = rc->factor1[(flags & 0x100) ? s : 0];
+        if (rc_changed(&s_rc_sent.c0[s], f0)) {
+            nvrc_color(f0, c);
+            p_glCombinerStageParameterfvNV(st, GL_CONSTANT_COLOR0_NV, c);
+        }
+        if (rc_changed(&s_rc_sent.c1[s], f1)) {
+            nvrc_color(f1, c);
+            p_glCombinerStageParameterfvNV(st, GL_CONSTANT_COLOR1_NV, c);
+        }
         for (i = 0; i < 4; i++) {
             nvrc_in(st, GL_RGB, GL_VARIABLE_A_NV + i, (icw >> (24 - 8 * i)) & 0xFF);
             nvrc_in(st, GL_ALPHA, GL_VARIABLE_A_NV + i, (aicw >> (24 - 8 * i)) & 0xFF);
@@ -3420,16 +3535,21 @@ static int nvrc_begin(const Nv2aGpuDraw *d, const GlTarget *cur, float *su, floa
     }
     {
         GLfloat c[4];
-        nvrc_color(rc->final_c0, c);
-        p_glCombinerParameterfvNV(GL_CONSTANT_COLOR0_NV, c);
-        nvrc_color(rc->final_c1, c);
-        p_glCombinerParameterfvNV(GL_CONSTANT_COLOR1_NV, c);
+        if (rc_changed(&s_rc_sent.fc0, rc->final_c0)) {
+            nvrc_color(rc->final_c0, c);
+            p_glCombinerParameterfvNV(GL_CONSTANT_COLOR0_NV, c);
+        }
+        if (rc_changed(&s_rc_sent.fc1, rc->final_c1)) {
+            nvrc_color(rc->final_c1, c);
+            p_glCombinerParameterfvNV(GL_CONSTANT_COLOR1_NV, c);
+        }
     }
     if (rc->final0 || rc->final1) {
         uint32_t f0 = rc->final0, f1 = rc->final1;
         if (f1 & 0x60)
             s_nvrc_approx++;                    /* complements in the v1 + r0 sum */
-        p_glCombinerParameteriNV(GL_COLOR_SUM_CLAMP_NV, (f1 & 0x80) ? GL_TRUE : GL_FALSE);
+        if (rc_changed(&s_rc_sent.sum_clamp, f1 & 0x80))
+            p_glCombinerParameteriNV(GL_COLOR_SUM_CLAMP_NV, (f1 & 0x80) ? GL_TRUE : GL_FALSE);
         for (i = 0; i < 4; i++)
             nvrc_final_in(GL_VARIABLE_A_NV + i, (f0 >> (24 - 8 * i)) & 0xFF);
         nvrc_final_in(GL_VARIABLE_E_NV, (f1 >> 24) & 0xFF);
@@ -3437,14 +3557,14 @@ static int nvrc_begin(const Nv2aGpuDraw *d, const GlTarget *cur, float *su, floa
         nvrc_final_in(GL_VARIABLE_G_NV, (f1 >> 8) & 0xFF);
     } else {
         /* No final combiner: the output is r0. */
-        p_glFinalCombinerInputNV(GL_VARIABLE_A_NV, GL_ZERO, GL_UNSIGNED_IDENTITY_NV, GL_RGB);
-        p_glFinalCombinerInputNV(GL_VARIABLE_A_NV + 1, GL_ZERO, GL_UNSIGNED_IDENTITY_NV, GL_RGB);
-        p_glFinalCombinerInputNV(GL_VARIABLE_A_NV + 2, GL_ZERO, GL_UNSIGNED_IDENTITY_NV, GL_RGB);
-        p_glFinalCombinerInputNV(GL_VARIABLE_A_NV + 3, GL_SPARE0_NV, GL_UNSIGNED_IDENTITY_NV, GL_RGB);
-        p_glFinalCombinerInputNV(GL_VARIABLE_G_NV, GL_SPARE0_NV, GL_UNSIGNED_IDENTITY_NV, GL_ALPHA);
+        nvrc_final_plain(GL_VARIABLE_A_NV, GL_ZERO, GL_RGB);
+        nvrc_final_plain(GL_VARIABLE_A_NV + 1, GL_ZERO, GL_RGB);
+        nvrc_final_plain(GL_VARIABLE_A_NV + 2, GL_ZERO, GL_RGB);
+        nvrc_final_plain(GL_VARIABLE_A_NV + 3, GL_SPARE0_NV, GL_RGB);
+        nvrc_final_plain(GL_VARIABLE_G_NV, GL_SPARE0_NV, GL_ALPHA);
     }
     {
-        GLenum e = nv_error();
+        GLenum e = known ? GL_NO_ERROR : nv_error();
         if (e != GL_NO_ERROR) {
             if (s_nvrc_errors++ < 8)
                 fprintf(stderr, "  [NV2A-GL] register combiners refused (GL error %04X): control "
@@ -3452,10 +3572,13 @@ static int nvrc_begin(const Nv2aGpuDraw *d, const GlTarget *cur, float *su, floa
                         rc->control, rc->stage_program, rc->final0, rc->final1, rc->color_icw[0],
                         rc->alpha_icw[0], rc->color_ocw[0], rc->alpha_ocw[0]);
             nvrc_off();
+            memset(&s_rc_sent, 0, sizeof s_rc_sent);
             s_scaled = 0;
             s_nvrc_have = 0;                    /* not the last draw's set-up any more */
             return 0;
         }
+        if (!known)
+            rc_remember(rc, n);
         s_nvrc_set = *rc;
         s_nvrc_ok = 1;
     }
@@ -3482,6 +3605,7 @@ static int nvrc_begin(const Nv2aGpuDraw *d, const GlTarget *cur, float *su, floa
                 p_glFinalCombinerInputNV(GL_VARIABLE_A_NV + 2, GL_ZERO, GL_UNSIGNED_IDENTITY_NV, GL_RGB);
                 p_glFinalCombinerInputNV(GL_VARIABLE_A_NV + 3, GL_ZERO, GL_UNSIGNED_IDENTITY_NV, GL_RGB);
                 p_glFinalCombinerInputNV(GL_VARIABLE_G_NV, GL_ZERO, GL_UNSIGNED_INVERT_NV, GL_ALPHA);
+                memset(&s_rc_sent, 0, sizeof s_rc_sent);
                 s_nvrc_have = s_nvrc_ok = 0;    /* the next draw sets the final combiner again */
             }
         }
@@ -3821,7 +3945,9 @@ static void stats(void)
             "%u KB held), %u from memory; %u draws with the last one's state, cube map pbuffer "
             "bound %u times; combiner set-ups: %u whole, %u constants\n", s_vb_hits, s_vb_uploads, s_geom_bytes >> 10, s_vb_total >> 10,
             s_vb_clients, s_same_state, s_cube_binds, s_nvrc_full, s_nvrc_const);
-    s_nvrc_full = s_nvrc_const = 0;
+    fprintf(stderr, "  [NV2A-GL] 10 s combiners: %u calls sent, %u left out (already so); %u draws with"
+            " other state but the same textures\n", s_rc_calls, s_rc_skipped, s_stage_reuse);
+    s_nvrc_full = s_nvrc_const = s_rc_calls = s_rc_skipped = s_stage_reuse = 0;
     s_vb_hits = s_vb_uploads = s_geom_bytes = s_vb_clients = s_same_state = s_cube_binds = 0;
     {
         LARGE_INTEGER f;

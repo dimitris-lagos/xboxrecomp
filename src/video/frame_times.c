@@ -7,6 +7,7 @@
  * A killed process loses at most the last 200 ms.
  */
 #include "frame_times.h"
+#include "slow_frame.h"
 
 #include "../platform/host_sampler.h"
 #include "../platform/host_thread_name.h"
@@ -95,6 +96,7 @@ void frame_times_flip(void)
             host_sampler_frame(ms);    /* RECOMP_SAMPLE's spike mode */
         if (s_ft_file)
             ft_put((float)ms);
+        slow_frame_flip(ms);
     }
     prev = now;
 }

@@ -2125,7 +2125,11 @@ int xbox_Nv2aPgraphWaitAck(uint32_t timeout_ms)
                 xbox_Nv2aRaiseGpuIrq();
                 raised = now;
             }
-            YieldProcessor();
+            /* Few cores: the title's interrupt thread needs this one. */
+            if (xbox_HostSpinAllowed())
+                YieldProcessor();
+            else
+                SwitchToThread();
         }
     }
 

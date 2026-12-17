@@ -164,6 +164,11 @@ void nv2a_pb_set_semaphore_resolver(uint32_t (*resolve)(void));
  * `timeout_ms` passed: the caller then waits its own way (a title's own fence
  * wait also kicks off unsent work, which this does not). */
 int nv2a_pb_semaphore_wait(uint32_t target, unsigned timeout_ms);
+/* The same for a release the walker may not have reached yet. The caller has
+ * made sure it was kicked off; otherwise only the timeout ends the wait. On a
+ * host with one processor a caller that spins instead keeps the walker itself
+ * from running until its time slice ends. */
+int nv2a_pb_semaphore_wait_sent(uint32_t target, unsigned timeout_ms);
 /* Whether the walker has reached a release of `target` or later. */
 int nv2a_pb_semaphore_walked(uint32_t target);
 

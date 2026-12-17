@@ -511,12 +511,17 @@ int nv2a_pb_semaphore_walked(uint32_t target)
 
 int nv2a_pb_semaphore_wait(uint32_t target, unsigned timeout_ms)
 {
+    return nv2a_pb_semaphore_walked(target) && nv2a_pb_semaphore_wait_sent(target, timeout_ms);
+}
+
+int nv2a_pb_semaphore_wait_sent(uint32_t target, unsigned timeout_ms)
+{
 #if defined(_WIN32)
     volatile uint32_t *word;
     uint64_t end;
     int ok = 0;
 
-    if (!nv2a_pb_semaphore_walked(target))
+    if (!sem_va())
         return 0;
     if (!s_sem_event) {
         HANDLE e = CreateEventW(NULL, FALSE, FALSE, NULL);
