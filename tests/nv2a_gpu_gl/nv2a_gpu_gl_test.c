@@ -711,6 +711,51 @@ int main(void)
             check("tracked vertex arrays, drawn again and written in between", good == 8);
         }
         {
+            /* Batches kept whole (RECOMP_NV2A_GL_STATIC): two of one layout,
+             * each with vertices of its own, drawn frame after frame, each in
+             * its own half; the vertices written half way. */
+            static struct { float p[3]; uint32_t c; } vtx[8];
+            static const uint32_t left[4] = { 0, 1, 2, 3 }, right[4] = { 0, 1, 2, 3 };
+            uint32_t v, k, frame, good = 0;
+            Nv2aGpuSurface f;
+            memset(&f, 0, sizeof f);
+            s_tracked = 1;
+            for (frame = 0; frame < 24; frame++) {
+                const uint32_t now = frame < 12 ? 0xFFFF0000u : 0xFF00FF00u;
+                for (v = 0; v < 8; v++) {
+                    memcpy(vtx[v].p, (const uint8_t *)pos + (v & 3) * 12, 12);
+                    vtx[v].p[0] = vtx[v].p[0] * 0.25f + (v < 4 ? 0.0f : 32.0f);
+                    vtx[v].c = v < 4 ? now : 0xFF0000FFu;
+                }
+                if (frame == 12)
+                    s_writes++;
+                d.vertex_count = 4;
+                d.attr[0].type = 2; d.attr[0].size = 3; d.attr[0].stride = 16;
+                d.attr[0].data = (const uint8_t *)vtx; d.attr[0].span = 60; d.attr[0].guest_va = 0x1000;
+                d.attr[3].type = 0; d.attr[3].size = 4; d.attr[3].stride = 16;
+                d.attr[3].data = (const uint8_t *)&vtx[0].c; d.attr[3].span = 52; d.attr[3].guest_va = 0x100C;
+                b->clear(&s2, NULL, &c);
+                d.indices = left;
+                b->draw(&s2, &d);
+                d.indices = right;
+                d.attr[0].data = (const uint8_t *)&vtx[4]; d.attr[0].guest_va = 0x1040;
+                d.attr[3].data = (const uint8_t *)&vtx[4].c; d.attr[3].guest_va = 0x104C;
+                b->draw(&s2, &d);
+                nv2a_gl_read_surface(0x9000, 0, 0, 64, 48, px);
+                for (v = 0, k = 0; v < 64; v++)
+                    k |= px[25 * 64 + v] == now ? (v < 32 ? 1u : 4u)
+                       : px[25 * 64 + v] == 0xFF0000FFu ? (v >= 32 ? 2u : 4u) : 0u;
+                if (k == 3)
+                    good++;
+                else
+                    printf("  frame %u: halves %u (expected 3)\n", frame, k);
+                b->flip(&f);
+            }
+            s_tracked = 0;
+            d.attr[0].guest_va = d.attr[3].guest_va = 0;
+            check("batches kept whole, drawn over frames and written in between", good == 24);
+        }
+        {
             /* A program that writes only oPos.xy: w stays 0, drawn at w = 1. */
             set_field(prog[0], 3, 12, 4, 0xC);
             quad(&d, pos, NULL, 10, 10, 50, 40, red);
