@@ -143,6 +143,8 @@ typedef struct {
      * does (nv2a_vsh_constant_generation): equal numbers, equal constants,
      * so a back end need not compare the 3 KB. Without it, compare. */
     uint32_t        constants_gen, constants_gen_ok;
+    /* The same for the program's words; 0 when unknown. */
+    uint32_t        program_gen;
     const float    *composite;                         /* 16 floats, rows */
     float           viewport_offset[4];                 /* c[59] */
     uint32_t        color_attr, texcoord_attr;
@@ -174,6 +176,10 @@ typedef struct {
      * (only geometry did); 0 when unknown. A back end may then reuse what it
      * set up for the earlier draw. */
     uint32_t           state_gen;
+    /* As state_gen, but a new vertex program or constant leaves it alone:
+     * equal for two draws whose registers (textures, combiners, render state)
+     * are the same. Most draws change only the object's constants. 0 unknown. */
+    uint32_t           regs_gen;
 } Nv2aGpuDraw;
 
 /* What CLEAR_SURFACE asked for. flags are its bits (Z 0x1, stencil 0x2,

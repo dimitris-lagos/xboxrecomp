@@ -632,6 +632,25 @@ static void note_texture_use(void)
 
     if (!s_gpu.texs[0].valid)
         return;
+    {
+        /* Not in the full table, the last time too: the search would go
+         * through all of it for nearly every draw of a race. */
+        static uint32_t miss[256][2];
+        uint32_t *m = miss[(s_gpu.texs[0].offset >> 7) & 255];
+        if (s_tex_use_count == PB_EXEC_MAX_TEXTURES) {
+            if (m[0] == s_gpu.texs[0].offset && m[1] == s_gpu.texs[0].color + 1u)
+                return;
+            for (i = 0; i < s_tex_use_count; i++)
+                if (s_tex_use[i].offset == s_gpu.texs[0].offset
+                        && s_tex_use[i].color == s_gpu.texs[0].color)
+                    break;
+            if (i == s_tex_use_count) {
+                m[0] = s_gpu.texs[0].offset;
+                m[1] = s_gpu.texs[0].color + 1u;
+                return;
+            }
+        }
+    }
     for (i = 0; i < s_tex_use_count; i++) {
         if (s_tex_use[i].offset == s_gpu.texs[0].offset
          && s_tex_use[i].color  == s_gpu.texs[0].color) {
@@ -5388,9 +5407,15 @@ static void gpu_draw_batch(void)
     static Nv2aRenderState rs;
     Nv2aGpuDraw *d = &s_gdraw;
     Nv2aGpuSurface surf;
-    uint32_t i, lo, hi, mode;
+    static int by_regs = -1;            /* RECOMP_NV2A_REGS_GEN=0: regs_gen stays unknown */
+    static uint32_t tex_gen;            /* the registers d->tex was filled from */
+    uint32_t i, lo, hi, mode, gen;
     int st;
 
+    if (by_regs < 0) {
+        const char *e = getenv("RECOMP_NV2A_REGS_GEN");
+        by_regs = !(e && e[0] == '0');
+    }
     if (batch_uses_program())
         mode = NV2A_GPU_XF_PROGRAM;
     else if (batch_is_ffp())
@@ -5412,7 +5437,9 @@ static void gpu_draw_batch(void)
     if (hi - lo >= NV_GPU_MAX_SPAN)
         return;
 
-    memset(d, 0, sizeof *d);
+    gen = state_gen_at_draw();
+    /* every field outside attr and tex is set below; gpu_attr clears its own */
+    memset(&d->xf, 0, sizeof d->xf);
     d->primitive    = s_gpu.prim;
     d->indices      = s_gpu.idx;
     d->index_count  = s_gpu.idx_count;
@@ -5432,6 +5459,7 @@ static void gpu_draw_batch(void)
     d->xf.program_writes_constants = nv2a_vsh_cxt_write();
     d->xf.constants_gen = nv2a_vsh_constant_generation();
     d->xf.constants_gen_ok = 1;
+    d->xf.program_gen   = by_regs ? nv2a_vsh_program_generation() + 1u : 0;
     d->xf.composite     = s_gpu.composite;
     memcpy(d->xf.viewport_offset, nv2a_vsh_constant(59), sizeof d->xf.viewport_offset);
     d->xf.color_attr    = (uint32_t)(color_attr() - s_gpu.attr);
@@ -5440,8 +5468,10 @@ static void gpu_draw_batch(void)
                        && s_gpu.attr[2].size;
     d->xf.flip_normals  = (uint32_t)ffp_flip_normals();
 
-    for (st = 0; st < NV2A_GPU_STAGES; st++)
-        gpu_texture(st, &d->tex[st]);
+    if (!by_regs || gen != tex_gen)
+        for (st = 0; st < NV2A_GPU_STAGES; st++)
+            gpu_texture(st, &d->tex[st]);
+    tex_gen = gen;
     /* Stage 0 is sampled when the CPU path would sample it: a usable image,
      * and, outside vertex programs, texture coordinates to sample it with. */
     d->textured = d->tex[0].valid
@@ -5451,9 +5481,10 @@ static void gpu_draw_batch(void)
     current_render_state(&rs);
     d->state = &rs;
     d->regs  = s_reg;
-    d->state_gen = state_gen_at_draw() + nv2a_vsh_generation();
+    d->state_gen = gen + nv2a_vsh_generation();
     if (!d->state_gen)
         d->state_gen = 1;               /* 0 means unknown to a back end */
+    d->regs_gen = by_regs ? gen : 0;
 
     if (mode == NV2A_GPU_XF_PROGRAM) {
         s_gpu.batches_program++;

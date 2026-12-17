@@ -87,10 +87,11 @@ static uint16_t s_seen_slot[8][0x2000 / 4];
 
 static void note(uint32_t subch, uint32_t method, uint32_t words)
 {
-    uint16_t *slot = &s_seen_slot[subch & 7][(method & 0x1FFC) / 4];
+    uint16_t *slot;
 
     if (s_scan_enabled <= 0)
         return;
+    slot = &s_seen_slot[subch & 7][(method & 0x1FFC) / 4];
     if (*slot) {
         s_seen[*slot - 1].count += words;
         return;
@@ -324,6 +325,22 @@ static void pb_consume(const uint8_t *mem, uint32_t put, uint32_t *words)
             s_pend_left -= n;
             *words += n;
             continue;
+        }
+        if (s_exec_enabled && !s_pend_subch && s_scan_enabled <= 0) {
+            /* The words the executor's short path takes (constants, program,
+             * combiner and array words), one after the other: most commands
+             * are made of them alone. */
+            uint32_t step = s_pend_noninc ? 0 : 4, left = s_pend_left < room ? s_pend_left : room;
+
+            while (n < left && nv2a_pb_exec_fast_word(m + step * n, p[n]))
+                n++;
+            if (n) {
+                s_get = (s_get + 4 * n) & PB_PHYS_MASK;
+                s_pend_i += n;
+                s_pend_left -= n;
+                *words += n;
+                continue;
+            }
         }
         note(s_pend_subch, m, 1);
         /* Same walk, two consumers: the survey counts, the executor

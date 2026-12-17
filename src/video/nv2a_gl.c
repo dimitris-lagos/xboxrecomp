@@ -265,6 +265,7 @@ static struct {
     GLenum   target[4];
     GLuint   tex[4];
     int      state_ok;                  /* apply_state's work still stands ... */
+    int      state_known;               /* and it came from a render state */
     uint32_t state_gen, zeta_va, zeta_format;       /* ... for these */
     const GlTarget *state_t;
     int      scissor;                   /* -1 unknown, 0 off, 1 the rectangle below */
@@ -1643,10 +1644,26 @@ static float wdepth_near(const Nv2aRenderState *rs, uint32_t zeta_va, uint32_t z
     return (zeta_format == 1 ? 65535.0f : 16777215.0f) / 20000.0f;
 }
 
+/* The number that names the registers a draw is made with: its constants left
+ * out where the executor tells them apart. */
+static uint32_t regs_key(const Nv2aGpuDraw *d)
+{
+    return d->regs_gen ? d->regs_gen : d->state_gen;
+}
+
 static int apply_state_now(const Nv2aRenderState *rs, const GlTarget *t)
 {
-    int has_depth = t->zeta_va != 0;
+    static Nv2aRenderState was;                 /* what the context holds, while state_ok */
+    static int was_depth, was_stencil, was_clamp, was_offset;
+    static float was_units;
+    static int delta = -1;
+    int has_depth = t->zeta_va != 0, stencil, clamp, offset, all;
+    float units;
 
+    if (delta < 0) {
+        const char *e = getenv("RECOMP_NV2A_GL_STATE_DELTA");
+        delta = !(e && e[0] == '0');            /* 0: everything, every time (comparison) */
+    }
     if (!rs) {
         glDisable(GL_CULL_FACE);
         glDisable(GL_BLEND);
@@ -1660,78 +1677,108 @@ static int apply_state_now(const Nv2aRenderState *rs, const GlTarget *t)
         }
         glDepthMask(GL_FALSE);
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        s_ctx.state_known = 0;
         return 1;
     }
-    if (rs->cull_enable) {
-        if (rs->cull_face == 0x408)             /* GL_FRONT_AND_BACK: nothing drawn */
-            return 0;
-        /* Guest windings are mirrored in GL's frame (y up): keep the faces
-         * the guest keeps. Back faces culled with CCW fronts means the
-         * guest keeps triangles counter-clockwise on its y-down screen,
-         * clockwise in GL's. */
-        glEnable(GL_CULL_FACE);
-        glCullFace(GL_BACK);
-        {
+    if (rs->cull_enable && rs->cull_face == 0x408)  /* GL_FRONT_AND_BACK: nothing drawn */
+        return 0;
+    all = !delta || !s_ctx.state_ok || !s_ctx.state_known;
+#define DIFF(f) (all || rs->f != was.f)
+    if (DIFF(cull_enable) || DIFF(cull_face) || DIFF(front_face)) {
+        if (rs->cull_enable) {
+            /* Guest windings are mirrored in GL's frame (y up): keep the faces
+             * the guest keeps. Back faces culled with CCW fronts means the
+             * guest keeps triangles counter-clockwise on its y-down screen,
+             * clockwise in GL's. */
             int front_ccw = rs->front_face == 0x901, cull_back = rs->cull_face != 0x404;
             int keep_screen_ccw = cull_back ? front_ccw : !front_ccw;
+            glEnable(GL_CULL_FACE);
+            glCullFace(GL_BACK);
             glFrontFace(keep_screen_ccw ? GL_CW : GL_CCW);
+        } else {
+            glDisable(GL_CULL_FACE);
         }
-    } else {
-        glDisable(GL_CULL_FACE);
     }
-    if (has_depth && rs->depth_test_enable) {
-        glEnable(GL_DEPTH_TEST);
-        glDepthFunc(rs->depth_func);
-    } else if (has_depth && rs->depth_write) {
-        glEnable(GL_DEPTH_TEST);                /* writes need the test on */
-        glDepthFunc(GL_ALWAYS);
-    } else {
-        glDisable(GL_DEPTH_TEST);
+    if (DIFF(depth_test_enable) || DIFF(depth_write) || DIFF(depth_func) || has_depth != was_depth) {
+        if (has_depth && rs->depth_test_enable) {
+            glEnable(GL_DEPTH_TEST);
+            glDepthFunc(rs->depth_func);
+        } else if (has_depth && rs->depth_write) {
+            glEnable(GL_DEPTH_TEST);            /* writes need the test on */
+            glDepthFunc(GL_ALWAYS);
+        } else {
+            glDisable(GL_DEPTH_TEST);
+        }
+        glDepthMask(has_depth && rs->depth_write ? GL_TRUE : GL_FALSE);
     }
-    glDepthMask(has_depth && rs->depth_write ? GL_TRUE : GL_FALSE);
-    if (s_depth_clamp) {
-        if (rs->depth_clip == 0 || wdepth_near(rs, t->zeta_va, t->zeta_format) > 0.0f)
+    clamp = rs->depth_clip == 0 || wdepth_near(rs, t->zeta_va, t->zeta_format) > 0.0f;
+    if (s_depth_clamp && (all || clamp != was_clamp)) {
+        if (clamp)
             glEnable(GL_DEPTH_CLAMP);
         else
             glDisable(GL_DEPTH_CLAMP);
     }
-    if (rs->alpha_test_enable) {
-        glEnable(GL_ALPHA_TEST);
-        glAlphaFunc(rs->alpha_func, (float)(rs->alpha_ref & 0xFF) / 255.0f);
-    } else {
-        glDisable(GL_ALPHA_TEST);
+    if (DIFF(alpha_test_enable) || DIFF(alpha_func) || DIFF(alpha_ref)) {
+        if (rs->alpha_test_enable) {
+            glEnable(GL_ALPHA_TEST);
+            glAlphaFunc(rs->alpha_func, (float)(rs->alpha_ref & 0xFF) / 255.0f);
+        } else {
+            glDisable(GL_ALPHA_TEST);
+        }
     }
-    if (rs->blend_enable) {
-        glEnable(GL_BLEND);
-        glBlendFunc(rs->blend_src, rs->blend_dst);
-        if (p_glBlendEquation)
-            p_glBlendEquation(rs->blend_eq ? rs->blend_eq : GL_FUNC_ADD);
-        if (p_glBlendColor)
-            p_glBlendColor((float)((rs->blend_color >> 16) & 0xFF) / 255.0f,
-                           (float)((rs->blend_color >> 8) & 0xFF) / 255.0f,
-                           (float)(rs->blend_color & 0xFF) / 255.0f,
-                           (float)(rs->blend_color >> 24) / 255.0f);
-    } else {
-        glDisable(GL_BLEND);
+    if (DIFF(blend_enable) || DIFF(blend_src) || DIFF(blend_dst) || DIFF(blend_eq) || DIFF(blend_color)) {
+        if (rs->blend_enable) {
+            glEnable(GL_BLEND);
+            glBlendFunc(rs->blend_src, rs->blend_dst);
+            if (p_glBlendEquation)
+                p_glBlendEquation(rs->blend_eq ? rs->blend_eq : GL_FUNC_ADD);
+            if (p_glBlendColor)
+                p_glBlendColor((float)((rs->blend_color >> 16) & 0xFF) / 255.0f,
+                               (float)((rs->blend_color >> 8) & 0xFF) / 255.0f,
+                               (float)(rs->blend_color & 0xFF) / 255.0f,
+                               (float)(rs->blend_color >> 24) / 255.0f);
+        } else {
+            glDisable(GL_BLEND);
+        }
     }
-    glColorMask((rs->color_mask & 0x00010000u) != 0, (rs->color_mask & 0x00000100u) != 0,
-                (rs->color_mask & 0x00000001u) != 0, (rs->color_mask & 0x01000000u) != 0);
-    if (rs->stencil_enable && has_depth && t->zeta_format == 2) {
-        glEnable(GL_STENCIL_TEST);
-        glStencilFunc(rs->stencil_func, (GLint)(rs->stencil_ref & 0xFF), rs->stencil_func_mask);
-        glStencilMask(rs->stencil_write_mask);
-        glStencilOp(rs->stencil_fail, rs->stencil_zfail, rs->stencil_zpass);
-    } else {
-        glDisable(GL_STENCIL_TEST);
+    if (DIFF(color_mask))
+        glColorMask((rs->color_mask & 0x00010000u) != 0, (rs->color_mask & 0x00000100u) != 0,
+                    (rs->color_mask & 0x00000001u) != 0, (rs->color_mask & 0x01000000u) != 0);
+    stencil = rs->stencil_enable && has_depth && t->zeta_format == 2;
+    if (all || stencil != was_stencil
+        || (stencil && (DIFF(stencil_func) || DIFF(stencil_ref) || DIFF(stencil_func_mask)
+                        || DIFF(stencil_write_mask) || DIFF(stencil_fail) || DIFF(stencil_zfail)
+                        || DIFF(stencil_zpass)))) {
+        if (stencil) {
+            glEnable(GL_STENCIL_TEST);
+            glStencilFunc(rs->stencil_func, (GLint)(rs->stencil_ref & 0xFF), rs->stencil_func_mask);
+            glStencilMask(rs->stencil_write_mask);
+            glStencilOp(rs->stencil_fail, rs->stencil_zfail, rs->stencil_zpass);
+        } else {
+            glDisable(GL_STENCIL_TEST);
+        }
     }
-    if (rs->poly_offset_fill && (rs->poly_offset_units != 0.0f || rs->poly_offset_factor != 0.0f)) {
-        glEnable(GL_POLYGON_OFFSET_FILL);
-        /* the vertex program adds a w-buffered draw's units, which are w's */
-        glPolygonOffset(rs->poly_offset_factor,
-                        wdepth_near(rs, t->zeta_va, t->zeta_format) > 0.0f ? 0.0f : rs->poly_offset_units);
-    } else {
-        glDisable(GL_POLYGON_OFFSET_FILL);
+    offset = rs->poly_offset_fill && (rs->poly_offset_units != 0.0f || rs->poly_offset_factor != 0.0f);
+    /* the vertex program adds a w-buffered draw's units, which are w's */
+    units = wdepth_near(rs, t->zeta_va, t->zeta_format) > 0.0f ? 0.0f : rs->poly_offset_units;
+    if (all || offset != was_offset || (offset && (DIFF(poly_offset_factor) || units != was_units))) {
+        if (offset) {
+            glEnable(GL_POLYGON_OFFSET_FILL);
+            glPolygonOffset(rs->poly_offset_factor, units);
+        } else {
+            glDisable(GL_POLYGON_OFFSET_FILL);
+        }
     }
+#undef DIFF
+    /* the fields a disabled part did not send are sent when it is enabled:
+     * its enable is in the same group */
+    was = *rs;
+    was_depth = has_depth;
+    was_stencil = stencil;
+    was_clamp = clamp;
+    was_offset = offset;
+    was_units = units;
+    s_ctx.state_known = 1;
     return 1;
 }
 
@@ -1739,13 +1786,14 @@ static int apply_state_now(const Nv2aRenderState *rs, const GlTarget *t)
  * and the last one on this target. */
 static int apply_state(const Nv2aGpuDraw *d, const GlTarget *t)
 {
-    if (s_ctx.state_ok && d->state_gen && d->state_gen == s_ctx.state_gen && s_ctx.state_t == t
+    const uint32_t gen = regs_key(d);
+    if (s_ctx.state_ok && gen && gen == s_ctx.state_gen && s_ctx.state_t == t
         && s_ctx.zeta_va == t->zeta_va && s_ctx.zeta_format == t->zeta_format) {
         s_same_state++;
         return 1;
     }
     s_ctx.state_ok = apply_state_now(d->state, t);
-    s_ctx.state_gen = d->state_gen;
+    s_ctx.state_gen = gen;
     s_ctx.state_t = t;
     s_ctx.zeta_va = t->zeta_va;
     s_ctx.zeta_format = t->zeta_format;
@@ -1776,6 +1824,8 @@ typedef struct {
 
 #define VP_CACHE 256
 static GlVp s_vpc[VP_CACHE];
+static uint32_t s_vp_hash[VP_CACHE];    /* each entry's hash: an entry is over 2 KB */
+static uint32_t s_vp_used;              /* entries in use, from the first */
 static int s_vp_on = -1;
 static uint32_t s_vp_made, s_vp_refused, s_vp_draws, s_vp_cpu_draws;
 
@@ -1996,28 +2046,40 @@ static GlVp *vp_lookup(const Nv2aGpuDraw *d, uint32_t wdepth, uint32_t scaled)
     }
     if (!s_vp_on)
         return NULL;
-    h = nv2a_vs11_hash(d->xf.program, NV2A_GPU_PROGRAM_SLOTS, d->xf.program_start);
+    {
+        static uint32_t gen, start, was;
+        if (!d->xf.program_gen || d->xf.program_gen != gen || d->xf.program_start != start)
+            was = nv2a_vs11_hash(d->xf.program, NV2A_GPU_PROGRAM_SLOTS, d->xf.program_start);
+        gen = d->xf.program_gen;
+        start = d->xf.program_start;
+        h = was;
+    }
     if (s_alt == 1 && h == (uint32_t)s_alt_vp)
         return NULL;                            /* RECOMP_NV2A_GL_ALT phase 1 */
     if (!h)
         return NULL;
     bgra = bgra_inputs(d);
     alt = h == (uint32_t)s_alt_vp && (s_alt == 2 || s_alt == 3) ? s_alt : 0;
-    for (i = 0; i < VP_CACHE; i++) {
+    for (i = 0; i < s_vp_used; i++) {
+        if (s_vp_hash[i] != h)
+            continue;
         e = &s_vpc[i];
-        if ((e->prog || e->failed) && e->hash == h && e->start == d->xf.program_start
+        if ((e->prog || e->failed) && e->start == d->xf.program_start
             && e->bgra == bgra && e->alt == alt && e->wdepth == wdepth && e->scaled == scaled) {
             e->last_use = ++clock;
             return e->failed ? NULL : e;
         }
-        if (!e->prog && !e->failed) {
-            victim = i;
-            oldest = 0;
-        } else if (oldest && e->last_use < oldest) {
-            oldest = e->last_use;
-            victim = i;
-        }
     }
+    if (s_vp_used < VP_CACHE) {
+        victim = s_vp_used++;
+    } else {
+        for (i = 0; i < VP_CACHE; i++)
+            if (s_vpc[i].last_use < oldest) {
+                oldest = s_vpc[i].last_use;
+                victim = i;
+            }
+    }
+    s_vp_hash[victim] = h;
     e = &s_vpc[victim];
     if (e->prog)
         p_glDeleteProgramsARB(1, &e->prog);
@@ -2182,15 +2244,24 @@ static float *pack_inputs(const Nv2aGpuDraw *d, uint32_t mask)
  * the program's slots). */
 static GlVp *vp_get(const Nv2aGpuDraw *d)
 {
-    static uint32_t gen;
+    static uint32_t gen, pgen, start, last_bgra;
     static GlVp *last;
     static int last_alt = -1;
     static uint32_t last_wd, last_scaled;
-    uint32_t wd = s_draw_wnear > 0.0f ? NV2A_VS11_GL_WDEPTH : 0;
+    uint32_t wd = s_draw_wnear > 0.0f ? NV2A_VS11_GL_WDEPTH : 0, bgra;
 
-    if (d->state_gen && d->state_gen == gen && s_alt == last_alt && wd == last_wd
-        && s_scaled == last_scaled)
+    if (d->xf.program_gen) {                    /* the program itself, and how its inputs are read */
+        bgra = bgra_inputs(d);
+        if (last_alt == s_alt && d->xf.program_gen == pgen && d->xf.program_start == start
+            && bgra == last_bgra && wd == last_wd && s_scaled == last_scaled)
+            return last;
+        last_bgra = bgra;
+    } else if (d->state_gen && d->state_gen == gen && !pgen && s_alt == last_alt && wd == last_wd
+               && s_scaled == last_scaled) {
         return last;
+    }
+    pgen = d->xf.program_gen;
+    start = d->xf.program_start;
     last = vp_lookup(d, wd, s_scaled);
     if (!last && s_scaled)
         last = vp_lookup(d, wd, 0);             /* better unscaled than on the CPU */
@@ -2209,10 +2280,15 @@ static GlVp *vp_get(const Nv2aGpuDraw *d)
  * array. Packed 11:11:10 goes through pack_inputs; an input with no array is
  * a constant attribute (draw_vp). RECOMP_NV2A_GL_NATIVE_ATTRS=0 decodes
  * everything on the CPU (diagnosis). */
+static uint32_t s_native;               /* the current draw's, when s_native_ok */
+static int s_native_ok;
 static uint32_t native_inputs(const Nv2aGpuDraw *d, uint32_t mask)
 {
     static int on = -1;
     uint32_t i, r = 0;
+
+    if (s_native_ok)
+        return s_native & mask;
 
     if (on < 0) {
         const char *e = getenv("RECOMP_NV2A_GL_NATIVE_ATTRS");
@@ -2222,7 +2298,7 @@ static uint32_t native_inputs(const Nv2aGpuDraw *d, uint32_t mask)
         return 0;
     for (i = 0; i < 16; i++) {
         const Nv2aGpuAttr *at = &d->attr[i];
-        if (!(mask & (1u << i)) || !at->data || !at->stride || at->size < 1 || at->size > 4
+        if (!at->data || !at->stride || at->size < 1 || at->size > 4
             || !(at->type == 1 || at->type == 2 || at->type == 4 || at->type == 5
                  || (at->type == 0 && at->size == 4)))
             continue;
@@ -2231,7 +2307,9 @@ static uint32_t native_inputs(const Nv2aGpuDraw *d, uint32_t mask)
             continue;
         r |= 1u << i;
     }
-    return r;
+    s_native = r;
+    s_native_ok = 1;
+    return r & mask;
 }
 
 /* Without vertex_array_bgra: the D3DCOLOR attributes read natively, which
@@ -2261,16 +2339,18 @@ static uint32_t bgra_inputs(const Nv2aGpuDraw *d)
  * title wrote its pages; one written over and over stays out of it.
  * RECOMP_NV2A_GL_VBO=0: off. RECOMP_NV2A_GL_VBO_MB: how much at most (32). */
 typedef struct {
-    const uint8_t *data[16];            /* the key: each input's array, */
-    uint32_t fmt[16];                   /* its format and stride, */
-    uint32_t inputs, native, count;     /* the inputs read, those read in place, vertices */
+    uint32_t hash;                      /* of the key: */
+    uint32_t inputs, native, count;     /* the inputs read, those read in place, vertices, */
+    uint32_t epoch, frame, filled, rewrites, rest_until;
     GLuint   buf;                       /* 0: seen, not kept (yet) */
-    uint32_t bytes, at[16];             /* size; where each input's array starts */
-    uint32_t nrange;                    /* guest memory behind it */
+    uint32_t nrange;                    /* guest memory behind it (lo, len, sig) */
+    uint32_t bytes;
+    const uint8_t *data[16];            /* each input's array, */
+    uint32_t fmt[16];                   /* its format and stride */
+    uint32_t at[16];                    /* where each input's array starts */
     const uint8_t *lo[16];
     uint32_t len[16];
     uint64_t sig[16];
-    uint32_t epoch, frame, filled, rewrites, rest_until;
 } GlVb;
 #define VB_CACHE 8192                   /* a power of two */
 #define VB_PROBE 8
@@ -2433,7 +2513,7 @@ static const GlVb *vb_get(const Nv2aGpuDraw *d, uint32_t inputs, uint32_t native
     h ^= h >> 13;
     for (i = 0; i < VB_PROBE; i++) {
         GlVb *c = &s_vbs[(h + i) & (VB_CACHE - 1)];
-        if (c->count == d->vertex_count && c->inputs == inputs && c->native == native
+        if (c->hash == h && c->count == d->vertex_count && c->inputs == inputs && c->native == native
             && !memcmp((const void *)c->data, (const void *)data, sizeof data) && !memcmp(c->fmt, fmt, sizeof fmt)) {
             e = c;
             break;
@@ -2446,6 +2526,7 @@ static const GlVb *vb_get(const Nv2aGpuDraw *d, uint32_t inputs, uint32_t native
             return NULL;
         vb_drop(victim);
         memset(victim, 0, sizeof *victim);
+        victim->hash = h;
         memcpy((void *)victim->data, (const void *)data, sizeof data);
         memcpy(victim->fmt, fmt, sizeof fmt);
         victim->inputs = inputs;
@@ -3382,6 +3463,7 @@ static uint32_t s_stage_prog;
 static int nvrc_begin(const Nv2aGpuDraw *d, const GlTarget *cur, float *su, float *sv)
 {
     const Nv2aCombiner *rc = d->combiner;
+    const uint32_t gen = regs_key(d);
     uint32_t i, s, n, flags, fog;
     int has_vp, known;
 
@@ -3391,21 +3473,31 @@ static int nvrc_begin(const Nv2aGpuDraw *d, const GlTarget *cur, float *su, floa
     }
     if (!s_nvrc_on || !d->combiner_active || !rc)
         return 0;
-    if (d->state_gen && d->state_gen == s_ctx.stages_gen && s_ctx.stages_epoch == guest_dirty_epoch()
+    if (gen && gen == s_ctx.stages_gen && s_ctx.stages_epoch == guest_dirty_epoch()
         && s_ctx.stages_frame == s_frame_no && s_ctx.stages_t == cur) {
         /* the last draw's stages: no state and no tracked memory changed */
     } else if (s_rc_diff && s_ctx.stages_gen && s_ctx.stages_epoch == guest_dirty_epoch()
                && s_ctx.stages_frame == s_frame_no && s_ctx.stages_t == cur
                && s_stage_prog == rc->stage_program && !memcmp(s_stage_tex, d->tex, sizeof s_stage_tex)) {
-        s_ctx.stages_gen = d->state_gen;        /* other state changed, the textures did not */
+        s_ctx.stages_gen = gen;                 /* other state changed, the textures did not */
         s_stage_reuse++;
     } else {
         uint32_t epoch = guest_dirty_epoch();
+        /* a stage whose texture and mode did not change stays as it is */
+        int keep = s_rc_diff && s_ctx.stages_gen && s_ctx.stages_epoch == epoch
+                   && s_ctx.stages_frame == s_frame_no && s_ctx.stages_t == cur;
+        uint32_t had = s_scaled;
+again:
         s_scaled = 0;
         for (i = 0; i < 4; i++) {
             uint32_t mode = (rc->stage_program >> (5 * i)) & 0x1F;
             GLenum target = 0;
             float u = 1.0f, v = 1.0f;
+            if (keep && mode == ((s_stage_prog >> (5 * i)) & 0x1F)
+                && !memcmp(&s_stage_tex[i], &d->tex[i], sizeof s_stage_tex[i])) {
+                s_scaled |= had & (1u << i);
+                continue;
+            }
             if (mode == 4 && s_nvts) {
                 /* PASSTHRU: the coordinates, clamped, as the stage's colour */
                 nv_shader_op((int)i, GL_PASS_THROUGH_NV);
@@ -3430,10 +3522,14 @@ static int nvrc_begin(const Nv2aGpuDraw *d, const GlTarget *cur, float *su, floa
             if (i && (u != 1.0f || v != 1.0f))
                 s_scaled |= 1u << i;
         }
+        if (keep && !s_ctx.stages_gen) {        /* binding one undid another */
+            keep = 0;
+            goto again;
+        }
         unit_set(0);
         memcpy(s_stage_tex, d->tex, sizeof s_stage_tex);
         s_stage_prog = rc->stage_program;
-        s_ctx.stages_gen = d->state_gen;
+        s_ctx.stages_gen = gen;
         s_ctx.stages_epoch = epoch;
         s_ctx.stages_frame = s_frame_no;
         s_ctx.stages_t = cur;
@@ -3445,11 +3541,11 @@ static int nvrc_begin(const Nv2aGpuDraw *d, const GlTarget *cur, float *su, floa
     fog = (has_vp && d->regs && d->regs[0x02A4 / 4]) ? (d->regs[0x029C / 4] & 0xFFFF) | NV2A_RCFP_FOG_ON
                                                       : 0;
     {
-        if (s_nvrc_have && d->state_gen && d->state_gen == s_nvrc_gen && fog == s_nvrc_fog) {
+        if (s_nvrc_have && gen && gen == s_nvrc_gen && fog == s_nvrc_fog) {
             s_nvrc_draws++;
             return 1;
         }
-        s_nvrc_gen = d->state_gen;
+        s_nvrc_gen = gen;
         s_nvrc_fog = fog;
         s_nvrc_have = 1;
     }
@@ -3799,6 +3895,7 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
         return;
     alt_update();
     s_draws++;
+    s_native_ok = 0;
     t->draws++;
     t->indices += d->index_count;
     s_last_draw_va = s->color_va;

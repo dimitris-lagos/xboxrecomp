@@ -121,6 +121,14 @@ static uint32_t rnd(uint32_t *st)
     return *st >> 8;
 }
 
+static int offset_colour(const Nv2aGpuTexture *tex, uint32_t *out)
+{
+    uint32_t i, c = (tex->offset >> 12) * 2654435761u;
+    for (i = 0; i < tex->width * tex->height; i++)
+        out[i] = c | 0xFF000000u;
+    return 1;
+}
+
 static uint32_t rnd_in(uint32_t *st, int final)
 {
     static const uint8_t regs[] = { 0, 1, 2, 4, 5, 8, 9, 12, 13, 14, 15 };
@@ -200,6 +208,153 @@ static void check(const char *what, int ok)
 {
     printf("%s: %s\n", ok ? "PASS" : "FAIL", what);
     s_fail |= !ok;
+}
+
+/* xorshift: every case of a switch comes up, which rnd's low bits do not give */
+static uint32_t xs(uint32_t *st)
+{
+    *st ^= *st << 13;
+    *st ^= *st >> 17;
+    *st ^= *st << 5;
+    return *st >> 4;
+}
+
+/* A long random run of draws that change some state, a texture, a combiner
+ * constant, the program, its constants or the target between them, into
+ * `out`; what the batch says about its state: `gens` 0 nothing (the back end
+ * sends everything), 1 the executor's numbers (it leaves out what did not
+ * change). Both must come to the same pictures. */
+static void state_run(const Nv2aGpuBackend *b, int gens, uint32_t *out)
+{
+    static uint32_t prog[2][NV2A_GPU_PROGRAM_SLOTS][4];
+    static float consts[NV2A_GPU_CONSTANTS][4];
+    static const uint32_t idx[4] = { 0, 1, 2, 3 };
+    static const uint32_t cmp[4] = { 0x203, 0x207, 0x206, 0x204 };
+    static const uint32_t bl[4] = { 1, 0x302, 0x303, 0 };
+    const Nv2aGpuSurface s[2] = { surface(0x21000, 0x31000, 64, 48), surface(0x25000, 0x35000, 64, 48) };
+    Nv2aRenderState rs;
+    Nv2aCombiner rc;
+    Nv2aGpuTexture tex[4];
+    Nv2aGpuClear c = clear_of(0xF3, 0xFF202020u, 0, 0, 64, 48);
+    uint32_t st = 777u, n, k, rg = 1, pg = 1, cg = 1, pi = 0, at = 0;
+    float pos[12], tc[8] = { 0, 0, 1, 0, 1, 1, 0, 1 };
+
+    memset(prog, 0, sizeof prog);
+    memset(consts, 0, sizeof consts);
+    memset(&rs, 0, sizeof rs);
+    memset(&rc, 0, sizeof rc);
+    memset(tex, 0, sizeof tex);
+    for (k = 0; k < 2; k++) {
+        set_field(prog[k][0], 1, 21, 4, 1);             /* MOV oPos, v0 */
+        set_field(prog[k][0], 2, 26, 2, 2);
+        set_field(prog[k][0], 1, 0, 8, 0x1B);
+        set_field(prog[k][0], 3, 12, 4, 0xF);
+        set_field(prog[k][0], 3, 11, 1, 1);
+        set_field(prog[k][1], 1, 21, 4, 1);             /* MOV oD0, c[7] or v3 */
+        set_field(prog[k][1], 2, 26, 2, k ? 2 : 3);
+        set_field(prog[k][1], 1, k ? 9 : 13, k ? 4 : 8, k ? 3 : 7);
+        set_field(prog[k][1], 1, 0, 8, 0x1B);
+        set_field(prog[k][1], 3, 12, 4, 0xF);
+        set_field(prog[k][1], 3, 11, 1, 1);
+        set_field(prog[k][1], 3, 3, 8, 3);
+        set_field(prog[k][1], 3, 0, 1, 1);
+    }
+    rs.color_mask = 0x01010101u;
+    rs.depth_func = 0x207;
+    rs.alpha_func = 0x207;
+    rs.blend_src = 1;
+    rs.cull_face = 0x405;
+    rs.front_face = 0x900;
+    rs.stencil_func = 0x207;
+    rs.stencil_func_mask = rs.stencil_write_mask = 0xFF;
+    rs.stencil_fail = rs.stencil_zfail = rs.stencil_zpass = 0x1E00;
+    rc.control = 1 | 0x11000u;
+    rc.stage_program = 1u | 1u << 5;
+    rc.color_icw[0] = 0x08040901u;                      /* t0 * v0 + t1 * c0 */
+    rc.color_ocw[0] = 0x00000C00u;
+    rc.alpha_icw[0] = 0x14300000u;
+    rc.alpha_ocw[0] = 0x00000C00u;
+    rc.final0 = 0x0000000Cu;
+    rc.final1 = 0x00001C80u;
+    for (k = 0; k < 2; k++) {
+        tex[k].valid = tex[k].enabled = tex[k].normalized = tex[k].levels = tex[k].depth = 1;
+        tex[k].width = tex[k].height = 2; tex[k].color = 0x06;
+        tex[k].addr_u = tex[k].addr_v = 3;
+        tex[k].offset = 0x00300000u + k * 0x1000u;
+    }
+    nv2a_gl_set_texture_decoder(offset_colour);
+    b->clear(&s[0], NULL, &c);
+    b->clear(&s[1], NULL, &c);
+    for (n = 0; n < 4000; n++) {
+        const Nv2aRenderState was = rs;
+        const Nv2aCombiner rc_was = rc;
+        Nv2aGpuTexture tex_was[4];
+        float col[4], x = (float)(xs(&st) % 40), y = (float)(xs(&st) % 30);
+        Nv2aGpuDraw d;
+
+        memcpy(tex_was, tex, sizeof tex);
+        switch (xs(&st) % 24) {
+        case 0: rs.blend_enable ^= 1; break;
+        case 1: rs.blend_src = bl[xs(&st) & 3]; rs.blend_dst = bl[xs(&st) & 3]; break;
+        case 2: rs.depth_test_enable = xs(&st) % 3 == 0; break;
+        case 3: rs.depth_func = cmp[xs(&st) & 3]; break;
+        case 4: rs.depth_write ^= 1; break;
+        case 5: rs.alpha_test_enable = xs(&st) % 3 == 0; break;
+        case 6: rs.alpha_func = cmp[xs(&st) & 3]; rs.alpha_ref = xs(&st) & 0xFF; break;
+        case 7: rs.color_mask = xs(&st) % 3 ? 0x01010101u : 0x01000100u; break;
+        case 8: rs.cull_enable = xs(&st) % 3 == 0; break;
+        case 9: rs.cull_face = xs(&st) & 1 ? 0x404 : xs(&st) % 4 ? 0x405 : 0x408; break;
+        case 10: rs.stencil_enable = xs(&st) % 3 == 0; break;
+        case 11: rs.stencil_func = cmp[xs(&st) & 3]; rs.stencil_ref = xs(&st) & 3; break;
+        case 12: rs.stencil_zpass = xs(&st) & 1 ? 0x1E01 : 0x1E02; break;
+        case 13: rs.poly_offset_fill = xs(&st) % 3 == 0; rs.poly_offset_units = (float)(xs(&st) % 3) * 4000.0f; break;
+        case 14: case 15: case 16:
+            tex[xs(&st) & 1].offset = 0x00300000u + (xs(&st) % 9) * 0x1000u; break;
+        case 17: rc.factor0[0] = xs(&st); break;
+        case 18: rc.color_icw[0] = xs(&st) & 1 ? 0x08040901u : 0x08200920u; break;
+        case 19: rc.stage_program = 1u | (xs(&st) & 1) << 5; break;
+        case 20: pi ^= 1; pg++; break;
+        case 21: at ^= 1; break;
+        case 22: b->clear(&s[at], &rs, &c); break;
+        default: break;
+        }
+        if (memcmp(&was, &rs, sizeof rs) || memcmp(&rc_was, &rc, sizeof rc) || memcmp(tex_was, tex, sizeof tex))
+            rg++;
+        for (k = 0; k < 3; k++)
+            consts[7][k] = (float)(xs(&st) & 0xFF) / 255.0f;
+        consts[7][3] = 1.0f;
+        cg++;
+        for (k = 0; k < 4; k++)
+            col[k] = consts[7][k];
+        quad(&d, pos, tc, x, y, x + 24.0f, y + 18.0f, col);
+        for (k = 0; k < 4; k++)
+            pos[3 * k + 2] = (float)(xs(&st) % 5) * 3000.0f * (k ? 0.0f : 1.0f) + 5000000.0f;
+        d.state = &rs;
+        d.indices = idx;
+        d.combiner = &rc;
+        d.combiner_active = 1;
+        memcpy(d.tex, tex, sizeof tex);
+        d.xf.mode = NV2A_GPU_XF_PROGRAM;
+        d.xf.program = (const uint32_t (*)[4])prog[pi];
+        d.xf.constants = (const float (*)[4])consts;
+        if (gens) {
+            d.regs_gen = rg;
+            d.xf.program_gen = pg;
+            d.state_gen = rg + pg + cg;
+            d.xf.constants_gen = cg;
+            d.xf.constants_gen_ok = 1;
+        } else {                                /* a clear elsewhere: the state is sent whole */
+            const Nv2aGpuSurface other = surface(0x29000, 0, 64, 48);
+            b->clear(&other, NULL, &c);
+        }
+        b->draw(&s[at], &d);
+        if (n % 100 == 99) {
+            nv2a_gl_read_surface(0x21000, 0, 0, 64, 48, out);
+            nv2a_gl_read_surface(0x25000, 0, 0, 64, 48, out + 64 * 48);
+            out += 2 * 64 * 48;
+        }
+    }
+    nv2a_gl_set_texture_decoder(NULL);
 }
 
 /* Runtime services the back end reaches (guest memory, write tracking, the
@@ -966,6 +1121,19 @@ int main(void)
         printf("  combiners as fragment programs: %u of 300 differ (largest difference %u)\n",
                differ, worst);
         check("random register-combiner configurations against the evaluator", differ == 0);
+    }
+
+    {
+        static uint32_t one[40 * 2 * 64 * 48], two[40 * 2 * 64 * 48];
+        uint32_t k, differ = 0, plain = 0;
+        state_run(b, 0, one);
+        state_run(b, 1, two);
+        for (k = 0; k < 40 * 2 * 64 * 48; k++) {
+            differ += one[k] != two[k];
+            plain += one[k] == one[0];
+        }
+        printf("  %u of %u pixels differ, %u plain\n", differ, k, plain);
+        check("state left out between draws gives the same pictures", differ == 0 && plain < k / 4 * 3);
     }
 
     {
