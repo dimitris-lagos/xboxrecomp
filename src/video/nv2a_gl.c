@@ -32,6 +32,7 @@
  */
 #if defined(_WIN32)
 #include <windows.h>
+#include <ddraw.h>
 #include <GL/gl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -377,6 +378,62 @@ static uint32_t s_dxt_uploads, s_cube_uploads;
 static uint32_t s_draws, s_tris, s_clears, s_flips, s_decodes, s_tex_draws, s_rt_samples;
 static uint32_t s_shadow_lit, s_frame_no;
 
+/* ---- the card's memory ----------------------------------------------------
+ * OpenGL 1.5 does not tell how much there is; DirectDraw does, and on
+ * Windows XP also how much is free. RECOMP_NV2A_GL_VIDMEM_MB=<n>: take it
+ * as n MB. */
+static uint32_t s_vidmem_mb;
+
+static int vidmem_read(DWORD caps, DWORD *total, DWORD *avail)
+{
+    typedef HRESULT (WINAPI *PFNDDCREATE)(GUID *, void **, REFIID, IUnknown *);
+    static const GUID iid7 = { 0x15e65ec0, 0x3b9c, 0x11d2, { 0xb9, 0x2f, 0x00, 0x60, 0x97, 0x97, 0xea, 0x5b } };
+    static IDirectDraw7 *dd;
+    static int asked;
+    DDSCAPS2 c;
+
+    if (!asked) {
+        HMODULE m = LoadLibraryA("ddraw.dll");
+        PFNDDCREATE make = m ? (PFNDDCREATE)GetProcAddress(m, "DirectDrawCreateEx") : NULL;
+        asked = 1;
+        if (!make || FAILED(make(NULL, (void **)&dd, &iid7, NULL)))
+            dd = NULL;
+        else
+            dd->lpVtbl->SetCooperativeLevel(dd, NULL, DDSCL_NORMAL);
+    }
+    memset(&c, 0, sizeof c);
+    c.dwCaps = DDSCAPS_VIDEOMEMORY | caps;
+    *total = *avail = 0;
+    return dd && SUCCEEDED(dd->lpVtbl->GetAvailableVidMem(dd, &c, total, avail));
+}
+
+static void vidmem_report(void)
+{
+    DWORD lt, lf, at, af;
+    if (vidmem_read(DDSCAPS_LOCALVIDMEM, &lt, &lf) && vidmem_read(DDSCAPS_NONLOCALVIDMEM, &at, &af))
+        fprintf(stderr, "  [NV2A-GL] the card's memory: %lu KB free of %lu; AGP %lu KB free of %lu\n",
+                (unsigned long)(lf >> 10), (unsigned long)(lt >> 10), (unsigned long)(af >> 10),
+                (unsigned long)(at >> 10));
+}
+
+static void vidmem_init(void)
+{
+    const char *e = getenv("RECOMP_NV2A_GL_VIDMEM_MB");
+    DWORD total, avail;
+    vidmem_report();
+    if (e && atoi(e) > 0)
+        s_vidmem_mb = (uint32_t)atoi(e);
+    else if (vidmem_read(DDSCAPS_LOCALVIDMEM, &total, &avail))
+        s_vidmem_mb = (uint32_t)(total >> 20);
+}
+
+/* A card of 64 MB (the desktop's share is missing from the total). */
+static int vidmem_small(void)
+{
+    return s_vidmem_mb && s_vidmem_mb <= 80;
+}
+
+
 /* ---- context ------------------------------------------------------------- */
 
 static LRESULT CALLBACK hidden_proc(HWND h, UINT m, WPARAM w, LPARAM l)
@@ -571,6 +628,7 @@ static int gl_init(void)
             s_depth_clamp ? "yes" : "no", s_rect_tex ? "yes" : "no", s_s3tc ? "as stored" : "decoded", s_vp ? "ARB" : "CPU",
             s_nvemu ? "NV register combiners, emulated" : s_fp ? "ARB fragment programs"
                  : s_nvrc ? "NV register combiners" : "stage-0 stand-in");
+    vidmem_init();
     fprintf(stderr, "  [NV2A-GL] vertex buffers %s\n", s_vbo ? "on" : "off");
     s_failed = 0;
     s_inited = 1;
@@ -941,6 +999,35 @@ static GlTarget *target_get(const Nv2aGpuSurface *s)
     return t;
 }
 
+static int check_now(void);         /* RECOMP_NV2A_GL_CHECK, below */
+static void check_after(const GlTarget *t, const Nv2aGpuDraw *d, const char *how);
+
+/* ---- what the card refused ------------------------------------------------
+ * A texture or buffer the driver has no room for is an error and nothing
+ * else: the texture then reads black and the buffer draws nothing. */
+static uint32_t s_gl_refused, s_gl_stray;
+
+/* Errors nobody asked about, before a call whose own error matters. */
+static void gl_error_clear(const char *before)
+{
+    GLenum e;
+    int n = 0;
+    while (n++ < 16 && (e = glGetError()) != GL_NO_ERROR)
+        if (s_gl_stray++ < 20)
+            fprintf(stderr, "  [NV2A-GL] GL error %04X from an earlier call (found before %s)\n", e, before);
+}
+
+static int gl_refused(const char *what, uint32_t va, uint32_t w, uint32_t h, uint32_t bytes)
+{
+    const GLenum e = glGetError();
+    if (e == GL_NO_ERROR)
+        return 0;
+    if (s_gl_refused++ < 40)
+        fprintf(stderr, "  [NV2A-GL] the driver refused %s %08X %ux%u (%u KB): GL error %04X, frame %u\n",
+                what, va, w, h, bytes >> 10, e, s_frame_no);
+    return 1;
+}
+
 /* ---- textures -------------------------------------------------------------
  * Decoded textures by key, decoded again on their first use in a frame (the
  * guest may rewrite one in place) unless RECOMP_NV2A_GL_TEXCACHE=static. */
@@ -957,11 +1044,32 @@ typedef struct {
     uint64_t face_drawn[6];             /* a cube's faces taken from a target: its `drawn` then */
     uint32_t epoch;                     /* guest_dirty_epoch when last found unchanged */
     uint32_t tparm, tborder;            /* its parameters as set last (tex_params) */
+    uint32_t used_frame, bytes;         /* bound last in; on the card */
+    uint32_t checked;                   /* frame of its last comparison (RECOMP_NV2A_GL_CHECK) */
 } GlTex;
 
 #define TEXCACHE 4096
 #define TEXPROBE 16
 static GlTex s_tc[TEXCACHE];
+static uint32_t s_tc_bytes;
+
+#define TEX_SMALL_BYTES (20u << 20)
+
+/* Textures not bound for `frames` go; the number of bytes freed. */
+static uint32_t textures_free(uint32_t frames)
+{
+    uint32_t i, had = s_tc_bytes;
+    for (i = 0; i < TEXCACHE; i++) {
+        GlTex *e = &s_tc[i];
+        if (!e->tex || s_frame_no - e->used_frame <= frames)
+            continue;
+        glDeleteTextures(1, &e->tex);
+        s_tc_bytes -= e->bytes;
+        memset(e, 0, sizeof *e);
+    }
+    ctx_forget_textures();
+    return had - s_tc_bytes;
+}
 /* RECOMP_NV2A_GL_TEXCACHE: unset or "dirty", a texture is decoded again
  * when the title wrote its bytes (or palette) since the last decode, found
  * from the pages (guest_dirty.h; where they are not tracked, on its first use
@@ -1288,6 +1396,7 @@ static GLenum texcache_bind(const Nv2aGpuTexture *tx, const GlTarget *cur)
         e = victim;
         if (e->tex)
             glDeleteTextures(1, &e->tex);
+        s_tc_bytes -= e->bytes;
         ctx_forget_textures();
         memset(e, 0, sizeof *e);
         memcpy(e->key, key, sizeof key);
@@ -1295,6 +1404,7 @@ static GLenum texcache_bind(const Nv2aGpuTexture *tx, const GlTarget *cur)
         e->target = cube ? GL_TEXTURE_CUBE_MAP : (!tx->normalized && s_rect_tex) ? GL_TEXTURE_RECTANGLE : GL_TEXTURE_2D;
     }
     e->last_used = ++s_clock;
+    e->used_frame = s_frame_no;
     s_parm_of = &e->tparm;
     tex_bind(e->target, e->tex);
     {
@@ -1325,14 +1435,45 @@ static GLenum texcache_bind(const Nv2aGpuTexture *tx, const GlTarget *cur)
             goto bound;
         if (dxt) {
             GLsizei bytes = (GLsizei)(texels / (tx->color == 0x0C ? 2 : 1));
+            /* From a copy, and as a whole image each time: the guest's pages
+             * are read-only while they are watched, and what a GeForce4's
+             * driver does with such memory, or with a new image put over an
+             * old one's, is not known. RECOMP_NV2A_GL_DXT_DIRECT=1: as it was. */
+            static int direct = -1;
+            const void *from = mem + tx->offset;
+            int tries;
             GLC_BEGIN();
-            if (e->filled)
-                p_glCompressedTexSubImage2D(e->target, 0, 0, 0, (GLsizei)tx->width, (GLsizei)tx->height,
-                                            dxt, bytes, mem + tx->offset);
-            else
-                p_glCompressedTexImage2D(e->target, 0, dxt, (GLsizei)tx->width, (GLsizei)tx->height, 0,
-                                         bytes, mem + tx->offset);
+            if (direct < 0) {
+                const char *v = getenv("RECOMP_NV2A_GL_DXT_DIRECT");
+                direct = v && v[0] == '1';
+            }
+            if (!direct) {
+                if (texels > scratch_n) {
+                    uint32_t *ns = (uint32_t *)realloc(scratch, texels * 4);
+                    if (!ns)
+                        return 0;
+                    scratch = ns;
+                    scratch_n = texels;
+                }
+                memcpy(scratch, from, (size_t)bytes);
+                from = scratch;
+            }
+            gl_error_clear("a texture");
+            for (tries = 0;; tries++) {
+                if (e->filled && direct)
+                    p_glCompressedTexSubImage2D(e->target, 0, 0, 0, (GLsizei)tx->width, (GLsizei)tx->height,
+                                                dxt, bytes, from);
+                else
+                    p_glCompressedTexImage2D(e->target, 0, dxt, (GLsizei)tx->width, (GLsizei)tx->height, 0,
+                                             bytes, from);
+                if (!gl_refused("texture", tx->offset, tx->width, tx->height, (uint32_t)bytes) || tries)
+                    break;
+                textures_free(2);
+                tex_bind(e->target, e->tex);
+            }
             GLC_END(GLC_UPLOAD);
+            s_tc_bytes += (uint32_t)bytes - e->bytes;
+            e->bytes = (uint32_t)bytes;
             e->filled = 1;
             e->frame = s_frame_no;
             s_dxt_uploads++;
@@ -1406,14 +1547,24 @@ static GLenum texcache_bind(const Nv2aGpuTexture *tx, const GlTarget *cur)
         }
         glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
         {
+            int tries;
             GLC_BEGIN();
-            if (e->filled)
-                glTexSubImage2D(e->target, 0, 0, 0, (GLsizei)tx->width, (GLsizei)tx->height,
-                                GL_BGRA, GL_UNSIGNED_BYTE, scratch);
-            else
-                glTexImage2D(e->target, 0, GL_RGBA8, (GLsizei)tx->width, (GLsizei)tx->height, 0,
-                             GL_BGRA, GL_UNSIGNED_BYTE, scratch);
+            gl_error_clear("a texture");
+            for (tries = 0;; tries++) {
+                if (e->filled)
+                    glTexSubImage2D(e->target, 0, 0, 0, (GLsizei)tx->width, (GLsizei)tx->height,
+                                    GL_BGRA, GL_UNSIGNED_BYTE, scratch);
+                else
+                    glTexImage2D(e->target, 0, GL_RGBA8, (GLsizei)tx->width, (GLsizei)tx->height, 0,
+                                 GL_BGRA, GL_UNSIGNED_BYTE, scratch);
+                if (!gl_refused("image", tx->offset, tx->width, tx->height, (uint32_t)(texels * 4)) || tries)
+                    break;
+                textures_free(2);
+                tex_bind(e->target, e->tex);
+            }
             GLC_END(GLC_UPLOAD);
+            s_tc_bytes += (uint32_t)(texels * 4) - e->bytes;
+            e->bytes = (uint32_t)(texels * 4);
         }
         e->filled = 1;
         e->frame = s_frame_no;
@@ -2349,7 +2500,8 @@ static uint32_t bgra_inputs(const Nv2aGpuDraw *d)
  * bytes as they are, one block per interleaved array, then the inputs OpenGL
  * cannot read, decoded. It is filled again only when guest_dirty says the
  * title wrote its pages; one written over and over stays out of it.
- * RECOMP_NV2A_GL_VBO=0: off. RECOMP_NV2A_GL_VBO_MB: how much at most (32). */
+ * RECOMP_NV2A_GL_VBO=0: off. RECOMP_NV2A_GL_VBO_MB: how much at most (32; 16 on a card
+ * of 64 MB, which also holds the targets and the textures). */
 typedef struct {
     uint32_t hash;                      /* of the key: */
     uint32_t inputs, native, count;     /* the inputs read, those read in place, vertices, */
@@ -2367,6 +2519,7 @@ typedef struct {
 #define VB_CACHE 8192                   /* a power of two */
 #define VB_PROBE 8
 static GlVb *s_vbs;
+static const GlVb *s_draw_vb;           /* the last draw's, NULL: from memory */
 
 static void vbo_bind(GLuint b)
 {
@@ -2389,20 +2542,21 @@ static void vb_drop(GlVb *e)
 
 /* Room for `need` more bytes: buffers not used for a while go, round the
  * table; 0 when everything in it is in use. */
+static uint32_t s_vb_limit;
 static int vb_room(uint32_t need)
 {
-    static uint32_t limit, hand;
+    static uint32_t hand;
     uint32_t n;
-    if (!limit) {
+    if (!s_vb_limit) {
         const char *e = getenv("RECOMP_NV2A_GL_VBO_MB");
-        limit = (e && atoi(e) > 0 ? (uint32_t)atoi(e) : 32u) << 20;
+        s_vb_limit = (e && atoi(e) > 0 ? (uint32_t)atoi(e) : vidmem_small() ? 16u : 32u) << 20;
     }
-    for (n = 0; s_vb_total + need > limit && n < VB_CACHE; n++) {
+    for (n = 0; s_vb_total + need > s_vb_limit && n < VB_CACHE; n++) {
         GlVb *e = &s_vbs[hand++ & (VB_CACHE - 1)];
         if (e->buf && s_frame_no - e->frame > 2)
             vb_drop(e);
     }
-    return s_vb_total + need <= limit;
+    return s_vb_total + need <= s_vb_limit;
 }
 
 static int vb_fill(GlVb *e, const Nv2aGpuDraw *d)
@@ -2487,7 +2641,15 @@ static int vb_fill(GlVb *e, const Nv2aGpuDraw *d)
         e->bytes = total;
     }
     vbo_bind(e->buf);
+    gl_error_clear("a vertex buffer");
     p_glBufferDataARB(GL_ARRAY_BUFFER_ARB, (ptrdiff_t)total, tmp, GL_STATIC_DRAW_ARB);
+    if (gl_refused("vertex buffer", (uint32_t)(e->lo[0] - (const uint8_t *)xbox_GetMemoryOffset()), e->count, 1,
+                   total)) {
+        /* drawn from memory, and no more than fits from now on */
+        vb_drop(e);
+        s_vb_limit = s_vb_total > (8u << 20) ? s_vb_total - (s_vb_total >> 3) : 4u << 20;
+        return 0;
+    }
     s_vb_uploads++;
     s_geom_bytes += total;
     e->filled = s_frame_no;
@@ -2682,6 +2844,7 @@ static int draw_vp(const Nv2aGpuDraw *d, const Nv2aGpuSurface *s, const GlTarget
     float *v = NULL, sx, sy, zmax;
     GLfloat cv[4];
 
+    s_draw_vb = NULL;
     if (d->xf.mode != NV2A_GPU_XF_PROGRAM || !d->xf.program || (vp = vp_get(d)) == NULL)
         return 0;
     n = build_indices(d, &idx, &itype, &mode);
@@ -2694,6 +2857,7 @@ static int draw_vp(const Nv2aGpuDraw *d, const Nv2aGpuSurface *s, const GlTarget
         if ((vp->info.inputs & (1u << i)) && !d->attr[i].data)
             konst |= 1u << i;
     vb = vb_get(d, vp->info.inputs & ~konst, native);
+    s_draw_vb = vb;
     if (!vb) {
         if (s_vbo)
             vbo_bind(0);
@@ -3044,6 +3208,7 @@ static void fp_end(int on)
 #define GL_COMBINER0_NV                    0x8550
 #define GL_TEXTURE_SHADER_NV               0x86DE
 #define GL_SHADER_OPERATION_NV             0x86DF
+#define GL_SHADER_CONSISTENT_NV            0x86DD
 #define GL_PASS_THROUGH_NV                 0x86E6
 
 typedef void (APIENTRY *PFNCOMBINERPARAMFV)(GLenum, const GLfloat *);
@@ -3714,9 +3879,11 @@ again:
     }
     known = rc_known(rc, n);
     rc_needs(rc, n, &s_rc_need);
-    if (!known)
+    if (!known && s_nvemu)
         while (nv_error() != GL_NO_ERROR)
             ;
+    else if (!known)
+        gl_error_clear("a combiner set-up");
     if ((rc->color_ocw[0] | rc->alpha_ocw[0]) && !(flags & 1))
         for (s = 0; s < n; s++)
             if (((rc->color_ocw[s] | rc->alpha_ocw[s]) >> 12) & 4)
@@ -3985,6 +4152,8 @@ static void gl_clear(const Nv2aGpuSurface *s, const Nv2aRenderState *rs, const N
         GLC_END(GLC_CLEAR);
     }
     scissor_off();
+    if (check_now())
+        check_after(t, NULL, "clear after draw");
     if (trace_on(s->color_va))
         fprintf(stderr, "  [GL-TRACE] clear flags %02X argb %08X z/s %08X rect %u,%u-%u,%u zeta %08X "
                 "-> centre %08X\n", c->flags, c->argb, c->zstencil, c->x0, c->y0, c->x1, c->y1,
@@ -4007,6 +4176,252 @@ static void trace_draw(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d, const GlTa
             d->tex[2].offset, d->tex[3].offset,
             d->xf.program ? nv2a_vs11_hash(d->xf.program, NV2A_GPU_PROGRAM_SLOTS, d->xf.program_start) : 0u,
             centre_pixel(t));
+}
+
+/* ---- why a part of the picture is black -----------------------------------
+ * RECOMP_NV2A_GL_CHECK=1 (with RECOMP_NV2A_GL_SHOTS): a shot with a black
+ * patch in it has the next frame followed at a point of the patch. Every
+ * clear and draw that changes the point is on the log with its textures,
+ * and each texture and buffer the frame uses is read back from the card and
+ * compared with the guest's memory. So the log says whether the patch is
+ * drawn at all, by what, and whether what the card holds is what the title
+ * has. A frame of some seconds on an old PC; at most CHECK_MAX of them
+ * (frames of a few draws, a film or a loading picture, do not count).
+ * =2: after every shot, at a fixed point when nothing is black. */
+#define CHECK_MAX 30
+typedef void (APIENTRY *PFNGETCTEX)(GLenum, GLint, void *);
+typedef void (APIENTRY *PFNGETBUFSUB)(GLenum, ptrdiff_t, ptrdiff_t, void *);
+static PFNGETCTEX p_glGetCompressedTexImage;
+static PFNGETBUFSUB p_glGetBufferSubData;
+static struct {
+    int      on;                        /* -1 not asked yet */
+    uint32_t frame, done;               /* the frame followed */
+    float    x, y;                      /* the point, as parts of the picture */
+    uint32_t last[MAX_TARGETS];         /* what it showed, by target */
+    uint32_t draws, changes, textures, buffers, wrong;
+} s_chk = { -1 };
+
+static int check_now(void)
+{
+    return s_chk.on > 0 && s_chk.frame && s_chk.frame == s_frame_no;
+}
+
+/* The longest black run in the middle of the picture that has black above
+ * and below it, and picture beside it. */
+static void check_shot(const uint32_t *img, uint32_t w, uint32_t h)
+{
+    uint32_t x, y, best = 0, bx = 0, by = 0;
+    static uint32_t last_frame;
+
+    if (s_chk.on < 0) {
+        const char *e = getenv("RECOMP_NV2A_GL_CHECK");
+        s_chk.on = e && e[0] >= '1' && e[0] <= '2' ? e[0] - '0' : 0;
+        p_glGetCompressedTexImage = (PFNGETCTEX)wglGetProcAddress("glGetCompressedTexImageARB");
+        p_glGetBufferSubData = (PFNGETBUFSUB)wglGetProcAddress("glGetBufferSubDataARB");
+    }
+    if (s_chk.on <= 0 || s_chk.done >= CHECK_MAX || (last_frame && s_frame_no - last_frame < 60))
+        return;
+#define BLACK(X, Y) (!(img[(size_t)(Y) * w + (X)] & 0xFFFFFF))
+    for (y = h / 5; y < h * 9 / 10; y += 3) {
+        uint32_t run = 0, total = 0, row = 0, rx = 0;
+        for (x = 0; x < w; x++) {
+            if (!BLACK(x, y)) {
+                run = 0;
+                continue;
+            }
+            total++;
+            if (++run > row) {
+                row = run;
+                rx = x - run / 2;
+            }
+        }
+        if (row < w / 24 || row <= best || total > w * 95 / 100)
+            continue;
+        if (BLACK(rx, y - 4) && BLACK(rx, y + 4) && BLACK(rx - 4, y) && BLACK(rx + 4, y)) {
+            best = row;
+            bx = rx;
+            by = y;
+        }
+    }
+#undef BLACK
+    if (!best && s_chk.on == 2) {
+        bx = w / 2;
+        by = h * 3 / 4;
+    } else if (!best) {
+        return;
+    }
+    last_frame = s_frame_no;
+    s_chk.frame = s_frame_no + 1;
+    s_chk.x = ((float)bx + 0.5f) / (float)w;
+    s_chk.y = ((float)by + 0.5f) / (float)h;
+    s_chk.draws = s_chk.changes = s_chk.textures = s_chk.buffers = s_chk.wrong = 0;
+    memset(s_chk.last, 0xFF, sizeof s_chk.last);
+    fprintf(stderr, "  [GL-CHECK] black patch of %u pixels at %u,%u of the shot: frame %u is followed there\n",
+            best, bx, by, s_chk.frame);
+}
+
+/* The cached image bound on unit `i`; NULL for one of the title's targets. */
+static GlTex *check_bound(int i)
+{
+    uint32_t k;
+    for (k = 0; k < TEXCACHE; k++)
+        if (s_tc[k].tex && s_tc[k].tex == s_ctx.tex[i] && s_tc[k].target == s_ctx.target[i])
+            return &s_tc[k];
+    return NULL;
+}
+
+/* The texture on unit `i`, against the guest's memory. */
+static void check_texture(int i)
+{
+    static uint8_t *tmp;
+    static uint32_t cap;
+    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+    GLint w = 0, h = 0, bound = 0, fine = 1;
+    uint32_t k, n, zero = 1, differ = 0;
+    GlTex *e = check_bound(i);
+
+    if (!e || e->target != GL_TEXTURE_2D || e->checked == s_frame_no)
+        return;
+    e->checked = s_frame_no;
+    s_chk.textures++;
+    unit_set(i);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &w);
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &h);
+    if (s_nvts && !s_nvemu)
+        glGetTexEnviv(GL_TEXTURE_SHADER_NV, GL_SHADER_CONSISTENT_NV, &fine);
+    n = e->bytes;
+    if (p_glGetCompressedTexImage && n && n == (uint32_t)w * (uint32_t)h / (((e->key[1] >> 8) & 0x7F) == 0x0C ? 2 : 1)) {
+        const uint8_t *g = mem + e->key[0];
+        if (n > cap) {
+            uint8_t *t = (uint8_t *)realloc(tmp, n);
+            if (!t)
+                return;
+            tmp = t;
+            cap = n;
+        }
+        memset(tmp, 0x55, n);
+        p_glGetCompressedTexImage(GL_TEXTURE_2D, 0, tmp);
+        for (k = 0; k < n; k++) {
+            differ += tmp[k] != g[k];
+            zero &= !g[k];
+        }
+    } else {
+        zero = 0;
+    }
+    if (differ || zero || !fine || (GLuint)bound != e->tex || (uint32_t)w != (e->key[2] & 0xFFFF)) {
+        s_chk.wrong++;
+        fprintf(stderr, "  [GL-CHECK] texture %08X format %08X %ux%u on unit %d: %u of %u bytes are not the "
+                "guest's%s, the card has %dx%d, bound %d for %u, shader %s; filled in frame %u, %s, now %s\n",
+                e->key[0], e->key[1], e->key[2] & 0xFFFF, e->key[2] >> 16, i, differ, n,
+                zero ? " (the guest's are all zero)" : "", w, h, bound, e->tex,
+                fine ? "consistent" : "NOT CONSISTENT", e->frame, e->watched ? "watched" : "not watched",
+                guest_dirty_changed(mem + e->key[0], n ? n : 1, e->sig) ? "written since" : "not written since");
+    }
+}
+
+/* The buffer bound, against the arrays it was filled from. */
+static void check_buffer(const Nv2aGpuDraw *d)
+{
+    static uint8_t *tmp;
+    static uint32_t cap;
+    uint32_t i, k;
+    const GlVb *e = s_draw_vb;
+
+    if (!e || !p_glGetBufferSubData)
+        return;
+    vbo_bind(e->buf);
+    s_chk.buffers++;
+    for (i = 0; i < 16; i++) {
+        const Nv2aGpuAttr *at = &d->attr[i];
+        uint32_t n, off = 0, differ = 0;
+        if (!((e->inputs & e->native) >> i & 1))
+            continue;
+        n = (e->count - 1) * at->stride + nv2a_gpu_attr_bytes(at->type, at->size);
+        if (n > cap) {
+            uint8_t *t = (uint8_t *)realloc(tmp, n);
+            if (!t)
+                return;
+            tmp = t;
+            cap = n;
+        }
+        memset(tmp, 0x55, n);
+        p_glGetBufferSubData(GL_ARRAY_BUFFER_ARB, (ptrdiff_t)e->at[i], (ptrdiff_t)n, tmp);
+        for (k = 0; k < n; k++)
+            if (tmp[k] != at->data[k] && !differ++)
+                off = k;
+        if (differ) {
+            s_chk.wrong++;
+            fprintf(stderr, "  [GL-CHECK] buffer %u (%u KB, %u vertices, filled in frame %u): %u of %u bytes of "
+                    "input %u at %08X are not the guest's, from +%X\n", e->buf, e->bytes >> 10, e->count,
+                    e->filled, differ, n, i, at->guest_va, off);
+            return;                             /* the others are in the same block */
+        }
+    }
+}
+
+/* After a clear (d NULL) or a draw into `t`. */
+static void check_after(const GlTarget *t, const Nv2aGpuDraw *d, const char *how)
+{
+    uint32_t c = 0, k = (uint32_t)(t - s_targets), i;
+    GLenum err;
+
+    if (d) {
+        s_chk.draws++;
+        for (i = 0; i < 4; i++)
+            if (d->combiner && ((d->combiner->stage_program >> (5 * i)) & 0x1F) && s_ctx.tex[i])
+                check_texture((int)i);
+        check_buffer(d);
+    }
+    if ((err = glGetError()) != GL_NO_ERROR) {
+        s_chk.wrong++;
+        fprintf(stderr, "  [GL-CHECK] GL error %04X after draw %u\n", err, s_chk.draws);
+    }
+    if (t->width < 640 || t->height < 480)
+        return;
+    glReadPixels((GLint)(s_chk.x * (float)t->width), (GLint)(s_chk.y * (float)t->height), 1, 1, GL_BGRA,
+                 GL_UNSIGNED_BYTE, &c);
+    c &= 0xFFFFFF;
+    if (c == s_chk.last[k])
+        return;
+    fprintf(stderr, "  [GL-CHECK] %s %u on %08X: %06X -> %06X", how, s_chk.draws, t->color_va,
+            s_chk.last[k] & 0xFFFFFF, c);
+    s_chk.last[k] = c;
+    s_chk.changes++;
+    if (d) {
+        const Nv2aCombiner *rc = d->combiner;
+        const Nv2aRenderState *r = d->state;
+        fprintf(stderr, "; %u indices of %u vertices at %08X%s, program %08X, blend %u %X/%X, depth %X, fog %X %08X",
+                d->index_count, d->vertex_count, d->attr[0].guest_va, s_draw_vb ? " (buffer)" : "",
+                d->xf.program ? nv2a_vs11_hash(d->xf.program, NV2A_GPU_PROGRAM_SLOTS, d->xf.program_start) : 0u,
+                r ? r->blend_enable : 0, r ? r->blend_src : 0, r ? r->blend_dst : 0, r ? r->depth_func : 0,
+                d->regs ? d->regs[0x02A4 / 4] : 0, d->regs ? d->regs[0x02A8 / 4] : 0);
+        if (rc) {
+            const uint32_t n = rc->control & 0xFF;
+            fprintf(stderr, ", combiners %X final %08X %08X", rc->control, rc->final0, rc->final1);
+            for (i = 0; i < n && i < 8; i++)
+                fprintf(stderr, " [%08X %08X > %05X %05X; %08X %08X]", rc->color_icw[i], rc->alpha_icw[i],
+                        rc->color_ocw[i], rc->alpha_ocw[i], rc->factor0[i], rc->factor1[i]);
+            for (i = 0; i < 4; i++)
+                if ((rc->stage_program >> (5 * i)) & 0x1F)
+                    fprintf(stderr, ", tex%u mode %u %08X fmt %02X %ux%u%s", i, (rc->stage_program >> (5 * i)) & 0x1F,
+                            d->tex[i].offset, d->tex[i].color, d->tex[i].width, d->tex[i].height,
+                            check_bound((int)i) ? "" : " (a target)");
+        }
+    }
+    fputc('\n', stderr);
+}
+
+/* The frame followed is over. */
+static void check_end(void)
+{
+    if (s_chk.on > 0 && s_chk.frame && s_frame_no > s_chk.frame) {
+        fprintf(stderr, "  [GL-CHECK] frame %u: %u draws, the point changed %u times; %u textures and %u buffers "
+                "compared, %u wrong\n", s_chk.frame, s_chk.draws, s_chk.changes, s_chk.textures, s_chk.buffers,
+                s_chk.wrong);
+        s_chk.done += s_chk.draws >= 30;
+        s_chk.frame = 0;
+    }
 }
 
 static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
@@ -4086,6 +4501,8 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     if (draw_vp(d, s, t, su, sv)) {
         fp_end(use_fp);
         trace_draw(s, d, t, "vp", use_fp);
+        if (check_now())
+            check_after(t, d, "draw");
         return;
     }
     if (s_ctx.vp_on)                            /* the combiners stay */
@@ -4143,6 +4560,8 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     glEnd();
     fp_end(use_fp);
     trace_draw(s, d, t, "cpu", use_fp);
+    if (check_now())
+        check_after(t, d, "draw (CPU vertices)");
 }
 
 static void gl_draw(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
@@ -4164,6 +4583,7 @@ static void stats(void)
     DWORD now = GetTickCount();
     if (now - s_stats_tick < 10000)
         return;
+    vidmem_report();
     fprintf(stderr, "  [NV2A-GL] 10 s: %u flips, %u clears, %u draws, %u triangles, %u targets; "
             "textures: %u textured draws, %u decodes, %u DXT uploads, %u cube maps, %u sampled a GPU target, %u shadow maps "
             "lit, combiners approximated in %u draws; vertex programs: %u draws on the GPU, %u on the "
@@ -4174,9 +4594,10 @@ static void stats(void)
             s_vp_draws, s_vp_cpu_draws, s_vp_made, s_vp_refused, s_fp_draws, s_fp_made,
             s_fp_refused, s_fp_approx_modes, s_nvrc_draws, s_nvrc_approx, s_nvrc_errors);
     fprintf(stderr, "  [NV2A-GL] 10 s geometry: %u draws from the card's buffers (%u filled, %u KB; "
-            "%u KB held), %u from memory; %u draws with the last one's state, cube map pbuffer "
+            "%u KB held), %u from memory; textures on the card %u KB; "
+            "refused by the driver so far %u; %u draws with the last one's state, cube map pbuffer "
             "bound %u times; combiner set-ups: %u whole, %u constants\n", s_vb_hits, s_vb_uploads, s_geom_bytes >> 10, s_vb_total >> 10,
-            s_vb_clients, s_same_state, s_cube_binds, s_nvrc_full, s_nvrc_const);
+            s_vb_clients, s_tc_bytes >> 10, s_gl_refused, s_same_state, s_cube_binds, s_nvrc_full, s_nvrc_const);
     fprintf(stderr, "  [NV2A-GL] 10 s combiners: %u calls sent, %u left out (already so); %u draws with"
             " other state but the same textures\n", s_rc_calls, s_rc_skipped, s_stage_reuse);
     fprintf(stderr, "  [NV2A-GL] 10 s set-up calls: combiner inputs %u (%u need no sending), outputs %u, "
@@ -4398,13 +4819,14 @@ static int overlay_bind(uint32_t w, uint32_t h, float *u1, float *v1)
 
 /* RECOMP_NV2A_GL_SHOTS=<folder>: the frame shown (with the overlay when it
  * is on) saved there as shot-<seconds since start>.bmp every
- * RECOMP_NV2A_GL_SHOT_SECS seconds (default 30): what a remote machine's
+ * RECOMP_NV2A_GL_SHOT_SECS seconds (default 30; "30,5,60": every 5 during
+ * the first 60): what a remote machine's
  * screen showed, for its log. One 640x480 readback per shot. */
 static void frame_shot(GlTarget *t, int ov)
 {
     static const char *dir;
     static int inited;
-    static DWORD start, every_ms, next_ms;
+    static DWORD start, every_ms, next_ms, early_ms, first_ms;
     static uint32_t *buf;
     static size_t buf_px;
     DWORD now = GetTickCount();
@@ -4419,15 +4841,19 @@ static void frame_shot(GlTarget *t, int ov)
         if (dir && !*dir)
             dir = NULL;
         every_ms = (s && atoi(s) > 0 ? (DWORD)atoi(s) : 30u) * 1000u;
+        if (s && (s = strchr(s, ',')) != NULL && atoi(s + 1) > 0 && strchr(s + 1, ',')) {
+            early_ms = (DWORD)atoi(s + 1) * 1000u;
+            first_ms = (DWORD)atoi(strchr(s + 1, ',') + 1) * 1000u;
+        }
         start = now;
-        next_ms = every_ms;
+        next_ms = early_ms ? early_ms : every_ms;
         inited = 1;
         if (dir)
             CreateDirectoryA(dir, NULL);
     }
     if (!dir || now - start < next_ms || !w || !h)
         return;
-    next_ms = now - start + every_ms;
+    next_ms = now - start + (now - start < first_ms ? early_ms : every_ms);
     if (ov) {
         img = s_ov_rgb;
     } else {
@@ -4442,6 +4868,7 @@ static void frame_shot(GlTarget *t, int ov)
             return;
         img = buf;
     }
+    check_shot(img, w, h);
     if (s_nvrc_diag >= 0 || s_alt >= 0)
         snprintf(path, sizeof path, "%s\\shot-%05lu-p%d.bmp", dir, (unsigned long)((now - start) / 1000u),
                  s_alt >= 0 ? s_alt : s_nvrc_diag);
@@ -4476,6 +4903,10 @@ static void gl_flip(const Nv2aGpuSurface *front)
     if (s_perf_phase >= 0)
         s_perf_flips[s_perf_phase]++;
     s_frame_no++;
+    check_end();
+    /* the menus' images, the last track's: nobody frees them otherwise */
+    if (vidmem_small() && s_tc_bytes > TEX_SMALL_BYTES && s_frame_no % 64 == 0)
+        textures_free(300);
     if (!s_inited || !front) {
         stats();
         return;
