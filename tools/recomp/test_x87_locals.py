@@ -1,0 +1,107 @@
+"""x87_locals: the x87 stack on C locals inside a run of code."""
+
+from tools.recomp import x87_locals
+
+HEAD = ["void sub_00010000(void)", "{", "    uint32_t r_eax = g_eax, r_esp = g_esp;"]
+
+
+def rewrite(*body, leaves=None, suffix=""):
+    out, _ = x87_locals.rewrite_function(HEAD + list(body) + ["}"], leaves, suffix)
+    return [line.strip() for line in out[3:-1] if line.strip()]
+
+
+def test_expression_needs_no_stack():
+    out = rewrite("    fp_push(MEMF(eax)); /* fld */",
+                  "    fp_top() = RECOMP_FP_PC(fp_top() * MEMF(eax + 4)); /* fmul */",
+                  "    MEMF(eax + 8) = (float)fp_top(); fp_pop(); /* fstp */")
+    assert out == ["uint32_t r_eax = g_eax, r_esp = g_esp;",
+                   "_st0 = MEMF(eax); /* fld */",
+                   "_st0 = RECOMP_FP_PC(_st0 * MEMF(eax + 4)); /* fmul */",
+                   "MEMF(eax + 8) = (float)_st0; /* fstp */"]
+
+
+def test_value_left_for_a_call_is_stored():
+    out = rewrite("    fp_push(1.0); /* fld1 */",
+                  "    PUSH32(esp, 0x00010005u); { RECOMP_REGS_STORE(); "
+                  "RECOMP_ABI_CALL(0x00020000u, sub_00020000); RECOMP_REGS_LOAD(); }",
+                  "    MEMF(eax) = (float)fp_top(); fp_pop(); /* fstp */")
+    assert out[2] == ("g_fp_stack[(g_fp_top + 7u) & 7u] = _st0; "
+                      "g_fp_top = (g_fp_top + 7u) & 7u;")
+    assert out[4] == ("_st0 = g_fp_stack[(g_fp_top + 0u) & 7u]; "
+                      "MEMF(eax) = (float)_st0; /* fstp */")
+    assert out[5] == "g_fp_top = (g_fp_top + 1u) & 7u;"
+
+
+def test_conditional_jump_stores_on_its_own_path():
+    out = rewrite("    fp_push(MEMF(eax));",
+                  "    if (CMP_EQ(_fa, _fb)) goto loc_00010020; /* je */",
+                  "loc_00010010: ;",
+                  "    MEMF(eax) = (float)fp_top(); fp_pop(); /* fstp */",
+                  "loc_00010020: ;")
+    assert out[2].startswith("if (CMP_EQ(_fa, _fb)) { g_fp_stack[")
+    assert out[2].endswith("goto loc_00010020; } /* je */")
+    # nothing jumps to loc_00010010: the value is still in its local there
+    assert out[4] == "MEMF(eax) = (float)_st0; /* fstp */"
+    assert out[5] == "loc_00010020: ;"
+
+
+def test_switch_stores_before_it():
+    out = rewrite("    fp_push(MEMF(eax));", "    switch (ecx) {",
+                  "    case 0u: goto loc_00010010;", "    default: break; }",
+                  "loc_00010010: ;", "    fp_pop();")
+    assert out[2].startswith("g_fp_stack[") and out[3] == "switch (ecx) {"
+    assert out[4].startswith("case 0u")
+
+
+def test_exchange_and_duplicate():
+    out = rewrite("    fp_push(MEMF(eax));",
+                  "    { double _t = fp_top(); fp_push(_t); } /* fld st(0) */",
+                  "    fp_top() = fabs(fp_top()); /* fabs */",
+                  "    { double _t = fp_top(); fp_top() = fp_st1(); fp_st1() = _t; } /* fxch */",
+                  "    MEMF(eax) = (float)fp_top(); fp_pop(); /* fstp */",
+                  "    MEMF(eax + 4) = (float)fp_top(); fp_pop(); /* fstp */")
+    assert out[2:] == ["_st1 = _st0; /* fld st(0) */", "_st1 = fabs(_st1); /* fabs */",
+                       "/* fxch */", "MEMF(eax) = (float)_st0; /* fstp */",
+                       "MEMF(eax + 4) = (float)_st1; /* fstp */"]
+
+
+def test_status_word_reports_the_real_top():
+    out = rewrite("    fp_push(MEMF(eax));",
+                  "    eax = (uint32_t)(uint16_t)(((g_fp_top & 7u) << 11) | g_fp_cc); /* fnstsw */",
+                  "    fp_pop();")
+    assert "(((g_fp_top + 7u) & 7u) << 11)" in out[2]
+
+
+def test_unknown_statement_keeps_the_memory_form():
+    line = "    if (recomp_fp_trig_in_range(fp_top())) { double _c; " \
+           "fp_top() = recomp_x87_sincos(fp_top(), &_c); fp_push(_c); }"
+    out = rewrite("    fp_push(MEMF(eax));", line)
+    assert out[-1] == line.strip()
+    assert out[-2].startswith("g_fp_stack[")
+
+
+def test_helpers_that_use_the_whole_stack_see_it():
+    out = rewrite("    fp_push(MEMF(eax));", "    recomp_fnsave(eax, 0);")
+    assert out[-2].startswith("g_fp_stack[") and out[-1] == "recomp_fnsave(eax, 0);"
+
+
+def test_leaf_call_is_inlined():
+    leaves = x87_locals.read_leaves(
+        "/* RECOMP_LEAF 00020000 (stack:float stack:double) -> fp */\n"
+        "/* RECOMP_LEAF 00030000 (st0) -> edx:eax */\n")
+    call = "    PUSH32(esp, 0x00010005u); { RECOMP_REGS_STORE(); " \
+           "RECOMP_ABI_CALL(0x%su, sub_%s); RECOMP_REGS_LOAD(); } /* call */"
+    out = rewrite(call % ("00020000", "00020000"), call % ("00030000", "00030000"),
+                  leaves=leaves, suffix="_STACK")
+    assert out[1] == "_st0 = recomp_leaf_00020000(MEMF_STACK(esp), MEMD_STACK(esp + 4)); /* call */"
+    # the function does not name edx, so only eax is set
+    assert out[2] == ("{ uint64_t _v = (uint64_t)recomp_leaf_00030000(_st0); (void)_v; "
+                      "eax = (uint32_t)_v; } /* call */")
+
+
+def test_chunk_is_rewritten_once():
+    chunk = "\n".join(["#define RECOMP_REG_CACHE", '#include "recomp_funcs.h"', ""] + HEAD
+                      + ["    fp_push(1.0);", "    fp_pop();", "}", ""])
+    once, count = x87_locals.rewrite_chunk(chunk)
+    assert count == 1 and x87_locals.MARK in once
+    assert x87_locals.rewrite_chunk(once) == (once, 0)

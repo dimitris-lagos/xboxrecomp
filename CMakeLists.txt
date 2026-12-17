@@ -54,6 +54,14 @@ if(XBOXRECOMP_ADDR_MASK)
     if(XBOXRECOMP_ADDR_MASK_CHECK)
         list(APPEND _xbr_addr_mask_defs RECOMP_ADDR_MASK_CHECK=1)
     endif()
+    # A 32-bit host only: guest address 0 always at this host address, a constant
+    # in every lifted access instead of a variable held in a register. The program
+    # stops with a message if the range is taken.
+    set(XBOXRECOMP_FIXED_BASE "" CACHE STRING
+        "With XBOXRECOMP_ADDR_MASK, 32-bit: host address of guest address 0 (e.g. 0x10010000)")
+    if(XBOXRECOMP_FIXED_BASE AND CMAKE_SIZEOF_VOID_P EQUAL 4)
+        list(APPEND _xbr_addr_mask_defs RECOMP_FIXED_BASE=${XBOXRECOMP_FIXED_BASE}u)
+    endif()
     add_compile_definitions(${_xbr_addr_mask_defs})
 endif()
 

@@ -481,6 +481,14 @@ int xbox_GuestCpuRelease(int kind, uint32_t where)
     return 1;
 }
 
+/* Whether a kernel call with nothing to wait for may run without letting go
+ * of the CPU: this thread has it and nobody is owed it. The release and the
+ * take around a free critical section cost far more than the lock. */
+int xbox_GuestCpuKeeps(void)
+{
+    return t_held && preempt_get() != PREEMPT_QUANTUM;
+}
+
 void xbox_GuestCpuAcquire(void)
 {
     t_kept = 0;

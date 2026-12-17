@@ -396,7 +396,25 @@ static inline double recomp_fp_round24(double x) {
     x = frexp(x, &e);                      /* |x| in [0.5, 1): float-exact range */
     return ldexp((double)(float)x, e);
 }
+#if defined(RECOMP_X87_LOCALS) && defined(_MSC_VER) && defined(_M_IX86) && _M_IX86_FP < 2
+/* The host does this arithmetic on its own x87, whose precision control is the
+ * same two bits: it follows the guest's when the guest loads a control word
+ * (tools/recomp/x87_locals.py adds the call), and no operation has to ask. */
+#define RECOMP_FP_PC(x) (x)
+static inline void recomp_x87_control(void) {
+    uint16_t host;
+    uint16_t want = (g_fp_control_word & 0x300u) ? 0x0200u : 0u;
+    __asm { fnstcw host }
+    if ((host & 0x300u) != want) {
+        host = (uint16_t)((host & ~0x300u) | want);
+        __asm { fldcw host }
+    }
+}
+#define RECOMP_X87_CONTROL() recomp_x87_control()
+#else
 #define RECOMP_FP_PC(x) ((g_fp_control_word & 0x300u) ? (double)(x) : recomp_fp_round24(x))
+#define RECOMP_X87_CONTROL() ((void)0)
+#endif
 #define RECOMP_FCMP_CC(c) ((uint16_t)((c)==2 ? 0x4500u : (c)<0 ? 0x0100u : (c)>0 ? 0u : 0x4000u))
 /* Values in the existing double-backed stack are all representable as normal
  * x87 extended values, including binary64 subnormals. Empty stack tags and
@@ -447,6 +465,27 @@ static inline double recomp_fxtract(double value, double *significand) {
 static inline double recomp_frndint(double value, uint16_t control) {
     int64_t whole;
     double rounded, fraction;
+#if defined(_MSC_VER) && defined(_M_IX86)
+    /* Without SSE2 a C cast to an integer is a library call. FISTP rounds to
+     * nearest here (the host's mode), which the fraction then corrects. */
+    if (fabs(value) < 2147483647.0) {
+        int32_t i;
+        __asm {
+            fld value
+            fistp i
+        }
+        rounded = (double)i;
+        switch ((control >> 10) & 3) {
+        case 1: if (rounded > value) rounded -= 1.0; break;
+        case 2: if (rounded < value) rounded += 1.0; break;
+        case 3: if (value < 0.0 ? rounded < value : rounded > value)
+                    rounded += value < 0.0 ? 1.0 : -1.0;
+                break;
+        default: break;
+        }
+        return rounded == 0.0 ? value * 0.0 : rounded;   /* the operand's sign */
+    }
+#endif
     if (!(fabs(value) < 4503599627370496.0)) return value;
     whole = (int64_t)value;
     rounded = (double)whole;
@@ -466,7 +505,19 @@ static inline double recomp_frndint(double value, uint16_t control) {
  * Masked invalid conversions store the signed integer-indefinite value. */
 static inline int64_t recomp_fist(double value, uint16_t control, unsigned bits) {
     double rounded = recomp_frndint(value, control);
-    double limit=ldexp(1.0,(int)bits-1);
+#if defined(_MSC_VER) && defined(_M_IX86)
+    if (bits >= 32 && fabs(rounded) < 2147483647.0) {
+        int32_t i;                        /* integral already */
+        __asm {
+            fld rounded
+            fistp i
+        }
+        return i;
+    }
+#endif
+    /* 2^(bits-1) as constants: a library call here was 4% of a title's main
+     * thread (every float to integer conversion of its C runtime is a fistp). */
+    double limit = bits == 64 ? 9223372036854775808.0 : bits == 32 ? 2147483648.0 : 32768.0;
     if(!isfinite(rounded) || rounded < -limit || rounded >= limit)
         return bits==64?INT64_MIN:-(INT64_C(1)<<(bits-1));
     return (int64_t)rounded;
@@ -1728,6 +1779,7 @@ extern volatile uint64_t g_icall_guard_misses;
 #endif
 extern int32_t g_xbox_guest_cpu_preempt;
 void xbox_GuestCpuPreempt(uint32_t va);
+#define RECOMP_BACK_EDGE_PENDING() RECOMP_LOAD_RELAXED32(&g_xbox_guest_cpu_preempt)
 #define RECOMP_BACK_EDGE(va) \
     do { if (RECOMP_LOAD_RELAXED32(&g_xbox_guest_cpu_preempt)) \
              xbox_GuestCpuPreempt(va); } while (0)
@@ -2530,7 +2582,99 @@ void recomp_unimpl(const char *text, uint32_t va);
 #else
 #define XBOX_PTR(addr) ((uintptr_t)RECOMP_GUEST_FOLD(addr) + _rmb)
 #endif
+#if defined(RECOMP_FIXED_BASE)
+/* The runtime maps guest address 0 at this host address or refuses to start
+ * (CMake XBOXRECOMP_FIXED_BASE). As a constant it is part of the instruction:
+ * no load, and no host register held for it, of which 32-bit x86 has few. */
+#define _rmb ((uintptr_t)(RECOMP_FIXED_BASE))
+#define RECOMP_MEMBASE_DECL ((void)0)
+#else
 #define RECOMP_MEMBASE_DECL const uintptr_t _rmb = (uintptr_t)g_xbox_mem_offset; (void)_rmb
+#endif
+#endif
+
+#if defined(RECOMP_GENERATED_CODE) && defined(RECOMP_HOST_SSE)
+/* Chunks rewritten by tools/recomp/host_sse.py: the XMM locals are __m128 and
+ * every guest SSE instruction is the host's own. SSE1 only. MOVAPS and the
+ * memory operands of packed arithmetic are aligned on the console too (they
+ * would fault there), so they use the aligned forms; the globals live in
+ * thread-local storage, whose alignment Windows XP does not honour beyond 8. */
+#define XMN_PTR(addr)           ((float *)XBOX_PTR(addr))
+#define XMN_FROM_GLOBAL(g)      _mm_loadu_ps((g).f)
+#define XMN_TO_GLOBAL(g, v)     _mm_storeu_ps((g).f, (v))
+#define XMN_GET(x)              _mm_cvtss_f32(x)
+#if defined(_MSC_VER) && !defined(__clang__)
+#define XMN_LANE_f(x, i)        ((x).m128_f32[i])
+#define XMN_LANE_u(x, i)        ((x).m128_u32[i])
+#define XMN_LANE_i(x, i)        ((x).m128_i32[i])
+#else
+#define XMN_LANE_f(x, i)        (((float *)&(x))[i])
+#define XMN_LANE_u(x, i)        (((uint32_t *)&(x))[i])
+#define XMN_LANE_i(x, i)        (((int32_t *)&(x))[i])
+#endif
+#define XMN_LOAD(addr)          _mm_load_ps(XMN_PTR(addr))
+#define XMN_LOADU(addr)         _mm_loadu_ps(XMN_PTR(addr))
+#define XMN_STORE(addr, x)      _mm_store_ps(XMN_PTR(addr), (x))
+#define XMN_STOREU(addr, x)     _mm_storeu_ps(XMN_PTR(addr), (x))
+#define XMN_LOAD_SS(addr)       _mm_load_ss(XMN_PTR(addr))
+#define XMN_STORE_SS(addr, x)   _mm_store_ss(XMN_PTR(addr), (x))
+#define XMN_SCALAR(v)           _mm_set_ss(v)
+#define XMN_ZERO()              _mm_setzero_ps()
+#define XMN_LOAD_LOW(x, addr)   ((x) = _mm_loadl_pi((x), (const __m64 *)XMN_PTR(addr)))
+#define XMN_LOAD_HIGH(x, addr)  ((x) = _mm_loadh_pi((x), (const __m64 *)XMN_PTR(addr)))
+#define XMN_STORE_LOW(addr, x)  _mm_storel_pi((__m64 *)XMN_PTR(addr), (x))
+#define XMN_STORE_HIGH(addr, x) _mm_storeh_pi((__m64 *)XMN_PTR(addr), (x))
+#define XMN_MOVE_LOW_TO_HIGH(a, b) _mm_movelh_ps((a), (b))
+#define XMN_MOVE_HIGH_TO_LOW(a, b) _mm_movehl_ps((a), (b))
+#define XMN_UNPACK_LOW(a, b)    _mm_unpacklo_ps((a), (b))
+#define XMN_UNPACK_HIGH(a, b)   _mm_unpackhi_ps((a), (b))
+#define XMN_SHUFFLE(a, b, imm)  _mm_shuffle_ps((a), (b), (imm))
+#define XMN_ADD(a, b)           _mm_add_ps((a), (b))
+#define XMN_SUB(a, b)           _mm_sub_ps((a), (b))
+#define XMN_MUL(a, b)           _mm_mul_ps((a), (b))
+#define XMN_DIV(a, b)           _mm_div_ps((a), (b))
+#define XMN_MIN(a, b)           _mm_min_ps((a), (b))
+#define XMN_MAX(a, b)           _mm_max_ps((a), (b))
+#define XMN_AND(a, b)           _mm_and_ps((a), (b))
+#define XMN_ANDN(a, b)          _mm_andnot_ps((a), (b))
+#define XMN_OR(a, b)            _mm_or_ps((a), (b))
+#define XMN_XOR(a, b)           _mm_xor_ps((a), (b))
+#define XMN_CMP_EQ(a, b)        _mm_cmpeq_ps((a), (b))
+#define XMN_CMP_LT(a, b)        _mm_cmplt_ps((a), (b))
+#define XMN_CMP_LE(a, b)        _mm_cmple_ps((a), (b))
+#define XMN_CMP_NEQ(a, b)       _mm_cmpneq_ps((a), (b))
+#define XMN_SQRT(a, b)          _mm_sqrt_ps(b)
+#define XMN_RSQRT(a, b)         _mm_rsqrt_ps(b)
+#define XMN_RCP(a, b)           _mm_rcp_ps(b)
+#define XMN_MOVEMASK(a)         ((uint32_t)_mm_movemask_ps(a))
+#define XMN_ADD_SS(a, b)        _mm_add_ss((a), (b))
+#define XMN_SUB_SS(a, b)        _mm_sub_ss((a), (b))
+#define XMN_MUL_SS(a, b)        _mm_mul_ss((a), (b))
+#define XMN_DIV_SS(a, b)        _mm_div_ss((a), (b))
+
+/* ESP-relative accesses: the guest stack is ordinary RAM, below the range the
+ * address fold changes. */
+#define XMN_STACK_PTR(addr)     ((uintptr_t)(uint32_t)(addr) + _rmb)
+#define MEM8_STACK(addr)        (*(volatile uint8_t  *)XMN_STACK_PTR(addr))
+#define MEM16_STACK(addr)       (*(volatile uint16_t *)XMN_STACK_PTR(addr))
+#define MEM32_STACK(addr)       (*(volatile uint32_t *)XMN_STACK_PTR(addr))
+#define MEMF_STACK(addr)        (*(volatile float    *)XMN_STACK_PTR(addr))
+#define MEMD_STACK(addr)        (*(volatile double   *)XMN_STACK_PTR(addr))
+#define SMEM8_STACK(addr)       (*(volatile int8_t   *)XMN_STACK_PTR(addr))
+#define SMEM16_STACK(addr)      (*(volatile int16_t  *)XMN_STACK_PTR(addr))
+#define SMEM32_STACK(addr)      (*(volatile int32_t  *)XMN_STACK_PTR(addr))
+#define SMEM64_STACK(addr)      (*(volatile int64_t  *)XMN_STACK_PTR(addr))
+#define MEM64_STACK(addr)       (*(volatile uint64_t *)XMN_STACK_PTR(addr))
+#define XMN_LOAD_STACK(addr)    _mm_load_ps((const float *)XMN_STACK_PTR(addr))
+#define XMN_LOADU_STACK(addr)   _mm_loadu_ps((const float *)XMN_STACK_PTR(addr))
+#define XMN_STORE_STACK(addr, x)  _mm_store_ps((float *)XMN_STACK_PTR(addr), (x))
+#define XMN_STOREU_STACK(addr, x) _mm_storeu_ps((float *)XMN_STACK_PTR(addr), (x))
+#define XMN_LOAD_SS_STACK(addr)   _mm_load_ss((const float *)XMN_STACK_PTR(addr))
+#define XMN_STORE_SS_STACK(addr, x) _mm_store_ss((float *)XMN_STACK_PTR(addr), (x))
+#undef PUSH32
+#undef POP32
+#define PUSH32(sp, val) do { uint32_t _pv = (uint32_t)(val); (sp) -= 4; MEM32_STACK(sp) = _pv; } while (0)
+#define POP32(sp, dst)  do { uint32_t _pv = MEM32_STACK(sp); (sp) += 4; (dst) = _pv; } while (0)
 #endif
 
 #endif /* RECOMP_TYPES_H */

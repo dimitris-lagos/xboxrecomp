@@ -347,6 +347,11 @@ static BOOL CALLBACK xbox_cs_single_init(PINIT_ONCE o, PVOID p, PVOID *c)
     return TRUE;
 }
 
+/* The slots found last, by address: a slot never moves or goes away, so a
+ * pointer whose key matches is the lock, with no table lock to take. */
+#define CS_QUICK 64
+static XBOX_CS_SLOT* volatile g_cs_quick[CS_QUICK];
+
 static CRITICAL_SECTION* xbox_cs_shadow(PRTL_CRITICAL_SECTION guest)
 {
     if (g_cs_single_mode < 0) {
@@ -388,8 +393,11 @@ static CRITICAL_SECTION* xbox_cs_shadow(PRTL_CRITICAL_SECTION guest)
         if (slot->key == 0) break;
     }
     ReleaseSRWLockShared(&g_cs_table_lock);
-    if (found)
+    if (found) {
+        InterlockedExchangePointer((void* volatile*)&g_cs_quick[home & (CS_QUICK - 1)],
+                                   CONTAINING_RECORD(found, XBOX_CS_SLOT, cs));
         return found;
+    }
 
     AcquireSRWLockExclusive(&g_cs_table_lock);
     for (i = 0; i < XBOX_CS_TABLE_SIZE; i++) {
@@ -711,6 +719,38 @@ VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
         fflush(stderr);
     }
     }
+}
+
+/* An enter or a leave that has nothing to wait for, on a lock already in the
+ * table: 1 when it is done, 0 when the ordinary path has to do it. The same
+ * host lock and owner notes, without the diagnostics' checks. */
+int xbox_cs_quick(int enter, PRTL_CRITICAL_SECTION guest)
+{
+    static int on = -1;
+    uintptr_t key = (uintptr_t)guest;
+    XBOX_CS_SLOT* slot;
+
+    if (on < 0) {
+        const char* v = getenv("RECOMP_CS_QUICK");
+        on = !(v && v[0] == '0') && !getenv("RECOMP_CS_MODE")
+             && !getenv("RECOMP_CS_WATCH") && !getenv("RECOMP_CS_TRACE_CRT");
+    }
+    if (!on)
+        return 0;
+    slot = g_cs_quick[((key >> 4) % XBOX_CS_TABLE_SIZE) & (CS_QUICK - 1)];
+    if (!slot || slot->key != key)
+        return 0;
+    if (enter) {
+        if (!TryEnterCriticalSection(&slot->cs))
+            return 0;
+        InterlockedIncrement(&g_cs_enters);
+        xbox_cs_note_owner(&slot->cs);
+    } else {
+        InterlockedIncrement(&g_cs_leaves);
+        xbox_cs_clear_owner(&slot->cs);
+        LeaveCriticalSection(&slot->cs);
+    }
+    return 1;
 }
 
 /* RtlTryEnterCriticalSection on the same lock RtlEnterCriticalSection and

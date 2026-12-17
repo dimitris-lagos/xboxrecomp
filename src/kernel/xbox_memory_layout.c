@@ -414,13 +414,18 @@ static int x86_range_free(uintptr_t addr, size_t size)
 static void *map_base_in_free_hole_x86(HANDLE mapping, size_t ram_size)
 {
     const size_t fold = (size_t)0x10000000u;      /* 256 MB: the folded RAM range */
+#if defined(RECOMP_FIXED_BASE)
+    const uintptr_t first = RECOMP_FIXED_BASE;    /* compiled into the lifted code */
+#else
+    const uintptr_t first = 0x00010000u;
+#endif
     SYSTEM_INFO si;
     uintptr_t a, top;
     void *v;
 
     GetSystemInfo(&si);
     top = (uintptr_t)si.lpMaximumApplicationAddress;
-    for (a = 0x00010000u; a + XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE_MAX <= top
+    for (a = first; a + XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE_MAX <= top
                           && a + XBOX_CONTIG_BASE > a; a += 0x00010000u) {
         MEMORY_BASIC_INFORMATION mbi;
 
@@ -4189,6 +4194,18 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
         }
     }
 
+#if defined(RECOMP_FIXED_BASE)
+    if (g_memory_base && (uintptr_t)g_memory_base != (uintptr_t)(RECOMP_FIXED_BASE)) {
+        char text[160];
+
+        snprintf(text, sizeof text, "The memory range at 0x%08X is in use by another module; "
+                 "the game cannot start (got 0x%p).", (unsigned)(RECOMP_FIXED_BASE), g_memory_base);
+        fprintf(stderr, "xbox_MemoryLayoutInit: %s\n", text);
+        MessageBoxA(NULL, text, "xboxrecomp", MB_OK | MB_ICONERROR);
+        UnmapViewOfFile(g_memory_base);
+        g_memory_base = NULL;
+    }
+#endif
     if (!g_memory_base) {
         fprintf(stderr, "xbox_MemoryLayoutInit: failed to map base view (%zu KB)\n",
                 g_memory_size / 1024);

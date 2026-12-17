@@ -656,6 +656,7 @@ void xbox_SetDeferredIoApc(int on);
 VOID    __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSection);
 BOOLEAN __stdcall xbox_RtlTryEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSection);
 VOID    __stdcall xbox_RtlLeaveCriticalSection(PRTL_CRITICAL_SECTION CriticalSection);
+int     xbox_cs_quick(int enter, PRTL_CRITICAL_SECTION CriticalSection); /* 1: done, nothing to wait for */
 VOID    __stdcall xbox_RtlInitializeCriticalSection(PRTL_CRITICAL_SECTION CriticalSection);
 
 ULONG   __stdcall xbox_RtlNtStatusToDosError(NTSTATUS Status);
@@ -844,6 +845,7 @@ int      xbox_GuestCpuIsGuestThread(void);
 int      xbox_GuestCpuRelease(int kind, uint32_t where);   /* 1 if it was held */
 void     xbox_GuestCpuAcquire(void);
 void     xbox_GuestCpuReadyThread(void);  /* the creator keeps the CPU over a new thread */
+int      xbox_GuestCpuKeeps(void);     /* a call that cannot wait may keep the CPU */
 void     xbox_GuestCpuBlocked(void);   /* a bridge blocks inside a non-blocking ordinal */
 void     xbox_GuestCpuPreempt(uint32_t va); /* RECOMP_BACK_EDGE with the flag set */
 /* The back edge at va closes a loop that only waits for another agent to

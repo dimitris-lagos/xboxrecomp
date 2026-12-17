@@ -57,6 +57,7 @@ PURE_CALLS = frozenset((
     "isfinite", "isnan", "floor", "ceil", "fmod", "sin", "cos", "tan",
     "recomp_cvt_si32", "recomp_fist", "recomp_fp_trig_in_range",
     "recomp_fscale", "recomp_frndint", "recomp_fxam", "recomp_fprem",
+    "recomp_atan2", "recomp_log2", "recomp_expm1", "recomp_fxtract",
     "recomp_fp_round24", "recomp_pushfd", "recomp_popfd", "lahf",
     "xbox_ReadTimeStampCounter", "xbox_Cpuid", "xbox_PortIn", "xbox_PortOut",
     "recomp_debug_service",

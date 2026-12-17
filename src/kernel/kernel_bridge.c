@@ -11777,7 +11777,28 @@ static void kernel_thunk_dispatch(void)
     int slot = g_kernel_dispatch_slot;
     uint32_t ordinal = slot >= 0 && slot < XBOX_KERNEL_THUNK_TABLE_SIZE
                      ? g_slot_ordinals[slot] : 0;
-    int held = xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, ordinal);
+    int held;
+
+    /* RtlEnter/LeaveCriticalSection on a free lock, by far the most frequent
+     * calls (Forza: ~300 a frame): no hand-over of the guest CPU, no clocks,
+     * no per-call diagnostics. */
+    if ((ordinal == 277 || ordinal == 294) && xbox_GuestCpuKeeps()
+            && !KERNEL_LOG_ON() && !g_kernel_watch_va) {
+        uint32_t caller = g_xbox_kernel_caller;
+        xbox_IrqSafePoint();
+        g_xbox_kernel_caller = BRIDGE_MEM32(g_esp);
+        if (xbox_cs_quick(ordinal == 277, (PRTL_CRITICAL_SECTION)
+                          XBOX_TO_NATIVE(BRIDGE_MEM32(g_esp + 4)))) {
+            g_kernel_call_count++;
+            g_ordinal_calls[ordinal]++;
+            g_esp += 8;                 /* the return address and the argument */
+            g_eax = 0;
+            return;
+        }
+        g_xbox_kernel_caller = caller;
+        g_kernel_dispatch_slot = slot;  /* an interrupt routine may have set it */
+    }
+    held = xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, ordinal);
     /* Timed below: every call but the waits and sleeps, which take long by
      * design, and the critical sections and IRQL changes, which a title makes
      * thousands of times a frame (a race: ~4000) and which wait when they
