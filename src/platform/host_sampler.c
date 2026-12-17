@@ -7,11 +7,21 @@
  *   module <base> <size> <path>              (hex base and size)
  *   thread <index> <tid> <samples> <name>
  *   sample <thread index> <address> <count>  (hex address)
+ *   caller <thread index> <address> <count>  (RECOMP_SAMPLE=ran; the nearest
+ *                                             return address into the program
+ *                                             above a sample in another module)
  *   stack <us> <thread index> <pc> <pc>...   (RECOMP_SAMPLE_STACK; hex pcs,
  *                                             innermost first)
  *   mark <us> <tag>                          (host_sampler_mark)
  *   spike <us> <reason>                      (a spike file: what set it off)
  * Times are microseconds since sampling began.
+ *
+ * RECOMP_SAMPLE=ran looks only at the threads that were running, as the
+ * scheduler's own list has them, so waiting does not count. It is for a machine
+ * whose one processor is always busy: the sampler runs at the highest priority
+ * there and leaves every other thread alone. Stopping a thread makes it run
+ * once first, which a thread of low priority never gets to on such a machine:
+ * the plain mode waits for it and records nothing.
  *
  * Spike mode (RECOMP_SAMPLE_SPIKE_MS and/or RECOMP_SAMPLE_LOW_FPS): sampling
  * runs for the whole session, the stack timeline and the marks are rings of
@@ -56,6 +66,9 @@ typedef struct {
     uint32_t samples;
     int stack;                /* its name matches RECOMP_SAMPLE_STACK */
     char name[128];
+    uint32_t switches;        /* RECOMP_SAMPLE=ran: turns at the last round */
+    int priority;
+    uint8_t ran;
 } SampledThread;
 
 typedef struct {
@@ -74,6 +87,10 @@ static SampleEntry *s_table;
 static SampledThread s_thr[SAMPLER_MAX_THREADS];
 static int s_nthr;
 static uint64_t s_dropped;
+static int s_ran;                   /* RECOMP_SAMPLE=ran */
+static uint32_t s_rounds, s_idle;   /* rounds, and those with no thread running */
+static uintptr_t s_exe_lo, s_exe_hi;
+#define SAMPLER_CALLER 0x10000u     /* added to the thread of a "caller" entry */
 static char s_out[MAX_PATH];
 static char s_stack_name[64];
 static DWORD s_period_ms = 2, s_secs = 60, s_delay_s;
@@ -201,7 +218,8 @@ static void sampler_refresh_threads(void)
             if (i < s_nthr || s_nthr == SAMPLER_MAX_THREADS)
                 continue;
             s_thr[s_nthr].h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT |
-                                         THREAD_QUERY_LIMITED_INFORMATION, FALSE,
+                                         (s_ran ? THREAD_QUERY_INFORMATION | THREAD_SET_INFORMATION
+                                                : THREAD_QUERY_LIMITED_INFORMATION), FALSE,
                                          te.th32ThreadID);
             if (s_thr[s_nthr].h) {
                 s_thr[s_nthr].tid = te.th32ThreadID;
@@ -280,6 +298,168 @@ static int sampler_unwind(CONTEXT *c, uint64_t *pc, int max)
 #endif
 #endif
 
+/* The scheduler's list of processes and threads (NtQuerySystemInformation,
+ * class 5), as far as it is used here. */
+typedef struct {
+    LARGE_INTEGER kernel_time, user_time, create_time;
+    ULONG wait_time;
+    PVOID start;
+    HANDLE pid, tid;
+    LONG priority, base_priority;
+    ULONG switches, state, wait_reason;
+} SchedThread;
+
+typedef struct {
+    ULONG next, threads;
+    LARGE_INTEGER reserved[3], create_time, user_time, kernel_time;
+    USHORT name_len, name_max;
+    PWSTR name;
+    LONG base_priority;
+    HANDLE pid, parent;
+    ULONG handles, session;
+    ULONG_PTR unique;
+    SIZE_T memory[12];
+    LARGE_INTEGER io[6];
+} SchedProcess;
+
+/* Marks the threads to look at this round: 1 those on a processor, 2 those
+ * that had a turn since the last round and are ready to go on (on one
+ * processor the one the sampler interrupted is among them, beside threads the
+ * same clock tick woke; sampler_next sorts those out). */
+static int sampler_find_ran(void)
+{
+    typedef LONG (WINAPI *query_fn)(ULONG, PVOID, ULONG, PULONG);
+    static query_fn query;
+    static uint8_t *buf;
+    static ULONG size = 128 * 1024;
+    const SchedProcess *p;
+    const SchedThread *q;
+    DWORD self = GetCurrentProcessId();
+    LONG st = -1;
+    ULONG need = 0, i;
+    int t, n = 0;
+
+    if (!query)
+        query = (query_fn)(void (*)(void))
+            GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation");
+    for (i = 0; query && i < 6; i++) {
+        if (!buf && !(buf = (uint8_t *)malloc(size)))
+            return 0;
+        st = query(5, buf, size, &need);
+        if (st >= 0)
+            break;
+        free(buf);
+        buf = NULL;
+        size *= 2;
+    }
+    if (st < 0)
+        return 0;
+    for (p = (const SchedProcess *)buf; (DWORD)(uintptr_t)p->pid != self; p = (const SchedProcess *)((const uint8_t *)p + p->next))
+        if (!p->next)
+            return 0;
+    for (t = 0; t < s_nthr; t++)
+        s_thr[t].ran = 0;
+    q = (const SchedThread *)(p + 1);
+    for (i = 0; i < p->threads; i++, q++) {
+        int turns;
+        for (t = 0; t < s_nthr && s_thr[t].tid != (DWORD)(uintptr_t)q->tid; t++)
+            ;
+        if (t == s_nthr)
+            continue;
+        turns = (int32_t)(q->switches - s_thr[t].switches) > 0;
+        s_thr[t].switches = q->switches;
+        if (q->state == 2) {                                    /* running */
+            s_thr[t].ran = 1;
+            n++;
+        } else if ((q->state == 1 || q->state == 3) && turns) { /* ready, or next */
+            s_thr[t].ran = 2;
+            s_thr[t].priority = q->priority;
+            n++;
+        }
+    }
+    return n;
+}
+
+/* The next marked thread to look at: the running ones, then the ready ones
+ * from the highest priority down until one of them was at work (`found`). */
+static int sampler_next(int found)
+{
+    int t, best = -1;
+
+    for (t = 0; t < s_nthr; t++)
+        if (s_thr[t].ran == 1)
+            return t;
+    for (t = 0; !found && t < s_nthr; t++)
+        if (s_thr[t].ran == 2 && (best < 0 || s_thr[t].priority > s_thr[best].priority))
+            best = t;
+    return best;
+}
+
+/* Whether a thread stopped at `pc` is in one of the system's waits: it had
+ * been asleep and was only just woken, or gave its turn away. On Windows XP `pc` is in a stub all
+ * system calls share, and the word at `sp` names the call. */
+static int sampler_in_wait(uintptr_t pc, uintptr_t sp)
+{
+    static const char *const names[] = {
+        "NtDelayExecution", "NtWaitForSingleObject", "NtWaitForMultipleObjects", "NtSignalAndWaitForSingleObject",
+        "NtWaitForKeyedEvent", "NtWaitForAlertByThreadId", "NtRemoveIoCompletion", "NtRemoveIoCompletionEx",
+        "NtWaitForWorkViaWorkerFactory", "NtWaitForMultipleObjects32", "NtReplyWaitReceivePort", "NtYieldExecution"
+    };
+    static uintptr_t at[sizeof names / sizeof names[0]];
+    static int known;
+    uintptr_t ret = sp ? *(const uintptr_t *)sp : 0;
+    size_t i;
+
+    if (!known) {
+        HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+        for (i = 0; i < sizeof at / sizeof at[0]; i++)
+            at[i] = (uintptr_t)GetProcAddress(nt, names[i]);
+        known = 1;
+    }
+    for (i = 0; i < sizeof at / sizeof at[0]; i++)
+        if (at[i] && (pc - at[i] < 32 || ret - at[i] < 32))
+            return 1;
+    return 0;
+}
+
+/* The nearest word above a stopped thread's stack pointer that points into
+ * the program: which of our calls a driver or system function is serving.
+ * A leftover of an earlier call can be taken for it; over many samples the
+ * real callers stand out. */
+static uintptr_t sampler_caller(uintptr_t sp)
+{
+    MEMORY_BASIC_INFORMATION mi;
+    const uintptr_t *p = (const uintptr_t *)(sp & ~(uintptr_t)(sizeof(uintptr_t) - 1)), *end;
+
+    if (!VirtualQuery((LPCVOID)sp, &mi, sizeof mi) || mi.State != MEM_COMMIT ||
+        (mi.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
+        return 0;
+    end = (const uintptr_t *)((uintptr_t)mi.BaseAddress + mi.RegionSize);
+    if (end > p + 512)
+        end = p + 512;
+    for (; p < end; p++)
+        if (*p >= s_exe_lo && *p < s_exe_hi)
+            return *p;
+    return 0;
+}
+
+/* The program's code: from its first byte to the end of its last executable
+ * section. */
+static void sampler_exe_range(void)
+{
+    const uint8_t *base = (const uint8_t *)GetModuleHandleW(NULL);
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(base + ((const IMAGE_DOS_HEADER *)base)->e_lfanew);
+    const IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+    int i;
+
+    s_exe_lo = s_exe_hi = (uintptr_t)base + nt->OptionalHeader.BaseOfCode;
+    for (i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+        uintptr_t end = (uintptr_t)base + sec[i].VirtualAddress + sec[i].Misc.VirtualSize;
+        if ((sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) && end > s_exe_hi)
+            s_exe_hi = end;
+    }
+}
+
 static void sampler_write(DWORD seconds)
 {
     HMODULE mods[512];
@@ -293,8 +473,8 @@ static void sampler_write(DWORD seconds)
         return;
     }
     fprintf(f, "# xboxrecomp host samples 2\n");
-    fprintf(f, "period_ms %lu seconds %lu dropped %llu\n", (unsigned long)s_period_ms,
-            (unsigned long)seconds, (unsigned long long)s_dropped);
+    fprintf(f, "period_ms %lu seconds %lu dropped %llu rounds %u idle %u\n", (unsigned long)s_period_ms,
+            (unsigned long)seconds, (unsigned long long)s_dropped, s_rounds, s_idle);
     if (K32EnumProcessModules(GetCurrentProcess(), mods, sizeof mods, &need)) {
         for (m = 0; m < need / sizeof(HMODULE) && m < 512; m++) {
             MODULEINFO mi;
@@ -312,7 +492,8 @@ static void sampler_write(DWORD seconds)
     }
     for (i = 0; i < SAMPLER_TABLE_SIZE; i++)
         if (s_table[i].thread)
-            fprintf(f, "sample %u %llx %u\n", s_table[i].thread - 1,
+            fprintf(f, "%s %u %llx %u\n", s_table[i].thread > SAMPLER_CALLER ? "caller" : "sample",
+                    (s_table[i].thread - 1) & (SAMPLER_CALLER - 1),
                     (unsigned long long)s_table[i].addr, s_table[i].count);
     for (i = 0; s_stacks && i < s_nstacks && i < SAMPLER_STACKS; i++) {
         const StackSample *s = &s_stacks[i];
@@ -447,27 +628,56 @@ static DWORD WINAPI sampler_thread(LPVOID arg)
             (unsigned long)s_period_ms, (unsigned long)s_secs,
             s_stack_name[0] ? ", stacks of threads named *" : "", s_stack_name);
     while (s_ring || GetTickCount64() - start < (ULONGLONG)s_secs * 1000) {
-        int t;
+        int t = -1, found = 0;
         if (GetTickCount64() >= next_refresh) {
             sampler_refresh_threads();
-            next_refresh = GetTickCount64() + 1000;
+            next_refresh = GetTickCount64() + (s_ran ? 10000 : 1000);
         }
-        for (t = 0; t < s_nthr; t++) {
+        s_rounds++;
+        if (s_ran)
+            sampler_find_ran();
+        while ((t = s_ran ? sampler_next(found) : t + 1) >= 0 && t < s_nthr) {
             CONTEXT c;
             uint64_t addr = 0;
+            uintptr_t sp = 0, caller = 0;
+            int priority = 0;
+            if (s_ran) {
+                s_thr[t].ran = 0;
+                /* First in line, so that it stops at once: otherwise the
+                 * threads beside it run while the sampler waits for it, and
+                 * never show up themselves. */
+                priority = GetThreadPriority(s_thr[t].h);
+                if (priority != THREAD_PRIORITY_ERROR_RETURN)
+                    SetThreadPriority(s_thr[t].h, THREAD_PRIORITY_TIME_CRITICAL);
+            }
             if (SuspendThread(s_thr[t].h) == (DWORD)-1)
                 continue;                      /* ended */
             c.ContextFlags = s_thr[t].stack ? (CONTEXT_CONTROL | CONTEXT_INTEGER) : CONTEXT_CONTROL;
-            if (GetThreadContext(s_thr[t].h, &c))
+            if (GetThreadContext(s_thr[t].h, &c)) {
 #if defined(_M_X64) || defined(_M_AMD64)
                 addr = c.Rip;
+                sp = c.Rsp;
 #elif defined(_M_IX86)
                 addr = c.Eip;
+                sp = c.Esp;
 #endif
+                if (s_ran && addr && sampler_in_wait((uintptr_t)addr, sp))
+                    addr = 0;
+                if (s_ran && addr && (addr < s_exe_lo || addr >= s_exe_hi))
+                    caller = sampler_caller(sp);
+            }
+            if (s_ran) {
+                if (priority != THREAD_PRIORITY_ERROR_RETURN)
+                    SetThreadPriority(s_thr[t].h, priority);
+                s_thr[t].switches++;    /* the turn it took to stop, not its own */
+            }
             ResumeThread(s_thr[t].h);
             if (!addr)
                 continue;
+            found = 1;
             sampler_add((uint32_t)t, addr);
+            if (caller)
+                sampler_add((uint32_t)t + SAMPLER_CALLER, caller);
             s_thr[t].samples++;
 #ifdef _MSC_VER
             if (s_thr[t].stack && s_stacks && (s_ring || s_nstacks < SAMPLER_STACKS)) {
@@ -478,10 +688,16 @@ static DWORD WINAPI sampler_thread(LPVOID arg)
             }
 #endif
         }
+        if (s_ran && !found)
+            s_idle++;
         /* What there is so far, every 30 s: a run closed before the window
          * ends keeps its samples. */
         if (!s_ring && GetTickCount64() >= next_write) {
+            if (s_ran)
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
             sampler_write((DWORD)((GetTickCount64() - start) / 1000));
+            if (s_ran)
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
             next_write = GetTickCount64() + 30000;
         }
         if (s_ring && s_spike_pending &&
@@ -511,6 +727,14 @@ void host_sampler_mark(uint32_t tag)
     }
 }
 
+/* Zeroed memory from the top of the address space: the sampler starts before
+ * the guest's memory is laid out, and a 32-bit build with a fixed guest base
+ * cannot start once a table lies where that memory belongs. */
+static void *sampler_alloc(size_t bytes)
+{
+    return VirtualAlloc(NULL, bytes, MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN, PAGE_READWRITE);
+}
+
 void host_sampler_start_from_env(void)
 {
     const char *e = getenv("RECOMP_SAMPLE");
@@ -519,6 +743,9 @@ void host_sampler_start_from_env(void)
 
     if (!e || !*e || *e == '0' || s_table)
         return;
+    s_ran = strcmp(e, "ran") == 0;
+    if (s_ran)
+        sampler_exe_range();
     v = getenv("RECOMP_SAMPLE_OUT");
     snprintf(s_out, sizeof s_out, "%s", v && *v ? v : "host_samples.txt");
     if ((v = getenv("RECOMP_SAMPLE_DELAY_S")) && *v)
@@ -535,16 +762,16 @@ void host_sampler_start_from_env(void)
         s_low_fps = (DWORD)strtoul(v, NULL, 10);
     if ((v = getenv("RECOMP_SAMPLE_SPIKE_FILES")) && *v)
         s_spike_max = (DWORD)strtoul(v, NULL, 10);
-    s_ring = (s_spike_ms || s_low_fps) && s_stack_name[0];
-    s_table = (SampleEntry *)calloc(SAMPLER_TABLE_SIZE, sizeof(SampleEntry));
+    s_ring = !s_ran && (s_spike_ms || s_low_fps) && s_stack_name[0];
+    s_table = (SampleEntry *)sampler_alloc(SAMPLER_TABLE_SIZE * sizeof(SampleEntry));
     if (!s_table)
         return;
-    s_marks = (SampleMark *)calloc(SAMPLER_MARKS, sizeof(SampleMark));
+    s_marks = (SampleMark *)sampler_alloc(SAMPLER_MARKS * sizeof(SampleMark));
     if (s_stack_name[0])
-        s_stacks = (StackSample *)calloc(SAMPLER_STACKS, sizeof(StackSample));
+        s_stacks = (StackSample *)sampler_alloc(SAMPLER_STACKS * sizeof(StackSample));
     h = CreateThread(NULL, 0, sampler_thread, NULL, 0, NULL);
     if (h) {
-        SetThreadPriority(h, THREAD_PRIORITY_HIGHEST);
+        SetThreadPriority(h, s_ran ? THREAD_PRIORITY_TIME_CRITICAL : THREAD_PRIORITY_HIGHEST);
         CloseHandle(h);
     }
 }
