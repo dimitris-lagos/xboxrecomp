@@ -319,23 +319,42 @@ static void write_program(void)
     put("LRP X, A, B, C;\nADD X.xyz, X, D;\nMOV X.w, G.w;\nMOV_SAT result.color, X;\nEND\n");
 }
 
+/* The set-up without the inputs of stages not in use and of products that go
+ * nowhere: those may hold anything, and one program serves them all. */
+static void plain_state(State *o)
+{
+    int s, p, i;
+    *o = s_st;
+    for (s = 0; s < 8; s++)
+        for (p = 0; p < 2; p++) {
+            const Out *w = &o->out[s][p];
+            if (s >= o->n)
+                memset(&o->out[s][p], 0, sizeof o->out[s][p]);
+            for (i = 0; i < 4; i++)
+                if (s >= o->n || (w->sum == DISCARD && (i < 2 ? w->ab : w->cd) == DISCARD))
+                    memset(&o->in[s][p][i], 0, sizeof o->in[s][p][i]);
+        }
+}
+
 void nvemu_begin(void)
 {
+    static State now;
     GLint mode = 0;
     int i;
     if (!s_on)
         return;
     glGetIntegerv(GL_FOG_MODE, &mode);
     s_st.fog = mode;
+    plain_state(&now);
     for (i = 0; i < s_nprog; i++)
-        if (!memcmp(&s_prog[i].st, &s_st, sizeof s_st))
+        if (!memcmp(&s_prog[i].st, &now, sizeof now))
             break;
     glEnable(FRAGMENT_PROGRAM);
     if (i == s_nprog) {
         if (s_nprog == PROGRAMS)
             s_nprog = i = 0;            /* names are few: start over */
         write_program();
-        s_prog[i].st = s_st;
+        s_prog[i].st = now;
         if (!s_prog[i].prog)
             p_gen(1, &s_prog[i].prog);
         s_nprog++;

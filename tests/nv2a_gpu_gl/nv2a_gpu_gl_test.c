@@ -1012,7 +1012,7 @@ int main(void)
         int nv = path && !strcmp(path, "emu");
         Nv2aGpuSurface sc = surface(0x5000, 0, 16, 16);
         nv2a_gl_set_texture_decoder(stage_colours);
-        for (cfg = 0; cfg < 300; cfg++) {
+        for (cfg = 0; cfg < 2000; cfg++) {
             Nv2aCombiner rc;
             float v0[4], t[4][4], want[4];
             uint32_t k, n, pxl, ch;
@@ -1073,7 +1073,7 @@ int main(void)
                 for (k = 0; k < 2; k++) {
                     d.tex[k].valid = 1; d.tex[k].enabled = 1; d.tex[k].normalized = 1;
                     d.tex[k].width = 2; d.tex[k].height = 2; d.tex[k].color = 0x06;
-                    d.tex[k].offset = (k ? 0x00800000u : 0x00100000u) + cfg * 0x1000u;
+                    d.tex[k].offset = (k ? 0x00800000u : 0x00100000u) + cfg * 0x400u;
                     d.tex[k].addr_u = 3; d.tex[k].addr_v = 3; d.tex[k].levels = 1;
                 }
                 b->draw(&sc, &d);
@@ -1118,7 +1118,7 @@ int main(void)
                 }
             }
         }
-        printf("  combiners as fragment programs: %u of 300 differ (largest difference %u)\n",
+        printf("  combiners as fragment programs: %u of 2000 differ (largest difference %u)\n",
                differ, worst);
         check("random register-combiner configurations against the evaluator", differ == 0);
     }
