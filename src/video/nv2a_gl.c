@@ -4469,6 +4469,7 @@ static void gl_flip(const Nv2aGpuSurface *front)
     int ov;
     const char *why = "the swap's framebuffer";
 
+    frame_cap_wait();
     frame_times_flip();
     s_flips++;
     perf_phase_update();

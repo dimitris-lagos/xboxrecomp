@@ -76,6 +76,30 @@ static int by_busy(const void *a, const void *b)
     return bx < by ? 1 : bx > by ? -1 : 0;
 }
 
+int xbox_HostNextThread(void *prev, void **next, unsigned long *tid)
+{
+    typedef LONG (WINAPI *NextThreadFn)(HANDLE, HANDLE, ACCESS_MASK, ULONG, ULONG, HANDLE *);
+    typedef DWORD (WINAPI *ThreadIdFn)(HANDLE);
+    static NextThreadFn next_thread;
+    static ThreadIdFn thread_id;
+    static int looked_up;
+    HANDLE h = NULL;
+
+    if (!looked_up) {
+        HMODULE nt = GetModuleHandleW(L"ntdll.dll"), k = GetModuleHandleW(L"kernel32.dll");
+        next_thread = nt ? (NextThreadFn)(void (*)(void))GetProcAddress(nt, "NtGetNextThread") : NULL;
+        thread_id = k ? (ThreadIdFn)(void (*)(void))GetProcAddress(k, "GetThreadId") : NULL;
+        looked_up = 1;
+    }
+    if (!next_thread || !thread_id)
+        return -1;
+    if (next_thread(GetCurrentProcess(), (HANDLE)prev, THREAD_QUERY_INFORMATION, 0, 0, &h) < 0)
+        return 0;
+    *next = h;
+    *tid = thread_id(h);
+    return 1;
+}
+
 static void report_now(void)
 {
     static NtQueryInformationThreadFn query;
@@ -87,7 +111,10 @@ static void report_now(void)
     uintptr_t exe = (uintptr_t)GetModuleHandleW(NULL);
     DWORD pid = GetCurrentProcessId();
     THREADENTRY32 te;
-    HANDLE snap;
+    HANDLE snap = INVALID_HANDLE_VALUE, cur = NULL;
+    void *got;
+    unsigned long tid;
+    int own, more;
 
     if (!enabled())
         return;
@@ -97,21 +124,36 @@ static void report_now(void)
                      GetProcAddress(nt, "NtQueryInformationThread") : NULL;
         looked_up = 1;
     }
-    snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    if (snap == INVALID_HANDLE_VALUE)
-        return;
+    /* A snapshot lists the threads of every process: 15-30 ms on a desktop. */
     te.dwSize = sizeof te;
-    for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
+    more = xbox_HostNextThread(NULL, &got, &tid);
+    own = more >= 0;
+    if (!own) {
+        snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snap == INVALID_HANDLE_VALUE)
+            return;
+        more = Thread32First(snap, &te);
+    }
+    for (; more > 0; more = own ? xbox_HostNextThread(cur, &got, &tid) : Thread32Next(snap, &te)) {
         HANDLE h;
         FILETIME c, x, k, u;
         TrackedThread *t;
         uintptr_t start = 0;
 
-        if (te.th32OwnerProcessID != pid || n == MAX_TRACKED)
-            continue;
-        h = OpenThread(THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID);
-        if (!h)
-            continue;
+        if (own) {
+            if (cur)
+                CloseHandle(cur);
+            h = cur = (HANDLE)got;
+            te.th32ThreadID = tid;
+            if (n == MAX_TRACKED)
+                continue;
+        } else {
+            if (te.th32OwnerProcessID != pid || n == MAX_TRACKED)
+                continue;
+            h = OpenThread(THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID);
+            if (!h)
+                continue;
+        }
         if (GetThreadTimes(h, &c, &x, &k, &u) && (t = slot(te.th32ThreadID)) != NULL) {
             uint64_t uu = ft64(u), kk = ft64(k);
             if (query)
@@ -126,9 +168,13 @@ static void report_now(void)
             t->kernel = kk;
             n++;
         }
-        CloseHandle(h);
+        if (!own)
+            CloseHandle(h);
     }
-    CloseHandle(snap);
+    if (cur)
+        CloseHandle(cur);
+    if (!own)
+        CloseHandle(snap);
     wall = s_last_wall ? now - s_last_wall : 0;
     s_last_wall = now;
     qsort(rows, n, sizeof rows[0], by_busy);

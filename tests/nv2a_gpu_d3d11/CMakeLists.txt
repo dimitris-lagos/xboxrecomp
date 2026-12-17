@@ -14,7 +14,7 @@ add_executable(nv2a-gpu-d3d11-test nv2a_gpu_d3d11_test.c
     ../../src/kernel/nv2a_combiner.c
     ../../src/kernel/nv2a_flip_hold.c
     ../../src/kernel/guest_dirty.c
-    ../../src/video/frame_times.c ../../src/video/slow_frame.c ../../src/video/nv2a_d3d11.c
+    ../../src/video/frame_times.c ../../src/video/slow_frame.c ../../src/kernel/host_thread_cpu.c ../../src/video/nv2a_d3d11.c
     ../../src/video/tex_pack.c
     ../../src/platform/recomp_exit_hook.c
     ../../src/platform/recomp_log.c)

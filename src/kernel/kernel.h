@@ -1441,6 +1441,10 @@ int xbox_VblankAckHeld(void);
 void xbox_VblankAckWrite(void);
 /* RECOMP_THREAD_CPU=1: per-thread user/kernel ms since the last call (host_thread_cpu.c). */
 void xbox_HostThreadCpuReport(void);
+/* The process's threads one by one: 1 with the next one's handle and id (the
+ * caller closes the handle), 0 after the last, -1 where the system has no
+ * such call (Windows XP) and a snapshot has to do. prev: NULL at first. */
+int xbox_HostNextThread(void *prev, void **next, unsigned long *tid);
 
 /* ============================================================================
  * State snapshots (recomp_snapshot.c)

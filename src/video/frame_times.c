@@ -100,3 +100,40 @@ void frame_times_flip(void)
     }
     prev = now;
 }
+
+void frame_cap_wait(void)
+{
+    static int init;
+    static double period, next, from;      /* ms; next 0: not started */
+    static double per_ms;
+    LARGE_INTEGER q;
+    double now;
+
+    if (!init) {
+        const char *e = getenv("RECOMP_FPS_CAP"), *a = getenv("RECOMP_FPS_CAP_AFTER");
+        const int n = e ? atoi(e) : 0;
+        init = 1;
+        if (n > 0) {
+            QueryPerformanceFrequency(&q);
+            per_ms = (double)q.QuadPart / 1000.0;
+            QueryPerformanceCounter(&q);
+            from = (double)q.QuadPart / per_ms + (a ? atof(a) * 1000.0 : 0.0);
+            period = 1000.0 / n;
+            fprintf(stderr, "  [FPS-CAP] %d frames a second, %s s after the first\n", n, a ? a : "0");
+        }
+    }
+    if (period <= 0.0)
+        return;
+    QueryPerformanceCounter(&q);
+    now = (double)q.QuadPart / per_ms;
+    if (now < from)
+        return;
+    if (next <= 0.0 || now - next > period)
+        next = now;                         /* late: the next ones do not hurry */
+    while (now < next) {
+        Sleep(next - now > 2.0 ? (DWORD)(next - now - 1.0) : 0);
+        QueryPerformanceCounter(&q);
+        now = (double)q.QuadPart / per_ms;
+    }
+    next += period;
+}

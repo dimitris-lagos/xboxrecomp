@@ -9,4 +9,9 @@
 /* Once per flip, on the thread that presents. */
 void frame_times_flip(void);
 
+/* RECOMP_FPS_CAP=<n> for the OpenGL back end: at most n frames a second.
+ * RECOMP_FPS_CAP_AFTER=<s>: only from that many seconds after the first frame
+ * (a fast computer made as slow as a weak one, for a profile at its rate). */
+void frame_cap_wait(void);
+
 #endif

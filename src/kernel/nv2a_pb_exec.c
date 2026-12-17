@@ -615,7 +615,8 @@ typedef struct {
     uint32_t offset, color, width, height, batches;
 } PbTexUse;
 static PbTexUse s_tex_use[PB_EXEC_MAX_TEXTURES];
-static int s_tex_use_count;
+static uint8_t s_tex_use_at[256];
+static int s_tex_use_count, s_tex_use_told;
 
 /* Defined below, next to the sampler it goes through. */
 static void dump_texture_bmp(uint32_t seq);
@@ -651,10 +652,16 @@ static void note_texture_use(void)
             }
         }
     }
-    for (i = 0; i < s_tex_use_count; i++) {
+    /* where this address was found last, before the whole table */
+    i = s_tex_use_at[(s_gpu.texs[0].offset >> 7) & 255];
+    if (i >= s_tex_use_count || s_tex_use[i].offset != s_gpu.texs[0].offset
+            || s_tex_use[i].color != s_gpu.texs[0].color)
+        i = 0;
+    for (; i < s_tex_use_count; i++) {
         if (s_tex_use[i].offset == s_gpu.texs[0].offset
          && s_tex_use[i].color  == s_gpu.texs[0].color) {
             s_tex_use[i].batches++;
+            s_tex_use_at[(s_gpu.texs[0].offset >> 7) & 255] = (uint8_t)i;
             /* Dump a surface that is redrawn, every Nth time it is bound.
              *
              * First use alone cannot tell a decode error that is wrong in
@@ -7278,13 +7285,16 @@ void nv2a_pb_exec_report(void)
     fprintf(stderr, "[GPU] batches: %u textured, %u with no texcoords,"
                     " %u with texcoords but no usable stage\n",
             s_gpu.batches_textured, s_gpu.batches_no_uv, s_gpu.batches_no_tex);
-    for (i = 0; i < s_tex_use_count; i++)
+    /* Each texture once, in the report after its first use: the whole list was
+     * half of the report's lines, printed on the thread that draws. */
+    for (i = s_tex_use_told; i < s_tex_use_count; i++)
         fprintf(stderr, "  [TEXUSE] 0x%08X %ux%u fmt 0x%02X%s: %u batches\n",
                 s_tex_use[i].offset, s_tex_use[i].width, s_tex_use[i].height,
                 s_tex_use[i].color,
                 d3d8_format_dxt_block_bytes(s_tex_use[i].color) ? " dxt"
                     : d3d8_format_is_swizzled(s_tex_use[i].color) ? " swz" : " lin",
                 s_tex_use[i].batches);
+    s_tex_use_told = s_tex_use_count;
 
     if (getenv("RECOMP_TEX_STATE")) {
         uint32_t k;

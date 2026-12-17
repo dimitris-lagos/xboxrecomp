@@ -10,7 +10,7 @@
  * difference on one [SLOW-FRAME] line. Windows advances these times at the
  * clock interrupt, every 10-16 ms: good enough for a frame that lost 50 ms.
  *
- * Every 10 s one [OTHER-CPU] line names the busiest other processes.
+ * Every minute one [OTHER-CPU] line names the busiest other processes.
  *
  * On with RECOMP_THREAD_CPU=1.
  */
@@ -50,38 +50,65 @@ static uint64_t ft64(FILETIME f)
     return ((uint64_t)f.dwHighDateTime << 32) | f.dwLowDateTime;
 }
 
+extern int xbox_HostNextThread(void *prev, void **next, unsigned long *tid);
+
 /* Threads started since the last look get a handle. */
+static int known_thread(DWORD tid)
+{
+    LONG i, n = s_nthr;
+    for (i = 0; i < n; i++)
+        if (s_thr[i].tid == tid)
+            return 1;
+    return 0;
+}
+
+static void keep_thread(HANDLE h, DWORD tid)
+{
+    LONG n = s_nthr;
+    Thr *t = &s_thr[n];
+    FILETIME c, x, k, u;
+
+    t->h = h;
+    t->tid = tid;
+    t->start = 0;
+    if (s_query_thread)
+        s_query_thread(h, 9 /* ThreadQuerySetWin32StartAddress */, &t->start, sizeof t->start, NULL);
+    t->cpu = GetThreadTimes(h, &c, &x, &k, &u) ? ft64(k) + ft64(u) : 0;
+    InterlockedExchange(&s_nthr, n + 1);
+}
+
 static void find_threads(void)
 {
     THREADENTRY32 te;
     DWORD pid = GetCurrentProcessId();
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    HANDLE snap, prev = NULL;
+    void *h;
+    unsigned long tid;
+    int more = xbox_HostNextThread(NULL, &h, &tid);
 
+    if (more >= 0) {
+        while (more > 0) {
+            const int keep = s_nthr < MAX_THREADS && !known_thread(tid);
+            if (keep)
+                keep_thread((HANDLE)h, tid);
+            prev = (HANDLE)h;
+            more = xbox_HostNextThread(prev, &h, &tid);
+            if (!keep)
+                CloseHandle(prev);
+        }
+        return;
+    }
+    snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     if (snap == INVALID_HANDLE_VALUE)
         return;
     te.dwSize = sizeof te;
     for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
-        LONG i, n = s_nthr;
-        FILETIME c, x, k, u;
-        Thr *t;
-
-        if (te.th32OwnerProcessID != pid || n == MAX_THREADS)
+        HANDLE t;
+        if (te.th32OwnerProcessID != pid || s_nthr == MAX_THREADS || known_thread(te.th32ThreadID))
             continue;
-        for (i = 0; i < n && s_thr[i].tid != te.th32ThreadID; i++)
-            ;
-        if (i < n)
-            continue;
-        t = &s_thr[n];
-        t->h = OpenThread(THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID);
-        if (!t->h)
-            continue;
-        t->tid = te.th32ThreadID;
-        t->start = 0;
-        if (s_query_thread)
-            s_query_thread(t->h, 9 /* ThreadQuerySetWin32StartAddress */, &t->start,
-                           sizeof t->start, NULL);
-        t->cpu = GetThreadTimes(t->h, &c, &x, &k, &u) ? ft64(k) + ft64(u) : 0;
-        InterlockedExchange(&s_nthr, n + 1);
+        t = OpenThread(THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID);
+        if (t)
+            keep_thread(t, te.th32ThreadID);
     }
     CloseHandle(snap);
 }
@@ -166,13 +193,13 @@ static void other_processes(void)
 static DWORD WINAPI keeper(LPVOID unused)
 {
     (void)unused;
-    /* Both walk every process of the machine, ~15 ms each on a desktop: every
-     * 2 s they were half of the slow frames left on one processor. */
-    for (;;) {
+    /* The second walks every process of the machine, ~15 ms on a desktop: a
+     * slow frame each time on one processor, so once a minute. */
+    for (unsigned i = 0;; i++) {
         find_threads();
-        Sleep(5000);
-        other_processes();
-        Sleep(5000);
+        if (i % 6 == 0)
+            other_processes();
+        Sleep(10000);
     }
 }
 
