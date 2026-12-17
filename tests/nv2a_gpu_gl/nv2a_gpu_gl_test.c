@@ -479,7 +479,14 @@ int main(void)
                 memcpy(blk, colour, 8);
                 memset(blk + 16, 0xFF, 2);            /* DXT5: alpha 255 throughout */
                 memcpy(blk + 24, colour, 8);
-                for (k = 0; k < 2; k++) {
+                for (k = 0; k < 3; k++) {
+                    if (k == 2) {
+                        /* the memory was a surface once: still the image */
+                        Nv2aGpuSurface old = surface((uint32_t)(uintptr_t)blk + 16, 0, 64, 48);
+                        c = clear_of(0xF0, 0xFF00FF00u, 0, 0, 64, 48);
+                        b->clear(&old, NULL, &c);
+                        c = clear_of(0xF0, 0xFF000000u, 0, 0, 64, 48);
+                    }
                     d.tex[0].color = k ? 0x0F : 0x0C;
                     d.tex[0].offset = (uint32_t)(uintptr_t)blk + (k ? 16 : 0);
                     d.tex[0].bytes = k ? 16 : 8;
@@ -491,7 +498,8 @@ int main(void)
                     if (!ok)
                         printf("  (15,15) 0x%08X (45,15) 0x%08X (15,35) 0x%08X\n", px[15 * 64 + 15],
                                px[15 * 64 + 45], px[35 * 64 + 15]);
-                    check(k ? "DXT5 image as stored" : "DXT1 image as stored", ok);
+                    check(k == 2 ? "DXT5 image where a surface used to be"
+                          : k ? "DXT5 image as stored" : "DXT1 image as stored", ok);
                 }
             }
         }

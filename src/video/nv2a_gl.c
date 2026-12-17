@@ -1619,7 +1619,7 @@ static GLenum bind_stage_tex(const Nv2aGpuTexture *tx, const GlTarget *cur, floa
         s_shadow_lit++;
         return GL_TEXTURE_2D;
     }
-    for (k = 0; k < s_num_targets; k++) {
+    for (k = nv2a_gpu_texture_may_be_target(tx->color) ? 0 : s_num_targets; k < s_num_targets; k++) {
         GlTarget *src = &s_targets[k];
         if (src->color_va != tx->offset || src == cur || !src->tex || src->cube || tx->cube)
             continue;

@@ -1765,7 +1765,7 @@ static const D3D9TargetEntry *d3d9_bind_stage(const Nv2aGpuDraw *d, uint32_t i,
         tex = d3d9_lit_texture();
         s_shadow_lit++;
     } else if (tx->valid && tx->enabled) {
-        for (k = 0; k < s_num_targets; k++)
+        for (k = nv2a_gpu_texture_may_be_target(tx->color) ? 0 : s_num_targets; k < s_num_targets; k++)
             if (s_targets[k].color_va == tx->offset && s_targets[k].rt_texture) {
                 if (&s_targets[k] != t) {
                     tex = (IDirect3DBaseTexture9 *)s_targets[k].rt_texture;

@@ -298,4 +298,20 @@ static inline uint32_t nv2a_gpu_attr_bytes(uint32_t type, uint32_t size)
     }
 }
 
+/* Whether a texture of this colour format can be a surface the GPU drew. A
+ * back end finds a render target by its address; memory a title has since
+ * reused for a palettised, DXT or YUV image is not one, since the NV2A draws
+ * none of those formats. */
+static inline int nv2a_gpu_texture_may_be_target(uint32_t color)
+{
+    switch (color) {
+    case 0x0B:                                  /* P8 */
+    case 0x0C: case 0x0E: case 0x0F:            /* DXT1, DXT2/3, DXT4/5 */
+    case 0x24: case 0x25:                       /* YUY2, UYVY */
+        return 0;
+    default:
+        return 1;
+    }
+}
+
 #endif /* NV2A_GPU_BACKEND_H */
