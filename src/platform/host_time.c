@@ -33,7 +33,87 @@
 #endif
 #endif
 
+#if defined(_WIN32) && defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
+#define HOST_TICK_CLOCK 1
+#include <intrin.h>
+/*
+ * QueryPerformanceCounter on an old single-processor PC reads a timer in the
+ * chipset: a system call and a port, about a microsecond, where a title's
+ * kernel calls ask for the time thousands of times a frame. There the
+ * processor's own counter measures from the last clock interrupt, and the
+ * first question after each interrupt asks QueryPerformanceCounter again. So
+ * an error never lasts longer than a tick, also when the counter stands still
+ * or slows down while the processor sleeps: only an interrupt wakes it.
+ * The scale is kept 1/8192 low, so that time steps forward at a tick; what the
+ * measuring of the scale was off by is held back, so it never steps back.
+ * Used with one processor; RECOMP_HOST_CLOCK=qpc or tick chooses.
+ */
+typedef struct { uint32_t tick; uint32_t tsc; uint64_t ns, last; } host_clock_anchor;
+static HOST_THREAD_LOCAL host_clock_anchor t_anchor;
+static volatile long s_clock_mode;      /* 0 not decided, 1 QueryPerformanceCounter, 2 the tick clock */
+static uint32_t s_ns_per_cycle;         /* 4.28 fixed point */
+
+/* The interrupt time's low word in the page Windows shares with every process
+ * (KUSER_SHARED_DATA, at the same address since NT): changes at each tick. */
+static __forceinline uint32_t host_tick(void)
+{
+    return *(volatile const uint32_t *)(uintptr_t)0x7FFE0008u;
+}
+
+static uint64_t host_qpc_ns(void);
+
+static void host_clock_choose(void)
+{
+    const char *e = getenv("RECOMP_HOST_CLOCK");
+    SYSTEM_INFO si;
+    uint64_t n0, n1, c0, c1, scale;
+    int i, want;
+
+    GetSystemInfo(&si);
+    want = e && *e ? *e == 't' : si.dwNumberOfProcessors == 1;
+    n0 = host_qpc_ns(), c0 = __rdtsc();
+    for (i = 0; i < 100; i++)
+        host_qpc_ns();
+    n1 = host_qpc_ns();
+    fprintf(stderr, "[CLOCK] QueryPerformanceCounter takes %u ns; %s\n", (unsigned)((n1 - n0) / 101),
+            want ? "the processor's counter is read between clock ticks" : "used for every reading");
+    if (want) {
+        while ((n1 = host_qpc_ns()) - n0 < 5000000u)
+            ;
+        c1 = __rdtsc();
+        scale = ((n1 - n0) << 28) / (c1 - c0 ? c1 - c0 : 1);
+        scale -= scale >> 13;
+        want = scale && scale < 0xFFFFFFFFu;
+        s_ns_per_cycle = (uint32_t)scale;
+    }
+    _InterlockedExchange(&s_clock_mode, want ? 2 : 1);
+}
+
 uint64_t xbox_HostNowNs(void)
+{
+    if (s_clock_mode == 2) {
+        host_clock_anchor *a = &t_anchor;
+        const uint32_t tick = host_tick(), tsc = (uint32_t)__rdtsc();
+        if (tick == a->tick && a->ns) {
+            a->last = a->ns + (__emulu(tsc - a->tsc, s_ns_per_cycle) >> 28);
+            return a->last;
+        }
+        a->tick = tick;
+        a->ns = host_qpc_ns();
+        if (a->ns < a->last)
+            a->ns = a->last;
+        a->tsc = (uint32_t)__rdtsc();
+        return a->last = a->ns;
+    }
+    if (!s_clock_mode)
+        host_clock_choose();
+    return host_qpc_ns();
+}
+
+static uint64_t host_qpc_ns(void)
+#else
+uint64_t xbox_HostNowNs(void)
+#endif
 {
 #ifdef _WIN32
     static LARGE_INTEGER freq;

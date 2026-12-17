@@ -2444,9 +2444,9 @@ class Lifter:
                         "  SET_LO16(eax, _n / _d); SET_LO16(edx, _n % _d); } /* div r/m16 */"]
             return [
                 f"{{ uint64_t _dividend = ((uint64_t)edx << 32) | eax;"
-                f" uint32_t _d = (uint32_t)({src});",
-                "  eax = (uint32_t)(_dividend / _d);",
-                "  edx = (uint32_t)(_dividend % _d); }"
+                f" uint32_t _r, _d = (uint32_t)({src});",
+                "  eax = recomp_udiv32(_dividend, _d, &_r);",
+                "  edx = _r; }"
             ]
         elif m == "idiv":
             if w == 1:
@@ -2460,9 +2460,9 @@ class Lifter:
                         " SET_LO16(edx, (uint32_t)(_n % _d)); } /* idiv r/m16 */"]
             return [
                 f"{{ int64_t _dividend = ((int64_t)(int32_t)edx << 32) | eax;"
-                f" int32_t _d = (int32_t)({src});",
-                "  eax = (uint32_t)((int32_t)(_dividend / _d));",
-                "  edx = (uint32_t)((int32_t)(_dividend % _d)); }"
+                f" int32_t _r, _d = (int32_t)({src});",
+                "  eax = (uint32_t)recomp_sdiv32(_dividend, _d, &_r);",
+                "  edx = (uint32_t)_r; }"
             ]
         return [f"/* {m}: unhandled */"]
 

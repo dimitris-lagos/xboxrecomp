@@ -97,8 +97,22 @@ double recomp_expm1(double x);
 static inline double recomp_sin(double x) { return sin(x); }
 static inline double recomp_cos(double x) { return cos(x); }
 static inline double recomp_tan(double x) { return tan(x); }
+#if defined(_MSC_VER) && defined(_M_IX86) && _M_IX86_FP < 2
+/* the instructions themselves */
+static __forceinline double recomp_atan2(double y, double x) {
+    double r;
+    __asm { __asm fld y __asm fld x __asm fpatan __asm fstp r }
+    return r;
+}
+static __forceinline double recomp_log2(double x) {
+    double r;
+    __asm { __asm fld1 __asm fld x __asm fyl2x __asm fstp r }
+    return r;
+}
+#else
 static inline double recomp_atan2(double y, double x) { return atan2(y, x); }
 static inline double recomp_log2(double x) { return log2(x); }
+#endif
 static inline double recomp_log1p(double x) { return log1p(x); }
 static inline double recomp_expm1(double x) { return expm1(x); }
 #endif
@@ -448,7 +462,37 @@ static inline double recomp_fxtract(double value, double *significand) {
  * The unordered case is not a curiosity: `fucompp` of a value with itself
  * followed by `test ah, 0x44; jp` is how this era's CRT asks "is this a NaN",
  * and collapsing it to "equal" answers no every time. */
-#define RECOMP_FCMP(a, b)     (((a) != (a) || (b) != (b)) ? 2 : (a) < (b) ? -1 : (a) > (b) ? 1 : 0)
+/* Less and greater are asked first: each is false for a NaN, and nearly every
+ * compare ends there. */
+#define RECOMP_FCMP(a, b)     ((a) < (b) ? -1 : (a) > (b) ? 1 : (a) == (b) ? 0 : 2)
+
+/* 32-bit DIV and IDIV: a 64-bit dividend (edx:eax), a 32-bit divisor. As C
+ * that is a 64-bit division: one slow instruction on x64, and a library call
+ * (two, with the remainder) on x86. Compilers clear or sign-extend edx first
+ * nearly always, and then a 32-bit division says the same; with the upper half
+ * known the test folds away.
+ * Not _udiv64 / _div64: in an x86 build instrumented for profiles, MSVC gave
+ * the remainder for the quotient where the dividend was a constant, and a
+ * title's pool allocator counted 8 cells to a page, not 340.
+ * -1 goes the long way: INT_MIN / -1 does not fit an int32_t. */
+static inline uint32_t recomp_udiv32(uint64_t n, uint32_t d, uint32_t *rem) {
+    if ((uint32_t)(n >> 32) == 0) {
+        const uint32_t q = (uint32_t)n / d;
+        *rem = (uint32_t)n % d;
+        return q;
+    }
+    *rem = (uint32_t)(n % d);
+    return (uint32_t)(n / d);
+}
+static inline int32_t recomp_sdiv32(int64_t n, int32_t d, int32_t *rem) {
+    if (n == (int64_t)(int32_t)n && d != -1) {
+        const int32_t q = (int32_t)n / d;
+        *rem = (int32_t)n % d;
+        return q;
+    }
+    *rem = (int32_t)(n % d);
+    return (int32_t)(n / d);
+}
 /* x87 rounding to an integral value under the guest RC bits (control word
  * bits 10-11: 0 nearest-even, 1 down, 2 up, 3 toward zero). FRNDINT rounds
  * this way, and so does FIST before its store; neither may follow the HOST's
@@ -504,17 +548,25 @@ static inline double recomp_frndint(double value, uint16_t control) {
 /* x87 integer stores use the guest RC bits, independently of host rounding.
  * Masked invalid conversions store the signed integer-indefinite value. */
 static inline int64_t recomp_fist(double value, uint16_t control, unsigned bits) {
-    double rounded = recomp_frndint(value, control);
+    double rounded;
 #if defined(_MSC_VER) && defined(_M_IX86)
-    if (bits >= 32 && fabs(rounded) < 2147483647.0) {
-        int32_t i;                        /* integral already */
+    /* To nearest by the host's FISTP, then corrected for the other modes. */
+    if (bits >= 32 && fabs(value) < 2147483647.0) {
+        const unsigned mode = (control >> 10) & 3;
+        int32_t i;
         __asm {
-            fld rounded
+            fld value
             fistp i
+        }
+        if (mode) {
+            const double r = (double)i;
+            if (r > value) i -= mode == 1 || (mode == 3 && value > 0.0);
+            else if (r < value) i += mode == 2 || (mode == 3 && value < 0.0);
         }
         return i;
     }
 #endif
+    rounded = recomp_frndint(value, control);
     /* 2^(bits-1) as constants: a library call here was 4% of a title's main
      * thread (every float to integer conversion of its C runtime is a fistp). */
     double limit = bits == 64 ? 9223372036854775808.0 : bits == 32 ? 2147483648.0 : 32768.0;
@@ -596,6 +648,26 @@ static inline void recomp_x87_sincos_pi66(double x, double *s, double *c) {
     *s = sx + (cx * se - sx * v);
     *c = cx - (sx * se + cx * v);
 }
+#if defined(_MSC_VER) && defined(_M_IX86) && _M_IX86_FP < 2 && !defined(RECOMP_PORTABLE_MATH)
+/* The host's x87 is the guest's: the same reduction, with nothing to correct,
+ * and one instruction where the general way takes two library calls. */
+static __forceinline double recomp_x87_sin(double x) {
+    double r;
+    __asm { __asm fld x __asm fsin __asm fstp r }
+    return r;
+}
+static __forceinline double recomp_x87_cos(double x) {
+    double r;
+    __asm { __asm fld x __asm fcos __asm fstp r }
+    return r;
+}
+static __forceinline double recomp_x87_sincos(double x, double *c) {
+    double s, k;
+    __asm { __asm fld x __asm fsincos __asm fstp k __asm fstp s }
+    *c = k;
+    return s;
+}
+#else
 static inline double recomp_x87_sin(double x) {
     double s, c;
     if (!recomp_x87_reduces(x)) return recomp_sin(x);
@@ -615,6 +687,7 @@ static inline double recomp_x87_sincos(double x, double *c) {
     recomp_x87_sincos_pi66(x, &s, c);
     return s;
 }
+#endif
 static inline double recomp_x87_tan(double x) {
     double s, c;
     if (!recomp_x87_reduces(x)) return recomp_tan(x);
