@@ -721,12 +721,65 @@ static HWND s_heads[HEAD_COUNT], s_play, s_exit;
 static int s_band_h, s_foot_h, s_pad;
 static char s_title[128];
 
+/* The pages sit in a pane between the tabs and the buttons. A screen too
+ * short for the tallest page (1024x768, 800x600) gets a shorter window and
+ * a pane that scrolls; each page scrolls over its own height. */
+static HWND s_pane;
+static int s_page_h[PAGE_COUNT], s_scroll, s_page;
+
+static void pane_scroll_to(int pos)
+{
+    RECT c;
+    SCROLLINFO si;
+    int max;
+
+    if (!s_pane)
+        return;
+    GetClientRect(s_pane, &c);
+    max = s_page_h[s_page] - (c.bottom - c.top);
+    if (pos > max)
+        pos = max;
+    if (pos < 0)
+        pos = 0;
+    if (pos != s_scroll) {
+        ScrollWindowEx(s_pane, 0, s_scroll - pos, NULL, NULL, NULL, NULL,
+                       SW_SCROLLCHILDREN | SW_INVALIDATE | SW_ERASE);
+        s_scroll = pos;
+    }
+    si.cbSize = sizeof si;
+    si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+    si.nMin = 0;
+    si.nMax = s_page_h[s_page] - 1;
+    si.nPage = (UINT)(c.bottom - c.top);
+    si.nPos = s_scroll;
+    SetScrollInfo(s_pane, SB_VERT, &si, TRUE);
+}
+
+/* A control the keyboard moved to is scrolled into sight. */
+static void pane_reveal(HWND ctl)
+{
+    RECT c, r;
+
+    if (!ctl || !s_pane || !IsChild(s_pane, ctl))
+        return;
+    GetClientRect(s_pane, &c);
+    GetWindowRect(ctl, &r);
+    MapWindowPoints(NULL, s_pane, (POINT *)&r, 2);
+    if (r.top < s_pad / 2)
+        pane_scroll_to(s_scroll + r.top - s_pad / 2);
+    else if (r.bottom > c.bottom - s_pad / 2)
+        pane_scroll_to(s_scroll + r.bottom - c.bottom + s_pad / 2);
+}
+
 static void show_page(int page)
 {
     int i;
+    pane_scroll_to(0);
+    s_page = page;
     for (i = 0; i < s_gfx_n; i++)
         ShowWindow(s_gfx_ctl[i], s_gfx_page[i] == page ? SW_SHOW : SW_HIDE);
     launcher_pad_show(page == PAGE_PAD);
+    pane_scroll_to(0);
 }
 
 static void paint(HWND hwnd)
@@ -764,6 +817,47 @@ static void paint(HWND hwnd)
     SelectObject(dc, old);
     DeleteObject(rule);
     EndPaint(hwnd, &ps);
+}
+
+static LRESULT CALLBACK launcher_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+
+static LRESULT CALLBACK pane_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    RECT c;
+    int line = s_pad * 2;
+
+    switch (msg) {
+    case WM_VSCROLL:
+        GetClientRect(hwnd, &c);
+        switch (LOWORD(wp)) {
+        case SB_LINEUP:        pane_scroll_to(s_scroll - line); break;
+        case SB_LINEDOWN:      pane_scroll_to(s_scroll + line); break;
+        case SB_PAGEUP:        pane_scroll_to(s_scroll - c.bottom); break;
+        case SB_PAGEDOWN:      pane_scroll_to(s_scroll + c.bottom); break;
+        case SB_TOP:           pane_scroll_to(0); break;
+        case SB_BOTTOM:        pane_scroll_to(s_page_h[s_page]); break;
+        case SB_THUMBTRACK:
+        case SB_THUMBPOSITION: {
+            SCROLLINFO si;
+            si.cbSize = sizeof si;
+            si.fMask = SIF_TRACKPOS;
+            GetScrollInfo(hwnd, SB_VERT, &si);
+            pane_scroll_to(si.nTrackPos);
+            break;
+        }
+        }
+        return 0;
+    case WM_MOUSEWHEEL:
+        pane_scroll_to(s_scroll - GET_WHEEL_DELTA_WPARAM(wp) * line * 3 / WHEEL_DELTA);
+        return 0;
+    case WM_COMMAND:
+    case WM_TIMER:
+    case WM_NOTIFY:
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORBTN:
+        return launcher_proc(hwnd, msg, wp, lp);
+    }
+    return DefWindowProcA(hwnd, msg, wp, lp);
 }
 
 static LRESULT CALLBACK launcher_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -856,6 +950,8 @@ static int show(const char *title)
     NONCLIENTMETRICSA ncm;
     RECT r;
     int dpi = 96, i, k, sec, y, lw, cw, pad, rh, hh, w, h, th, top, page_w, page_h, bw, bh, com;
+    int pane_y, pane_h, full_h, wy;
+    RECT wa;
     HDC dc = GetDC(NULL);
     char caption[256];
     INITCOMMONCONTROLSEX icc;
@@ -894,8 +990,13 @@ static int show(const char *title)
         for (p = 0; p < PAGE_COUNT; p++)
             if (page_h < ph[p] + hh * game[p])
                 page_h = ph[p] + hh * game[p];
+        top = pad / 2;                         /* a page's first row, in the pane */
+        for (p = 0; p < PAGE_COUNT; p++)
+            s_page_h[p] = top + ph[p] + hh * game[p] + pad;
+        s_page_h[PAGE_PAD] = top + launcher_pad_height(page_w, dpi) + pad;
     }
-    top = s_band_h + pad + th + pad / 2;
+    pane_y = s_band_h + pad + th;
+    full_h = top + page_h + pad;
     ZeroMemory(&ncm, sizeof ncm);
     ncm.cbSize = sizeof ncm;
     SystemParametersInfoA(SPI_GETNONCLIENTMETRICS, sizeof ncm, &ncm, 0);
@@ -916,19 +1017,46 @@ static int show(const char *title)
     wc.hIcon = LoadIcon(GetModuleHandleA(NULL), MAKEINTRESOURCE(1));
     wc.lpszClassName = "RecompLauncher";
     RegisterClassA(&wc);
+    wc.lpfnWndProc = pane_proc;
+    wc.hIcon = NULL;
+    wc.lpszClassName = "RecompLauncherPane";
+    RegisterClassA(&wc);
 
+    /* As tall as the pages need, but no taller than the work area (the
+     * screen less the taskbar): then the pane scrolls. */
+    if (!SystemParametersInfoA(SPI_GETWORKAREA, 0, &wa, 0)) {
+        wa.left = wa.top = 0;
+        wa.right = GetSystemMetrics(SM_CXSCREEN);
+        wa.bottom = GetSystemMetrics(SM_CYSCREEN);
+    }
     w = pad * 2 + page_w;
-    h = top + page_h + pad + s_foot_h;
+    r.left = 0; r.top = 0; r.right = w; r.bottom = 0;
+    AdjustWindowRect(&r, WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE);
+    pane_h = (wa.bottom - wa.top) - (r.bottom - r.top) - pane_y - s_foot_h;
+    if (pane_h < rh * 4)
+        pane_h = rh * 4;
+    if (pane_h >= full_h)
+        pane_h = full_h;
+    else
+        w += GetSystemMetrics(SM_CXVSCROLL);
+    h = pane_y + pane_h + s_foot_h;
     r.left = 0; r.top = 0; r.right = w; r.bottom = h;
     AdjustWindowRect(&r, WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE);
+    wy = wa.top + ((wa.bottom - wa.top) - (r.bottom - r.top)) / 2;
     snprintf(caption, sizeof caption, "%s - Settings", s_title);
     hwnd = CreateWindowExA(0, "RecompLauncher", caption,
                            WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
-                           (GetSystemMetrics(SM_CXSCREEN) - (r.right - r.left)) / 2,
-                           (GetSystemMetrics(SM_CYSCREEN) - (r.bottom - r.top)) / 2,
+                           wa.left + ((wa.right - wa.left) - (r.right - r.left)) / 2,
+                           wy < wa.top ? wa.top : wy,
                            r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
     if (!hwnd)
         return 1;                          /* no window: start with the settings */
+    s_pane = CreateWindowExA(WS_EX_CONTROLPARENT, "RecompLauncherPane", "",
+                             WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_TABSTOP
+                             | (pane_h < full_h ? WS_VSCROLL : 0),
+                             0, pane_y, w, pane_h, hwnd, NULL, wc.hInstance, NULL);
+    if (!s_pane)
+        s_pane = hwnd;
     {
         TCITEMA ti;
         s_tabs = CreateWindowA(WC_TABCONTROLA, "", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
@@ -974,12 +1102,12 @@ static int show(const char *title)
                 s_heads[nhead] = CreateWindowA("STATIC", head,
                                                WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
                                                pad, y + MulDiv(8, dpi, 96), page_w,
-                                               hh - MulDiv(12, dpi, 96), hwnd, NULL,
+                                               hh - MulDiv(12, dpi, 96), s_pane, NULL,
                                                wc.hInstance, NULL);
                 SendMessageA(s_heads[nhead], WM_SETFONT, (WPARAM)s_font_head, TRUE);
                 line = CreateWindowA("STATIC", "", WS_CHILD | WS_VISIBLE | SS_ETCHEDHORZ,
                                      pad, y + hh - MulDiv(4, dpi, 96), page_w, 2,
-                                     hwnd, NULL, wc.hInstance, NULL);
+                                     s_pane, NULL, wc.hInstance, NULL);
                 s_gfx_page[s_gfx_n] = p;
                 s_gfx_ctl[s_gfx_n++] = s_heads[nhead++];
                 s_gfx_page[s_gfx_n] = p;
@@ -988,12 +1116,12 @@ static int show(const char *title)
             }
             l = CreateWindowA("STATIC", s->label, WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
                               pad + MulDiv(10, dpi, 96), y + MulDiv(8, dpi, 96), lw, rh,
-                              hwnd, NULL, wc.hInstance, NULL);
+                              s_pane, NULL, wc.hInstance, NULL);
             SendMessageA(l, WM_SETFONT, (WPARAM)font, TRUE);
             s->combo = CreateWindowA("COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP
                                      | WS_VSCROLL | CBS_DROPDOWNLIST,
                                      pad + page_w - cw, y + MulDiv(3, dpi, 96), cw,
-                                     MulDiv(300, dpi, 96), hwnd, NULL, wc.hInstance, NULL);
+                                     MulDiv(300, dpi, 96), s_pane, NULL, wc.hInstance, NULL);
             s_gfx_page[s_gfx_n] = p;
             s_gfx_ctl[s_gfx_n++] = l;
             s_gfx_page[s_gfx_n] = p;
@@ -1015,10 +1143,10 @@ static int show(const char *title)
         y = top;
         s_files_head = CreateWindowA("STATIC", "Files", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
                                      pad, y + MulDiv(8, dpi, 96), page_w, hh - MulDiv(12, dpi, 96),
-                                     hwnd, NULL, wc.hInstance, NULL);
+                                     s_pane, NULL, wc.hInstance, NULL);
         SendMessageA(s_files_head, WM_SETFONT, (WPARAM)s_font_head, TRUE);
         line = CreateWindowA("STATIC", "", WS_CHILD | WS_VISIBLE | SS_ETCHEDHORZ,
-                             pad, y + hh - MulDiv(4, dpi, 96), page_w, 2, hwnd, NULL, wc.hInstance, NULL);
+                             pad, y + hh - MulDiv(4, dpi, 96), page_w, 2, s_pane, NULL, wc.hInstance, NULL);
         s_gfx_page[s_gfx_n] = PAGE_FILES;
         s_gfx_ctl[s_gfx_n++] = s_files_head;
         s_gfx_page[s_gfx_n] = PAGE_FILES;
@@ -1029,18 +1157,18 @@ static int show(const char *title)
             PathSetting *ps = &s_paths[i];
             HWND l = CreateWindowA("STATIC", ps->label, WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
                                    x0, y + MulDiv(8, dpi, 96), MulDiv(120, dpi, 96), rh,
-                                   hwnd, NULL, wc.hInstance, NULL);
+                                   s_pane, NULL, wc.hInstance, NULL);
             ps->edit = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", ps->value,
                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
                                        x0 + MulDiv(120, dpi, 96), y + MulDiv(3, dpi, 96), ew,
-                                       rh - MulDiv(6, dpi, 96), hwnd, NULL, wc.hInstance, NULL);
+                                       rh - MulDiv(6, dpi, 96), s_pane, NULL, wc.hInstance, NULL);
             ps->browse = CreateWindowA("BUTTON", "Browse...", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
                                        pad + page_w - bwid, y + MulDiv(3, dpi, 96), bwid,
-                                       rh - MulDiv(6, dpi, 96), hwnd, (HMENU)(INT_PTR)(ID_BROWSE + i),
+                                       rh - MulDiv(6, dpi, 96), s_pane, (HMENU)(INT_PTR)(ID_BROWSE + i),
                                        wc.hInstance, NULL);
             s_hints[i] = CreateWindowA("STATIC", ps->hint, WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
                                        x0 + MulDiv(120, dpi, 96), y + rh, page_w - MulDiv(130, dpi, 96),
-                                       rh, hwnd, NULL, wc.hInstance, NULL);
+                                       rh, s_pane, NULL, wc.hInstance, NULL);
             SendMessageA(l, WM_SETFONT, (WPARAM)font, TRUE);
             SendMessageA(ps->edit, WM_SETFONT, (WPARAM)font, TRUE);
             SendMessageA(ps->browse, WM_SETFONT, (WPARAM)font, TRUE);
@@ -1053,7 +1181,7 @@ static int show(const char *title)
         }
     }
     log_switches_enable();
-    launcher_pad_create(hwnd, font, pad, top, page_w, dpi);
+    launcher_pad_create(s_pane, font, pad, top, page_w, dpi);
     show_page(0);
     {
         int by = h - s_foot_h + (s_foot_h - bh) / 2;
@@ -1071,17 +1199,34 @@ static int show(const char *title)
     SetForegroundWindow(hwnd);
     s_result = 0;
     while (GetMessageA(&m, NULL, 0, 0) > 0) {
+        if (m.message == WM_MOUSEWHEEL && s_pane != hwnd) {
+            POINT pt;
+            HWND at;
+            char cls[16];
+            pt.x = (short)LOWORD(m.lParam);
+            pt.y = (short)HIWORD(m.lParam);
+            at = WindowFromPoint(pt);
+            if (at && (at == s_pane || IsChild(s_pane, at))
+                && !(GetClassNameA(at, cls, sizeof cls) && !_stricmp(cls, "ListBox"))) {
+                SendMessageA(s_pane, WM_MOUSEWHEEL, m.wParam, m.lParam);
+                continue;
+            }
+        }
         if (!IsDialogMessageA(hwnd, &m)) {
             TranslateMessage(&m);
             DispatchMessageA(&m);
         }
+        if (m.message == WM_KEYDOWN && s_pane != hwnd)
+            pane_reveal(GetFocus());
     }
+    s_pane = NULL;
     DeleteObject(font);
     DeleteObject(s_font_title);
     DeleteObject(s_font_head);
     DeleteObject(s_br_band);
     DeleteObject(s_br_foot);
     UnregisterClassA("RecompLauncher", wc.hInstance);
+    UnregisterClassA("RecompLauncherPane", wc.hInstance);
     if (com)
         CoUninitialize();
     return s_result;
