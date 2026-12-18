@@ -1993,20 +1993,29 @@ static void expand_tables(void)
 static int decode_dxt(const Texture *t, uint32_t *out)
 {
     uint32_t fmt = t->color, bb = d3d8_format_dxt_block_bytes(fmt), w = t->width, h = t->height;
-    uint32_t bx, by, i, x, y;
-    const uint8_t *b;
+    uint32_t bx, by, i, x, y, z;
+    /* A volume as sample_tex reads it: up to four slices together, each
+     * block of the group's first slice followed by the same block of the
+     * others; groups of four slices one after another. One slice: in order. */
+    const uint32_t d = t->depth > 1 ? t->depth : 1, bd = d < 4 ? d : 4;
+    const uint32_t bw = (w + 3) >> 2, bh = (h + 3) >> 2;
+    const uint8_t *base, *b;
 
-    if (!bb || !w || !h || t->depth > 1)
+    if (!bb || !w || !h)
         return 0;
     expand_tables();
-    b = pb_host(t->offset);
+    base = pb_host(t->offset);
+    for (z = 0; z < d; z++, out += (size_t)w * h)
     for (by = 0; by < h; by += 4)
-        for (bx = 0; bx < w; bx += 4, b += bb) {
-            const uint8_t *cb = b + (bb - 8);
-            uint32_t c0 = cb[0] | ((uint32_t)cb[1] << 8), c1 = cb[2] | ((uint32_t)cb[3] << 8);
-            uint32_t r0 = s_ex5[c0 >> 11], g0 = s_ex6[(c0 >> 5) & 63], b0 = s_ex5[c0 & 31];
-            uint32_t r1 = s_ex5[c1 >> 11], g1 = s_ex6[(c1 >> 5) & 63], b1 = s_ex5[c1 & 31];
-            uint32_t c[4], a[16], idx, opaque = bb == 8 ? 0xFF000000u : 0;
+        for (bx = 0; bx < w; bx += 4) {
+            const uint8_t *cb;
+            uint32_t c0, c1, r0, g0, b0, r1, g1, b1, c[4], a[16], idx, opaque = bb == 8 ? 0xFF000000u : 0;
+
+            b = base + ((((size_t)(z / bd) * bh + (by >> 2)) * bw + (bx >> 2)) * bd + z % bd) * bb;
+            cb = b + (bb - 8);
+            c0 = cb[0] | ((uint32_t)cb[1] << 8), c1 = cb[2] | ((uint32_t)cb[3] << 8);
+            r0 = s_ex5[c0 >> 11], g0 = s_ex6[(c0 >> 5) & 63], b0 = s_ex5[c0 & 31];
+            r1 = s_ex5[c1 >> 11], g1 = s_ex6[(c1 >> 5) & 63], b1 = s_ex5[c1 & 31];
 
             c[0] = opaque | (r0 << 16) | (g0 << 8) | b0;
             c[1] = opaque | (r1 << 16) | (g1 << 8) | b1;
