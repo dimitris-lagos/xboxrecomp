@@ -5053,16 +5053,15 @@ static void gl_flip(const Nv2aGpuSurface *front)
         float u1 = (float)t->width / (float)t->pw, v1 = (float)t->height / (float)t->ph;
         static int interval_set;
         if (!interval_set) {
-            /* SwapBuffers waits for the vertical blank where the driver's
-             * default is to: a frame that misses one by a little waits for
-             * the next, so 60 Hz becomes 30 with the processor half idle
-             * (a GeForce4 on Windows XP in the title's menus). The guest
-             * paces itself on its own vblank interrupt; the window need not.
-             * RECOMP_NV2A_GL_VSYNC=1 keeps the wait. */
+            /* Swaps wait for the vertical blank (the default). Without the
+             * wait (RECOMP_NV2A_GL_VSYNC=0) menus on a GeForce4 under
+             * Windows XP ran faster, but on its single processor the intro
+             * movie fell from ~29 to ~2 fps and the title reported a dirty
+             * disc: the blocking swap was where the other threads ran. */
             typedef BOOL (WINAPI *PFNSWAPINTERVAL)(int);
             const char *e = getenv("RECOMP_NV2A_GL_VSYNC");
             PFNSWAPINTERVAL p = (PFNSWAPINTERVAL)wglGetProcAddress("wglSwapIntervalEXT");
-            const int want = e && *e == '1';
+            const int want = !(e && *e == '0');
             interval_set = 1;
             if (p)
                 p(want);
