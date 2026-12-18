@@ -455,26 +455,9 @@ static int window_pixel_format(HDC dc)
     pfd.cAlphaBits = 8;
     pf = ChoosePixelFormat(dc, &pfd);
     {
-        /* The window only shows a finished frame: no depth or stencil
-         * buffer, which ChoosePixelFormat may add anyway. At a full screen
-         * one is several MB of the card's memory a 64 MB card lacks; a
-         * format the driver renders in software (generic) is never taken. */
-        int i, n = DescribePixelFormat(dc, 1, sizeof pfd, &pfd), best = 0, best_zs = 1 << 30;
-        for (i = 1; i <= n; i++) {
-            const DWORD need = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
-            int zs;
-            if (!DescribePixelFormat(dc, i, sizeof pfd, &pfd) || (pfd.dwFlags & need) != need
-                || (pfd.dwFlags & PFD_GENERIC_FORMAT) || pfd.iPixelType != PFD_TYPE_RGBA
-                || pfd.cColorBits < 24 || pfd.cAlphaBits < 8)
-                continue;
-            zs = pfd.cDepthBits + pfd.cStencilBits;
-            if (zs < best_zs) {
-                best = i;
-                best_zs = zs;
-            }
-        }
-        if (best)
-            pf = best;
+        /* The driver's choice (a depth-less format of a GeForce4 under
+         * Windows XP took 7-10 s a swap there): logged, for a window that
+         * is slow or full screen. */
         DescribePixelFormat(dc, pf, sizeof pfd, &pfd);
         fprintf(stderr, "  [NV2A-GL] window pixel format %d: colour %d, alpha %d, depth %d, stencil %d%s\n",
                 pf, pfd.cColorBits, pfd.cAlphaBits, pfd.cDepthBits, pfd.cStencilBits,
