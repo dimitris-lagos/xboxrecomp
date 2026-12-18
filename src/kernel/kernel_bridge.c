@@ -5578,6 +5578,13 @@ static void bridge_NtReadFile(void)
      * host read below moves it to the end of the read, so a title that keeps
      * its own cursor and moves the pointer itself once the read completes
      * would advance twice and skip every other chunk. */
+#ifdef _WIN32
+    /* Done in place after queued requests: wait for them first. A title
+     * that installs a cache file through the I/O thread and reads it back
+     * here would otherwise read old bytes or find the file still short; on
+     * one processor its own thread gets there first (a dirty-disc error). */
+    async_io_drain();
+#endif
     {
         uint64_t r0 = xbox_HostNowNs(), rdt;
         int keep_pos = poff && bridge_async_io_enabled() &&
@@ -5735,6 +5742,11 @@ static void bridge_NtWriteFile(void)
         g_eax = 0x00000103u;                    /* STATUS_PENDING */
         return;
     }
+    /* Done in place after queued requests: wait for them first. A title
+     * that installs a cache file through the I/O thread and reads it back
+     * here would otherwise read old bytes or find the file still short; on
+     * one processor its own thread gets there first (a dirty-disc error). */
+    async_io_drain();
 #endif
     g_eax = (uint32_t)xbox_NtWriteFile(handle, NULL, NULL, NULL, &ios,
                 XBOX_TO_NATIVE(buffer_va), length, poff);
