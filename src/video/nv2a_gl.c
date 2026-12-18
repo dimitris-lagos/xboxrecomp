@@ -110,6 +110,7 @@ extern ptrdiff_t xbox_GetMemoryOffset(void);
 #define WGL_TEXTURE_CUBE_MAP_POSITIVE_X_ARB 0x207D
 #define GL_ARRAY_BUFFER_ARB         0x8892
 #define GL_STATIC_DRAW_ARB          0x88E4
+#define GL_ELEMENT_ARRAY_BUFFER_ARB 0x8893
 #define GL_PROGRAM_UNDER_NATIVE_LIMITS_ARB 0x88B6
 
 DECLARE_HANDLE(HPBUFFERARB);
@@ -2832,6 +2833,99 @@ static void arrays_set(uint32_t want)
     s_ctx.arrays = want;
 }
 
+/* Index buffers on the card for batches whose vertices are in one there: the
+ * same model is drawn with the same indices frame after frame, and indices in
+ * the caller's memory are copied by the driver at every draw. Keyed by their
+ * contents (hashed while build_indices converts them anyway); made the second
+ * time a key is seen; old ones go round the table. RECOMP_NV2A_GL_IBO=0: off. */
+#define IB_CACHE 4096u
+typedef struct { uint32_t hash, hash2, n, bytes, frame; GLenum type; GLuint buf; } GlIb;
+static GlIb *s_ibs;
+static uint32_t s_ib_total, s_ib_hits, s_ib_made;
+static int s_ibo = -1;
+
+/* Two independent 32-bit hashes of the indices: a mix-up would draw the
+ * wrong triangles, so both must match. */
+static uint32_t ib_hash(const void *idx, uint32_t n, GLenum type, uint32_t *h2)
+{
+    const uint32_t *w = (const uint32_t *)idx;
+    uint32_t words = (n * (type == GL_UNSIGNED_SHORT ? 2u : 4u)) >> 2, h = 2166136261u ^ n, g = n, k;
+    for (k = 0; k < words; k++) {
+        h = (h ^ w[k]) * 16777619u;
+        g = ((g << 5) | (g >> 27)) + w[k] * 2654435761u;
+    }
+    if (type == GL_UNSIGNED_SHORT && (n & 1)) {
+        h = (h ^ ((const uint16_t *)idx)[n - 1]) * 16777619u;
+        g = ((g << 5) | (g >> 27)) + ((const uint16_t *)idx)[n - 1] * 2654435761u;
+    }
+    *h2 = g ^ (g >> 13);
+    return h ^ (h >> 15);
+}
+
+/* The index pointer for glDrawElements: an offset into a bound element
+ * buffer, or `idx` itself with none bound. */
+static const void *ib_get(const void *idx, uint32_t n, GLenum type)
+{
+    uint32_t h, h2, bytes, i;
+    GlIb *e = NULL, *victim = NULL;
+
+    if (s_ibo < 0) {
+        const char *v = getenv("RECOMP_NV2A_GL_IBO");
+        s_ibo = !(v && *v == '0');
+    }
+    if (!s_ibo || !s_vbo || n < 32)
+        return idx;
+    if (!s_ibs && (s_ibs = (GlIb *)calloc(IB_CACHE, sizeof *s_ibs)) == NULL)
+        return idx;
+    bytes = n * (type == GL_UNSIGNED_SHORT ? 2u : 4u);
+    h = ib_hash(idx, n, type, &h2);
+    for (i = 0; i < 8; i++) {
+        GlIb *c = &s_ibs[(h + i) & (IB_CACHE - 1)];
+        if (c->hash == h && c->hash2 == h2 && c->n == n && c->type == type) {
+            e = c;
+            break;
+        }
+        if (!victim || c->frame < victim->frame)
+            victim = c;
+    }
+    if (!e) {                                   /* seen once: remembered, not made */
+        if (victim->buf) {
+            p_glDeleteBuffersARB(1, &victim->buf);
+            s_ib_total -= victim->bytes;
+        }
+        memset(victim, 0, sizeof *victim);
+        victim->hash = h;
+        victim->hash2 = h2;
+        victim->n = n;
+        victim->type = type;
+        victim->frame = s_frame_no;
+        return idx;
+    }
+    e->frame = s_frame_no;
+    if (!e->buf) {
+        if (s_ib_total + bytes > (8u << 20))
+            return idx;
+        p_glGenBuffersARB(1, &e->buf);
+        p_glBindBufferARB(GL_ELEMENT_ARRAY_BUFFER_ARB, e->buf);
+        gl_error_clear("an index buffer");
+        p_glBufferDataARB(GL_ELEMENT_ARRAY_BUFFER_ARB, (ptrdiff_t)bytes, idx, GL_STATIC_DRAW_ARB);
+        if (glGetError() != GL_NO_ERROR) {
+            p_glBindBufferARB(GL_ELEMENT_ARRAY_BUFFER_ARB, 0);
+            p_glDeleteBuffersARB(1, &e->buf);
+            e->buf = 0;
+            s_ibo = 0;                          /* the driver will not: never again */
+            return idx;
+        }
+        e->bytes = bytes;
+        s_ib_total += bytes;
+        s_ib_made++;
+        return (const void *)0;
+    }
+    p_glBindBufferARB(GL_ELEMENT_ARRAY_BUFFER_ARB, e->buf);
+    s_ib_hits++;
+    return (const void *)0;
+}
+
 /* Draw `d` through its vertex program; 0 when it must take the CPU path. */
 static int draw_vp(const Nv2aGpuDraw *d, const Nv2aGpuSurface *s, const GlTarget *t, float su,
                    float sv)
@@ -2929,16 +3023,19 @@ static int draw_vp(const Nv2aGpuDraw *d, const Nv2aGpuSurface *s, const GlTarget
         nvemu_begin();
     part_done(PART_PROGRAM);
     {
+        const void *ip = vb ? ib_get(idx, n, itype) : idx;
         GLC_BEGIN_DRAW();
         if (s_perf_phase == 1)
             scissor_on(0, 0, 1, 1);
         if (s_perf_phase != 2) {
             if (p_glDrawRangeElements)
-                p_glDrawRangeElements(mode, 0, d->vertex_count - 1, (GLsizei)n, itype, idx);
+                p_glDrawRangeElements(mode, 0, d->vertex_count - 1, (GLsizei)n, itype, ip);
             else
-                glDrawElements(mode, (GLsizei)n, itype, idx);
+                glDrawElements(mode, (GLsizei)n, itype, ip);
         }
         GLC_END_DRAW();
+        if (ip != idx)                          /* other draws index from memory */
+            p_glBindBufferARB(GL_ELEMENT_ARRAY_BUFFER_ARB, 0);
     }
     part_done(PART_DRIVER);
     s_vp_draws++;
@@ -4598,6 +4695,9 @@ static void stats(void)
             "refused by the driver so far %u; %u draws with the last one's state, cube map pbuffer "
             "bound %u times; combiner set-ups: %u whole, %u constants\n", s_vb_hits, s_vb_uploads, s_geom_bytes >> 10, s_vb_total >> 10,
             s_vb_clients, s_tc_bytes >> 10, s_gl_refused, s_same_state, s_cube_binds, s_nvrc_full, s_nvrc_const);
+    fprintf(stderr, "  [NV2A-GL] 10 s index buffers: %u draws, %u made, %u KB held%s\n", s_ib_hits, s_ib_made,
+            s_ib_total >> 10, s_ibo ? "" : " (off)");
+    s_ib_hits = s_ib_made = 0;
     fprintf(stderr, "  [NV2A-GL] 10 s combiners: %u calls sent, %u left out (already so); %u draws with"
             " other state but the same textures\n", s_rc_calls, s_rc_skipped, s_stage_reuse);
     fprintf(stderr, "  [NV2A-GL] 10 s set-up calls: combiner inputs %u (%u need no sending), outputs %u, "
