@@ -5051,6 +5051,25 @@ static void gl_flip(const Nv2aGpuSurface *front)
     }
     if (win_ok) {
         float u1 = (float)t->width / (float)t->pw, v1 = (float)t->height / (float)t->ph;
+        static int interval_set;
+        if (!interval_set) {
+            /* SwapBuffers waits for the vertical blank where the driver's
+             * default is to: a frame that misses one by a little waits for
+             * the next, so 60 Hz becomes 30 with the processor half idle
+             * (a GeForce4 on Windows XP in the title's menus). The guest
+             * paces itself on its own vblank interrupt; the window need not.
+             * RECOMP_NV2A_GL_VSYNC=1 keeps the wait. */
+            typedef BOOL (WINAPI *PFNSWAPINTERVAL)(int);
+            const char *e = getenv("RECOMP_NV2A_GL_VSYNC");
+            PFNSWAPINTERVAL p = (PFNSWAPINTERVAL)wglGetProcAddress("wglSwapIntervalEXT");
+            const int want = e && *e == '1';
+            interval_set = 1;
+            if (p)
+                p(want);
+            fprintf(stderr, "  [NV2A-GL] window swaps %s (RECOMP_NV2A_GL_VSYNC=%d)%s\n",
+                    want ? "wait for the vertical blank" : "do not wait for the vertical blank", want,
+                    p ? "" : ": the driver cannot choose, its own setting holds");
+        }
         s_current = NULL;
         GetClientRect(s_window, &rc);
         glViewport(0, 0, rc.right - rc.left, rc.bottom - rc.top);
