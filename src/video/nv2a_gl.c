@@ -454,6 +454,32 @@ static int window_pixel_format(HDC dc)
     pfd.cColorBits = 32;
     pfd.cAlphaBits = 8;
     pf = ChoosePixelFormat(dc, &pfd);
+    {
+        /* The window only shows a finished frame: no depth or stencil
+         * buffer, which ChoosePixelFormat may add anyway. At a full screen
+         * one is several MB of the card's memory a 64 MB card lacks; a
+         * format the driver renders in software (generic) is never taken. */
+        int i, n = DescribePixelFormat(dc, 1, sizeof pfd, &pfd), best = 0, best_zs = 1 << 30;
+        for (i = 1; i <= n; i++) {
+            const DWORD need = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+            int zs;
+            if (!DescribePixelFormat(dc, i, sizeof pfd, &pfd) || (pfd.dwFlags & need) != need
+                || (pfd.dwFlags & PFD_GENERIC_FORMAT) || pfd.iPixelType != PFD_TYPE_RGBA
+                || pfd.cColorBits < 24 || pfd.cAlphaBits < 8)
+                continue;
+            zs = pfd.cDepthBits + pfd.cStencilBits;
+            if (zs < best_zs) {
+                best = i;
+                best_zs = zs;
+            }
+        }
+        if (best)
+            pf = best;
+        DescribePixelFormat(dc, pf, sizeof pfd, &pfd);
+        fprintf(stderr, "  [NV2A-GL] window pixel format %d: colour %d, alpha %d, depth %d, stencil %d%s\n",
+                pf, pfd.cColorBits, pfd.cAlphaBits, pfd.cDepthBits, pfd.cStencilBits,
+                (pfd.dwFlags & PFD_GENERIC_FORMAT) ? ", in software" : "");
+    }
     if (!pf || !SetPixelFormat(dc, pf, &pfd))
         return 0;
     return pf;
@@ -5071,6 +5097,18 @@ static void gl_flip(const Nv2aGpuSurface *front)
         }
         s_current = NULL;
         GetClientRect(s_window, &rc);
+        {
+            /* A new window size (fullscreen and back): the driver makes the
+             * window's buffers again. Its memory then, for a slow-down that
+             * starts with it (a GeForce4 at ~2 s a frame in fullscreen). */
+            static LONG last_w, last_h;
+            if (rc.right != last_w || rc.bottom != last_h) {
+                last_w = rc.right;
+                last_h = rc.bottom;
+                fprintf(stderr, "  [NV2A-GL] window now %ldx%ld\n", rc.right, rc.bottom);
+                vidmem_report();
+            }
+        }
         glViewport(0, 0, rc.right - rc.left, rc.bottom - rc.top);
         glMatrixMode(GL_PROJECTION);
         glLoadIdentity();
