@@ -398,6 +398,44 @@ int main(void)
               "size: a read at the end fails at once, completing nothing", detail);
         close_handle(wh);
     }
+
+    /* A poller may close its handle as soon as the status changes, then
+     * open the file exclusively (as a cache installer does). The worker
+     * must have released its own duplicate before publishing completion. */
+    {
+        volatile uint32_t *status = (volatile uint32_t *)(mem + IOSB_VA);
+        char out[MAX_PATH];
+        int i;
+        snprintf(out, sizeof out, "%s/out.bin", dir);
+        for (i = 0; i < 512; i++) {
+            uint32_t wh = create_async_rw("\\Device\\CdRom0\\out.bin");
+            uint32_t args[8] = { wh, 0, APC_VA, APC_CONTEXT, IOSB_VA,
+                                 BUF_VA, 4, OFFSET_VA };
+            ULONGLONG start = GetTickCount64();
+            HANDLE reopened;
+            if (!wh)
+                break;
+            memset(mem + OFFSET_VA, 0, 8);
+            call(5, args, 8);
+            if (g_eax != 0x103u) {
+                close_handle(wh);
+                break;
+            }
+            while (*status == 0x103u && GetTickCount64() - start < 5000)
+                YieldProcessor();
+            close_handle(wh);
+            reopened = CreateFileA(out, GENERIC_READ, 0, NULL, OPEN_EXISTING,
+                                   FILE_ATTRIBUTE_NORMAL, NULL);
+            delay(1, 1, 5000);
+            if (reopened == INVALID_HANDLE_VALUE)
+                break;
+            CloseHandle(reopened);
+            if (*status != 0)
+                break;
+        }
+        snprintf(detail, sizeof detail, "%d/512 exclusive reopens", i);
+        check(i == 512, "completion: releases the duplicated handle before publication", detail);
+    }
     close_handle(h);
 
 done:

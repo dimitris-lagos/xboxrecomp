@@ -5346,17 +5346,23 @@ static INIT_ONCE s_aio_once = INIT_ONCE_STATIC_INIT;
 static volatile LONG s_aio_queued, s_aio_done, s_aio_max_depth, s_aio_depth;
 
 /* Wait (up to 5 s) until the I/O thread has nothing queued or in flight, and
- * so holds no duplicated file handle. Returns 1 if anything was waited for
- * and the queue is now empty. */
+ * so holds no duplicated file handle. An already-empty queue is also success:
+ * the worker may have released its handle since the failed open. */
 static int async_io_drain(void)
 {
-    int waited = 0, i;
+    uint64_t deadline;
 
-    for (i = 0; i < 5000 && s_aio_depth > 0; i++) {
+    if (s_aio_depth <= 0)
+        return 1;
+    deadline = xbox_HostNowNs() + 5000000000ull;
+    do {
         Sleep(1);
-        waited = 1;
-    }
-    return waited && s_aio_depth <= 0;
+        if (s_aio_depth <= 0)
+            return 1;
+    } while (xbox_HostNowNs() < deadline);
+    fprintf(stderr, "  [IO] queue drain timed out (caller 0x%08X, depth %ld)\n",
+            g_xbox_kernel_caller, (long)s_aio_depth);
+    return 0;
 }
 
 /* Runs on the thread that issued the request, in an alertable host wait (the
@@ -5412,6 +5418,20 @@ static DWORD WINAPI async_io_worker(LPVOID arg)
         aio_stats_note(r, start_ns, xbox_HostNowNs(), depth);
         if ((uint32_t)st >> 30 == 3u)
             ios.Information = 0;
+        if ((uint32_t)st >> 30 == 3u || (r->write && ios.Information != r->length)) {
+            static volatile LONG errors;
+            if (InterlockedIncrement(&errors) <= 128 || xbox_io_trace()) {
+                char name[160];
+                bridge_handle_name(r->file, name, sizeof(name));
+                fprintf(stderr, "  [IO] async %s %s from=0x%08X @%lld want=%u got=%u st=0x%08X\n",
+                        r->write ? "write" : "read", name, r->caller,
+                        (long long)r->offset.QuadPart, r->length,
+                        (uint32_t)ios.Information, (uint32_t)st);
+            }
+        }
+        /* Completion permits an immediate close and exclusive reopen. The
+         * worker's duplicate must stop imposing its share mode first. */
+        CloseHandle(r->file);
         /* Information before Status: a poller (GetOverlappedResult without
          * waiting) takes the count once the status stops being pending. */
         if (r->iostatus) {
@@ -5424,7 +5444,6 @@ static DWORD WINAPI async_io_worker(LPVOID arg)
             SetEvent(r->event);
             CloseHandle(r->event);
         }
-        CloseHandle(r->file);
         InterlockedIncrement(&s_aio_done);
         InterlockedDecrement(&s_aio_depth);
         if (r->thread) {
