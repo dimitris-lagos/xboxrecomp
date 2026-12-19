@@ -912,6 +912,48 @@ int main(void)
             d.attr[0].guest_va = d.attr[3].guest_va = 0;
             check("buffered indices interleaved with client indices", good == 10);
         }
+        if (getenv("RECOMP_NV2A_GL_VBO_MB") && atoi(getenv("RECOMP_NV2A_GL_VBO_MB")) == 1) {
+            /* With a one-MB budget, four distinct half-MB arrays cannot all
+             * be resident in one frame. Repeated failed eviction passes must
+             * still draw from memory; aging the old buffers permits reuse. */
+            enum { LARGE_VERTICES = 30000, MESHES = 5 };
+            static struct { float p[3]; uint32_t c; } meshes[MESHES][LARGE_VERTICES];
+            static const uint32_t large_indices[4] = { 0, 1, 2, LARGE_VERTICES - 1 };
+            Nv2aGpuDraw big = d;
+            uint32_t mesh, pass, v, good = 0;
+            big.indices = large_indices;
+            big.index_count = 4;
+            big.vertex_count = LARGE_VERTICES;
+            big.attr[0].span = sizeof meshes[0] - 4;
+            big.attr[3].span = sizeof meshes[0] - 12;
+            s_tracked = 1;
+            for (mesh = 0; mesh < MESHES; mesh++) {
+                uint32_t want = mesh & 1 ? 0xFF00FF00u : 0xFFFF0000u;
+                if (mesh == MESHES - 1) {
+                    Nv2aGpuSurface f = surface(0x9000, 0, 64, 48);
+                    for (pass = 0; pass < 3; pass++)
+                        b->flip(&f);
+                }
+                for (v = 0; v < 4; v++) {
+                    uint32_t k = large_indices[v];
+                    memcpy(meshes[mesh][k].p, pos + v * 3, 12);
+                    meshes[mesh][k].c = want;
+                }
+                big.attr[0].data = (const uint8_t *)meshes[mesh];
+                big.attr[3].data = (const uint8_t *)&meshes[mesh][0].c;
+                big.attr[0].guest_va = 0x1000u + mesh * (uint32_t)sizeof meshes[0];
+                big.attr[3].guest_va = big.attr[0].guest_va + 12;
+                for (pass = 0; pass < 3; pass++) {
+                    b->clear(&s2, NULL, &c);
+                    b->draw(&s2, &big);
+                    nv2a_gl_read_surface(0x9000, 0, 0, 64, 48, px);
+                    if (px[25 * 64 + 30] == want && px[5 * 64 + 5] == 0xFF000000u)
+                        good++;
+                }
+            }
+            s_tracked = 0;
+            check("VBO budget exhausted and reused across frames", good == MESHES * 3);
+        }
         {
             /* Both lists choose the same original-index memo hash, but the
              * second draws an extra triangle at a position the hash skips.

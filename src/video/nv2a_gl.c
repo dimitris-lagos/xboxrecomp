@@ -2548,6 +2548,7 @@ typedef struct {
 #define VB_PROBE 8
 static GlVb *s_vbs;
 static const GlVb *s_draw_vb;           /* the last draw's, NULL: from memory */
+static int s_vb_room_fast = -1;
 
 static void vbo_bind(GLuint b)
 {
@@ -2573,16 +2574,30 @@ static void vb_drop(GlVb *e)
 static uint32_t s_vb_limit;
 static int vb_room(uint32_t need)
 {
-    static uint32_t hand;
+    static uint32_t hand, exhausted_frame;
+    static int exhausted;
     uint32_t n;
+    if (s_vb_room_fast < 0) {
+        const char *e = getenv("RECOMP_NV2A_GL_VBO_ROOM_CACHE");
+        s_vb_room_fast = !(e && *e == '0');
+    }
     if (!s_vb_limit) {
         const char *e = getenv("RECOMP_NV2A_GL_VBO_MB");
         s_vb_limit = (e && atoi(e) > 0 ? (uint32_t)atoi(e) : vidmem_small() ? 16u : 32u) << 20;
     }
+    if (s_vb_room_fast && exhausted && exhausted_frame == s_frame_no
+        && s_vb_total + need > s_vb_limit)
+        return 0;
     for (n = 0; s_vb_total + need > s_vb_limit && n < VB_CACHE; n++) {
         GlVb *e = &s_vbs[hand++ & (VB_CACHE - 1)];
         if (e->buf && s_frame_no - e->frame > 2)
             vb_drop(e);
+    }
+    if (n == VB_CACHE && s_vb_total + need > s_vb_limit) {
+        /* The complete pass removed every eligible buffer. New buffers
+         * are used in this frame, so none can age into eligibility here. */
+        exhausted = 1;
+        exhausted_frame = s_frame_no;
     }
     return s_vb_total + need <= s_vb_limit;
 }
@@ -3957,7 +3972,12 @@ static int nvrc_reuse(const Nv2aCombiner *rc, uint32_t n)
 /* Set-ups the driver has accepted once need no error check again: a check
  * costs a round into the driver. Keyed by the words that shape the calls. */
 #define RC_KNOWN 256u
-static struct { uint32_t n, control, final0, final1, icw[8], aicw[8], ocw[8], aocw[8]; } s_rc_known[RC_KNOWN];
+typedef struct {
+    uint32_t n, control, final0, final1, icw[8], aicw[8], ocw[8], aocw[8];
+    RcNeed need;
+} RcKnown;
+static RcKnown s_rc_known[RC_KNOWN];
+static int s_rc_need_cache = -1;
 
 static uint32_t rc_slot(const Nv2aCombiner *rc, uint32_t n)
 {
@@ -3970,28 +3990,27 @@ static uint32_t rc_slot(const Nv2aCombiner *rc, uint32_t n)
     return (h ^ h >> 15) & (RC_KNOWN - 1);
 }
 
-static int rc_known(const Nv2aCombiner *rc, uint32_t n)
+static int rc_known(const RcKnown *entry, const Nv2aCombiner *rc, uint32_t n)
 {
-    const uint32_t k = rc_slot(rc, n);
-    return n && s_rc_known[k].n == n && s_rc_known[k].control == rc->control
-           && s_rc_known[k].final0 == rc->final0 && s_rc_known[k].final1 == rc->final1
-           && !memcmp(s_rc_known[k].icw, rc->color_icw, n * 4)
-           && !memcmp(s_rc_known[k].aicw, rc->alpha_icw, n * 4)
-           && !memcmp(s_rc_known[k].ocw, rc->color_ocw, n * 4)
-           && !memcmp(s_rc_known[k].aocw, rc->alpha_ocw, n * 4);
+    return n && entry->n == n && entry->control == rc->control
+           && entry->final0 == rc->final0 && entry->final1 == rc->final1
+           && !memcmp(entry->icw, rc->color_icw, n * 4)
+           && !memcmp(entry->aicw, rc->alpha_icw, n * 4)
+           && !memcmp(entry->ocw, rc->color_ocw, n * 4)
+           && !memcmp(entry->aocw, rc->alpha_ocw, n * 4);
 }
 
-static void rc_remember(const Nv2aCombiner *rc, uint32_t n)
+static void rc_remember(RcKnown *entry, const Nv2aCombiner *rc, uint32_t n)
 {
-    const uint32_t k = rc_slot(rc, n);
-    s_rc_known[k].n = n;
-    s_rc_known[k].control = rc->control;
-    s_rc_known[k].final0 = rc->final0;
-    s_rc_known[k].final1 = rc->final1;
-    memcpy(s_rc_known[k].icw, rc->color_icw, n * 4);
-    memcpy(s_rc_known[k].aicw, rc->alpha_icw, n * 4);
-    memcpy(s_rc_known[k].ocw, rc->color_ocw, n * 4);
-    memcpy(s_rc_known[k].aocw, rc->alpha_ocw, n * 4);
+    entry->n = n;
+    entry->control = rc->control;
+    entry->final0 = rc->final0;
+    entry->final1 = rc->final1;
+    memcpy(entry->icw, rc->color_icw, n * 4);
+    memcpy(entry->aicw, rc->alpha_icw, n * 4);
+    memcpy(entry->ocw, rc->color_ocw, n * 4);
+    memcpy(entry->aocw, rc->alpha_ocw, n * 4);
+    entry->need = s_rc_need;
 }
 
 /* Bind the stages and program the combiners for the draw; returns 1 when in
@@ -4005,6 +4024,7 @@ static int nvrc_begin(const Nv2aGpuDraw *d, const GlTarget *cur, float *su, floa
     const uint32_t gen = regs_key(d);
     uint32_t i, s, n, flags, fog;
     int has_vp, known;
+    RcKnown *entry;
 
     if (s_nvrc_on < 0) {
         const char *v = getenv("RECOMP_NV2A_GL_NVRC");
@@ -4125,8 +4145,18 @@ again:
         const char *v = getenv("RECOMP_NV2A_GL_NVRC_DIFF");
         s_rc_diff = !(v && v[0] == '0');
     }
-    known = rc_known(rc, n);
-    rc_needs(rc, n, &s_rc_need);
+    if (s_rc_need_cache < 0) {
+        const char *v = getenv("RECOMP_NV2A_GL_NVRC_NEED_CACHE");
+        s_rc_need_cache = !(v && v[0] == '0');
+    }
+    entry = &s_rc_known[rc_slot(rc, n)];
+    known = rc_known(entry, rc, n);
+    /* The liveness analysis depends only on the exact program words in
+     * this key and the process-wide liveness/diff switches. */
+    if (s_rc_need_cache && known)
+        s_rc_need = entry->need;
+    else
+        rc_needs(rc, n, &s_rc_need);
     if (!known && s_nvemu)
         while (nv_error() != GL_NO_ERROR)
             ;
@@ -4224,7 +4254,7 @@ again:
             return 0;
         }
         if (!known)
-            rc_remember(rc, n);
+            rc_remember(entry, rc, n);
         s_nvrc_set = *rc;
         s_nvrc_ok = 1;
     }
