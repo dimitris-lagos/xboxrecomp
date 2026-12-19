@@ -874,10 +874,12 @@ int main(void)
             check("tracked vertex arrays, drawn again and written in between", good == 8);
         }
         {
-            /* Consecutive buffered indices, then client indices with and
-             * without a vertex buffer. A stale element binding would turn
-             * the client pointer into an invalid buffer offset. */
+            /* Consecutive buffered indices, a direct vertex-buffer draw
+             * with a nonzero first vertex, then indexed draws again. A
+             * stale element binding would turn a later client pointer into
+             * an invalid buffer offset. */
             static struct { float p[3]; uint32_t c; } vtx[4];
+            static const uint32_t direct[4] = { 41, 42, 43, 44 };
             uint32_t indices[2][32], v, pass, good = 0;
             for (v = 0; v < 32; v++) {
                 indices[0][v] = v & 3;
@@ -894,8 +896,9 @@ int main(void)
             d.attr[3].type = 0; d.attr[3].size = 4; d.attr[3].stride = 16;
             d.attr[3].data = (const uint8_t *)&vtx[0].c; d.attr[3].span = 52;
             for (pass = 0; pass < 10; pass++) {
-                d.indices = pass == 4 || pass == 5 ? indices[1] : indices[0];
+                d.indices = pass == 6 ? direct : pass == 4 || pass == 5 ? indices[1] : indices[0];
                 d.index_count = pass == 6 ? 4 : 32;
+                d.first = pass == 6 ? 41 : 0;
                 d.attr[0].guest_va = pass == 8 ? 0 : 0x1000;
                 d.attr[3].guest_va = pass == 8 ? 0 : 0x100C;
                 b->clear(&s2, NULL, &c);
@@ -910,7 +913,7 @@ int main(void)
             d.indices = idx;
             d.index_count = 4;
             d.attr[0].guest_va = d.attr[3].guest_va = 0;
-            check("buffered indices interleaved with client indices", good == 10);
+            check("buffered indices interleaved with direct and client draws", good == 10);
         }
         if (getenv("RECOMP_NV2A_GL_VBO_MB") && atoi(getenv("RECOMP_NV2A_GL_VBO_MB")) == 1) {
             /* With a one-MB budget, four distinct half-MB arrays cannot all

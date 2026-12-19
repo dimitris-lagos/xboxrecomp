@@ -2897,19 +2897,23 @@ static GlIb *s_ibs;
 static GlIb *s_ib_raw[IB_RAW_CACHE];
 static uint32_t s_ib_total, s_ib_hits, s_ib_made, s_ib_raw_hits, s_ib_binds;
 static int s_ibo = -1, s_ibo_raw, s_ib_lazy;
-static uint32_t s_array_draws;
-static int s_array_fast = -1;
+static uint32_t s_array_draws, s_array_vbo_draws;
+static int s_array_fast = -1, s_array_vbo_fast;
 
 /* The vertex pointers already start at d->first. A contiguous index list
  * therefore names exactly the vertices glDrawArrays would submit. */
-static int sequential_indices(const Nv2aGpuDraw *d, uint32_t n)
+static int sequential_indices(const Nv2aGpuDraw *d, uint32_t n, int buffered)
 {
     uint32_t i;
     if (s_array_fast < 0) {
         const char *e = getenv("RECOMP_NV2A_GL_DRAW_ARRAYS");
         s_array_fast = !(e && *e == '0');
+        e = getenv("RECOMP_NV2A_GL_VBO_DRAW_ARRAYS");
+        s_array_vbo_fast = !(e && *e == '0');
     }
-    if (!s_array_fast || n != d->vertex_count)
+    if (!s_array_fast || (buffered && !s_array_vbo_fast) || n != d->vertex_count)
+        return 0;
+    if (d->indices[0] != d->first || d->indices[n - 1] != d->first + n - 1)
         return 0;
     for (i = 0; i < n; i++)
         if (d->indices[i] != d->first + i)
@@ -3174,10 +3178,12 @@ static int draw_vp(const Nv2aGpuDraw *d, const Nv2aGpuSurface *s, const GlTarget
         nvemu_begin();
     part_done(PART_PROGRAM);
     {
-        int direct = !vb && sequential_indices(d, n);
+        int direct = sequential_indices(d, n, vb != NULL);
         if (direct) {
             ip = NULL;
             s_array_draws++;
+            if (vb)
+                s_array_vbo_draws++;
         } else if (vb && ib_raw_get(d, n, itype)) {
             ip = NULL;
         } else {
@@ -4896,10 +4902,10 @@ static void stats(void)
             "refused by the driver so far %u; %u draws with the last one's state, cube map pbuffer "
             "bound %u times; combiner set-ups: %u whole, %u constants\n", s_vb_hits, s_vb_uploads, s_geom_bytes >> 10, s_vb_total >> 10,
             s_vb_clients, s_tc_bytes >> 10, s_gl_refused, s_same_state, s_cube_binds, s_nvrc_full, s_nvrc_const);
-    fprintf(stderr, "  [NV2A-GL] 10 s index buffers: %u draws, %u made, %u KB held%s; %u raw hits; %u binds; %u direct array draws\n",
+    fprintf(stderr, "  [NV2A-GL] 10 s index buffers: %u draws, %u made, %u KB held%s; %u raw hits; %u binds; %u direct array draws (%u buffered)\n",
             s_ib_hits, s_ib_made, s_ib_total >> 10, s_ibo ? "" : " (off)", s_ib_raw_hits, s_ib_binds,
-            s_array_draws);
-    s_ib_hits = s_ib_made = s_ib_raw_hits = s_ib_binds = s_array_draws = 0;
+            s_array_draws, s_array_vbo_draws);
+    s_ib_hits = s_ib_made = s_ib_raw_hits = s_ib_binds = s_array_draws = s_array_vbo_draws = 0;
     fprintf(stderr, "  [NV2A-GL] 10 s combiners: %u calls sent, %u left out (already so); %u draws with"
             " other state but the same textures\n", s_rc_calls, s_rc_skipped, s_stage_reuse);
     fprintf(stderr, "  [NV2A-GL] 10 s set-up calls: combiner inputs %u (%u need no sending), outputs %u, "
