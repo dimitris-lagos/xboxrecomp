@@ -123,8 +123,26 @@ static void check_gpu_indices(const Nv2aGpuSurface *surface, const Nv2aGpuDraw *
     if (s_expected_inline) {
         CHECK(draw->attr[0].data && draw->attr[0].stride == 12);
         CHECK(draw->attr[0].span == s_expected_count * 12);
+        CHECK(draw->attr[0].guest_va == 0);
         if (draw->attr[0].data && draw->attr[0].span == s_expected_count * 12)
             CHECK(memcmp(draw->attr[0].data, s_expected_inline, draw->attr[0].span) == 0);
+    }
+    {
+        const Nv2aGpuAttr *a = &draw->attr[7];
+        if (s_gpu_draws == 1) {
+            CHECK(a->type == 2 && a->size == 1 && a->stride == 4);
+            CHECK(a->data == s_mem + 0x5000 && a->guest_va == 0x5000);
+            CHECK(a->span == 32 * 4);
+        } else {
+            CHECK(!a->data && !a->span && !a->guest_va);
+        }
+        if (s_gpu_draws == 1 || s_gpu_draws == 4) {
+            CHECK(a->current[0] == 0 && a->current[1] == 0 &&
+                  a->current[2] == 0 && a->current[3] == 1);
+        } else {
+            CHECK(a->current[0] == 2 && a->current[1] == 3 &&
+                  a->current[2] == 4 && a->current[3] == 5);
+        }
     }
 }
 
@@ -157,6 +175,8 @@ static void test_index_packets(void)
     uint32_t i;
     nv2a_gpu_backend_register(&gpu);
     m(0x1E94, 2);                            /* vertex program, no CPU rasterisation */
+    m(0x173C, 0x5000); m(0x177C, 2 | (1u << 4) | (4u << 8));
+    for (i = 0; i < 4; i++) mf(0x1A70 + 4 * i, (float)(i + 2));
     m(0x17FC, 5);
     m(0x1808, 7);                            /* mixed single and packed indices */
     s_expected_indices[0] = 7;
@@ -178,6 +198,7 @@ static void test_index_packets(void)
 
     /* A new batch resets the count; preserve ARRAY_ELEMENT32 order, including
      * the part after a DRAW_ARRAYS run and a tail shorter than four indices. */
+    m(0x177C, 2);                           /* disabled array reads current value */
     m(0x17FC, 5);
     m(0x1810, (3u << 24) | 4u);
     for (i = 0; i < 4; i++) s_expected_indices[i] = 4 + i;
@@ -199,6 +220,12 @@ static void test_index_packets(void)
     m(0x17FC, 0);
     CHECK(s_gpu_draws == 3);
     s_expected_inline = NULL;
+
+    /* A present but unreadable array falls back to 0,0,0,1. */
+    m(0x173C, 0); m(0x177C, 2 | (1u << 4) | (4u << 8));
+    s_expected_count = 3;
+    m(0x17FC, 5); m(0x1810, 2u << 24); m(0x17FC, 0);
+    CHECK(s_gpu_draws == 4);
     nv2a_gpu_backend_register(NULL);
 }
 

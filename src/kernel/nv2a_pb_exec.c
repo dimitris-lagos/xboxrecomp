@@ -5383,20 +5383,34 @@ static void gpu_texture(int st, Nv2aGpuTexture *o)
 }
 
 /* Describe attribute `a` over vertices first..first+n-1. */
-static void gpu_attr(uint32_t a, uint32_t first, uint32_t n, Nv2aGpuAttr *o)
+static void gpu_attr(uint32_t a, uint32_t first, uint32_t n, Nv2aGpuAttr *o,
+                     int fast)
 {
     const VertexAttr *at = &s_gpu.attr[a];
-    uint32_t elem = nv2a_gpu_attr_bytes(at->type, at->size);
+    uint32_t elem = fast ? 0 : nv2a_gpu_attr_bytes(at->type, at->size);
 
-    memset(o, 0, sizeof *o);
+    if (fast) {
+        /* The caller reuses the draw descriptor. Reset the address fields
+         * before describing either an array or a current attribute. */
+        o->data = NULL;
+        o->span = 0;
+        o->guest_va = 0;
+    } else {
+        memset(o, 0, sizeof *o);
+        memcpy(o->current, s_gpu.imm_attr[a], sizeof o->current);
+    }
     o->type = at->type;
     o->size = at->size;
     o->stride = at->stride;
     /* An attribute with no array reads its current value, as
      * transform_vertex does. */
-    memcpy(o->current, s_gpu.imm_attr[a], sizeof o->current);
-    if (!at->size || !at->stride)
+    if (!at->size || !at->stride) {
+        if (fast)
+            memcpy(o->current, s_gpu.imm_attr[a], sizeof o->current);
         return;
+    }
+    if (fast)
+        elem = nv2a_gpu_attr_bytes(at->type, at->size);
     /* An array that is there but cannot be read gives 0,0,0,1 -- what
      * fetch_attr leaves for a vertex it cannot fetch. */
     o->current[0] = o->current[1] = o->current[2] = 0.0f;
@@ -5427,12 +5441,17 @@ static void gpu_draw_batch(void)
     static int by_regs = -1;            /* RECOMP_NV2A_REGS_GEN=0: regs_gen stays unknown */
     static uint32_t tex_gen;            /* the registers d->tex was filled from */
     static int index_range_fast = -1;
+    static int attr_fast = -1;
     uint32_t i, lo, hi, mode, gen;
     int st;
 
     if (by_regs < 0) {
         const char *e = getenv("RECOMP_NV2A_REGS_GEN");
         by_regs = !(e && e[0] == '0');
+    }
+    if (attr_fast < 0) {
+        const char *e = getenv("RECOMP_PB_ATTR_FAST");
+        attr_fast = !(e && e[0] == '0');
     }
     if (batch_uses_program())
         mode = NV2A_GPU_XF_PROGRAM;
@@ -5467,7 +5486,7 @@ static void gpu_draw_batch(void)
     d->first        = lo;
     d->vertex_count = hi - lo + 1;
     for (i = 0; i < NV2A_GPU_ATTRS; i++)
-        gpu_attr(i, lo, d->vertex_count, &d->attr[i]);
+        gpu_attr(i, lo, d->vertex_count, &d->attr[i], attr_fast);
     /* Without a readable position nothing can be drawn; the CPU path drops
      * such vertices one by one, which comes to the same for a whole array. */
     if (mode != NV2A_GPU_XF_PROGRAM && !d->attr[0].data)
