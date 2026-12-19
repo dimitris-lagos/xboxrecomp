@@ -53,6 +53,7 @@
 #include "nv2a_combiner.h"
 #include "nv2a_backend.h"
 #include "nv2a_gpu_backend.h"
+#include "nv2a_index_range.h"
 #if defined(_WIN32)
 #include <windows.h>
 #define NV_TLS __declspec(thread)
@@ -5425,6 +5426,7 @@ static void gpu_draw_batch(void)
     Nv2aGpuSurface surf;
     static int by_regs = -1;            /* RECOMP_NV2A_REGS_GEN=0: regs_gen stays unknown */
     static uint32_t tex_gen;            /* the registers d->tex was filled from */
+    static int index_range_fast = -1;
     uint32_t i, lo, hi, mode, gen;
     int st;
 
@@ -5445,11 +5447,14 @@ static void gpu_draw_batch(void)
     if (!s_gpu.color_offset || !s_gpu.pitch || !s_gpu.clip_w || !s_gpu.clip_h)
         return;
 
-    lo = hi = s_gpu.idx[0];
-    for (i = 1; i < s_gpu.idx_count; i++) {
-        if (s_gpu.idx[i] < lo) lo = s_gpu.idx[i];
-        if (s_gpu.idx[i] > hi) hi = s_gpu.idx[i];
+    if (index_range_fast < 0) {
+        const char *e = getenv("RECOMP_PB_INDEX_RANGE_SIMD");
+        index_range_fast = !(e && e[0] == '0');
     }
+    if (index_range_fast)
+        nv2a_index_range(s_gpu.idx, s_gpu.idx_count, &lo, &hi);
+    else
+        nv2a_index_range_scalar(s_gpu.idx, s_gpu.idx_count, &lo, &hi);
     if (hi - lo >= NV_GPU_MAX_SPAN)
         return;
 
@@ -6261,6 +6266,7 @@ int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param)
 int nv2a_pb_exec_run(uint32_t method, const uint32_t *p, uint32_t n)
 {
     uint32_t i;
+    static int bulk = -1;
 
     if (!s_exec_inited || !n
             || (method != NV097_ARRAY_ELEMENT16 && method != 0x1808
@@ -6269,6 +6275,35 @@ int nv2a_pb_exec_run(uint32_t method, const uint32_t *p, uint32_t n)
     s_reg[method / 4] = p[n - 1];
     if (!s_gpu.prim)
         return 1;
+    if (bulk < 0) {
+        const char *e = getenv("RECOMP_PB_BULK_COPY");
+        bulk = !(e && e[0] == '0');
+    }
+    if (bulk) {
+        uint32_t room, *dst;
+        if (method == NV097_ARRAY_ELEMENT16) {
+            room = (NV_MAX_INDICES - s_gpu.idx_count) / 2;
+            if (n > room) n = room;
+            dst = s_gpu.idx + s_gpu.idx_count;
+            for (i = 0; i < n; i++) {
+                uint32_t pair = p[i];
+                dst[i * 2] = pair & 0xFFFFu;
+                dst[i * 2 + 1] = pair >> 16;
+            }
+            s_gpu.idx_count += n * 2;
+        } else if (method == 0x1808) {
+            room = NV_MAX_INDICES - s_gpu.idx_count;
+            if (n > room) n = room;
+            memcpy(s_gpu.idx + s_gpu.idx_count, p, (size_t)n * sizeof *p);
+            s_gpu.idx_count += n;
+        } else {
+            room = NV_MAX_INLINE - s_gpu.inline_count;
+            if (n > room) n = room;
+            memcpy(s_gpu.inline_buf + s_gpu.inline_count, p, (size_t)n * sizeof *p);
+            s_gpu.inline_count += n;
+        }
+        return 1;
+    }
     switch (method) {
     case NV097_ARRAY_ELEMENT16:
         for (i = 0; i < n && s_gpu.idx_count + 2 <= NV_MAX_INDICES; i++) {

@@ -24,6 +24,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include "nv2a_backend.h"
+#include "nv2a_gpu_backend.h"
+#include "nv2a_index_range.h"
 #include "nv2a_backend_fixture.h"
 #include "nv2a_vsh_interp.h"
 
@@ -104,6 +106,101 @@ void host_stacks_log(const char *tag, unsigned long focus_tid, int all)
 { (void)tag; (void)focus_tid; (void)all; }
 unsigned long recomp_snapshot_frames(void) { return 0; }
 int xbox_HostSpinAllowed(void) { return 1; }
+
+/* Check the real draw descriptor, including the original index order. */
+static uint32_t s_expected_indices[65536], s_expected_count, s_gpu_draws;
+static const uint32_t *s_expected_inline;
+static void check_gpu_indices(const Nv2aGpuSurface *surface, const Nv2aGpuDraw *draw)
+{
+    uint32_t lo, hi;
+    (void)surface;
+    s_gpu_draws++;
+    nv2a_index_range_scalar(s_expected_indices, s_expected_count, &lo, &hi);
+    CHECK(draw->first == lo && draw->vertex_count == hi - lo + 1);
+    CHECK(draw->index_count == s_expected_count);
+    if (draw->index_count == s_expected_count)
+        CHECK(memcmp(draw->indices, s_expected_indices, s_expected_count * sizeof(uint32_t)) == 0);
+    if (s_expected_inline) {
+        CHECK(draw->attr[0].data && draw->attr[0].stride == 12);
+        CHECK(draw->attr[0].span == s_expected_count * 12);
+        if (draw->attr[0].data && draw->attr[0].span == s_expected_count * 12)
+            CHECK(memcmp(draw->attr[0].data, s_expected_inline, draw->attr[0].span) == 0);
+    }
+}
+
+static void test_index_ranges(void)
+{
+    uint32_t values[260], count, i, seed = 0x7C5E31ADu;
+    for (count = 1; count <= 257; count++) {
+        uint32_t low, high, want_low, want_high, mode;
+        for (mode = 0; mode < 3; mode++) {
+            for (i = 0; i < count; i++) {
+                seed = seed * 1664525u + 1013904223u;
+                values[i + 1] = mode == 0 ? seed & 0xFFFFu : seed & 0x7FFFFFu;
+            }
+            if (mode == 2) {
+                values[1] = 0;
+                values[count] = 0xFFFFFFFFu;
+            }
+            nv2a_index_range_scalar(values + 1, count, &want_low, &want_high);
+            nv2a_index_range(values + 1, count, &low, &high);
+            CHECK(low == want_low && high == want_high);
+        }
+    }
+}
+
+static void test_index_packets(void)
+{
+    extern int nv2a_pb_exec_run(uint32_t method, const uint32_t *p, uint32_t n);
+    static const Nv2aGpuBackend gpu = { NULL, check_gpu_indices, NULL };
+    static uint32_t pairs[32768], singles[32];
+    uint32_t i;
+    nv2a_gpu_backend_register(&gpu);
+    m(0x1E94, 2);                            /* vertex program, no CPU rasterisation */
+    m(0x17FC, 5);
+    m(0x1808, 7);                            /* mixed single and packed indices */
+    s_expected_indices[0] = 7;
+    for (i = 0; i < 32768; i++) {
+        uint32_t a = i & 31u, b = 31u - a;
+        pairs[i] = a | (b << 16);
+        if (i < 32767) {
+            s_expected_indices[1 + i * 2] = a;
+            s_expected_indices[2 + i * 2] = b;
+        }
+    }
+    CHECK(nv2a_pb_exec_run(0x1800, pairs, 32768));  /* last pair cannot fit */
+    singles[0] = 19; singles[1] = 28;
+    CHECK(nv2a_pb_exec_run(0x1808, singles, 2));   /* only one slot remains */
+    s_expected_indices[65535] = 19;
+    s_expected_count = 65536;
+    m(0x17FC, 0);
+    CHECK(s_gpu_draws == 1);
+
+    /* A new batch resets the count; preserve ARRAY_ELEMENT32 order, including
+     * the part after a DRAW_ARRAYS run and a tail shorter than four indices. */
+    m(0x17FC, 5);
+    m(0x1810, (3u << 24) | 4u);
+    for (i = 0; i < 4; i++) s_expected_indices[i] = 4 + i;
+    for (i = 0; i < 19; i++) singles[i] = s_expected_indices[4 + i] = (i * 13u) & 31u;
+    CHECK(nv2a_pb_exec_run(0x1808, singles, 19));
+    s_expected_count = 23;
+    m(0x17FC, 0);
+    CHECK(s_gpu_draws == 2);
+
+    /* The inline run uses the same clipped block-copy path as 32-bit indices. */
+    for (i = 0; i < 16; i++) m(0x1760 + 4 * i, 2);
+    m(0x1760, 2 | (3u << 4));                /* inline float3 */
+    for (i = 0; i < 21; i++) singles[i] = f2u((float)i);
+    for (i = 0; i < 7; i++) s_expected_indices[i] = i;
+    s_expected_count = 7;
+    s_expected_inline = singles;
+    m(0x17FC, 5);
+    CHECK(nv2a_pb_exec_run(0x1818, singles, 21));
+    m(0x17FC, 0);
+    CHECK(s_gpu_draws == 3);
+    s_expected_inline = NULL;
+    nv2a_gpu_backend_register(NULL);
+}
 
 int main(void)
 {
@@ -549,6 +646,9 @@ int main(void)
     m(0x0130, 0);                                     /* FLIP_STALL */
     CHECK(s_be.flips == 1);
     CHECK(s_be.thread_mismatches == 0 && s_be.dropped_events == 0);
+
+    test_index_ranges();
+    test_index_packets();
 
     if (!s_fail)
         printf("nv2a fixed-function path through a back end: ok\n");
