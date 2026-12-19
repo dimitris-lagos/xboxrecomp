@@ -10,7 +10,8 @@ if(NOT WIN32)
 endif()
 add_executable(nv2a-gpu-gl-test nv2a_gpu_gl_test.c
     ../../src/video/frame_times.c ../../src/video/slow_frame.c ../../src/kernel/host_thread_cpu.c ../../src/video/nv2a_gl.c ../../src/video/nv2a_gl_rcfp.c ../../src/video/nv2a_gl_nvemu.c ../../src/video/nv2a_d3d9_verts.c ../../src/video/nv2a_d3d9_vs11.c
-    ../../src/kernel/nv2a_vsh_interp.c ../../src/kernel/nv2a_combiner.c)
+    ../../src/kernel/nv2a_vsh_interp.c ../../src/kernel/nv2a_combiner.c
+    ../../src/platform/host_time.c)
 target_include_directories(nv2a-gpu-gl-test PRIVATE
     ../../src/kernel ../../src ../../src/video)
 target_compile_definitions(nv2a-gpu-gl-test PRIVATE _CRT_SECURE_NO_WARNINGS

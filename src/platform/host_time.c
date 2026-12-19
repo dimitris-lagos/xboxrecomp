@@ -135,6 +135,17 @@ uint64_t xbox_HostNowNs(void)
 #endif
 }
 
+int xbox_HostClockUsesTick(void)
+{
+#ifdef HOST_TICK_CLOCK
+    if (!s_clock_mode)
+        host_clock_choose();
+    return s_clock_mode == 2;
+#else
+    return 0;
+#endif
+}
+
 void xbox_HostSleepNs(uint64_t ns)
 {
     if (!ns)

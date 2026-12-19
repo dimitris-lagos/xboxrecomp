@@ -874,6 +874,49 @@ int main(void)
             check("tracked vertex arrays, drawn again and written in between", good == 8);
         }
         {
+            /* Both lists choose the same original-index memo hash, but the
+             * second draws an extra triangle at a position the hash skips.
+             * The full comparison must reject a false hit. */
+            static struct { float p[3]; uint32_t c; } vtx[8];
+            uint32_t indices[2][33] = { {0, 1, 2, 0, 2, 3}, {0, 1, 2, 0, 2, 3} };
+            uint32_t v, pass, good = 0;
+            indices[1][9] = 4;
+            indices[1][10] = 5;
+            indices[1][11] = 6;
+            for (v = 0; v < 8; v++) {
+                memcpy(vtx[v].p, pos + (v & 3) * 3, 12);
+                vtx[v].p[0] = vtx[v].p[0] * 0.4f + (v < 4 ? 0.0f : 32.0f);
+                vtx[v].c = v < 4 ? 0xFFFF0000u : 0xFF0000FFu;
+            }
+            s_tracked = 1;
+            d.primitive = 5;
+            d.vertex_count = 8;
+            d.index_count = 33;
+            d.attr[0].type = 2; d.attr[0].size = 3; d.attr[0].stride = 16;
+            d.attr[0].data = (const uint8_t *)vtx; d.attr[0].span = 124; d.attr[0].guest_va = 0x1000;
+            d.attr[3].type = 0; d.attr[3].size = 4; d.attr[3].stride = 16;
+            d.attr[3].data = (const uint8_t *)&vtx[0].c; d.attr[3].span = 116; d.attr[3].guest_va = 0x100C;
+            for (pass = 0; pass < 12; pass++) {
+                uint32_t kind = pass < 3 ? 0 : pass < 6 ? 1 : pass & 1;
+                d.indices = indices[kind];
+                b->clear(&s2, NULL, &c);
+                b->draw(&s2, &d);
+                nv2a_gl_read_surface(0x9000, 0, 0, 64, 48, px);
+                if (px[25 * 64 + 10] == 0xFFFF0000u
+                    && px[15 * 64 + 48] == (kind ? 0xFF0000FFu : 0xFF000000u))
+                    good++;
+                else
+                    printf("  memo pass %u: left %08X, right %08X\n", pass,
+                           px[25 * 64 + 10], px[15 * 64 + 48]);
+            }
+            s_tracked = 0;
+            d.primitive = 8;
+            d.vertex_count = d.index_count = 4;
+            d.indices = idx;
+            d.attr[0].guest_va = d.attr[3].guest_va = 0;
+            check("index memo distinguishes equal sampled hashes", good == 12);
+        }
+        {
             /* Batches kept whole: two of one layout,
              * each with vertices of its own, drawn frame after frame, each in
              * its own half; the vertices written half way. */

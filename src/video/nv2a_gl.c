@@ -39,6 +39,7 @@
 #include <string.h>
 #include "nv2a_gl.h"
 #include "frame_times.h"
+#include "platform/host_time.h"
 #include "nv2a_d3d9_verts.h"     /* the CPU vertex path (API independent) */
 #include "nv2a_combiner.h"       /* nv2a_rc_eval: stage 0 from the combiners */
 #include "nv2a_d3d9_vs11.h"      /* the vertex programs, translated once for both APIs */
@@ -815,9 +816,26 @@ static uint64_t s_glc_cpu[GLC_COUNT];   /* the thread's own CPU time in them, 10
 static uint32_t s_glc_n[GLC_COUNT];
 static uint32_t s_ov_frames;            /* (defined with the overlay below) */
 
+static int s_glc_tick_clock = -1;
+static double s_glc_frequency;
+
 static uint64_t glc_now(void)
 {
     LARGE_INTEGER t;
+    if (s_glc_tick_clock < 0) {
+        const char *e = getenv("RECOMP_NV2A_GL_FAST_CLOCK");
+        s_glc_tick_clock = !(e && *e == '0') && xbox_HostClockUsesTick();
+        if (s_glc_tick_clock) {
+            s_glc_frequency = 1000000000.0;
+        } else {
+            QueryPerformanceFrequency(&t);
+            s_glc_frequency = (double)t.QuadPart;
+        }
+        fprintf(stderr, "  [NV2A-GL] draw cost clock: %s\n",
+                s_glc_tick_clock ? "host tick interpolation" : "QueryPerformanceCounter");
+    }
+    if (s_glc_tick_clock)
+        return xbox_HostNowNs();
     QueryPerformanceCounter(&t);
     return (uint64_t)t.QuadPart;
 }
@@ -2758,13 +2776,11 @@ static const GlVb *vb_get(const Nv2aGpuDraw *d, uint32_t inputs, uint32_t native
 /* The batch's indices from 0 (= d->first), in 16 bits where they fit: the only
  * kind a GeForce4 draws itself. `mode` is OpenGL's primitive; 0 for points
  * and lines, which no back end draws. */
-static uint32_t build_indices(const Nv2aGpuDraw *d, const void **out, GLenum *type, GLenum *mode)
+static uint32_t index_layout(const Nv2aGpuDraw *d, GLenum *type, GLenum *mode)
 {
-    static uint16_t *i16;
-    static uint32_t *i32;
-    static uint32_t cap;
-    uint32_t c = d->index_count, f = d->first, k;
+    uint32_t c = d->index_count;
 
+    *type = d->vertex_count <= 65536 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT;
     switch (d->primitive) {
     case 5:  *mode = GL_TRIANGLES; c -= c % 3; s_tris += c / 3; break;
     case 6:  *mode = GL_TRIANGLE_STRIP; s_tris += c > 2 ? c - 2 : 0; break;
@@ -2773,30 +2789,35 @@ static uint32_t build_indices(const Nv2aGpuDraw *d, const void **out, GLenum *ty
     case 9:  *mode = GL_QUAD_STRIP; c -= c & 1; s_tris += c > 2 ? c - 2 : 0; break;
     default: return 0;
     }
-    if (c < 3)
-        return 0;
+    return c >= 3 ? c : 0;
+}
+
+/* Needed only for client indices or a newly uploaded element buffer. */
+static const void *rebase_indices(const Nv2aGpuDraw *d, uint32_t c, GLenum type)
+{
+    static uint16_t *i16;
+    static uint32_t *i32;
+    static uint32_t cap;
+    uint32_t f = d->first, k;
+
     if (c > cap) {
         uint16_t *a = (uint16_t *)realloc(i16, c * sizeof *i16);
         uint32_t *b = (uint32_t *)realloc(i32, c * sizeof *i32);
         if (a) i16 = a;
         if (b) i32 = b;
         if (!a || !b)
-            return 0;
+            return NULL;
         cap = c;
     }
-    if (d->vertex_count <= 65536) {
+    if (type == GL_UNSIGNED_SHORT) {
         const uint32_t *in = d->indices;
         for (k = 0; k < c; k++)
             i16[k] = (uint16_t)(in[k] - f);
-        *out = i16;
-        *type = GL_UNSIGNED_SHORT;
-    } else {
-        for (k = 0; k < c; k++)
-            i32[k] = d->indices[k] - f;
-        *out = i32;
-        *type = GL_UNSIGNED_INT;
+        return i16;
     }
-    return c;
+    for (k = 0; k < c; k++)
+        i32[k] = d->indices[k] - f;
+    return i32;
 }
 
 /* A local of the bound vertex program, sent when it is not what it holds. */
@@ -2845,13 +2866,82 @@ static void arrays_set(uint32_t want)
 /* Index buffers on the card for batches whose vertices are in one there: the
  * same model is drawn with the same indices frame after frame, and indices in
  * the caller's memory are copied by the driver at every draw. Keyed by their
- * contents (hashed while build_indices converts them anyway); made the second
- * time a key is seen; old ones go round the table. RECOMP_NV2A_GL_IBO=0: off. */
+ * rebased contents; made the second time a key is seen. RECOMP_NV2A_GL_IBO=0
+ * disables the index buffers. RECOMP_NV2A_GL_IBO_RAW_CACHE=0 disables the
+ * memo of the original indices, retaining the rebased lookup. */
 #define IB_CACHE 4096u
-typedef struct { uint32_t hash, hash2, n, bytes, frame; GLenum type; GLuint buf; } GlIb;
+#define IB_RAW_CACHE (IB_CACHE * 4u)
+typedef struct {
+    uint32_t hash, hash2, n, bytes, frame;
+    GLenum type;
+    GLuint buf;
+    uint32_t *raw;
+    uint32_t raw_hash, raw_first;
+} GlIb;
 static GlIb *s_ibs;
-static uint32_t s_ib_total, s_ib_hits, s_ib_made;
-static int s_ibo = -1;
+static GlIb *s_ib_raw[IB_RAW_CACHE];
+static uint32_t s_ib_total, s_ib_hits, s_ib_made, s_ib_raw_hits;
+static int s_ibo = -1, s_ibo_raw;
+
+static void ib_init(void)
+{
+    if (s_ibo < 0) {
+        const char *v = getenv("RECOMP_NV2A_GL_IBO");
+        s_ibo = !(v && *v == '0');
+        v = getenv("RECOMP_NV2A_GL_IBO_RAW_CACHE");
+        s_ibo_raw = !(v && *v == '0');
+    }
+}
+
+/* A few positions choose the memo slot; the full index array is compared
+ * before it can hit. The lowest index and type also determine rebasing. */
+static uint32_t ib_raw_hash(const Nv2aGpuDraw *d, uint32_t n, GLenum type)
+{
+    const uint32_t *w = d->indices;
+    uint32_t h = (2166136261u ^ n ^ type ^ d->first) * 16777619u;
+    uint32_t step = n >> 3, k;
+    for (k = 0; k < 8; k++)
+        h = (h ^ w[k * step]) * 16777619u;
+    h = (h ^ w[n - 1]) * 16777619u;
+    return h ^ (h >> 16);
+}
+
+/* A confirmed hit needs neither rebasing nor hashing every index. */
+static int ib_raw_get(const Nv2aGpuDraw *d, uint32_t n, GLenum type)
+{
+    uint32_t h;
+    GlIb *e;
+    ib_init();
+    if (!s_ibo || !s_ibo_raw || n < 32)
+        return 0;
+    h = ib_raw_hash(d, n, type);
+    e = s_ib_raw[h & (IB_RAW_CACHE - 1)];
+    if (!e || !e->buf || !e->raw || e->raw_hash != h || e->raw_first != d->first
+        || e->n != n || e->type != type
+        || memcmp(e->raw, d->indices, (size_t)n * sizeof *e->raw))
+        return 0;
+    e->frame = s_frame_no;
+    p_glBindBufferARB(GL_ELEMENT_ARRAY_BUFFER_ARB, e->buf);
+    s_ib_hits++;
+    s_ib_raw_hits++;
+    return 1;
+}
+
+/* Only resident index buffers own copies: at most twice the GPU allocation
+ * (16 MB) on the host. A collision only displaces a memo slot. */
+static void ib_raw_remember(GlIb *e, const Nv2aGpuDraw *d)
+{
+    size_t bytes = (size_t)e->n * sizeof *e->raw;
+    if (!s_ibo_raw || e->raw)
+        return;
+    e->raw = (uint32_t *)malloc(bytes);
+    if (!e->raw)
+        return;
+    memcpy(e->raw, d->indices, bytes);
+    e->raw_first = d->first;
+    e->raw_hash = ib_raw_hash(d, e->n, e->type);
+    s_ib_raw[e->raw_hash & (IB_RAW_CACHE - 1)] = e;
+}
 
 /* Two independent 32-bit hashes of the indices: a mix-up would draw the
  * wrong triangles, so both must match. */
@@ -2873,15 +2963,12 @@ static uint32_t ib_hash(const void *idx, uint32_t n, GLenum type, uint32_t *h2)
 
 /* The index pointer for glDrawElements: an offset into a bound element
  * buffer, or `idx` itself with none bound. */
-static const void *ib_get(const void *idx, uint32_t n, GLenum type)
+static const void *ib_get(const Nv2aGpuDraw *d, const void *idx, uint32_t n, GLenum type)
 {
     uint32_t h, h2, bytes, i;
     GlIb *e = NULL, *victim = NULL;
 
-    if (s_ibo < 0) {
-        const char *v = getenv("RECOMP_NV2A_GL_IBO");
-        s_ibo = !(v && *v == '0');
-    }
+    ib_init();
     if (!s_ibo || !s_vbo || n < 32)
         return idx;
     if (!s_ibs && (s_ibs = (GlIb *)calloc(IB_CACHE, sizeof *s_ibs)) == NULL)
@@ -2901,6 +2988,12 @@ static const void *ib_get(const void *idx, uint32_t n, GLenum type)
         if (victim->buf) {
             p_glDeleteBuffersARB(1, &victim->buf);
             s_ib_total -= victim->bytes;
+        }
+        if (victim->raw) {
+            uint32_t slot = victim->raw_hash & (IB_RAW_CACHE - 1);
+            if (s_ib_raw[slot] == victim)
+                s_ib_raw[slot] = NULL;
+            free(victim->raw);
         }
         memset(victim, 0, sizeof *victim);
         victim->hash = h;
@@ -2928,6 +3021,7 @@ static const void *ib_get(const void *idx, uint32_t n, GLenum type)
         e->bytes = bytes;
         s_ib_total += bytes;
         s_ib_made++;
+        ib_raw_remember(e, d);
         return (const void *)0;
     }
     p_glBindBufferARB(GL_ELEMENT_ARRAY_BUFFER_ARB, e->buf);
@@ -2940,7 +3034,7 @@ static int draw_vp(const Nv2aGpuDraw *d, const Nv2aGpuSurface *s, const GlTarget
                    float sv)
 {
     GlVp *vp;
-    const void *idx = NULL;
+    const void *idx = NULL, *ip;
     const GlVb *vb;
     GLenum itype = 0, mode = 0;
     uint32_t n, i, k, native, konst, arrays = 0;
@@ -2950,7 +3044,7 @@ static int draw_vp(const Nv2aGpuDraw *d, const Nv2aGpuSurface *s, const GlTarget
     s_draw_vb = NULL;
     if (d->xf.mode != NV2A_GPU_XF_PROGRAM || !d->xf.program || (vp = vp_get(d)) == NULL)
         return 0;
-    n = build_indices(d, &idx, &itype, &mode);
+    n = index_layout(d, &itype, &mode);
     if (!n)
         return 1;                               /* nothing drawn either way */
     native = native_inputs(d, vp->info.inputs);
@@ -3032,7 +3126,14 @@ static int draw_vp(const Nv2aGpuDraw *d, const Nv2aGpuSurface *s, const GlTarget
         nvemu_begin();
     part_done(PART_PROGRAM);
     {
-        const void *ip = vb ? ib_get(idx, n, itype) : idx;
+        if (vb && ib_raw_get(d, n, itype)) {
+            ip = NULL;
+        } else {
+            idx = rebase_indices(d, n, itype);
+            if (!idx)
+                return 1;
+            ip = vb ? ib_get(d, idx, n, itype) : idx;
+        }
         GLC_BEGIN_DRAW();
         if (s_perf_phase == 1)
             scissor_on(0, 0, 1, 1);
@@ -3043,7 +3144,7 @@ static int draw_vp(const Nv2aGpuDraw *d, const Nv2aGpuSurface *s, const GlTarget
                 glDrawElements(mode, (GLsizei)n, itype, ip);
         }
         GLC_END_DRAW();
-        if (ip != idx)                          /* other draws index from memory */
+        if (!ip)                               /* other draws index from memory */
             p_glBindBufferARB(GL_ELEMENT_ARRAY_BUFFER_ARB, 0);
     }
     part_done(PART_DRIVER);
@@ -4704,9 +4805,9 @@ static void stats(void)
             "refused by the driver so far %u; %u draws with the last one's state, cube map pbuffer "
             "bound %u times; combiner set-ups: %u whole, %u constants\n", s_vb_hits, s_vb_uploads, s_geom_bytes >> 10, s_vb_total >> 10,
             s_vb_clients, s_tc_bytes >> 10, s_gl_refused, s_same_state, s_cube_binds, s_nvrc_full, s_nvrc_const);
-    fprintf(stderr, "  [NV2A-GL] 10 s index buffers: %u draws, %u made, %u KB held%s\n", s_ib_hits, s_ib_made,
-            s_ib_total >> 10, s_ibo ? "" : " (off)");
-    s_ib_hits = s_ib_made = 0;
+    fprintf(stderr, "  [NV2A-GL] 10 s index buffers: %u draws, %u made, %u KB held%s; %u raw hits\n",
+            s_ib_hits, s_ib_made, s_ib_total >> 10, s_ibo ? "" : " (off)", s_ib_raw_hits);
+    s_ib_hits = s_ib_made = s_ib_raw_hits = 0;
     fprintf(stderr, "  [NV2A-GL] 10 s combiners: %u calls sent, %u left out (already so); %u draws with"
             " other state but the same textures\n", s_rc_calls, s_rc_skipped, s_stage_reuse);
     fprintf(stderr, "  [NV2A-GL] 10 s set-up calls: combiner inputs %u (%u need no sending), outputs %u, "
@@ -4718,13 +4819,11 @@ static void stats(void)
     s_nvrc_full = s_nvrc_const = s_rc_calls = s_rc_skipped = s_stage_reuse = 0;
     s_vb_hits = s_vb_uploads = s_geom_bytes = s_vb_clients = s_same_state = s_cube_binds = 0;
     {
-        LARGE_INTEGER f;
         int k;
-        QueryPerformanceFrequency(&f);
         fprintf(stderr, "  [NV2A-GL] 10 s cost (ms wall/ms CPU/count):");
         for (k = 0; k < GLC_COUNT; k++)
             fprintf(stderr, " %s %.0f/%.0f/%u", s_glc_name[k],
-                    (double)s_glc_ticks[k] * 1000.0 / (double)f.QuadPart,
+                    (double)s_glc_ticks[k] * 1000.0 / s_glc_frequency,
                     (double)s_glc_cpu[k] / 10000.0, s_glc_n[k]);
         fprintf(stderr, "; overlay frames %u\n", s_ov_frames);
         {
@@ -4742,7 +4841,7 @@ static void stats(void)
         fprintf(stderr, "  [NV2A-GL] 10 s draws by part (ms, from one in 16):");
         for (k = 0; k < PART_COUNT; k++)
             fprintf(stderr, "%s %s %.0f", k ? "," : "", s_part_name[k],
-                    (double)s_part_ticks[k] * 16000.0 / (double)f.QuadPart);
+                    (double)s_part_ticks[k] * 16000.0 / s_glc_frequency);
         fprintf(stderr, "\n");
         memset(s_part_ticks, 0, sizeof s_part_ticks);
         if (s_perf_phase >= 0)

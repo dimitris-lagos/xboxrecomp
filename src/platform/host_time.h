@@ -25,6 +25,10 @@ extern "C" {
 /* Nanoseconds on a monotonic clock with an arbitrary epoch. */
 uint64_t xbox_HostNowNs(void);
 
+/* Whether the clock uses the calibrated single-processor tick interpolation.
+ * A hot-path caller can choose it over a raw QPC read when it is cheaper. */
+int xbox_HostClockUsesTick(void);
+
 /* Sleep about `ns` nanoseconds; 0 returns at once. */
 void xbox_HostSleepNs(uint64_t ns);
 
