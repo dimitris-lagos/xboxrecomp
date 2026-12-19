@@ -5080,7 +5080,7 @@ static void frame_shot(GlTarget *t, int ov)
     static uint32_t *buf;
     static size_t buf_px;
     DWORD now = GetTickCount();
-    uint32_t w = t->width, h = t->height, y;
+    uint32_t w = t->width, h = t->height;
     const uint32_t *img;
     char path[MAX_PATH];
     FILE *f;
@@ -5133,8 +5133,7 @@ static void frame_shot(GlTarget *t, int ov)
         uint32_t v[] = { 54 + bytes, 0, 54, 40, w, 0u - h, 1 | (32u << 16), 0, bytes };
         memcpy(hd + 2, v, sizeof v);
         fwrite(hd, 1, 54, f);
-        for (y = 0; y < h; y++)
-            fwrite(img + (size_t)y * w, 4, w, f);
+        fwrite(img, 4, (size_t)w * h, f);
     }
     fclose(f);
 }
@@ -5285,11 +5284,26 @@ int nv2a_gl_read_surface(uint32_t color_va, uint32_t x, uint32_t y, uint32_t w, 
         || !target_draw_on(t))
         return -1;
     {
+        static int finish = -1;
+        uint64_t elapsed;
+        if (finish < 0) {
+            const char *e = getenv("RECOMP_NV2A_GL_READ_FINISH");
+            finish = e && *e == '1';
+        }
         GLC_BEGIN();
-        glFinish();
+        /* Client-memory ReadPixels waits for the image it returns. A
+         * preceding Finish also drains unrelated work from the GPU. */
+        if (finish)
+            glFinish();
         glPixelStorei(GL_PACK_ALIGNMENT, 4);
         glReadPixels((GLint)x, (GLint)y, (GLsizei)w, (GLsizei)h, GL_BGRA, GL_UNSIGNED_BYTE, argb);
-        GLC_END(GLC_READBACK);
+        elapsed = glc_now() - glc_t0_;
+        s_glc_ticks[GLC_READBACK] += elapsed;
+        s_glc_cpu[GLC_READBACK] += glc_cpu() - glc_c0_;
+        s_glc_n[GLC_READBACK]++;
+        if ((double)elapsed >= s_glc_frequency * 0.1)
+            fprintf(stderr, "  [NV2A-GL] slow readback %ux%u from %08X: %.1f ms at flip %u\n",
+                    w, h, color_va, (double)elapsed * 1000.0 / s_glc_frequency, s_frame_no);
     }
     return 0;
 }
