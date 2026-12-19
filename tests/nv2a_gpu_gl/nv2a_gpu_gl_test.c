@@ -874,6 +874,45 @@ int main(void)
             check("tracked vertex arrays, drawn again and written in between", good == 8);
         }
         {
+            /* Consecutive buffered indices, then client indices with and
+             * without a vertex buffer. A stale element binding would turn
+             * the client pointer into an invalid buffer offset. */
+            static struct { float p[3]; uint32_t c; } vtx[4];
+            uint32_t indices[2][32], v, pass, good = 0;
+            for (v = 0; v < 32; v++) {
+                indices[0][v] = v & 3;
+                indices[1][v] = (v + 1) & 3;
+            }
+            for (v = 0; v < 4; v++) {
+                memcpy(vtx[v].p, pos + v * 3, 12);
+                vtx[v].c = 0xFFFF0000u;
+            }
+            s_tracked = 1;
+            d.vertex_count = 4;
+            d.attr[0].type = 2; d.attr[0].size = 3; d.attr[0].stride = 16;
+            d.attr[0].data = (const uint8_t *)vtx; d.attr[0].span = 60;
+            d.attr[3].type = 0; d.attr[3].size = 4; d.attr[3].stride = 16;
+            d.attr[3].data = (const uint8_t *)&vtx[0].c; d.attr[3].span = 52;
+            for (pass = 0; pass < 10; pass++) {
+                d.indices = pass == 4 || pass == 5 ? indices[1] : indices[0];
+                d.index_count = pass == 6 ? 4 : 32;
+                d.attr[0].guest_va = pass == 8 ? 0 : 0x1000;
+                d.attr[3].guest_va = pass == 8 ? 0 : 0x100C;
+                b->clear(&s2, NULL, &c);
+                b->draw(&s2, &d);
+                nv2a_gl_read_surface(0x9000, 0, 0, 64, 48, px);
+                if (px[25 * 64 + 30] == 0xFFFF0000u && px[5 * 64 + 5] == 0xFF000000u)
+                    good++;
+                else
+                    printf("  index pass %u inside 0x%08X\n", pass, px[25 * 64 + 30]);
+            }
+            s_tracked = 0;
+            d.indices = idx;
+            d.index_count = 4;
+            d.attr[0].guest_va = d.attr[3].guest_va = 0;
+            check("buffered indices interleaved with client indices", good == 10);
+        }
+        {
             /* Both lists choose the same original-index memo hash, but the
              * second draws an extra triangle at a position the hash skips.
              * The full comparison must reject a false hit. */

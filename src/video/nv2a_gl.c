@@ -2880,8 +2880,18 @@ typedef struct {
 } GlIb;
 static GlIb *s_ibs;
 static GlIb *s_ib_raw[IB_RAW_CACHE];
-static uint32_t s_ib_total, s_ib_hits, s_ib_made, s_ib_raw_hits;
-static int s_ibo = -1, s_ibo_raw;
+static uint32_t s_ib_total, s_ib_hits, s_ib_made, s_ib_raw_hits, s_ib_binds;
+static int s_ibo = -1, s_ibo_raw, s_ib_lazy;
+static GLuint s_ib_bound;                /* element binding in the targets' context */
+
+static void ibo_bind(GLuint buf)
+{
+    if (s_ib_bound != buf) {
+        p_glBindBufferARB(GL_ELEMENT_ARRAY_BUFFER_ARB, buf);
+        s_ib_bound = buf;
+        s_ib_binds++;
+    }
+}
 
 static void ib_init(void)
 {
@@ -2890,6 +2900,8 @@ static void ib_init(void)
         s_ibo = !(v && *v == '0');
         v = getenv("RECOMP_NV2A_GL_IBO_RAW_CACHE");
         s_ibo_raw = !(v && *v == '0');
+        v = getenv("RECOMP_NV2A_GL_IBO_BIND_CACHE");
+        s_ib_lazy = !(v && *v == '0');
     }
 }
 
@@ -2921,7 +2933,7 @@ static int ib_raw_get(const Nv2aGpuDraw *d, uint32_t n, GLenum type)
         || memcmp(e->raw, d->indices, (size_t)n * sizeof *e->raw))
         return 0;
     e->frame = s_frame_no;
-    p_glBindBufferARB(GL_ELEMENT_ARRAY_BUFFER_ARB, e->buf);
+    ibo_bind(e->buf);
     s_ib_hits++;
     s_ib_raw_hits++;
     return 1;
@@ -2986,6 +2998,8 @@ static const void *ib_get(const Nv2aGpuDraw *d, const void *idx, uint32_t n, GLe
     }
     if (!e) {                                   /* seen once: remembered, not made */
         if (victim->buf) {
+            if (s_ib_bound == victim->buf)
+                ibo_bind(0);
             p_glDeleteBuffersARB(1, &victim->buf);
             s_ib_total -= victim->bytes;
         }
@@ -3008,11 +3022,11 @@ static const void *ib_get(const Nv2aGpuDraw *d, const void *idx, uint32_t n, GLe
         if (s_ib_total + bytes > (8u << 20))
             return idx;
         p_glGenBuffersARB(1, &e->buf);
-        p_glBindBufferARB(GL_ELEMENT_ARRAY_BUFFER_ARB, e->buf);
+        ibo_bind(e->buf);
         gl_error_clear("an index buffer");
         p_glBufferDataARB(GL_ELEMENT_ARRAY_BUFFER_ARB, (ptrdiff_t)bytes, idx, GL_STATIC_DRAW_ARB);
         if (glGetError() != GL_NO_ERROR) {
-            p_glBindBufferARB(GL_ELEMENT_ARRAY_BUFFER_ARB, 0);
+            ibo_bind(0);
             p_glDeleteBuffersARB(1, &e->buf);
             e->buf = 0;
             s_ibo = 0;                          /* the driver will not: never again */
@@ -3024,7 +3038,7 @@ static const void *ib_get(const Nv2aGpuDraw *d, const void *idx, uint32_t n, GLe
         ib_raw_remember(e, d);
         return (const void *)0;
     }
-    p_glBindBufferARB(GL_ELEMENT_ARRAY_BUFFER_ARB, e->buf);
+    ibo_bind(e->buf);
     s_ib_hits++;
     return (const void *)0;
 }
@@ -3134,6 +3148,8 @@ static int draw_vp(const Nv2aGpuDraw *d, const Nv2aGpuSurface *s, const GlTarget
                 return 1;
             ip = vb ? ib_get(d, idx, n, itype) : idx;
         }
+        if (ip)                               /* client indices need no element buffer */
+            ibo_bind(0);
         GLC_BEGIN_DRAW();
         if (s_perf_phase == 1)
             scissor_on(0, 0, 1, 1);
@@ -3144,8 +3160,8 @@ static int draw_vp(const Nv2aGpuDraw *d, const Nv2aGpuSurface *s, const GlTarget
                 glDrawElements(mode, (GLsizei)n, itype, ip);
         }
         GLC_END_DRAW();
-        if (!ip)                               /* other draws index from memory */
-            p_glBindBufferARB(GL_ELEMENT_ARRAY_BUFFER_ARB, 0);
+        if (!s_ib_lazy && !ip)                 /* reference: unbind after every buffered draw */
+            ibo_bind(0);
     }
     part_done(PART_DRIVER);
     s_vp_draws++;
@@ -4805,9 +4821,9 @@ static void stats(void)
             "refused by the driver so far %u; %u draws with the last one's state, cube map pbuffer "
             "bound %u times; combiner set-ups: %u whole, %u constants\n", s_vb_hits, s_vb_uploads, s_geom_bytes >> 10, s_vb_total >> 10,
             s_vb_clients, s_tc_bytes >> 10, s_gl_refused, s_same_state, s_cube_binds, s_nvrc_full, s_nvrc_const);
-    fprintf(stderr, "  [NV2A-GL] 10 s index buffers: %u draws, %u made, %u KB held%s; %u raw hits\n",
-            s_ib_hits, s_ib_made, s_ib_total >> 10, s_ibo ? "" : " (off)", s_ib_raw_hits);
-    s_ib_hits = s_ib_made = s_ib_raw_hits = 0;
+    fprintf(stderr, "  [NV2A-GL] 10 s index buffers: %u draws, %u made, %u KB held%s; %u raw hits; %u binds\n",
+            s_ib_hits, s_ib_made, s_ib_total >> 10, s_ibo ? "" : " (off)", s_ib_raw_hits, s_ib_binds);
+    s_ib_hits = s_ib_made = s_ib_raw_hits = s_ib_binds = 0;
     fprintf(stderr, "  [NV2A-GL] 10 s combiners: %u calls sent, %u left out (already so); %u draws with"
             " other state but the same textures\n", s_rc_calls, s_rc_skipped, s_stage_reuse);
     fprintf(stderr, "  [NV2A-GL] 10 s set-up calls: combiner inputs %u (%u need no sending), outputs %u, "
