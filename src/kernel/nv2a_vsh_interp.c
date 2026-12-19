@@ -87,6 +87,31 @@ void nv2a_vsh_program_word(uint32_t word)
     }
 }
 
+/* A packet of shader words advances the same load cursor, even past the
+ * end of the store. Keep the generations equal to the individual writes. */
+void nv2a_vsh_program_words(const uint32_t *words, uint32_t count)
+{
+    uint32_t slot = s_load_slot, component = s_load_word;
+    uint32_t changed = 0, written = 0, i;
+    for (i = 0; i < count; i++) {
+        if (slot < NV2A_VSH_SLOTS) {
+            uint32_t *dst = &s_program[slot][component];
+            changed += *dst != words[i];
+            *dst = words[i];
+            written++;
+        }
+        if (++component == 4) {
+            component = 0;
+            slot++;
+        }
+    }
+    s_load_slot = slot;
+    s_load_word = component;
+    s_gen += changed;
+    s_prog_gen += changed;
+    s_program_revision += written;
+}
+
 void nv2a_vsh_set_start_slot(uint32_t slot)
 {
     if (s_start_slot != slot) {
@@ -140,6 +165,34 @@ void nv2a_vsh_constant_word(uint32_t word)
         s_const_word = 0;
         s_const_load++;
     }
+}
+
+void nv2a_vsh_constant_words(const uint32_t *words, uint32_t count)
+{
+    uint32_t slot = s_const_load, component = s_const_word;
+    uint32_t changed = 0, i;
+    if (vsh_dump_enabled()) {
+        for (i = 0; i < count; i++)
+            nv2a_vsh_constant_word(words[i]);
+        return;
+    }
+    for (i = 0; i < count; i++) {
+        if (slot < NV2A_VSH_CONSTANTS) {
+            float *dst = &s_const[slot][component];
+            uint32_t old;
+            memcpy(&old, dst, sizeof old);
+            changed += old != words[i];
+            memcpy(dst, &words[i], sizeof old);
+        }
+        if (++component == 4) {
+            component = 0;
+            slot++;
+        }
+    }
+    s_const_load = slot;
+    s_const_word = component;
+    s_gen += changed;
+    s_const_gen += changed;
 }
 
 void nv2a_vsh_set_constant(uint32_t index, const float v[4])

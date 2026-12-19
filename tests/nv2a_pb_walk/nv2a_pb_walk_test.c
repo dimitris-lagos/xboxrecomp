@@ -102,6 +102,9 @@ static void title_sets_get(uint32_t get)
  * reaches nv2a_pb_exec_method. */
 int nv2a_pb_exec_fast_word(uint32_t method, uint32_t param)
 { (void)method; (void)param; return 0; }
+uint32_t nv2a_pb_exec_fast_run(uint32_t method, uint32_t step,
+                              const uint32_t *p, uint32_t n)
+{ (void)method; (void)step; (void)p; (void)n; return 0; }
 
 int main(void)
 {

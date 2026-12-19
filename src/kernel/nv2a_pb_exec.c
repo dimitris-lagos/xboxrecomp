@@ -6260,7 +6260,7 @@ static int s_exec_inited;
  * setup, the register file, and nv2a_vsh_constant_word. This does the last
  * two, and leaves the word to the dispatcher (returns 0) until the setup has
  * run. RECOMP_PB_CONST_FAST=0 sends every word through the dispatcher. */
-int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param)
+static int constant_fast_enabled(void)
 {
     static int on = -1;
 
@@ -6268,7 +6268,12 @@ int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param)
         const char *e = getenv("RECOMP_PB_CONST_FAST");
         on = !(e && e[0] == '0');
     }
-    if (!on || !s_exec_inited)
+    return on && s_exec_inited;
+}
+
+int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param)
+{
+    if (!constant_fast_enabled())
         return 0;
     if (s_reg[(method & 0x1FFCu) / 4] != param) {
         s_reg[(method & 0x1FFCu) / 4] = param;
@@ -6382,22 +6387,8 @@ static void fw_init(void)
 }
 
 extern int g_nv2a_pb_same_stats;
-int nv2a_pb_exec_fast_word(uint32_t method, uint32_t param)
+static inline void fw_apply(uint32_t method, uint32_t k, uint32_t c, uint32_t param)
 {
-    uint32_t k, c;
-
-    if (s_fw_on < 0)
-        fw_init();
-    if (method >= 0x2000u)
-        return 0;
-    k = method / 4;
-    c = s_fw_class[k];
-    if (c == FW_NONE)
-        return 0;
-    if (c == FW_CONST)
-        return nv2a_pb_exec_constant_word(method, param);
-    if (!s_fw_on || !s_exec_inited || s_ftrace == 2 || g_nv2a_pb_same_stats > 0)
-        return 0;
     if (s_reg[k] != param) {
         if (c == FW_RC || c == FW_AFMT)        /* state_method() of these */
             state_dirty(k);
@@ -6440,7 +6431,86 @@ int nv2a_pb_exec_fast_word(uint32_t method, uint32_t param)
         break;
     }
     }
+}
+
+int nv2a_pb_exec_fast_word(uint32_t method, uint32_t param)
+{
+    uint32_t k, c;
+    if (s_fw_on < 0)
+        fw_init();
+    if (method >= 0x2000u)
+        return 0;
+    k = method / 4;
+    c = s_fw_class[k];
+    if (c == FW_NONE)
+        return 0;
+    if (c == FW_CONST)
+        return nv2a_pb_exec_constant_word(method, param);
+    if (!s_fw_on || !s_exec_inited || s_ftrace == 2 || g_nv2a_pb_same_stats > 0)
+        return 0;
+    fw_apply(method, k, c, param);
     return 1;
+}
+
+/* Consume a prefix of a packet without re-entering the dispatcher for every
+ * word. The caller advances GET only by the returned length. Shader methods
+ * have no intervening side effects: mirror their register writes in order,
+ * then upload the same words with one load-cursor update. */
+uint32_t nv2a_pb_exec_fast_run(uint32_t method, uint32_t step,
+                               const uint32_t *p, uint32_t n)
+{
+    static int on = -1;
+    uint32_t k, c, i;
+
+    if (on < 0) {
+        const char *e = getenv("RECOMP_PB_UPLOAD_RUN");
+        on = !(e && e[0] == '0');
+    }
+    if (!on || n < 2) {
+        for (i = 0; i < n && nv2a_pb_exec_fast_word(method, p[i]); i++, method += step)
+            ;
+        return i;
+    }
+    if (method >= 0x2000u || !s_exec_inited)
+        return 0;
+    if (s_fw_on < 0)
+        fw_init();
+    k = method / 4;
+    c = s_fw_class[k];
+    if (c == FW_CONST) {
+        if (!constant_fast_enabled())
+            return 0;
+    } else if (!s_fw_on || s_ftrace == 2 || g_nv2a_pb_same_stats > 0 || c == FW_NONE) {
+        return 0;
+    }
+    if (c == FW_PROG || c == FW_CONST) {
+        uint32_t limit = ((c == FW_PROG ? 0x0B80u : 0x0C00u) - method) / 4;
+        if (step && n > limit)
+            n = limit;
+        for (i = 0; i < n; i++, k += step / 4) {
+            if (s_reg[k] != p[i]) {
+                s_reg[k] = p[i];
+                reg_changed(k);
+                s_reg_gen++;
+            }
+        }
+        if (c == FW_PROG)
+            nv2a_vsh_program_words(p, n);
+        else
+            nv2a_vsh_constant_words(p, n);
+        return n;
+    }
+
+    /* Other fast methods may have per-word side effects. Keep their order
+     * and stop before any method that needs separate handling. */
+    for (i = 0; i < n && method < 0x2000u; i++, method += step) {
+        k = method / 4;
+        c = s_fw_class[k];
+        if (c < FW_IMM)
+            break;
+        fw_apply(method, k, c, p[i]);
+    }
+    return i;
 }
 
 int g_nv2a_pb_same_stats = -1;          /* -1 unknown, then RECOMP_NV2A_D3D11_STATS > 0 */

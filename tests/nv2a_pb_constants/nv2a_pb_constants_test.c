@@ -69,6 +69,9 @@ volatile uint32_t *xbox_Nv2aRegPtr(uint32_t offset)
 
 extern void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param);
 extern int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param);
+extern int nv2a_pb_exec_fast_word(uint32_t method, uint32_t param);
+extern uint32_t nv2a_pb_exec_fast_run(uint32_t method, uint32_t step,
+                                      const uint32_t *p, uint32_t n);
 
 static int s_fail;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); s_fail = 1; } } while (0)
@@ -80,6 +83,76 @@ static double now_s(void)
     struct timespec ts;
     timespec_get(&ts, TIME_UTC);
     return (double)ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
+static void packet(uint32_t method, uint32_t step, const uint32_t *p, uint32_t n, int bulk)
+{
+    while (n) {
+        uint32_t used = bulk ? nv2a_pb_exec_fast_run(method, step, p, n) : 0;
+        if (!used) {
+            if (!nv2a_pb_exec_fast_word(method, *p))
+                nv2a_pb_exec_method(0, method, *p);
+            used = 1;
+        }
+        method += step * used;
+        p += used;
+        n -= used;
+    }
+}
+
+static void test_packets(int program, uint32_t slot, uint32_t step)
+{
+    uint32_t p[32], expected[32][4], gens[2], total[2];
+    uint32_t method = program ? 0x0B00 : 0x0B80;
+    uint32_t limit = program ? NV2A_VSH_SLOTS : NV2A_VSH_CONSTANTS;
+    uint32_t rows = limit - slot < 32 ? limit - slot : 32;
+    uint32_t i, mode;
+    const uint32_t zero[4] = {0};
+    const float fzero[4] = {0};
+    for (i = 0; i < 32; i++)
+        p[i] = i % 4 == 0 ? 0x7FC00001u : (i % 5 == 0 ? 0 : 0x80000000u + i);
+    for (mode = 0; mode < 2; mode++) {
+        uint32_t start, begin;
+        for (i = 0; i < rows; i++) {
+            if (program) nv2a_vsh_set_instruction(slot + i, zero);
+            else nv2a_vsh_set_constant(slot + i, fzero);
+        }
+        nv2a_pb_exec_method(0, program ? 0x1E9C : 0x1EA4, slot);
+        start = program ? nv2a_vsh_program_generation() : nv2a_vsh_constant_generation();
+        begin = nv2a_vsh_generation();
+        packet(method, step, p, 29, mode);
+        packet(method, step, p + 29, 3, mode);
+        packet(method, 0, p, 1, mode); /* verify the next cursor position */
+        gens[mode] = (program ? nv2a_vsh_program_generation() : nv2a_vsh_constant_generation()) - start;
+        total[mode] = nv2a_vsh_generation() - begin;
+        for (i = 0; i < rows; i++) {
+            const void *actual = program ? (const void *)nv2a_vsh_program_memory()[slot + i] :
+                                           (const void *)nv2a_vsh_constant(slot + i);
+            if (!mode) memcpy(expected[i], actual, sizeof expected[i]);
+            else CHECK(memcmp(expected[i], actual, sizeof expected[i]) == 0);
+        }
+    }
+    CHECK(gens[0] == gens[1] && total[0] == total[1]);
+    CHECK(gens[0] != 0);
+}
+
+static void bench_packets(int program)
+{
+    uint32_t p[32], i, mode, n = 625000;
+    uint32_t method = program ? 0x0B00 : 0x0B80;
+    double elapsed[2];
+    for (mode = 0; mode < 2; mode++) {
+        double start = now_s();
+        for (i = 0; i < n; i++) {
+            p[0] = i;
+            for (uint32_t j = 1; j < 32; j++) p[j] = j + i;
+            nv2a_pb_exec_method(0, program ? 0x1E9C : 0x1EA4, 96);
+            packet(method, 4, p, 32, mode);
+        }
+        elapsed[mode] = now_s() - start;
+    }
+    printf("%s packets: word %.2f ns, run %.2f ns (%.2fx)\n", program ? "program" : "constant",
+           elapsed[0] * 1e9 / (n * 32), elapsed[1] * 1e9 / (n * 32), elapsed[0] / elapsed[1]);
 }
 
 /* n constant rows from row `at`, values from `base`, one way or the other. */
@@ -109,6 +182,12 @@ int main(void)
     /* Nothing has reached the dispatcher yet: the short path declines. */
     CHECK(nv2a_pb_exec_constant_word(0x0B80, 0) == 0);
     nv2a_pb_exec_method(0, 0x0100, 0);                   /* NOP: the setup runs */
+
+    for (int program = 0; program < 2; program++) {
+        test_packets(program, 20, 4);
+        test_packets(program, (program ? NV2A_VSH_SLOTS : NV2A_VSH_CONSTANTS) - 2, 0);
+        bench_packets(program);
+    }
 
     /* Twelve rows each way -- more than one 32-word method run -- into
      * different places, then the same values compared row by row. */

@@ -44,6 +44,8 @@ static uint32_t s_tot_calls;
  * the executor writes to guest memory. */
 extern void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param);
 extern int nv2a_pb_exec_fast_word(uint32_t method, uint32_t param);
+extern uint32_t nv2a_pb_exec_fast_run(uint32_t method, uint32_t step,
+                                     const uint32_t *p, uint32_t n);
 extern int nv2a_pb_exec_run(uint32_t method, const uint32_t *p, uint32_t n);
 extern void nv2a_pb_exec_report(void);
 
@@ -332,8 +334,8 @@ static void pb_consume(const uint8_t *mem, uint32_t put, uint32_t *words)
              * are made of them alone. */
             uint32_t step = s_pend_noninc ? 0 : 4, left = s_pend_left < room ? s_pend_left : room;
 
-            while (n < left && nv2a_pb_exec_fast_word(m + step * n, p[n]))
-                n++;
+            n = left == 1 ? nv2a_pb_exec_fast_word(m, *p) :
+                nv2a_pb_exec_fast_run(m, step, p, left);
             if (n) {
                 s_get = (s_get + 4 * n) & PB_PHYS_MASK;
                 s_pend_i += n;
