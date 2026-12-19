@@ -37,6 +37,7 @@ typedef struct {
     int page;                /* the tab it is on: PAGE_VIDEO or PAGE_DIAG */
     int log_off;             /* a log or capture: 1 + the entry that turns it off,
                                 which "All logging and captures" Off forces */
+    const char *low_pc;      /* title-specific preset value, if specified */
 } Setting;
 
 enum { PAGE_VIDEO, PAGE_PAD, PAGE_DIAG, PAGE_FILES, PAGE_COUNT };
@@ -71,10 +72,10 @@ static PathSetting s_paths[] = {
                         " language='*'\"")
 #endif
 
-enum { S_API, S_RES, S_ASPECT, S_DISPLAY, S_AA, S_ANISO, S_ATEST, S_SNAP, S_TEXCACHE, S_FPS, S_VSYNC, S_PRECACHE, S_AUDIO,
-       S_AUDIO_MIX,
+enum { S_PRESET, S_API, S_RES, S_ASPECT, S_DISPLAY, S_AA, S_ANISO, S_ATEST, S_SNAP, S_TEXCACHE, S_FPS, S_VSYNC, S_PRECACHE, S_AUDIO,
+       S_AUDIO_MIX, S_AUDIO_OUTPUT,
        S_LOG_ALL, S_RUN_LOG, S_LOG_GFX, S_LOG_AUDIO, S_LOG_SYS, S_LOG_GAME, S_OVERLAY, S_SPIKES,
-       S_INCIDENT, S_SAMPLE, S_AUDIO_HOST, S_DEBUG_WIN, S_PIPELINE,
+       S_INCIDENT, S_SAMPLE, S_AUDIO_HOST, S_DEBUG_WIN, S_PIPELINE, S_PACKET_RUN,
        S_COUNT };
 
 /* The pages' sections: a heading above the setting it names. */
@@ -85,6 +86,8 @@ static const struct { int first; const char *title; } s_sections[] = {
 #define SECTION_COUNT ((int)(sizeof s_sections / sizeof s_sections[0]))
 
 static Setting s_set[S_COUNT] = {
+    { "Performance preset", "preset", { "Custom", "Low PC" },
+      { "custom", "low_pc" }, 2, 0, NULL },
     { "Graphics API", "api", { "Direct3D 11", "Direct3D 9 (old GPUs, experimental)",
                                "OpenGL (old GPUs, Windows XP)" },
       { "d3d11", "d3d9", "gl" }, 3, 0, NULL },
@@ -146,6 +149,8 @@ static Setting s_set[S_COUNT] = {
     { "Audio effects engine", "audio_mix",
       { "Xbox DSP (exact)", "OpenAL EFX (approximate, less CPU)" },
       { "auto", "fx" }, 2, 0, NULL },
+    { "Audio output", "audio_output", { "Automatic", "WaveOut (Windows XP)" },
+      { "auto", "waveout" }, 2, 0, NULL },
     /* The master switch (apply): Off turns off every line of the run log
      * (RECOMP_LOG=0, src/platform/recomp_log.h), so even a script that sends
      * stderr to a file of its own gets nothing, and every log and capture
@@ -204,6 +209,22 @@ static Setting s_set[S_COUNT] = {
     { "Executor pipeline", "pb_pipeline",
       { "Off", "On (decode and submit on two threads)", "Alternate every second (A/B)" },
       { "0", "1", "alt" }, 3, 0, NULL, PAGE_DIAG },
+    { "Batch pushbuffer uploads", "pb_upload_run",
+      { "On (faster)", "Off" }, { "1", "0" }, 2, 0, NULL, PAGE_DIAG },
+};
+
+/* The settings used for the old-PC graphics and audio path. */
+static const char *const s_low_pc[S_COUNT] = {
+    [S_API] = "gl", [S_RES] = "640x480", [S_ASPECT] = "4:3",
+    [S_DISPLAY] = "windowed", [S_AA] = "off", [S_ANISO] = "0",
+    [S_ATEST] = "console", [S_SNAP] = "on", [S_TEXCACHE] = "2048",
+    [S_FPS] = "unlocked", [S_VSYNC] = "off", [S_PRECACHE] = "off",
+    [S_AUDIO] = "off", [S_AUDIO_MIX] = "auto", [S_AUDIO_OUTPUT] = "waveout",
+    [S_LOG_ALL] = "on", [S_RUN_LOG] = "off", [S_LOG_GFX] = "off",
+    [S_LOG_AUDIO] = "off", [S_LOG_SYS] = "off", [S_LOG_GAME] = "off",
+    [S_OVERLAY] = "off", [S_SPIKES] = "off", [S_INCIDENT] = "on",
+    [S_SAMPLE] = "off", [S_AUDIO_HOST] = "off", [S_DEBUG_WIN] = "off",
+    [S_PIPELINE] = "0", [S_PACKET_RUN] = "1",
 };
 
 /* The title's own settings (recomp_launcher_add_title_setting), listed after
@@ -217,6 +238,40 @@ static int s_tset_n;
 static Setting *setting_at(int i)
 {
     return i < S_COUNT ? &s_set[i] : &s_tset[i - S_COUNT];
+}
+
+static void select_low_pc(void)
+{
+    int i, k;
+    for (i = 1; i < ALL_COUNT; ++i) {
+        Setting *s = setting_at(i);
+        const char *value = i < S_COUNT ? s_low_pc[i] : s->low_pc;
+        if (!value)
+            value = s->values[s->log_off ? s->log_off - 1 : 0];
+        for (k = 0; k < s->count; ++k)
+            if (!strcmp(s->values[k], value)) {
+                s->sel = k;
+                if (s->combo)
+                    SendMessageA(s->combo, CB_SETCURSEL, k, 0);
+                break;
+            }
+    }
+}
+
+int recomp_launcher_set_title_low_pc(const char *key, const char *value)
+{
+    int i, k;
+    for (i = 0; i < s_tset_n; ++i) {
+        Setting *s = &s_tset[i];
+        if (strcmp(s->key, key))
+            continue;
+        for (k = 0; k < s->count; ++k)
+            if (!strcmp(s->values[k], value)) {
+                s->low_pc = s->values[k];
+                return 1;
+            }
+    }
+    return 0;
 }
 
 static int add_title_setting(int page, const char *label, const char *key, const char *env,
@@ -361,6 +416,10 @@ static void load(void)
                 e = *e && *e != '0' ? "on" : "off";
             if (i == S_PIPELINE && (e = getenv("RECOMP_PB_PIPELINE")) != NULL)
                 e = *e == 'a' ? "alt" : *e == '1' ? "1" : "0";
+            if (i == S_PACKET_RUN && (e = getenv("RECOMP_PB_UPLOAD_RUN")) != NULL)
+                e = *e == '0' ? "0" : "1";
+            if (i == S_AUDIO_OUTPUT && (e = getenv("RECOMP_AUDIO_BACKEND")) != NULL)
+                e = !_stricmp(e, "waveout") ? "waveout" : "auto";
             if (i == S_RUN_LOG && (e = getenv("RECOMP_RUN_LOG")) != NULL)
                 e = *e == '0' ? "off" : "on";
             if (i == S_PRECACHE && (e = getenv("RECOMP_SHADER_PRECACHE")) != NULL)
@@ -570,6 +629,7 @@ static void apply(void)
     _putenv_s("RECOMP_SHADER_PRECACHE", s_set[S_PRECACHE].sel == 0 ? "1" : "0");
     _putenv_s("RECOMP_APU_GP", s_set[S_AUDIO].sel == 1 ? "1" : "0");
     _putenv_s("RECOMP_APU_HWMIX", s_set[S_AUDIO_MIX].values[s_set[S_AUDIO_MIX].sel]);
+    _putenv_s("RECOMP_AUDIO_BACKEND", s_set[S_AUDIO_OUTPUT].values[s_set[S_AUDIO_OUTPUT].sel]);
     _putenv_s("RECOMP_PERF_OVERLAY", s_set[S_OVERLAY].sel == 1 ? "1" : "0");
     _putenv_s("RECOMP_NV2A_D3D11_SPIKES", s_set[S_SPIKES].sel == 1 ? "1" : "0");
     _putenv_s("RECOMP_INCIDENT", s_set[S_INCIDENT].sel == 0 ? "1" : "0");
@@ -577,6 +637,7 @@ static void apply(void)
     _putenv_s("RECOMP_AUDIO_HOST", s_set[S_AUDIO_HOST].sel == 1 ? "1" : "0");
     _putenv_s("RECOMP_DEBUG_WINDOW", s_set[S_DEBUG_WIN].sel == 1 ? "1" : "0");
     _putenv_s("RECOMP_PB_PIPELINE", s_set[S_PIPELINE].values[s_set[S_PIPELINE].sel]);
+    _putenv_s("RECOMP_PB_UPLOAD_RUN", s_set[S_PACKET_RUN].values[s_set[S_PACKET_RUN].sel]);
     _putenv_s("RECOMP_RUN_LOG", s_set[S_RUN_LOG].sel == 0 ? "1" : "0");
     run_log_start();
     {
@@ -884,9 +945,19 @@ static LRESULT CALLBACK launcher_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             DestroyWindow(hwnd);
             return 0;
         }
-        if (HIWORD(wp) == CBN_SELCHANGE && (HWND)lp == s_set[S_LOG_ALL].combo) {
-            log_switches_enable();
-            return 0;
+        if (HIWORD(wp) == CBN_SELCHANGE) {
+            for (i = 0; i < ALL_COUNT; ++i) {
+                if ((HWND)lp != setting_at(i)->combo)
+                    continue;
+                if (i == S_PRESET) {
+                    if (SendMessageA(s_set[S_PRESET].combo, CB_GETCURSEL, 0, 0) == 1)
+                        select_low_pc();
+                } else {
+                    SendMessageA(s_set[S_PRESET].combo, CB_SETCURSEL, 0, 0);
+                }
+                log_switches_enable();
+                return 0;
+            }
         }
         if (LOWORD(wp) >= ID_BROWSE && LOWORD(wp) < ID_BROWSE + PATH_COUNT) {
             browse(hwnd, LOWORD(wp) - ID_BROWSE);
@@ -1255,9 +1326,14 @@ int recomp_launcher_run(const char *title)
         HMODULE d3d11 = LoadLibraryA("d3d11.dll");
         if (d3d11)
             FreeLibrary(d3d11);
-        else
+        else {
             s_set[S_API].sel = 2;
+            if (GetFileAttributesA(s_ini) == INVALID_FILE_ATTRIBUTES)
+                s_set[S_PRESET].sel = 1;
+        }
     }
+    if (s_set[S_PRESET].sel == 1)
+        select_low_pc();
     if (!show(title))
         return 0;
     save();
