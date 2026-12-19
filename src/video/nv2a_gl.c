@@ -2433,7 +2433,7 @@ static float *pack_inputs(const Nv2aGpuDraw *d, uint32_t mask)
 /* The draw's program: the last draw's when no state method (the program and
  * its start among them) changed in between, else a cache lookup (hashing
  * the program's slots). */
-static GlVp *vp_get(const Nv2aGpuDraw *d)
+static GlVp *vp_resolve(const Nv2aGpuDraw *d)
 {
     static uint32_t gen, pgen, start, last_bgra;
     static GlVp *last;
@@ -2463,6 +2463,25 @@ static GlVp *vp_get(const Nv2aGpuDraw *d)
     return last;
 }
 
+/* Fog setup and vertex submission can ask for the same program in one draw.
+ * Only texture-coordinate scaling can change the lookup key between them. */
+static GlVp *s_draw_vp;
+static uint32_t s_draw_vp_scaled;
+static int s_draw_vp_known;
+static int s_vp_draw_cache = -1;
+
+static GlVp *vp_get(const Nv2aGpuDraw *d)
+{
+    if (!s_vp_draw_cache)
+        return vp_resolve(d);
+    if (s_draw_vp_known && s_draw_vp_scaled == s_scaled)
+        return s_draw_vp;
+    s_draw_vp = vp_resolve(d);
+    s_draw_vp_scaled = s_scaled;
+    s_draw_vp_known = 1;
+    return s_draw_vp;
+}
+
 /* The inputs OpenGL can read from the guest's arrays as they are: float,
  * normalised unsigned byte, signed short (normalised or not), D3DCOLOR (B,G,R,A
  * bytes, where the driver reads that order when GL_EXT/ARB_vertex_array_bgra
@@ -2473,6 +2492,7 @@ static GlVp *vp_get(const Nv2aGpuDraw *d)
  * everything on the CPU (diagnosis). */
 static uint32_t s_native;               /* the current draw's, when s_native_ok */
 static int s_native_ok;
+static uint32_t s_native_bgra;
 static uint32_t native_inputs(const Nv2aGpuDraw *d, uint32_t mask)
 {
     static int on = -1;
@@ -2497,6 +2517,8 @@ static uint32_t native_inputs(const Nv2aGpuDraw *d, uint32_t mask)
             > at->span)
             continue;
         r |= 1u << i;
+        if (s_vp_draw_cache && !s_attr_bgra && at->type == 0)
+            s_native_bgra |= 1u << i;
     }
     s_native = r;
     s_native_ok = 1;
@@ -2513,6 +2535,8 @@ static uint32_t bgra_inputs(const Nv2aGpuDraw *d)
     if (s_attr_bgra)
         return 0;
     n = native_inputs(d, 0xFFFFu);
+    if (s_vp_draw_cache)
+        return s_native_bgra;
     for (i = 0; i < 16; i++)
         if ((n & (1u << i)) && d->attr[i].type == 0)
             m |= 1u << i;
@@ -4750,6 +4774,12 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     alt_update();
     s_draws++;
     s_native_ok = 0;
+    s_native_bgra = 0;
+    s_draw_vp_known = 0;
+    if (s_vp_draw_cache < 0) {
+        const char *e = getenv("RECOMP_NV2A_GL_VP_DRAW_CACHE");
+        s_vp_draw_cache = !(e && e[0] == '0');
+    }
     t->draws++;
     t->indices += d->index_count;
     s_last_draw_va = s->color_va;
