@@ -3503,6 +3503,7 @@ static uint32_t s_nvrc_gen, s_nvrc_fog;  /* the set-up programmed last */
 static int s_nvrc_have;
 static Nv2aCombiner s_nvrc_set;         /* what the combiners hold, while s_nvrc_ok */
 static int s_nvrc_ok;
+static int s_nvrc_cpu_fast = -1;       /* RECOMP_NV2A_GL_NVRC_CPU_FAST=0: eager decoding */
 static uint32_t s_nvrc_full, s_nvrc_const;  /* set-ups: whole, constants only */
 /* What was last sent for each piece of the set-up (value | RC_SENT; 0 is
  * unknown). Most set-ups of a title share most of their inputs and outputs,
@@ -3673,7 +3674,7 @@ static GLenum nvrc_reg(uint32_t r, int where)
 static void nvrc_in(GLenum stage, GLenum portion, GLenum var, uint32_t byte)
 {
     int alpha_bit;
-    GLenum reg = nvrc_reg(byte & 0xF, 0);
+    GLenum reg = s_nvrc_cpu_fast ? 0 : nvrc_reg(byte & 0xF, 0);
 
     if (!(byte & 0xF))
         byte &= 0xE0;                           /* zero: its colour or its alpha, the same */
@@ -3681,6 +3682,8 @@ static void nvrc_in(GLenum stage, GLenum portion, GLenum var, uint32_t byte)
     if (!rc_changed(&s_rc_sent.in[stage - GL_COMBINER0_NV][portion == GL_ALPHA]
                                  [var - GL_VARIABLE_A_NV], byte))
         return;
+    if (s_nvrc_cpu_fast)
+        reg = nvrc_reg(byte & 0xF, 0);
     {
     GLenum usage = portion == GL_ALPHA ? (alpha_bit ? GL_ALPHA : GL_BLUE)
                                        : (alpha_bit ? GL_ALPHA : GL_RGB);
@@ -3714,12 +3717,22 @@ static GLenum nvrc_out(uint32_t r)
 static void nvrc_output(GLenum stage, GLenum portion, uint32_t ocw)
 {
     uint32_t fl = ocw >> 12;
-    GLenum ab = nvrc_out((ocw >> 4) & 0xF), cd = nvrc_out(ocw & 0xF), sum = nvrc_out((ocw >> 8) & 0xF);
+    GLenum ab = 0, cd = 0, sum = 0;
     GLenum scale = GL_NONE, bias = GL_NONE;
     GLboolean abdot = portion == GL_RGB && (fl & 2), cddot = portion == GL_RGB && (fl & 1);
 
+    if (!s_nvrc_cpu_fast) {
+        ab = nvrc_out((ocw >> 4) & 0xF);
+        cd = nvrc_out(ocw & 0xF);
+        sum = nvrc_out((ocw >> 8) & 0xF);
+    }
     if (!rc_changed(&s_rc_sent.out[stage - GL_COMBINER0_NV][portion == GL_ALPHA], ocw))
         return;
+    if (s_nvrc_cpu_fast) {
+        ab = nvrc_out((ocw >> 4) & 0xF);
+        cd = nvrc_out(ocw & 0xF);
+        sum = nvrc_out((ocw >> 8) & 0xF);
+    }
     switch (fl & 0x38) {
     case 0x08: bias = GL_BIAS_BY_NEGATIVE_ONE_HALF_NV; break;
     case 0x10: scale = GL_SCALE_BY_TWO_NV; break;
@@ -3964,7 +3977,10 @@ static int nvrc_reuse(const Nv2aCombiner *rc, uint32_t n)
         nvrc_color(rc->final_c1, c);
         p_glCombinerParameterfvNV(GL_CONSTANT_COLOR1_NV, c);
     }
-    *was = *rc;
+    /* The setup words compared above are equal. Constant values have their
+     * own cache in s_rc_sent. */
+    if (!s_nvrc_cpu_fast)
+        *was = *rc;
     s_nvrc_const++;
     return 1;
 }
@@ -4144,6 +4160,10 @@ again:
     if (s_rc_diff < 0) {
         const char *v = getenv("RECOMP_NV2A_GL_NVRC_DIFF");
         s_rc_diff = !(v && v[0] == '0');
+    }
+    if (s_nvrc_cpu_fast < 0) {
+        const char *v = getenv("RECOMP_NV2A_GL_NVRC_CPU_FAST");
+        s_nvrc_cpu_fast = !(v && v[0] == '0');
     }
     if (s_rc_need_cache < 0) {
         const char *v = getenv("RECOMP_NV2A_GL_NVRC_NEED_CACHE");
