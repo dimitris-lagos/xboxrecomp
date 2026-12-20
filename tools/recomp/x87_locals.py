@@ -21,9 +21,24 @@ is copied into the tree and included by the rewritten files. A line
 declares the inline function recomp_leaf_00012340 for the guest function at that
 address. The arguments are, in order, "stack:float", "stack:double" or
 "stack:u32" for the cdecl arguments on the guest stack, then st0 for a value
-popped off the x87 stack. The result is "fp" (pushed on the x87 stack) or "edx:eax"
-(a 64-bit integer). Only functions whose other register results no caller reads
-may be listed.
+popped off the x87 stack; "esp" passes the stack pointer at the call (where the
+arguments start), for a function that leaves an address in its own frame in a
+register. The result is "fp" (pushed on the x87 stack), "edx:eax"
+(a 64-bit integer), "eax" or "none". More words may follow the result:
+
+    ret 8               the function pops 8 bytes of arguments (stdcall)
+    sets ecx edx xmm1   other registers it leaves changed: the inline function
+                        takes a pointer to each, in this order, before the
+                        arguments (uint32_t * for the general registers,
+                        __m128 * for the SSE ones, which need host_sse)
+    dead ecx            registers it changes that no caller reads afterwards
+                        (not used here: for the declaration's tests and checks)
+    reads ecx           registers in "sets" whose value at the call it reads
+                        too, as a pointer (a thiscall's this; not used here:
+                        for the declaration's tests)
+
+A register the function changes and a caller may read must be a result or in
+"sets": the inline function replaces the call for every caller.
 
     py -3 -m tools.recomp.x87_locals --gen <dir> [--out <dir>] [--leaf <header>]
 """
@@ -45,7 +60,7 @@ _CALL = re.compile(r"\bRECOMP_\w*CALL\w*\(|\bsub_[0-9A-F]{8}(?:_gen)?\(\)|\bRECO
     r"|\brecomp_(?:fninit|fnsave|frstor|fldenv|fnstenv|fp_(?:env|status|tag)_\w+|setjmp\w*|guest_longjmp)\b")
 _COND = re.compile(r"^(\s*if \(.*\)) (goto \w+;)(.*)$")
 _COND_BACK = re.compile(r"^(\s*if \(.*\)) \{ (RECOMP_BACK_EDGE\(\w+\); goto \w+;) \}(.*)$")
-_LEAF_DECL = re.compile(r"RECOMP_LEAF ([0-9A-F]{8}) \(([^)]*)\) -> (\S+)")
+_LEAF_DECL = re.compile(r"RECOMP_LEAF ([0-9A-F]{8}) \(([^)]*)\) -> ([^*\n]*)")
 _LEAF_CALL = re.compile(
     r"^(\s*)PUSH32\(esp, 0x[0-9A-F]{8}u\); \{ RECOMP_REGS_STORE\(\); "
     r"RECOMP_ABI_CALL\(0x([0-9A-F]{8})u, sub_\w+\); RECOMP_REGS_LOAD\(\); \}(.*)$")
@@ -208,6 +223,9 @@ def _expr(text, st, out):
 def _leaf_args(leaf, st, out, suffix):
     args, offset = [], 0
     for kind in leaf[0]:
+        if kind == "esp":
+            args.append("esp")
+            continue
         if kind == "st0":
             st.load(0, out)
             args.append(st.name(0))
@@ -217,6 +235,28 @@ def _leaf_args(leaf, st, out, suffix):
         args.append("%s%s(esp%s)" % (macro, suffix, " + %d" % offset if offset else ""))
         offset += 8 if kind == "stack:double" else 4
     return ", ".join(args)
+
+
+def _names_reg(reg, text):
+    """Whether a function keeps reg in a local (else it lives in the global)."""
+    return re.search(r"\br_%s = " % reg, text) is not None
+
+
+def _leaf_sets(regs, text):
+    """Pointer arguments for the registers a leaf sets: (refs, before, after).
+    A register the function does not keep in a local is the global; an SSE one
+    goes through a local copy of it."""
+    refs, before, after = [], [], []
+    for reg in regs:
+        if _names_reg(reg, text):
+            refs.append("&" + reg)
+        elif reg.startswith("xmm"):
+            before.append("__m128 _%s = XMN_FROM_GLOBAL(g_%s);" % (reg, reg))
+            after.append("XMN_TO_GLOBAL(g_%s, _%s);" % (reg, reg))
+            refs.append("&_" + reg)
+        else:
+            refs.append("&g_" + reg)
+    return refs, before, after
 
 
 def rewrite_function(lines, leaves=None, suffix=""):
@@ -239,16 +279,29 @@ def rewrite_function(lines, leaves=None, suffix=""):
             continue
         indent = re.match(r"\s*", line).group(0)
         m = _LEAF_CALL.match(line)
-        if m and m.group(2) in leaves:
-            leaf, code = leaves[m.group(2)], []
-            call = "recomp_leaf_%s(%s)" % (m.group(2), _leaf_args(leaf, st, code, suffix))
+        if m and m.group(2) in leaves and (suffix or not any(
+                r.startswith("xmm") for r in leaves[m.group(2)][3])):
+            leaf, loads = leaves[m.group(2)], []
+            refs, before, after = _leaf_sets(leaf[3], text)
+            args = ", ".join(refs + [a for a in [_leaf_args(leaf, st, loads, suffix)] if a])
+            call = "recomp_leaf_%s(%s)" % (m.group(2), args)
+            code = before + loads
             if leaf[1] == "fp":
                 st.push(call, code)
+            elif leaf[1] == "eax":
+                code.append("%s = %s;" % ("eax" if _names_reg("eax", text) else "g_eax", call))
+            elif leaf[1] == "none":
+                code.append(call + ";")
             else:
                 code.append("{ uint64_t _v = (uint64_t)%s; (void)_v; %s%s}" % (
                     call,
                     "eax = (uint32_t)_v; " if "r_eax = g_eax" in text else "",
                     "edx = (uint32_t)(_v >> 32); " if "r_edx = g_edx" in text else ""))
+            code += after
+            if leaf[2]:
+                code.append("esp += %d;" % leaf[2])
+            if before:
+                code = ["{"] + code + ["}"]
             out.append(m.group(1) + " ".join(code) + m.group(3))
             changed = True
             continue
@@ -320,8 +373,21 @@ def rewrite_function(lines, leaves=None, suffix=""):
 
 
 def read_leaves(text):
-    """The RECOMP_LEAF declarations of a header: address -> (arguments, result)."""
-    return {m.group(1): (m.group(2).split(), m.group(3)) for m in _LEAF_DECL.finditer(text)}
+    """The RECOMP_LEAF declarations of a header:
+    address -> (arguments, result, bytes popped, registers set)."""
+    leaves = {}
+    for m in _LEAF_DECL.finditer(text):
+        words = m.group(3).split()
+        result, popped, sets, part = words[0], 0, [], None
+        for w in words[1:]:
+            if w in ("ret", "sets", "dead", "reads"):
+                part = w
+            elif part == "ret":
+                popped = int(w, 0)
+            elif part == "sets":
+                sets.append(w)
+        leaves[m.group(1)] = (m.group(2).split(), result, popped, sets)
+    return leaves
 
 
 def rewrite_chunk(text, leaves=None, header=None):

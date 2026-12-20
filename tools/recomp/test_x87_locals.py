@@ -105,3 +105,52 @@ def test_chunk_is_rewritten_once():
     once, count = x87_locals.rewrite_chunk(chunk)
     assert count == 1 and x87_locals.MARK in once
     assert x87_locals.rewrite_chunk(once) == (once, 0)
+
+
+def test_leaf_with_popped_arguments_and_set_registers():
+    leaves = x87_locals.read_leaves(
+        "/* RECOMP_LEAF 00040000 (stack:u32 stack:u32) -> eax ret 8 sets ecx edx dead xmm0 */\n"
+        "/* RECOMP_LEAF 00050000 (stack:u32) -> fp ret 4 sets edx xmm1 */\n"
+        "/* RECOMP_LEAF 00060000 (stack:u32 stack:float) -> none */\n")
+    assert leaves["00040000"] == (["stack:u32", "stack:u32"], "eax", 8, ["ecx", "edx"])
+    call = "    PUSH32(esp, 0x00010005u); { RECOMP_REGS_STORE(); " \
+           "RECOMP_ABI_CALL(0x%su, sub_%s); RECOMP_REGS_LOAD(); }"
+    out = rewrite(call % ("00040000", "00040000"), call % ("00050000", "00050000"),
+                  call % ("00060000", "00060000"), leaves=leaves, suffix="_STACK")
+    # eax is a local of the function, ecx and edx are not: their globals
+    assert out[1] == ("eax = recomp_leaf_00040000(&g_ecx, &g_edx, MEM32_STACK(esp), "
+                      "MEM32_STACK(esp + 4)); esp += 8;")
+    # an SSE register the function does not name goes through a copy of its global
+    assert out[2] == ("{ __m128 _xmm1 = XMN_FROM_GLOBAL(g_xmm1); _st0 = recomp_leaf_00050000("
+                      "&g_edx, &_xmm1, MEM32_STACK(esp)); XMN_TO_GLOBAL(g_xmm1, _xmm1); "
+                      "esp += 4; }")
+    assert out[3] == "recomp_leaf_00060000(MEM32_STACK(esp), MEMF_STACK(esp + 4));"
+
+
+def test_leaf_setting_sse_registers_needs_host_sse():
+    leaves = x87_locals.read_leaves("/* RECOMP_LEAF 00050000 (stack:u32) -> fp ret 4 sets xmm1 */")
+    line = "    PUSH32(esp, 0x00010005u); { RECOMP_REGS_STORE(); " \
+           "RECOMP_ABI_CALL(0x00050000u, sub_00050000); RECOMP_REGS_LOAD(); }"
+    assert rewrite(line, leaves=leaves) == [line.strip()]
+
+
+def test_leaf_registers_the_function_names_are_its_locals():
+    head = ["void sub_00010000(void)", "{",
+            "    uint32_t r_eax = g_eax, r_ecx = g_ecx, r_esp = g_esp;",
+            "    __m128 r_xmm1 = XMN_FROM_GLOBAL(g_xmm1);"]
+    leaves = x87_locals.read_leaves(
+        "/* RECOMP_LEAF 00040000 (stack:u32) -> eax ret 4 sets ecx xmm1 */")
+    line = "    PUSH32(esp, 0x00010005u); { RECOMP_REGS_STORE(); " \
+           "RECOMP_ABI_CALL(0x00040000u, sub_00040000); RECOMP_REGS_LOAD(); }"
+    out, changed = x87_locals.rewrite_function(head + [line, "}"], leaves, "_STACK")
+    assert changed
+    assert out[4].strip() == ("eax = recomp_leaf_00040000(&ecx, &xmm1, MEM32_STACK(esp)); "
+                              "esp += 4;")
+
+
+def test_leaf_gets_the_stack_pointer():
+    leaves = x87_locals.read_leaves("/* RECOMP_LEAF 00070000 (esp stack:u32) -> fp sets edx */")
+    line = "    PUSH32(esp, 0x00010005u); { RECOMP_REGS_STORE(); " \
+           "RECOMP_ABI_CALL(0x00070000u, sub_00070000); RECOMP_REGS_LOAD(); }"
+    assert rewrite(line, leaves=leaves, suffix="_STACK")[1] == \
+        "_st0 = recomp_leaf_00070000(&g_edx, esp, MEM32_STACK(esp));"
