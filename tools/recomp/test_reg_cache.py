@@ -85,6 +85,18 @@ def test_call_inside_an_expression_keeps_the_globals():
     assert "#define eax g_eax" in out
 
 
+def test_division_helpers_are_pure():
+    # div/idiv lift to recomp_udiv32/recomp_sdiv32 inside an assignment; they
+    # touch no guest register, so the function keeps its cache.
+    out = cache_function(_fn(
+        "    uint32_t _r;\n"
+        "    eax = recomp_udiv32(((uint64_t)edx << 32) | eax, ecx, &_r);\n"
+        "    edx = _r;\n"
+        "    sub_00012000();"))
+    assert "#define eax g_eax" not in out
+    assert "RECOMP_REGS_STORE(); sub_00012000();" in out
+
+
 def test_comments_are_not_calls():
     out = cache_function(_fn("    eax = 1; /* see sub_00012000() */"))
     assert "RECOMP_REGS_STORE(); sub_" not in out

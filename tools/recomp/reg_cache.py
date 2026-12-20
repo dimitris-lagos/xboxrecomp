@@ -59,6 +59,7 @@ PURE_CALLS = frozenset((
     "recomp_fscale", "recomp_frndint", "recomp_fxam", "recomp_fprem",
     "recomp_atan2", "recomp_log2", "recomp_expm1", "recomp_fxtract",
     "recomp_fp_round24", "recomp_pushfd", "recomp_popfd", "lahf",
+    "recomp_udiv32", "recomp_sdiv32",
     "xbox_ReadTimeStampCounter", "xbox_Cpuid", "xbox_PortIn", "xbox_PortOut",
     "recomp_debug_service",
 ))
