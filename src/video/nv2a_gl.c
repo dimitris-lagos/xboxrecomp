@@ -853,7 +853,9 @@ static uint64_t glc_cpu(void)
  * in turn for that long each, 0 as usual, 1 every draw scissored to one
  * pixel (no pixels: what the vertices alone cost), 2 no draws at all (what
  * everything but the GPU's drawing costs). Flips per second by phase on the
- * cost line. -1: off. */
+ * cost line. -1: off. <seconds>,<draws>: the phases start at the first frame
+ * with at least that many draws (the race, not the menus, whose blank
+ * pictures would also stop a scripted route). Called once a flip. */
 static int s_perf_phase = -1;
 static uint32_t s_perf_flips[3];
 static uint64_t s_perf_ms[3];
@@ -861,18 +863,32 @@ static uint64_t s_perf_ms[3];
 static void perf_phase_update(void)
 {
     static DWORD ms, t0, last;
+    static uint32_t gate, drawn;
     static int init;
     DWORD now = GetTickCount();
     if (!init) {
         const char *v = getenv("RECOMP_NV2A_GL_PERF_PHASES");
+        const char *c = v ? strchr(v, ',') : NULL;
         init = 1;
         if (v && atoi(v) > 0) {
             ms = (DWORD)atoi(v) * 1000u;
+            gate = c ? (uint32_t)atoi(c + 1) : 0;
+            drawn = s_draws;
             t0 = last = now;
         }
     }
     if (!ms)
         return;
+    if (gate) {
+        /* s_draws restarts every 10 s: a smaller value is a new period */
+        uint32_t frame = s_draws >= drawn ? s_draws - drawn : s_draws;
+        drawn = s_draws;
+        if (frame < gate)
+            return;
+        gate = 0;
+        fprintf(stderr, "  [NV2A-GL] perf phases start: %u draws in this frame\n", frame);
+        t0 = last = now;
+    }
     if (s_perf_phase >= 0)
         s_perf_ms[s_perf_phase] += now - last;
     last = now;
