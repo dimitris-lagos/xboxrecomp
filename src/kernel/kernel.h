@@ -733,6 +733,12 @@ NTSTATUS __stdcall xbox_NtWriteFile(
  * duplicate of the handle, which the pending mark does not follow. */
 void xbox_file_settle(HANDLE FileHandle);
 
+/* Prints the last asynchronous reads and writes the I/O thread finished
+ * (file, offset, asked and got, and for a read the hash of the bytes it
+ * delivered next to a hash of the buffer now). For a title's error report:
+ * call it where the title gives up on data it read. */
+void xbox_async_io_dump_recent(const char *why);
+
 NTSTATUS __stdcall xbox_NtClose(HANDLE Handle);
 void xbox_dir_context_drop(HANDLE FileHandle);
 

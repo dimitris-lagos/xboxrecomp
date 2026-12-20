@@ -5255,6 +5255,7 @@ static int bridge_async_io_enabled(void)
 typedef struct AsyncIo {
     struct AsyncIo *next;
     HANDLE file, event, thread;
+    HANDLE title_file;                  /* the title's own handle, not owned */
     uint32_t buffer_va, length, iostatus;
     uint32_t apc_routine, apc_context;
     uint32_t caller;                    /* guest VA of the kernel call */
@@ -5336,6 +5337,85 @@ static void aio_stats_note(const AsyncIo *r, uint64_t start_ns, uint64_t end_ns,
             s_aio_stats.slow_lines = slow;
         }
     }
+}
+
+/* The last requests the I/O thread finished, for a title's own error report
+ * (xbox_async_io_dump_recent): where each one went, what it asked for and
+ * got, and for a read a hash of the bytes it delivered. The dump hashes the
+ * buffer again: a different hash means the memory changed after the read,
+ * the same one that the read itself delivered what is there. Titles that
+ * ignore the count a read returned (Forza's CompressedFileInput takes the
+ * length it asked for) turn a short read into stale bytes, so a short read
+ * that does not end at the end of the file is also logged on its own.
+ * Written by the I/O thread only; a dump during traffic may show one entry
+ * torn, which a diagnostic can live with. */
+#define AIO_RECENT 64
+typedef struct {
+    HANDLE file;                        /* the title's handle: may be closed */
+    uint32_t buffer_va, length, got, status, caller, hash;
+    int write;
+    LARGE_INTEGER offset;
+    uint64_t end_ns;
+} AioRecent;
+static AioRecent s_aio_recent[AIO_RECENT];
+static unsigned s_aio_recent_next;
+
+/* FNV-1a over 32-bit little-endian words, then the bytes left over. Also the
+ * hash of a title's own report of the same memory, so the two compare. */
+static uint32_t aio_hash(const uint8_t *p, uint32_t n)
+{
+    uint32_t h = 2166136261u, i = 0;
+    for (; i + 4 <= n; i += 4) {
+        uint32_t w;
+        memcpy(&w, p + i, 4);
+        h = (h ^ w) * 16777619u;
+    }
+    for (; i < n; i++)
+        h = (h ^ p[i]) * 16777619u;
+    return h;
+}
+
+static void aio_recent_note(const AsyncIo *r, NTSTATUS st, uint32_t got, uint64_t end_ns)
+{
+    AioRecent *e = &s_aio_recent[s_aio_recent_next % AIO_RECENT];
+    e->file = r->title_file;
+    e->buffer_va = r->buffer_va;
+    e->length = r->length;
+    e->got = got;
+    e->status = (uint32_t)st;
+    e->caller = r->caller;
+    e->write = r->write;
+    e->offset = r->offset;
+    e->hash = (!r->write && got) ? aio_hash((const uint8_t *)XBOX_TO_NATIVE(r->buffer_va), got) : 0;
+    e->end_ns = end_ns;
+    s_aio_recent_next++;
+}
+
+void xbox_async_io_dump_recent(const char *why)
+{
+    unsigned next = s_aio_recent_next, i;
+    uint64_t now = xbox_HostNowNs();
+
+    fprintf(stderr, "  [IO] last %d async requests (%s), oldest first; now= hashes the buffer again:\n",
+            AIO_RECENT, why ? why : "dump");
+    for (i = 0; i < AIO_RECENT; i++) {
+        const AioRecent *e = &s_aio_recent[(next + i) % AIO_RECENT];
+        char name[160];
+
+        if (!e->end_ns)
+            continue;
+        bridge_handle_name(e->file, name, sizeof(name));
+        fprintf(stderr, "  [IO]   -%.3f s %s %s handle=%p from=0x%08X @%lld buf=0x%08X want=%u got=%u"
+                        " st=0x%08X",
+                (now - e->end_ns) / 1e9, e->write ? "write" : "read", name, (void *)e->file,
+                e->caller, (long long)e->offset.QuadPart, e->buffer_va, e->length, e->got,
+                e->status);
+        if (!e->write && e->got)
+            fprintf(stderr, " hash=%08X now=%08X", e->hash,
+                    aio_hash((const uint8_t *)XBOX_TO_NATIVE(e->buffer_va), e->got));
+        fputc('\n', stderr);
+    }
+    fflush(stderr);
 }
 
 static CRITICAL_SECTION s_aio_lock;
@@ -5428,7 +5508,25 @@ static DWORD WINAPI async_io_worker(LPVOID arg)
                         (long long)r->offset.QuadPart, r->length,
                         (uint32_t)ios.Information, (uint32_t)st);
             }
+        } else if (!r->write && ios.Information < r->length) {
+            /* A short read is normal at the end of the file and suspect
+             * anywhere else (see AioRecent). */
+            LARGE_INTEGER size;
+            int known = GetFileSizeEx(r->file, &size);
+            if (!known || r->offset.QuadPart + (LONGLONG)ios.Information < size.QuadPart) {
+                static volatile LONG shorts;
+                if (InterlockedIncrement(&shorts) <= 128) {
+                    char name[160];
+                    bridge_handle_name(r->file, name, sizeof(name));
+                    fprintf(stderr, "  [IO] async read short before the end: %s from=0x%08X @%lld"
+                                    " want=%u got=%u size=%lld st=0x%08X\n",
+                            name, r->caller, (long long)r->offset.QuadPart, r->length,
+                            (uint32_t)ios.Information, known ? (long long)size.QuadPart : -1LL,
+                            (uint32_t)st);
+                }
+            }
         }
+        aio_recent_note(r, st, (uint32_t)ios.Information, xbox_HostNowNs());
         /* Completion permits an immediate close and exclusive reopen. The
          * worker's duplicate must stop imposing its share mode first. */
         CloseHandle(r->file);
@@ -5506,6 +5604,7 @@ static int async_io_submit(int write, HANDLE file, uint32_t event_token, uint32_
         return 0;
     }
     r->write = write;
+    r->title_file = file;
     r->buffer_va = buffer_va;
     r->length = length;
     r->offset = *offset;
@@ -5535,6 +5634,11 @@ static int async_io_submit(int write, HANDLE file, uint32_t event_token, uint32_
     WakeConditionVariable(&s_aio_cv);
     LeaveCriticalSection(&s_aio_lock);
     return 1;
+}
+#else
+void xbox_async_io_dump_recent(const char *why)
+{
+    (void)why;
 }
 #endif
 
