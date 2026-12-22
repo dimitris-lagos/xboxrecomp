@@ -1,9 +1,10 @@
 /*
  * Settings window shown before a title starts (launcher.h).
  *
- * A Win32 window with visual styles, the title on a dark band, and three
+ * A Win32 window with visual styles, the title on a dark band, and four
  * tabs: Video and audio, one label and one drop-down list (CBS_DROPDOWNLIST)
- * per setting under section headings; Controller (launcher_pad_win32.c); and
+ * per setting under section headings, only the settings that do something with
+ * the other choices (setting_listed); Controller (launcher_pad_win32.c);
  * Diagnostics, the same kind of lists for logging, profiling and debugging
  * aids (the runtime's, then the title's own under "Game"); and Files, the
  * game folder, the save folder copied from the console and the console's key
@@ -38,6 +39,13 @@ typedef struct {
     int log_off;             /* a log or capture: 1 + the entry that turns it off,
                                 which "All logging and captures" Off forces */
     const char *low_pc;      /* title-specific preset value, if specified */
+    int on;                  /* 1 + the setting it depends on (0: none): listed only
+                                while that one is listed and holds on_value */
+    const char *on_value;
+    int before;              /* a title's setting: 1 + the runtime setting it is
+                                listed before (0: under "Game") */
+    int ctl;                 /* its label in s_gfx_ctl; its list is the next */
+    int y;                   /* its row on the page, -1 while it is not listed */
 } Setting;
 
 enum { PAGE_VIDEO, PAGE_PAD, PAGE_DIAG, PAGE_FILES, PAGE_COUNT };
@@ -88,9 +96,7 @@ static const struct { int first; const char *title; } s_sections[] = {
 static Setting s_set[S_COUNT] = {
     { "Performance preset", "preset", { "Custom", "Low PC" },
       { "custom", "low_pc" }, 2, 0, NULL },
-    { "Graphics API", "api", { "Direct3D 11", "Direct3D 9 (old GPUs, experimental)",
-                               "OpenGL (old GPUs, Windows XP)" },
-      { "d3d11", "d3d9", "gl" }, 3, 0, NULL },
+    { "Graphics API", "api", { 0 }, { 0 }, 0, 0, NULL },         /* fill_backends */
     { "Resolution", "resolution", { 0 }, { 0 }, 0, 0, NULL },
     /* 16:9 tells the title the console is set to widescreen (its EEPROM video
      * setting), so a title that supports it draws a 16:9 picture, which the
@@ -145,10 +151,11 @@ static Setting s_set[S_COUNT] = {
     /* RECOMP_APU_HWMIX (apu_openal.c, apu_fx_stage.c): with the effects on,
      * the Xbox's own DSP program (exact), or the reverb done by OpenAL EFX
      * from the parameters the title gave the DSP (approximate, the DSP
-     * thread off). Needs an OpenAL32.dll with EFX; without one the DSP runs. */
+     * thread off). Needs an OpenAL32.dll with EFX; without one the DSP runs.
+     * Listed only with the effects on. */
     { "Audio effects engine", "audio_mix",
       { "Xbox DSP (exact)", "OpenAL EFX (approximate, less CPU)" },
-      { "auto", "fx" }, 2, 0, NULL },
+      { "auto", "fx" }, 2, 0, NULL, PAGE_VIDEO, 0, NULL, 1 + S_AUDIO, "on" },
     { "Audio output", "audio_output", { "Automatic", "WaveOut (Windows XP)" },
       { "auto", "waveout" }, 2, 0, NULL },
     /* The master switch (apply): Off turns off every line of the run log
@@ -238,6 +245,177 @@ static int s_tset_n;
 static Setting *setting_at(int i)
 {
     return i < S_COUNT ? &s_set[i] : &s_tset[i - S_COUNT];
+}
+
+/* The graphics back ends this build holds, best first (src/video/CMakeLists.txt
+ * XBOXRECOMP_NV2A_GL, XBOXRECOMP_NV2A_D3D9). */
+static const struct { const char *name, *value; } s_backends[] = {
+    { "Direct3D 11", "d3d11" },
+#ifdef XBOXRECOMP_NV2A_GL
+    { "OpenGL (old GPUs, Windows XP)", "gl" },
+#endif
+#ifdef XBOXRECOMP_NV2A_D3D9
+    { "Direct3D 9 (old GPUs, experimental)", "d3d9" },
+#endif
+};
+#define BACKEND_COUNT ((int)(sizeof s_backends / sizeof s_backends[0]))
+
+/* The Graphics API list: what is built in and can start here. Its first entry
+ * is the default, and stands in for a saved choice that is not listed: without
+ * Direct3D 11 (Windows XP) that is OpenGL. */
+static void fill_backends(int have_d3d11)
+{
+    Setting *s = &s_set[S_API];
+    int i;
+
+    s->count = 0;
+    for (i = 0; i < BACKEND_COUNT; i++) {
+        if (!have_d3d11 && BACKEND_COUNT > 1 && !strcmp(s_backends[i].value, "d3d11"))
+            continue;
+        s->names[s->count] = s_backends[i].name;
+        s->values[s->count++] = s_backends[i].value;
+    }
+}
+
+/* The index of the setting with this key from `from` up to `to`, or -1. */
+static int find_setting(const char *key, int from, int to)
+{
+    int i;
+    for (i = from; key && i < to; i++)
+        if (!strcmp(setting_at(i)->key, key))
+            return i;
+    return -1;
+}
+
+int recomp_launcher_place_title_setting(const char *key, const char *before_key)
+{
+    int i = find_setting(key, S_COUNT, ALL_COUNT), b = find_setting(before_key, 0, S_COUNT);
+
+    if (i < 0 || b < 0)
+        return 0;
+    setting_at(i)->before = 1 + b;
+    setting_at(i)->page = s_set[b].page;
+    return 1;
+}
+
+int recomp_launcher_show_only_with(const char *key, const char *on_key, const char *value)
+{
+    int i = find_setting(key, S_COUNT, ALL_COUNT), on = find_setting(on_key, S_COUNT, ALL_COUNT), k;
+    const Setting *o;
+
+    if (i < 0)
+        i = find_setting(key, 0, S_COUNT);
+    if (on < 0)
+        on = find_setting(on_key, 0, S_COUNT);
+    if (i < 0 || on < 0 || i == on || !value)
+        return 0;
+    o = setting_at(on);
+    for (k = 0; k < o->count; k++)
+        if (!strcmp(o->values[k], value))
+            break;
+    if (o->count && k == o->count)          /* a list filled at run has none yet */
+        return 0;
+    setting_at(i)->on = 1 + on;
+    setting_at(i)->on_value = value;
+    return 1;
+}
+
+/* The choice in the window, or before it opens the loaded one. */
+static int setting_sel(int i)
+{
+    const Setting *s = setting_at(i);
+    return s->combo ? (int)SendMessageA(s->combo, CB_GETCURSEL, 0, 0) : s->sel;
+}
+
+/* Whether the setting's row is listed: the one it depends on holds the value
+ * it asks for, and is listed itself. */
+static int setting_listed(int i)
+{
+    int n;
+    for (n = 0; n < ALL_COUNT; n++) {
+        const Setting *s = setting_at(i);
+        int sel;
+        if (!s->on)
+            return 1;
+        i = s->on - 1;
+        sel = setting_sel(i);
+        if (sel < 0 || sel >= setting_at(i)->count
+            || strcmp(setting_at(i)->values[sel], s->on_value))
+            return 0;
+    }
+    return 1;                              /* they depend on each other: shown */
+}
+
+/* Every setting in the order of the pages: the runtime's, each after the
+ * title's that are placed before it, then the rest of the title's. */
+static int setting_order(int *order)
+{
+    int n = 0, i, t;
+    for (i = 0; i <= S_COUNT; i++) {
+        for (t = 0; t < s_tset_n; t++)
+            if (s_tset[t].before == (i < S_COUNT ? 1 + i : 0))
+                order[n++] = S_COUNT + t;
+        if (i < S_COUNT)
+            order[n++] = i;
+    }
+    return n;
+}
+
+/* The headings: the sections', then the title's "Game" on the first page and
+ * on the Diagnostics page. */
+#define HEAD_COUNT (SECTION_COUNT + 2)
+
+static int head_page(int h)
+{
+    return h < SECTION_COUNT ? s_set[s_sections[h].first].page
+         : h == SECTION_COUNT ? PAGE_VIDEO : PAGE_DIAG;
+}
+
+/* The heading a setting is listed under, or -1 (the preset, on top). */
+static int head_of(int i)
+{
+    const Setting *s = setting_at(i);
+    int at = i < S_COUNT ? i : s->before - 1, k, h = -1;
+
+    if (at < 0)
+        return SECTION_COUNT + (s->page == PAGE_DIAG);
+    for (k = 0; k < SECTION_COUNT; k++)
+        if (s_sections[k].first <= at)
+            h = k;
+    return h;
+}
+
+static int s_head_y[HEAD_COUNT];
+
+/* The rows from `top` down: each listed setting's y (every setting's with
+ * `all`), a heading's where its first row is, -1 for what is not listed, and
+ * where each page ends. Returns whether a row moved. */
+static int layout_rows(int top, int row_h, int head_h, int all, int *bottom)
+{
+    int order[S_COUNT + TITLE_SET_MAX], head[PAGE_COUNT], n = setting_order(order), k, moved = 0;
+
+    for (k = 0; k < PAGE_COUNT; k++) {
+        bottom[k] = top;
+        head[k] = -1;
+    }
+    for (k = 0; k < HEAD_COUNT; k++)
+        s_head_y[k] = -1;
+    for (k = 0; k < n; k++) {
+        Setting *s = setting_at(order[k]);
+        int h = head_of(order[k]), p = s->page, y = -1;
+        if (all || setting_listed(order[k])) {
+            if (h != head[p]) {
+                head[p] = h;
+                s_head_y[h] = bottom[p];
+                bottom[p] += head_h;
+            }
+            y = bottom[p];
+            bottom[p] += row_h;
+        }
+        moved |= y != s->y;
+        s->y = y;
+    }
+    return moved;
 }
 
 static void select_low_pc(void)
@@ -628,7 +806,9 @@ static void apply(void)
     _putenv_s("RECOMP_NV2A_D3D11_VSYNC", s_set[S_VSYNC].sel == 0 ? "1" : "0");
     _putenv_s("RECOMP_SHADER_PRECACHE", s_set[S_PRECACHE].sel == 0 ? "1" : "0");
     _putenv_s("RECOMP_APU_GP", s_set[S_AUDIO].sel == 1 ? "1" : "0");
-    _putenv_s("RECOMP_APU_HWMIX", s_set[S_AUDIO_MIX].values[s_set[S_AUDIO_MIX].sel]);
+    /* Its own row is not listed with the effects off, and fx would play them. */
+    _putenv_s("RECOMP_APU_HWMIX", s_set[S_AUDIO].sel == 1
+                                  ? s_set[S_AUDIO_MIX].values[s_set[S_AUDIO_MIX].sel] : "auto");
     _putenv_s("RECOMP_AUDIO_BACKEND", s_set[S_AUDIO_OUTPUT].values[s_set[S_AUDIO_OUTPUT].sel]);
     _putenv_s("RECOMP_PERF_OVERLAY", s_set[S_OVERLAY].sel == 1 ? "1" : "0");
     _putenv_s("RECOMP_NV2A_D3D11_SPIKES", s_set[S_SPIKES].sel == 1 ? "1" : "0");
@@ -761,8 +941,8 @@ static int paths_take(HWND owner)
     return 1;
 }
 
-/* The list pages' controls, each shown while its page's tab is selected. */
-#define HEAD_COUNT (SECTION_COUNT + 2)             /* + the title's "Game" on two pages */
+/* The list pages' controls, each shown while its page's tab is selected (page
+ * -1: a row that is not listed now). */
 #define GFX_MAX ((S_COUNT + TITLE_SET_MAX) * 2 + HEAD_COUNT * 2 + PATH_COUNT * 4 + 2)
 static HWND s_gfx_ctl[GFX_MAX];
 static int s_gfx_page[GFX_MAX];
@@ -780,7 +960,8 @@ static HWND s_tabs;
 static HFONT s_font_title, s_font_head;
 static HBRUSH s_br_band, s_br_foot, s_br_page;
 static HWND s_heads[HEAD_COUNT], s_play, s_exit;
-static int s_band_h, s_foot_h, s_pad;
+static int s_head_ctl[HEAD_COUNT];        /* a heading in s_gfx_ctl; its rule is the next */
+static int s_band_h, s_foot_h, s_pad, s_dpi, s_top, s_row_h, s_head_h;
 static char s_title[128];
 
 /* The pages sit in a pane between the tabs and the buttons. A screen too
@@ -831,6 +1012,46 @@ static void pane_reveal(HWND ctl)
         pane_scroll_to(s_scroll + r.top - s_pad / 2);
     else if (r.bottom > c.bottom - s_pad / 2)
         pane_scroll_to(s_scroll + r.bottom - c.bottom + s_pad / 2);
+}
+
+/* A label and its list, or a heading and its rule, at row y of the page. */
+static void place_pair(int ctl, int page, int y, int dy, int dy_next)
+{
+    int k;
+    for (k = 0; k < 2; k++) {
+        HWND w = s_gfx_ctl[ctl + k];
+        s_gfx_page[ctl + k] = y < 0 ? -1 : page;
+        if (y >= 0) {
+            RECT r;
+            GetWindowRect(w, &r);
+            MapWindowPoints(NULL, s_pane, (POINT *)&r, 2);
+            SetWindowPos(w, NULL, r.left, y - s_scroll + (k ? dy_next : dy), 0, 0,
+                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        ShowWindow(w, s_gfx_page[ctl + k] == s_page ? SW_SHOW : SW_HIDE);
+    }
+}
+
+/* Lists the rows the choices call for; the ones below a row that comes or
+ * goes move. */
+static void place_rows(int always)
+{
+    int bottom[PAGE_COUNT], i;
+
+    if (!layout_rows(s_top, s_row_h, s_head_h, 0, bottom) && !always)
+        return;
+    SendMessageA(s_pane, WM_SETREDRAW, FALSE, 0);
+    for (i = 0; i < HEAD_COUNT; i++)
+        place_pair(s_head_ctl[i], head_page(i), s_head_y[i], MulDiv(8, s_dpi, 96),
+                   s_head_h - MulDiv(4, s_dpi, 96));
+    for (i = 0; i < ALL_COUNT; i++)
+        place_pair(setting_at(i)->ctl, setting_at(i)->page, setting_at(i)->y, MulDiv(8, s_dpi, 96),
+                   MulDiv(3, s_dpi, 96));
+    s_page_h[PAGE_VIDEO] = bottom[PAGE_VIDEO] + s_pad;
+    s_page_h[PAGE_DIAG] = bottom[PAGE_DIAG] + s_pad;
+    SendMessageA(s_pane, WM_SETREDRAW, TRUE, 0);
+    pane_scroll_to(s_scroll);
+    RedrawWindow(s_pane, NULL, NULL, RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
 
 static void show_page(int page)
@@ -956,6 +1177,7 @@ static LRESULT CALLBACK launcher_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     SendMessageA(s_set[S_PRESET].combo, CB_SETCURSEL, 0, 0);
                 }
                 log_switches_enable();
+                place_rows(0);
                 return 0;
             }
         }
@@ -1021,7 +1243,7 @@ static int show(const char *title)
     MSG m;
     NONCLIENTMETRICSA ncm;
     RECT r;
-    int dpi = 96, i, k, sec, y, lw, cw, pad, rh, hh, w, h, th, top, page_w, page_h, bw, bh, com;
+    int dpi = 96, i, k, y, lw, cw, pad, rh, hh, w, h, th, top, page_w, page_h, bw, bh, com;
     int pane_y, pane_h, full_h, wy;
     RECT wa;
     HDC dc = GetDC(NULL);
@@ -1036,9 +1258,10 @@ static int show(const char *title)
     icc.dwICC = ICC_TAB_CLASSES | ICC_STANDARD_CLASSES;
     InitCommonControlsEx(&icc);
     com = SUCCEEDED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED));   /* the folder picker */
+    s_dpi = dpi;
     s_pad = pad = MulDiv(18, dpi, 96);
-    rh = MulDiv(32, dpi, 96);                  /* a setting's row */
-    hh = MulDiv(34, dpi, 96);                  /* a section heading's row */
+    s_row_h = rh = MulDiv(32, dpi, 96);        /* a setting's row */
+    s_head_h = hh = MulDiv(34, dpi, 96);       /* a section heading's row */
     lw = MulDiv(170, dpi, 96); cw = MulDiv(300, dpi, 96);
     th = MulDiv(30, dpi, 96);                  /* the tab strip */
     bw = MulDiv(104, dpi, 96); bh = MulDiv(30, dpi, 96);
@@ -1049,23 +1272,17 @@ static int show(const char *title)
         page_w = lw + cw + pad * 2;
     page_h = launcher_pad_height(page_w, dpi);
     {
-        /* the tallest list page: its rows, its section headings, and a
-         * "Game" heading where the title has settings on it */
-        int ph[PAGE_COUNT] = { 0 }, game[PAGE_COUNT] = { 0 }, p;
-        for (i = 0; i < ALL_COUNT; i++)
-            ph[setting_at(i)->page] += rh;
-        for (k = 0; k < SECTION_COUNT; k++)
-            ph[s_set[s_sections[k].first].page] += hh;
-        for (i = 0; i < s_tset_n; i++)
-            game[s_tset[i].page] = 1;
-        ph[PAGE_FILES] = hh + PATH_COUNT * rh * 2;     /* a path's row and its hint */
-        for (p = 0; p < PAGE_COUNT; p++)
-            if (page_h < ph[p] + hh * game[p])
-                page_h = ph[p] + hh * game[p];
-        top = pad / 2;                         /* a page's first row, in the pane */
-        for (p = 0; p < PAGE_COUNT; p++)
-            s_page_h[p] = top + ph[p] + hh * game[p] + pad;
-        s_page_h[PAGE_PAD] = top + launcher_pad_height(page_w, dpi) + pad;
+        /* the tallest page, the list pages with every row they can have */
+        int bottom[PAGE_COUNT], p;
+        s_top = top = pad / 2;                 /* a page's first row, in the pane */
+        layout_rows(top, rh, hh, 1, bottom);
+        bottom[PAGE_FILES] = top + hh + PATH_COUNT * rh * 2;     /* a path's row and its hint */
+        bottom[PAGE_PAD] = top + page_h;
+        for (p = 0; p < PAGE_COUNT; p++) {
+            if (page_h < bottom[p] - top)
+                page_h = bottom[p] - top;
+            s_page_h[p] = bottom[p] + pad;
+        }
     }
     pane_y = s_band_h + pad + th;
     full_h = top + page_h + pad;
@@ -1150,53 +1367,36 @@ static int show(const char *title)
             SetWindowPos(s_tabs, NULL, 0, 0, page_w, r.bottom + 1, SWP_NOMOVE | SWP_NOZORDER);
     }
     s_gfx_n = 0;
-    sec = 0;
+    s_scroll = s_page = 0;
     {
-        /* The runtime's settings in order, each page's from the top, then
-         * the title's, under a "Game" heading on each page that has some. */
-        int py[PAGE_COUNT], game_head[PAGE_COUNT] = { 0 }, nhead = 0, p;
-        for (p = 0; p < PAGE_COUNT; p++)
-            py[p] = top;
-        for (i = 0; i < ALL_COUNT; i++) {
-            Setting *s = setting_at(i);
-            const char *head = NULL;
-            HWND l;
-            p = s->page;
-            y = py[p];
-            if (sec < SECTION_COUNT && s_sections[sec].first == i)
-                head = s_sections[sec++].title;
-            else if (i >= S_COUNT && !game_head[p]) {
-                game_head[p] = 1;
-                head = "Game";
-            }
-            if (head && nhead < HEAD_COUNT) {
-                HWND line;
-                s_heads[nhead] = CreateWindowA("STATIC", head,
-                                               WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
-                                               pad, y + MulDiv(8, dpi, 96), page_w,
-                                               hh - MulDiv(12, dpi, 96), s_pane, NULL,
-                                               wc.hInstance, NULL);
-                SendMessageA(s_heads[nhead], WM_SETFONT, (WPARAM)s_font_head, TRUE);
-                line = CreateWindowA("STATIC", "", WS_CHILD | WS_VISIBLE | SS_ETCHEDHORZ,
-                                     pad, y + hh - MulDiv(4, dpi, 96), page_w, 2,
-                                     s_pane, NULL, wc.hInstance, NULL);
-                s_gfx_page[s_gfx_n] = p;
-                s_gfx_ctl[s_gfx_n++] = s_heads[nhead++];
-                s_gfx_page[s_gfx_n] = p;
-                s_gfx_ctl[s_gfx_n++] = line;
-                y += hh;
-            }
-            l = CreateWindowA("STATIC", s->label, WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
-                              pad + MulDiv(10, dpi, 96), y + MulDiv(8, dpi, 96), lw, rh,
-                              s_pane, NULL, wc.hInstance, NULL);
+        /* The headings, then the settings in the pages' order (the keyboard's
+         * too); place_rows puts each where it belongs. */
+        int order[S_COUNT + TITLE_SET_MAX], n = setting_order(order), o;
+        for (k = 0; k < HEAD_COUNT; k++) {
+            HWND line;
+            s_heads[k] = CreateWindowA("STATIC", k < SECTION_COUNT ? s_sections[k].title : "Game",
+                                       WS_CHILD | SS_LEFT | SS_NOPREFIX,
+                                       pad, 0, page_w, hh - MulDiv(12, dpi, 96), s_pane, NULL,
+                                       wc.hInstance, NULL);
+            SendMessageA(s_heads[k], WM_SETFONT, (WPARAM)s_font_head, TRUE);
+            line = CreateWindowA("STATIC", "", WS_CHILD | SS_ETCHEDHORZ, pad, 0, page_w, 2,
+                                 s_pane, NULL, wc.hInstance, NULL);
+            s_head_ctl[k] = s_gfx_n;
+            s_gfx_ctl[s_gfx_n++] = s_heads[k];
+            s_gfx_ctl[s_gfx_n++] = line;
+        }
+        for (o = 0; o < n; o++) {
+            Setting *s = setting_at(order[o]);
+            HWND l = CreateWindowA("STATIC", s->label, WS_CHILD | SS_LEFT | SS_NOPREFIX,
+                                   pad + MulDiv(10, dpi, 96), 0, lw, rh,
+                                   s_pane, NULL, wc.hInstance, NULL);
             SendMessageA(l, WM_SETFONT, (WPARAM)font, TRUE);
-            s->combo = CreateWindowA("COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP
+            s->combo = CreateWindowA("COMBOBOX", "", WS_CHILD | WS_TABSTOP
                                      | WS_VSCROLL | CBS_DROPDOWNLIST,
-                                     pad + page_w - cw, y + MulDiv(3, dpi, 96), cw,
+                                     pad + page_w - cw, 0, cw,
                                      MulDiv(300, dpi, 96), s_pane, NULL, wc.hInstance, NULL);
-            s_gfx_page[s_gfx_n] = p;
+            s->ctl = s_gfx_n;
             s_gfx_ctl[s_gfx_n++] = l;
-            s_gfx_page[s_gfx_n] = p;
             s_gfx_ctl[s_gfx_n++] = s->combo;
             SendMessageA(s->combo, WM_SETFONT, (WPARAM)font, TRUE);
             for (k = 0; k < s->count; k++)
@@ -1204,8 +1404,8 @@ static int show(const char *title)
             SendMessageA(s->combo, CB_SETCURSEL, s->sel, 0);
             if (s->count < 2)
                 EnableWindow(s->combo, FALSE);
-            py[p] = y + rh;
         }
+        place_rows(1);
     }
     {
         /* The Files tab: a heading, then per path a label, a text box and a
@@ -1307,6 +1507,7 @@ static int show(const char *title)
 int recomp_launcher_run(const char *title)
 {
     const char *skip = getenv("RECOMP_LAUNCHER");
+    HMODULE d3d11;
 
     if (skip && *skip == '0') {
         /* Scripts and tests set the variables themselves (RECOMP_RUN_LOG=1
@@ -1319,19 +1520,13 @@ int recomp_launcher_run(const char *title)
     SetProcessDPIAware();
     ini_path();
     fill_resolutions();
+    d3d11 = LoadLibraryA("d3d11.dll");
+    fill_backends(d3d11 != NULL);
     load();
-    /* Without Direct3D 11 (Windows XP) a saved or default choice of it
-     * would not start: OpenGL instead. */
-    if (s_set[S_API].sel == 0) {
-        HMODULE d3d11 = LoadLibraryA("d3d11.dll");
-        if (d3d11)
-            FreeLibrary(d3d11);
-        else {
-            s_set[S_API].sel = 2;
-            if (GetFileAttributesA(s_ini) == INVALID_FILE_ATTRIBUTES)
-                s_set[S_PRESET].sel = 1;
-        }
-    }
+    if (d3d11)
+        FreeLibrary(d3d11);
+    else if (GetFileAttributesA(s_ini) == INVALID_FILE_ATTRIBUTES)
+        s_set[S_PRESET].sel = 1;            /* an old PC's first start */
     if (s_set[S_PRESET].sel == 1)
         select_low_pc();
     if (!show(title))

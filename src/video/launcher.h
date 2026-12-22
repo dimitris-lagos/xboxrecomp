@@ -24,15 +24,30 @@ int recomp_launcher_run(const char *title);
  * title project then picks its own variable time step). */
 int recomp_launcher_unlocked(void);
 
-/* A setting of the title's own, listed under "Game" on the first page. Call
- * before recomp_launcher_run, with strings that outlive it. The choice is
- * kept in the ini ([game] key) and, when the title starts, set as the
- * environment variable env to values[choice]. Without a saved choice the
- * list starts at the value env already holds, else at the first entry.
+/* A setting of the title's own, listed under "Game" on the first page (or
+ * where recomp_launcher_place_title_setting puts it). Call before
+ * recomp_launcher_run, with strings that outlive it. The choice is kept in
+ * the ini ([game] key) and, when the title starts, set as the environment
+ * variable env to values[choice]. Without a saved choice the list starts at
+ * the value env already holds, else at the first entry.
  * Returns 0 when the list is full or the arguments are unusable. */
 int recomp_launcher_add_title_setting(const char *label, const char *key, const char *env,
                                       const char *const *names, const char *const *values,
                                       int count);
+
+/* List a registered title setting right before one of the runtime's, in that
+ * one's section, instead of under "Game": before_key is the runtime setting's
+ * key in the ini's [graphics] section ("audio_dsp" is the first under
+ * "Audio"). Several placed before one keep the order they were added in; the
+ * ini keeps the choice in [game] as before. Returns 0 if a key is unknown. */
+int recomp_launcher_place_title_setting(const char *key, const char *before_key);
+
+/* List a setting (the title's or the runtime's, by its ini key) only while
+ * the setting on_key has this value and is listed itself. For settings that
+ * do nothing otherwise: the page closes up over the row, and the choice is
+ * kept and saved. One condition per setting; a second call replaces the
+ * first. Returns 0 if a key or the value is unknown. */
+int recomp_launcher_show_only_with(const char *key, const char *on_key, const char *value);
 
 /* Override a registered title setting's value in the Low PC preset.
  * Returns 0 if the key or value is unavailable. */

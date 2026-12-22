@@ -1,0 +1,199 @@
+/*
+ * The settings window's rows, without a window: which settings are listed, in
+ * which order and under which heading, as the choices change; and the
+ * Graphics API list of this build (CMakeLists.txt builds one test per set of
+ * back ends).
+ */
+#include "../../src/video/launcher_win32.c"
+#include "nv2a_d3d9.h"
+#include "nv2a_gl.h"
+
+/* The Controller tab and the log are not part of this. */
+void launcher_pad_load(const char *ini) { (void)ini; }
+int launcher_pad_height(int width, int dpi) { (void)width; (void)dpi; return 0; }
+void launcher_pad_create(HWND parent, HFONT font, int x, int y, int width, int dpi)
+{ (void)parent; (void)font; (void)x; (void)y; (void)width; (void)dpi; }
+void launcher_pad_show(int on) { (void)on; }
+int launcher_pad_command(HWND hwnd, WPARAM wp, LPARAM lp) { (void)hwnd; (void)wp; (void)lp; return 0; }
+int launcher_pad_timer(HWND hwnd, WPARAM id) { (void)hwnd; (void)id; return 0; }
+void launcher_pad_save(const char *ini) { (void)ini; }
+void recomp_log_reload(void) {}
+
+static int s_failed;
+#define CHECK(c) do { if (!(c)) { s_failed++; printf("FAIL line %d: %s\n", __LINE__, #c); } } while (0)
+
+enum { TOP = 10, ROW = 100, HEAD = 7 };
+
+/* The page as text, top to bottom: "# heading" and keys, one space between. */
+static const char *page_text(int page, int all)
+{
+    static char out[2048];
+    int bottom[PAGE_COUNT], y, i, rows = 0, heads = 0;
+
+    layout_rows(TOP, ROW, HEAD, all, bottom);
+    out[0] = 0;
+    for (y = TOP; y < bottom[page]; ) {
+        int step = 0;
+        for (i = 0; i < HEAD_COUNT; i++)
+            if (s_head_y[i] == y && head_page(i) == page) {
+                strcat(out, "# ");
+                strcat(out, i < SECTION_COUNT ? s_sections[i].title : "Game");
+                strcat(out, " ");
+                step = HEAD;
+                heads++;
+            }
+        if (!step)
+            for (i = 0; i < ALL_COUNT; i++)
+                if (setting_at(i)->y == y && setting_at(i)->page == page) {
+                    strcat(out, setting_at(i)->key);
+                    strcat(out, " ");
+                    step += ROW;
+                    rows++;
+                }
+        if (step != HEAD && step != ROW) {      /* a gap, or two rows on one line */
+            strcat(out, "<broken>");
+            break;
+        }
+        y += step;
+    }
+    CHECK(bottom[page] == TOP + rows * ROW + heads * HEAD);
+    return out;
+}
+
+/* The text from a heading to the next one. */
+static const char *section_text(const char *page, const char *heading)
+{
+    static char out[512];
+    const char *a = strstr(page, heading), *b;
+    if (!a)
+        return "";
+    a += strlen(heading) + 1;
+    b = strchr(a, '#');
+    snprintf(out, sizeof out, "%.*s", (int)(b ? b - a : (long)strlen(a)), a);
+    return out;
+}
+
+static void choose(const char *key, const char *value)
+{
+    int i = find_setting(key, 0, ALL_COUNT), k;
+    CHECK(i >= 0);
+    for (k = 0; i >= 0 && k < setting_at(i)->count; k++)
+        if (!strcmp(setting_at(i)->values[k], value)) {
+            setting_at(i)->sel = k;
+            return;
+        }
+    CHECK(!"no such value");
+}
+
+static void api_list(void)
+{
+    char v[64] = "";
+    int i;
+
+#if defined(XBOXRECOMP_NV2A_GL) && defined(XBOXRECOMP_NV2A_D3D9)
+    const char *with = "d3d11 gl d3d9 ", *without = "gl d3d9 ";
+#elif defined(XBOXRECOMP_NV2A_GL)
+    const char *with = "d3d11 gl ", *without = "gl ";
+#elif defined(XBOXRECOMP_NV2A_D3D9)
+    const char *with = "d3d11 d3d9 ", *without = "d3d9 ";
+#else
+    const char *with = "d3d11 ", *without = "d3d11 ";      /* never an empty list */
+#endif
+    fill_backends(0);
+    for (i = 0; i < s_set[S_API].count; i++)
+        strcat(strcat(v, s_set[S_API].values[i]), " ");
+    CHECK(!strcmp(v, without));
+    fill_backends(1);
+    for (v[0] = 0, i = 0; i < s_set[S_API].count; i++)
+        strcat(strcat(v, s_set[S_API].values[i]), " ");
+    CHECK(!strcmp(v, with));
+
+    /* The Low PC preset asks for OpenGL and keeps the choice without it. */
+    s_set[S_API].sel = 0;
+    select_low_pc();
+#if defined(XBOXRECOMP_NV2A_GL)
+    CHECK(!strcmp(s_set[S_API].values[s_set[S_API].sel], "gl"));
+#else
+    CHECK(!strcmp(s_set[S_API].values[s_set[S_API].sel], "d3d11"));
+#endif
+
+    /* A left-out back end's calls: nothing registered, nothing presented. */
+#if !defined(XBOXRECOMP_NV2A_GL)
+    _putenv_s("RECOMP_NV2A_BACKEND", "gl");
+    CHECK(!nv2a_gl_install_from_env() && !nv2a_gl_presenting());
+#endif
+#if !defined(XBOXRECOMP_NV2A_D3D9)
+    _putenv_s("RECOMP_NV2A_BACKEND", "d3d9");
+    CHECK(!nv2a_d3d9_install_from_env() && !nv2a_d3d9_presenting());
+#endif
+}
+
+int main(void)
+{
+    static const char *const names[] = { "First", "Second" };
+    static const char *const values[] = { "0", "1" };
+    const char *audio = "# Audio";
+
+    setvbuf(stdout, NULL, _IONBF, 0);
+    api_list();
+
+    /* The runtime alone: the effects' engine only with the effects on. */
+    choose("audio_dsp", "off");
+    CHECK(!strcmp(section_text(page_text(PAGE_VIDEO, 0), audio), "audio_dsp audio_output "));
+    choose("audio_dsp", "on");
+    CHECK(!strcmp(section_text(page_text(PAGE_VIDEO, 0), audio), "audio_dsp audio_mix audio_output "));
+    CHECK(!strstr(page_text(PAGE_VIDEO, 0), "# Game"));
+    CHECK(!strncmp(page_text(PAGE_VIDEO, 0), "preset # Display api ", 21));
+
+    /* A title with a sound engine of its own. */
+    CHECK(recomp_launcher_add_title_setting("Cars", "cars", "T_CARS", names, values, 2));
+    CHECK(recomp_launcher_add_title_setting("Distance", "distance", "T_DIST", names, values, 2));
+    CHECK(recomp_launcher_add_title_setting("Engine", "engine", "T_ENGINE", names, values, 2));
+    CHECK(recomp_launcher_add_title_setting("Effects", "effects", "T_FX", names, values, 2));
+    CHECK(recomp_launcher_add_title_log("Sound log", "sound_log", "T_LOG", names, values, 2));
+    CHECK(!strcmp(section_text(page_text(PAGE_VIDEO, 0), "# Game"), "cars distance engine effects "));
+
+    CHECK(recomp_launcher_place_title_setting("engine", "audio_dsp"));
+    CHECK(recomp_launcher_place_title_setting("effects", "audio_dsp"));
+    CHECK(recomp_launcher_place_title_setting("distance", "audio_output"));
+    CHECK(recomp_launcher_show_only_with("audio_dsp", "engine", "0"));
+    CHECK(recomp_launcher_show_only_with("effects", "engine", "1"));
+    CHECK(recomp_launcher_show_only_with("audio_host", "engine", "0"));
+    CHECK(!recomp_launcher_place_title_setting("engine", "nothing"));
+    CHECK(!recomp_launcher_place_title_setting("audio_dsp", "audio_output"));    /* not the title's */
+    CHECK(!recomp_launcher_show_only_with("effects", "engine", "2"));
+    CHECK(!recomp_launcher_show_only_with("effects", "effects", "1"));
+    CHECK(!recomp_launcher_show_only_with("nothing", "engine", "1"));
+
+    choose("engine", "0");
+    CHECK(!strcmp(section_text(page_text(PAGE_VIDEO, 0), audio),
+                  "engine audio_dsp audio_mix distance audio_output "));
+    CHECK(strstr(page_text(PAGE_DIAG, 0), " audio_host ") != NULL);
+    choose("audio_dsp", "off");
+    CHECK(!strcmp(section_text(page_text(PAGE_VIDEO, 0), audio),
+                  "engine audio_dsp distance audio_output "));
+
+    /* The other engine: the effects' engine goes with the effects, although
+     * they are on, and the choices behind the hidden rows stay. */
+    choose("audio_dsp", "on");
+    choose("audio_mix", "fx");
+    choose("engine", "1");
+    CHECK(!strcmp(section_text(page_text(PAGE_VIDEO, 0), audio),
+                  "engine effects distance audio_output "));
+    CHECK(!strstr(page_text(PAGE_DIAG, 0), "audio_host"));
+    CHECK(s_set[S_AUDIO].sel == 1 && s_set[S_AUDIO_MIX].sel == 1);
+    CHECK(!strcmp(section_text(page_text(PAGE_VIDEO, 0), "# Game"), "cars "));
+    CHECK(!strcmp(section_text(page_text(PAGE_DIAG, 0), "# Game"), "sound_log "));
+
+    /* The tallest page the window is made for has every row. */
+    CHECK(!strcmp(section_text(page_text(PAGE_VIDEO, 1), audio),
+                  "engine effects audio_dsp audio_mix distance audio_output "));
+
+    /* Settings that depend on each other stay reachable. */
+    CHECK(recomp_launcher_show_only_with("cars", "sound_log", "0"));
+    CHECK(recomp_launcher_show_only_with("sound_log", "cars", "0"));
+    CHECK(strstr(page_text(PAGE_VIDEO, 0), "# Game cars ") != NULL);
+
+    printf(s_failed ? "%d checks failed\n" : "ok\n", s_failed);
+    return s_failed != 0;
+}
