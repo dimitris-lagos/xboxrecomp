@@ -248,9 +248,12 @@ static Setting *setting_at(int i)
 }
 
 /* The graphics back ends this build holds, best first (src/video/CMakeLists.txt
- * XBOXRECOMP_NV2A_GL, XBOXRECOMP_NV2A_D3D9). */
+ * XBOXRECOMP_NV2A_VK, XBOXRECOMP_NV2A_GL, XBOXRECOMP_NV2A_D3D9). */
 static const struct { const char *name, *value; } s_backends[] = {
     { "Direct3D 11", "d3d11" },
+#ifdef XBOXRECOMP_NV2A_VK
+    { "Vulkan (experimental)", "vk" },
+#endif
 #ifdef XBOXRECOMP_NV2A_GL
     { "OpenGL (old GPUs, Windows XP)", "gl" },
 #endif

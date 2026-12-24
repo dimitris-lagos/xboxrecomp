@@ -87,6 +87,29 @@ MIT — sound chip and immediate vertices
                           licence
 
 
+MIT and BSD — the Vulkan back end
+---------------------------------
+
+  src/nv2a_vk/            the renderer, except host/: from
+                          https://github.com/recomplicated/xboxrecomp at
+                          3edebb760357, a fork of this project under the same MIT
+                          licence
+                          (changed since, its README says how)
+  src/nv2a_vk/smaa/       SMAA.hlsl, AreaTex.h and SearchTex.h, unchanged, from
+                          https://github.com/iryoku/smaa at 71c806a838bd
+                          (c) 2013 Jorge Jimenez, Jose I. Echevarria,
+                          Belen Masia, Fernando Navarro, Diego Gutierrez
+                          MIT
+  src/nv2a_vk/fxaa/       FXAA3_11.glsl, NVIDIA FXAA 3.11 as trimmed by
+                          https://github.com/CesiumGS/cesium at 9e71c714f51a
+                          (c) 2014-2015 NVIDIA Corporation
+                          BSD 3-clause: a binary distribution built with
+                          XBOXRECOMP_NV2A_VK has to carry the notice too
+
+  Each file has its licence at its top. The compiled form of the last two is in
+  src/nv2a_vk/nv2a_vk_present_spirv.h.
+
+
 Reference material (no code taken)
 -----------------------------------
 

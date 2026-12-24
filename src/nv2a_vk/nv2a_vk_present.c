@@ -1,0 +1,1964 @@
+/*
+ * The window's swap chain (nv2a_vk_present.h). The thread owns it and does its
+ * own submissions, on a queue of its own where the card has a second one, so
+ * the executor never waits for the display.
+ */
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+#include "nv2a_vk_present.h"
+#include "nv2a_vk_smooth.h"
+#include "nv2a_vk_settings.h"
+#include "nv2a_capture.h"
+
+Nv2aVkAspect nv2a_vk_present_aspect(Nv2aVkAspect asked, int wide)
+{
+    if (asked != NV2A_VK_ASPECT_AUTO)
+        return asked;
+    return wide ? NV2A_VK_ASPECT_16_9 : NV2A_VK_ASPECT_4_3;
+}
+
+void nv2a_vk_present_fit(uint32_t win_w, uint32_t win_h, Nv2aVkAspect aspect, uint32_t pic_w,
+                         uint32_t h, uint32_t rows, unsigned crop, VkOffset3D to[2],
+                         VkOffset3D from[2])
+{
+    uint32_t w = win_w, full = win_h, x = 4, y = 3, cx, cy, last;
+
+    if (aspect == NV2A_VK_ASPECT_16_9) {
+        x = 16;
+        y = 9;
+    }
+    if ((uint64_t)win_w * y > (uint64_t)win_h * x)
+        w = (uint32_t)(((uint64_t)win_h * x + y / 2) / y);
+    else
+        full = (uint32_t)(((uint64_t)win_w * y + x / 2) / x);
+    if (crop > NV2A_VK_OVERSCAN_MAX)
+        crop = NV2A_VK_OVERSCAN_MAX;
+    /* The same share of the width and the height at each edge, so the shape stays. */
+    cx = (uint32_t)(((uint64_t)pic_w * crop + 500) / 1000);
+    cy = (uint32_t)(((uint64_t)rows * crop + 500) / 1000);
+    last = h < rows - cy ? h : rows - cy;
+    memset(to, 0, 2 * sizeof *to);
+    memset(from, 0, 2 * sizeof *from);
+    from[0].x = (int32_t)cx;
+    from[0].y = (int32_t)cy;
+    from[1].x = (int32_t)(pic_w - cx);
+    from[1].y = (int32_t)(last > cy ? last : cy);
+    from[1].z = 1;
+    to[0].x = (int32_t)((win_w - w) / 2);
+    to[0].y = (int32_t)((win_h - full) / 2);
+    to[1].x = to[0].x + (int32_t)w;
+    to[1].y = to[0].y + (int32_t)((uint64_t)full * (uint32_t)(from[1].y - from[0].y)
+                                  / (rows - 2 * cy));
+    to[1].z = 1;
+}
+
+int nv2a_vk_present_fill(uint32_t w, uint32_t h)
+{
+    uint32_t n = w / 640 + (w % 640 != 0), m = h / 480 + (h % 480 != 0);
+
+    n = n > m ? n : m;
+    return n < 1 ? 1 : n > NV2A_VK_SCALES ? NV2A_VK_SCALES : (int)n;
+}
+
+/* As asked for (nv2a_vk_settings.c reads their environment variables). */
+static volatile int s_vsync = 1, s_filter, s_smooth;    /* fifo, linear, off */
+
+static const char *const s_vsyncs[4] = { "mailbox", "fifo", "adaptive", "immediate" };
+
+void nv2a_vk_present_vsync(int mode)
+{
+    if (mode >= 0 && mode < 4)
+        s_vsync = mode;
+}
+
+int nv2a_vk_present_vsync_is(void) { return s_vsync; }
+
+void nv2a_vk_present_filter(int filter) { s_filter = filter != 0; }
+
+int nv2a_vk_present_filter_is(void) { return s_filter; }
+
+static volatile int s_overscan;         /* per mille */
+
+void nv2a_vk_present_overscan(unsigned per_mille)
+{
+    s_overscan = (int)(per_mille > NV2A_VK_OVERSCAN_MAX ? NV2A_VK_OVERSCAN_MAX : per_mille);
+}
+
+unsigned nv2a_vk_present_overscan_is(void) { return (unsigned)s_overscan; }
+
+void nv2a_vk_present_smooth(int how)
+{
+    if (how >= 0 && how < NV2A_VK_SMOOTHS)
+        s_smooth = how;
+}
+
+int nv2a_vk_present_smooth_is(void) { return s_smooth; }
+
+#if defined(_WIN32)
+
+#include <vulkan/vulkan_win32.h>
+#include "kernel.h"
+#include "nv2a_perf.h"
+#include "platform/host_time.h"
+#include "platform/recomp_exit_hook.h"
+#include "../video/host_window.h"
+#include "../nv2a/nv2a_mmio_hook.h"     /* the display palette */
+#include "nv2a_vk_present_spirv.h"
+#if defined(XBOXRECOMP_IMGUI)
+#include "../input/pad_hold.h"
+#include "nv2a_vk_menu.h"
+#include "nv2a_vk_panel.h"
+#include "nv2a_vk_audio.h"
+#endif
+
+#define PICTURES 6
+#define SLOTS    2              /* of the thread's, in flight */
+#define IMAGES   8              /* of the swap chain, at most */
+#define QUIET_MS 8u             /* looks for the video overlay's frames */
+#define OVER_W   640u           /* what that is drawn over */
+#define OVER_H   480u
+#define PANEL_MS nv2a_vk_panel_ms()     /* the panel is drawn again, with no new picture */
+#define MENU_MS  15u            /* and the menu */
+#define STILL_MS 100u           /* the menu alone, after so long with no picture from the title */
+
+#define CHAIN_INSTANCE(F) \
+    F(vkCreateWin32SurfaceKHR) F(vkDestroySurfaceKHR) F(vkGetPhysicalDeviceSurfaceSupportKHR) \
+    F(vkGetPhysicalDeviceSurfaceCapabilitiesKHR) F(vkGetPhysicalDeviceSurfaceFormatsKHR) \
+    F(vkGetPhysicalDeviceSurfacePresentModesKHR)
+#define CHAIN_DEVICE(F) \
+    F(vkCreateSwapchainKHR) F(vkDestroySwapchainKHR) F(vkGetSwapchainImagesKHR) \
+    F(vkAcquireNextImageKHR) F(vkQueuePresentKHR) F(vkQueueWaitIdle) \
+    F(vkCmdClearColorImage) F(vkUnmapMemory) F(vkGetSemaphoreCounterValue)
+#define DECLARE(name) static PFN_##name name;
+CHAIN_INSTANCE(DECLARE)
+CHAIN_DEVICE(DECLARE)
+
+/* FREE: anyone's. TAKEN: the executor's. QUEUED: to be shown. HELD: the
+ * thread's. SHOWN: in the window, kept to draw it again. RETIRED: done with
+ * once the GPU is past its copy and what showed it. */
+enum { FREE, TAKEN, QUEUED, HELD, SHOWN, RETIRED };
+
+typedef struct {
+    int      state;
+    VkImage  image;
+    VkDeviceMemory mem;
+    VkFormat format;
+    uint32_t w, h, rows, frame;
+    uint64_t number, blit, order;       /* the last of each; blit 0: none */
+    uint64_t queued;                    /* when, in ns */
+} Picture;
+
+/* Where the thread's time with a picture goes, for late(). */
+enum { STEP_WAKE, STEP_WINDOW, STEP_FENCE, STEP_ACQUIRE, STEP_RECORD, STEP_LOCK, STEP_SUBMIT,
+       STEP_PRESENT, STEPS };
+static double s_step_ms[STEPS];
+static uint64_t s_step_at;
+#define LATE_MS      40.0       /* from handed over to presented: said, */
+#define LATE_EACH_MS 250.0      /* so often at most */
+
+static void step(int which)
+{
+    uint64_t now = xbox_HostNowNs();
+
+    s_step_ms[which] = (double)(now - s_step_at) / 1e6;
+    s_step_at = now;
+}
+
+static void late(void)
+{
+    static const char *const name[STEPS] = { "wake", "window", "fence", "acquire", "record",
+                                             "lock", "submit", "present" };
+    static uint64_t said;
+    double all = 0.0;
+    Nv2aVkStats st;
+    char line[256];
+    int i, n = 0;
+
+    for (i = 0; i < STEPS; i++) {
+        all += s_step_ms[i];
+        n += snprintf(line + n, sizeof line - (size_t)n, "%s%s %.1f", i ? ", " : "", name[i],
+                      s_step_ms[i]);
+    }
+    if (all < LATE_MS || (double)(s_step_at - said) / 1e6 < LATE_EACH_MS)
+        return;
+    said = s_step_at;
+    nv2a_vk_stats(&st);
+    fprintf(stderr, "[NV2A-VK] a picture took %.0f ms to the window: %s; %u to compile\n", all,
+            line, st.specialized_due);
+}
+
+typedef struct {
+    VkCommandPool pool;
+    VkCommandBuffer cmd;
+    VkFence fence;
+    VkSemaphore acquired;
+    /* The display palette's pass (palette_now). */
+    VkDescriptorSet set;
+    VkBuffer rgb_buffer;
+    VkDeviceMemory rgb_mem;
+    uint32_t *rgb;
+    VkImageView from;           /* the picture it reads */
+} Slot;
+
+static struct {
+    int opened;
+    volatile LONG closed;       /* the window; the title goes on */
+    VkInstance instance;
+    VkPhysicalDevice phys;
+    VkDevice dev;
+    uint32_t family;
+    VkQueue queue;
+    int shared;
+    VkSemaphore timeline;
+    VkPhysicalDeviceMemoryProperties mem;
+
+    HWND window;
+    VkSurfaceKHR surface;
+    int lost;                   /* the surface is: surface_again() */
+    VkSurfaceFormatKHR format;
+    VkPresentModeKHR mode;
+    int vsync;                  /* what the mode was chosen for */
+    VkSwapchainKHR chain;
+    VkExtent2D size;
+    VkImage image[IMAGES];
+    VkImageView view[IMAGES];   /* for the panel */
+    VkSemaphore done[IMAGES];   /* the picture is in that image */
+    uint32_t images;
+    int can_read;               /* its images, for watch */
+
+    Slot slot[SLOTS];
+    uint32_t next_slot;
+    VkSemaphore blits;          /* the number of the last show() done */
+    uint64_t blit;
+    HANDLE ready, idle;
+
+    /* A picture with the video overlay, put together by the CPU. */
+    Picture over;
+    VkBuffer over_buffer;
+    VkDeviceMemory over_mem;
+    uint32_t *over_px;
+    Slot over_slot;
+    int over_made;              /* -1: cannot be */
+
+    /* The display palette (palette.comp), made once a title sets one. */
+    int pal_made;               /* -1: cannot be */
+    VkDescriptorSetLayout pal_set_layout;
+    VkPipelineLayout pal_layout;
+    VkPipeline pal_pipe;
+    VkDescriptorPool pal_pool;
+    Picture pal_out;            /* the picture through it, shown in its place */
+    VkImageView pal_view;
+} p;
+
+static Picture s_pic[PICTURES];
+static uint64_t s_order;
+static SRWLOCK s_lock = SRWLOCK_INIT;           /* the pictures and the stats */
+static SRWLOCK s_queue_lock = SRWLOCK_INIT;
+static Nv2aVkPresentStats s_stats;
+static void (*volatile s_watch)(const uint32_t *, uint32_t, uint32_t);
+static volatile unsigned s_watch_every;
+static volatile LONG s_fill = 1;        /* nv2a_vk_present_scale() */
+
+/* ---- what it needs ------------------------------------------------------- */
+
+int nv2a_vk_present_possible(void) { return 1; }
+
+int nv2a_vk_present_can(VkInstance instance, VkPhysicalDevice phys, uint32_t family)
+{
+    PFN_vkGetPhysicalDeviceWin32PresentationSupportKHR can =
+        (PFN_vkGetPhysicalDeviceWin32PresentationSupportKHR)
+            vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceWin32PresentationSupportKHR");
+
+    return can && can(phys, family);
+}
+
+const char *const *nv2a_vk_present_instance_extensions(uint32_t *n)
+{
+    static const char *const list[] = { VK_KHR_SURFACE_EXTENSION_NAME,
+                                        VK_KHR_WIN32_SURFACE_EXTENSION_NAME };
+    *n = 2;
+    return list;
+}
+
+const char *const *nv2a_vk_present_device_extensions(uint32_t *n)
+{
+    static const char *const list[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
+
+    *n = 1;
+    return list;
+}
+
+void nv2a_vk_present_lock(int always)
+{
+    if (always || p.shared)
+        AcquireSRWLockExclusive(&s_queue_lock);
+}
+
+void nv2a_vk_present_unlock(int always)
+{
+    if (always || p.shared)
+        ReleaseSRWLockExclusive(&s_queue_lock);
+}
+
+/* Nothing else shows the pictures: the process ends, as when its window is
+ * closed (fb_present.c). */
+static void stop(const char *why)
+{
+    fprintf(stderr, "[NV2A-VK] cannot show the pictures: %s\n", why);
+    recomp_exit_hook_run("vulkan window");
+    fflush(stdout);
+    fflush(stderr);
+    TerminateProcess(GetCurrentProcess(), 1);
+}
+
+void nv2a_vk_present_watch(void (*fn)(const uint32_t *px, uint32_t w, uint32_t h),
+                           unsigned every)
+{
+    s_watch_every = every ? every : 1;
+    s_watch = fn;
+}
+
+static void write_bmp(const char *name, const uint32_t *px, uint32_t w, uint32_t h)
+{
+    uint32_t head[13] = { 0 };
+    char part[MAX_PATH + 8];
+    FILE *f;
+
+    /* under another name until it is whole, so whoever waits for it never
+     * reads half a file */
+    snprintf(part, sizeof part, "%s.part", name);
+    f = fopen(part, "wb");
+    if (!f)
+        return;
+    head[0] = 54 + w * h * 4;
+    head[2] = 54;
+    head[3] = 40;
+    head[4] = w;
+    head[5] = (uint32_t)-(int32_t)h;
+    head[6] = 1u | 32u << 16;
+    fwrite("BM", 1, 2, f);
+    fwrite(head, 4, 13, f);
+    fwrite(px, 4, (size_t)w * h, f);
+    if (fclose(f) == 0)
+        MoveFileExA(part, name, MOVEFILE_REPLACE_EXISTING);
+}
+
+static void dump(const uint32_t *px, uint32_t w, uint32_t h)
+{
+    static unsigned n;
+    char name[512];
+
+    snprintf(name, sizeof name, "%s%04u.bmp", getenv("RECOMP_NV2A_VK_PRESENT_DUMP"), n++);
+    write_bmp(name, px, w, h);
+}
+
+/* RECOMP_NV2A_VK_SHOT=<file>: each line appended to it is a path, and the next
+ * picture the window gets is written there as a BMP (to every path asked for
+ * since the last one). Read by the present thread only; nothing is read back
+ * from the card until a line comes. The picture is the title's next one, or
+ * the last one again once it has drawn none for SHOT_IDLE_MS; a thread of
+ * its own waits for the copy and writes the files.
+ * Limits: the file is only appended to, a line at a time, each under MAX_PATH
+ * and 4 KB; a failed write is not noticed; each picture in flight holds a
+ * thread and a buffer; shots in flight at exit are lost. */
+#define SHOT_POLL_MS 25u
+#define SHOT_IDLE_MS 100u
+#define SHOT_MAX 16
+static struct {
+    const char *file;
+    long long pos;              /* read up to */
+    ULONGLONG polled;
+    ULONGLONG since;            /* the first pending one came */
+    char next[SHOT_MAX][MAX_PATH];
+    int pending;                /* of next[] */
+    int said;                  /* that the window cannot be read */
+} s_shot;
+
+static void shot_poll(void)
+{
+    char buf[4096], *line, *end;
+    FILE *f;
+    size_t n;
+
+    if (!s_shot.file || GetTickCount64() - s_shot.polled < SHOT_POLL_MS)
+        return;
+    s_shot.polled = GetTickCount64();
+    f = fopen(s_shot.file, "rb");
+    if (!f)
+        return;
+    _fseeki64(f, s_shot.pos, SEEK_SET);
+    n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    /* whole lines only; past SHOT_MAX pending, the last one is replaced */
+    for (line = buf; (end = strchr(line, '\n')) != NULL; line = end + 1) {
+        s_shot.pos += end + 1 - line;
+        *end = 0;
+        if (end > line && end[-1] == '\r')
+            end[-1] = 0;
+        if (*line) {
+            int i = s_shot.pending < SHOT_MAX ? s_shot.pending++ : SHOT_MAX - 1;
+
+            snprintf(s_shot.next[i], sizeof s_shot.next[i], "%s", line);
+            if (i == 0)
+                s_shot.since = s_shot.polled;
+        }
+    }
+}
+
+/* ---- the swap chain ------------------------------------------------------ */
+
+static uint32_t memory_for(uint32_t bits, VkMemoryPropertyFlags want)
+{
+    uint32_t i;
+
+    for (i = 0; i < p.mem.memoryTypeCount; i++)
+        if ((bits >> i & 1u) && (p.mem.memoryTypes[i].propertyFlags & want) == want)
+            return i;
+    return UINT32_MAX;
+}
+
+/* Every slot's work is past. */
+static void slots_wait(void)
+{
+    uint32_t i;
+
+    for (i = 0; i < SLOTS; i++)
+        vkWaitForFences(p.dev, 1, &p.slot[i].fence, VK_TRUE, UINT64_MAX);
+}
+
+static void views_destroy(void)
+{
+    uint32_t i;
+
+    for (i = 0; i < IMAGES; i++) {
+        if (p.view[i])
+            vkDestroyImageView(p.dev, p.view[i], NULL);
+        p.view[i] = VK_NULL_HANDLE;
+    }
+}
+
+/* What a call that failed so leaves: 0, a new surface is all it takes; else -1. */
+static int failed(VkResult r)
+{
+    if (r != VK_ERROR_SURFACE_LOST_KHR)
+        return -1;
+    p.lost = 1;
+    return 0;
+}
+
+static int surface_again(void);
+
+/* The window's size now; 0 when there is nothing to show in. */
+static int window_size(VkSurfaceCapabilitiesKHR *c, VkExtent2D *size)
+{
+    int tries, ok;
+
+    for (tries = 0;; tries++) {
+        VkResult r;
+
+        if (p.lost && (ok = surface_again()) <= 0)
+            return ok;
+        r = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(p.phys, p.surface, c);
+        if (r == VK_SUCCESS)
+            break;
+        ok = failed(r);
+        if (ok < 0 || tries)
+            return ok;
+    }
+    *size = c->currentExtent;
+    if (size->width == UINT32_MAX) {
+        RECT r;
+
+        GetClientRect(p.window, &r);
+        size->width = (uint32_t)(r.right - r.left);
+        size->height = (uint32_t)(r.bottom - r.top);
+    }
+    return size->width && size->height;
+}
+
+/* One of the window's size. 0: none now (minimised). -1: not at all. */
+static int chain_make(void)
+{
+    VkSwapchainCreateInfoKHR ci = { VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR };
+    VkSemaphoreCreateInfo si = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+    VkImageViewCreateInfo vi = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+    VkSurfaceCapabilitiesKHR c;
+    VkSwapchainKHR old;
+    VkExtent2D size;
+    VkResult r;
+    uint32_t i, n = IMAGES;
+    int ok = window_size(&c, &size);
+
+    if (ok <= 0)
+        return ok;
+    old = p.chain;                      /* none with a new surface */
+    if (old) {
+        slots_wait();
+        nv2a_vk_present_lock(1);
+        vkQueueWaitIdle(p.queue);       /* past the presents' waits too */
+        nv2a_vk_present_unlock(1);
+    }
+    views_destroy();
+    ci.surface = p.surface;
+    ci.minImageCount = c.minImageCount < 3 ? 3 : c.minImageCount;
+    if (c.maxImageCount && ci.minImageCount > c.maxImageCount)
+        ci.minImageCount = c.maxImageCount;
+    ci.imageFormat = p.format.format;
+    ci.imageColorSpace = p.format.colorSpace;
+    ci.imageExtent = size;
+    ci.imageArrayLayers = 1;
+    ci.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    p.can_read = (c.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
+    if (p.can_read)
+        ci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    ci.preTransform = c.currentTransform;
+    ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    ci.presentMode = p.mode;
+    ci.clipped = VK_TRUE;
+    ci.oldSwapchain = old;
+    p.chain = VK_NULL_HANDLE;
+    r = vkCreateSwapchainKHR(p.dev, &ci, NULL, &p.chain);
+    if (old)
+        vkDestroySwapchainKHR(p.dev, old, NULL);
+    if (r != VK_SUCCESS) {
+        p.chain = VK_NULL_HANDLE;
+        return failed(r);
+    }
+    if (vkGetSwapchainImagesKHR(p.dev, p.chain, &n, p.image) != VK_SUCCESS)
+        return -1;                      /* more than IMAGES, too */
+    p.images = n;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = p.format.format;
+    vi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    vi.subresourceRange.levelCount = vi.subresourceRange.layerCount = 1;
+    for (i = 0; i < n; i++) {
+        vi.image = p.image[i];
+        if (vkCreateImageView(p.dev, &vi, NULL, &p.view[i]) != VK_SUCCESS
+            || (!p.done[i] && vkCreateSemaphore(p.dev, &si, NULL, &p.done[i]) != VK_SUCCESS))
+            return -1;
+    }
+    p.size = size;
+    AcquireSRWLockExclusive(&s_lock);
+    s_stats.chains++;
+    ReleaseSRWLockExclusive(&s_lock);
+    return 1;
+}
+
+/* ---- the thread ---------------------------------------------------------- */
+
+static VkPipelineStageFlags2 stage_of(VkAccessFlags2 access)
+{
+    return access & VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
+         ? VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
+         : access & (VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)
+         ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+}
+
+static void barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to,
+                    VkAccessFlags2 src, VkAccessFlags2 dst)
+{
+    VkImageMemoryBarrier2 b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
+    VkDependencyInfo d = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+
+    b.srcStageMask = stage_of(src);
+    b.dstStageMask = stage_of(dst);
+    b.srcAccessMask = src;
+    b.dstAccessMask = dst;
+    b.oldLayout = from;
+    b.newLayout = to;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = image;
+    b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    b.subresourceRange.levelCount = 1;
+    b.subresourceRange.layerCount = 1;
+    d.imageMemoryBarrierCount = 1;
+    d.pImageMemoryBarriers = &b;
+    vkCmdPipelineBarrier2(cmd, &d);
+}
+
+#if defined(XBOXRECOMP_IMGUI)
+#define DRAWN (VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT)
+
+#define MENU 0x100
+
+/* the menu or a note: drawn again every MENU_MS */
+static int panel_mode(void)
+{
+    return nv2a_vk_panel_mode()
+         | (nv2a_vk_menu_open() || nv2a_vk_audio_notice() || nv2a_vk_compile_notice()
+            || nv2a_vk_menu_hint() ? MENU : 0);
+}
+
+/* Over the image, left in COLOR_ATTACHMENT_OPTIMAL. */
+static void panel_record(VkCommandBuffer cmd, uint32_t i, VkImageLayout now, VkAccessFlags2 wrote)
+{
+    VkRenderingAttachmentInfo a = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
+    VkRenderingInfo ri = { VK_STRUCTURE_TYPE_RENDERING_INFO };
+    Nv2aVkPanel panel;
+
+    panel.instance = p.instance;
+    panel.phys = p.phys;
+    panel.dev = p.dev;
+    panel.family = p.family;
+    panel.queue = p.queue;
+    panel.format = p.format.format;
+    panel.in_flight = SLOTS;
+    barrier(cmd, p.image[i], now, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, wrote, DRAWN);
+    a.imageView = p.view[i];
+    a.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    a.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    ri.renderArea.extent = p.size;
+    ri.layerCount = 1;
+    ri.colorAttachmentCount = 1;
+    ri.pColorAttachments = &a;
+    vkCmdBeginRendering(cmd, &ri);
+    nv2a_vk_panel_draw(&panel, cmd, p.size.width, p.size.height);
+    vkCmdEndRendering(cmd);
+}
+
+static void panel_stop(void)
+{
+    nv2a_vk_present_lock(1);
+    vkQueueWaitIdle(p.queue);
+    nv2a_vk_present_unlock(1);
+    nv2a_vk_panel_stop();
+}
+#else
+#define DRAWN 0
+#define MENU  0
+
+static int panel_mode(void) { return 0; }
+static unsigned nv2a_vk_panel_ms(void) { return 500u; }
+static void panel_record(VkCommandBuffer cmd, uint32_t i, VkImageLayout now, VkAccessFlags2 wrote)
+{
+    (void)cmd; (void)i; (void)now; (void)wrote;
+}
+static void panel_stop(void) {}
+#endif
+
+/* What the window gets, for watch. */
+typedef struct { VkBuffer buffer; VkDeviceMemory mem; void *map; } Read;
+
+static int read_make(Read *r)
+{
+    VkBufferCreateInfo ci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+    VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+    VkMemoryRequirements req;
+
+    memset(r, 0, sizeof *r);
+    ci.size = (VkDeviceSize)p.size.width * p.size.height * 4;
+    ci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (vkCreateBuffer(p.dev, &ci, NULL, &r->buffer) != VK_SUCCESS)
+        return 0;
+    vkGetBufferMemoryRequirements(p.dev, r->buffer, &req);
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = memory_for(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                                                      | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (ai.memoryTypeIndex != UINT32_MAX
+        && vkAllocateMemory(p.dev, &ai, NULL, &r->mem) == VK_SUCCESS) {
+        vkBindBufferMemory(p.dev, r->buffer, r->mem, 0);
+        if (vkMapMemory(p.dev, r->mem, 0, VK_WHOLE_SIZE, 0, &r->map) == VK_SUCCESS)
+            return 1;
+        vkFreeMemory(p.dev, r->mem, NULL);
+    }
+    vkDestroyBuffer(p.dev, r->buffer, NULL);
+    r->buffer = VK_NULL_HANDLE;
+    return 0;
+}
+
+/* A shot's read-back, done by a thread of its own: it waits for the copy
+ * (p.blits reaching blit) and writes the files, so the present thread waits
+ * for neither the card nor the disk. */
+typedef struct {
+    Read read;
+    uint64_t blit;
+    uint32_t w, h;
+    int rgba, n;
+    char path[SHOT_MAX][MAX_PATH];
+} Shot;
+
+static void read_free(Read *r)
+{
+    vkUnmapMemory(p.dev, r->mem);
+    vkDestroyBuffer(p.dev, r->buffer, NULL);
+    vkFreeMemory(p.dev, r->mem, NULL);
+}
+
+static void swizzle(uint32_t *px, size_t n)
+{
+    size_t i;
+
+    for (i = 0; i < n; i++)
+        px[i] = (px[i] & 0xFF00FF00u) | (px[i] >> 16 & 0xFFu) | (px[i] & 0xFFu) << 16;
+}
+
+static DWORD WINAPI shot_thread(LPVOID arg)
+{
+    Shot *t = (Shot *)arg;
+    VkSemaphoreWaitInfo wi = { VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO };
+    int k;
+
+    wi.semaphoreCount = 1;              /* until show() number blit is done */
+    wi.pSemaphores = &p.blits;
+    wi.pValues = &t->blit;
+    vkWaitSemaphores(p.dev, &wi, UINT64_MAX);
+    if (t->rgba)
+        swizzle((uint32_t *)t->read.map, (size_t)t->w * t->h);
+    for (k = 0; k < t->n; k++)
+        write_bmp(t->path[k], (const uint32_t *)t->read.map, t->w, t->h);
+    read_free(&t->read);
+    free(t);
+    return 0;
+}
+
+/* Hands r, with the copy queued for the pending shots, to a shot thread. */
+static void shot_start(Read *r, int rgba)
+{
+    Shot *t = (Shot *)malloc(sizeof *t);
+
+    t->read = *r;
+    t->blit = p.blit;
+    t->w = p.size.width;
+    t->h = p.size.height;
+    t->rgba = rgba;
+    t->n = s_shot.pending;
+    memcpy(t->path, s_shot.next, sizeof t->path);
+    s_shot.pending = 0;
+    CloseHandle(CreateThread(NULL, 0, shot_thread, t, 0, NULL));
+}
+
+/* For watch (1), on this thread; a shot (2) goes on to shot_start. */
+static void read_done(Read *r, Slot *s, int want)
+{
+    uint32_t *px = (uint32_t *)r->map;
+    int rgba = p.format.format == VK_FORMAT_R8G8B8A8_UNORM;
+
+    if (!(want & 1)) {
+        shot_start(r, rgba);
+        return;
+    }
+    vkWaitForFences(p.dev, 1, &s->fence, VK_TRUE, UINT64_MAX);
+    if (rgba)
+        swizzle(px, (size_t)p.size.width * p.size.height);
+    if (s_watch)
+        s_watch(px, p.size.width, p.size.height);
+    if (want & 2)
+        shot_start(r, 0);               /* the copy is done and swizzled */
+    else
+        read_free(r);
+}
+
+/* ---- the video overlay ---------------------------------------------------- */
+
+static int picture_make(Picture *pic, VkFormat format, uint32_t w, uint32_t h);
+static int image_make(Picture *pic, VkFormat format, uint32_t w, uint32_t h,
+                      VkImageUsageFlags usage);
+static int can_sample(VkFormat format);
+static const char *slot_make(Slot *s);
+static void choose_mode(void);
+
+static void over_copy(VkBufferImageCopy *c)
+{
+    memset(c, 0, sizeof *c);
+    c->imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    c->imageSubresource.layerCount = 1;
+    c->imageExtent.width = OVER_W;
+    c->imageExtent.height = OVER_H;
+    c->imageExtent.depth = 1;
+}
+
+static int over_make(void)
+{
+    const VkMemoryPropertyFlags need = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                                     | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    VkBufferCreateInfo ci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+    VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+    VkMemoryRequirements req;
+
+    if (p.over_made)
+        return p.over_made > 0;
+    p.over_made = -1;
+    ci.size = OVER_W * OVER_H * 4;
+    ci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (slot_make(&p.over_slot)
+        || !picture_make(&p.over, VK_FORMAT_B8G8R8A8_UNORM, OVER_W, OVER_H)
+        || vkCreateBuffer(p.dev, &ci, NULL, &p.over_buffer) != VK_SUCCESS)
+        return 0;
+    p.over.rows = OVER_H;
+    vkGetBufferMemoryRequirements(p.dev, p.over_buffer, &req);
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = memory_for(req.memoryTypeBits, need
+                                                      | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    if (ai.memoryTypeIndex == UINT32_MAX)
+        ai.memoryTypeIndex = memory_for(req.memoryTypeBits, need);
+    if (ai.memoryTypeIndex == UINT32_MAX
+        || vkAllocateMemory(p.dev, &ai, NULL, &p.over_mem) != VK_SUCCESS
+        || vkBindBufferMemory(p.dev, p.over_buffer, p.over_mem, 0) != VK_SUCCESS
+        || vkMapMemory(p.dev, p.over_mem, 0, VK_WHOLE_SIZE, 0, (void **)&p.over_px) != VK_SUCCESS)
+        return 0;
+    p.over_made = 1;
+    return 1;
+}
+
+/* The picture, or black, with the overlay over it: in over_px, for p.over.
+ * 0: not possible, and the overlay is not drawn. */
+static int over_draw(const Picture *pic)
+{
+    static const VkClearColorValue black = { { 0, 0, 0, 1 } };
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    VkImageSubresourceRange all = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+    VkTimelineSemaphoreSubmitInfo ti = { VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
+    VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkMemoryBarrier2 host = { VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+    VkDependencyInfo d = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    VkBufferImageCopy c;
+    VkImageBlit b;
+    Slot *s = &p.over_slot;
+    VkResult r;
+
+    if (!over_make()) {
+        static uint32_t unseen[OVER_W * OVER_H];
+        static int said;
+
+        if (!said++)
+            fprintf(stderr, "[NV2A-VK] the video overlay is not shown: no memory\n");
+        xbox_FramebufferOverlay(unseen);        /* the title waits for its frames */
+        return 0;
+    }
+    vkResetCommandPool(p.dev, s->pool, 0);
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(s->cmd, &bi);
+    barrier(s->cmd, p.over.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_ACCESS_2_TRANSFER_READ_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    vkCmdClearColorImage(s->cmd, p.over.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1,
+                         &all);
+    if (pic) {
+        barrier(s->cmd, p.over.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        memset(&b, 0, sizeof b);
+        b.srcSubresource.aspectMask = b.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        b.srcSubresource.layerCount = b.dstSubresource.layerCount = 1;
+        nv2a_vk_present_fit(OVER_W, OVER_H, NV2A_VK_ASPECT_4_3, pic->w, pic->h, pic->rows, 0,
+                            b.dstOffsets, b.srcOffsets);
+        /* Nearest: the colour key is looked for. */
+        vkCmdBlitImage(s->cmd, pic->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, p.over.image,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_NEAREST);
+    }
+    barrier(s->cmd, p.over.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            VK_ACCESS_2_TRANSFER_READ_BIT);
+    over_copy(&c);
+    vkCmdCopyImageToBuffer(s->cmd, p.over.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           p.over_buffer, 1, &c);
+    host.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+    host.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    host.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+    host.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+    d.memoryBarrierCount = 1;
+    d.pMemoryBarriers = &host;
+    vkCmdPipelineBarrier2(s->cmd, &d);
+    vkEndCommandBuffer(s->cmd);
+    if (pic) {
+        ti.waitSemaphoreValueCount = 1;
+        ti.pWaitSemaphoreValues = &pic->number;
+        si.pNext = &ti;
+        si.waitSemaphoreCount = 1;
+        si.pWaitSemaphores = &p.timeline;
+        si.pWaitDstStageMask = &stage;
+    }
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &s->cmd;
+    /* The fence is past what was submitted before it too, which may still copy
+     * from the buffer. */
+    vkResetFences(p.dev, 1, &s->fence);
+    nv2a_vk_present_lock(1);
+    r = vkQueueSubmit(p.queue, 1, &si, s->fence);
+    nv2a_vk_present_unlock(1);
+    if (r != VK_SUCCESS || vkWaitForFences(p.dev, 1, &s->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
+        return 0;                       /* lost: the next submission says so */
+    xbox_FramebufferOverlay(p.over_px);
+    return 1;
+}
+
+static Nv2aVkAspect aspect_now(void)
+{
+    return nv2a_vk_present_aspect(nv2a_vk_aspect_is(), xbox_DisplayIsWide());
+}
+
+int nv2a_vk_present_scale(void) { return p.opened && !p.closed ? (int)s_fill : 1; }
+
+static void note_fill(void)
+{
+    VkOffset3D to[2], from[2];
+
+    /* The whole picture's size, of which the crop leaves out a part. */
+    nv2a_vk_present_fit(p.size.width, p.size.height, aspect_now(), 640, 480, 480,
+                        nv2a_vk_present_overscan_is(), to, from);
+    InterlockedExchange(&s_fill, nv2a_vk_present_fill(
+        (uint32_t)((int64_t)(to[1].x - to[0].x) * 640 / (from[1].x - from[0].x)),
+        (uint32_t)((int64_t)(to[1].y - to[0].y) * 480 / (from[1].y - from[0].y))));
+}
+
+/* ---- the display palette ------------------------------------------------- */
+
+/* The pass's pipeline, once. 0: it cannot be, and pictures go out as drawn. */
+static int palette_make(void)
+{
+    VkQueueFamilyProperties fam[16];
+    VkDescriptorSetLayoutBinding b[3];
+    VkDescriptorPoolSize sizes[3];
+    VkDescriptorSetLayoutCreateInfo li = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+    VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+    VkShaderModuleCreateInfo mi = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+    VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    VkComputePipelineCreateInfo ci = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+    VkShaderModule module = VK_NULL_HANDLE;
+    uint32_t i, n = 16;
+    VkResult r;
+
+    if (p.pal_made)
+        return p.pal_made > 0;
+    p.pal_made = -1;
+    vkGetPhysicalDeviceQueueFamilyProperties(p.phys, &n, fam);
+    if (p.family >= n || !(fam[p.family].queueFlags & VK_QUEUE_COMPUTE_BIT)) {
+        fprintf(stderr, "[NV2A-VK] the display palette is not applied: no compute on the queue\n");
+        return 0;
+    }
+    memset(b, 0, sizeof b);
+    for (i = 0; i < 3; i++) {
+        b[i].binding = i;
+        b[i].descriptorCount = 1;
+        b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    b[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    b[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    b[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    for (i = 0; i < 3; i++) {
+        sizes[i].type = b[i].descriptorType;
+        sizes[i].descriptorCount = SLOTS;
+    }
+    li.bindingCount = 3;
+    li.pBindings = b;
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &p.pal_set_layout;
+    mi.codeSize = sizeof nv2a_vk_palette_comp_spv;
+    mi.pCode = nv2a_vk_palette_comp_spv;
+    dpi.maxSets = SLOTS;
+    dpi.poolSizeCount = 3;
+    dpi.pPoolSizes = sizes;
+    if (vkCreateDescriptorSetLayout(p.dev, &li, NULL, &p.pal_set_layout) != VK_SUCCESS
+        || vkCreatePipelineLayout(p.dev, &pli, NULL, &p.pal_layout) != VK_SUCCESS
+        || vkCreateDescriptorPool(p.dev, &dpi, NULL, &p.pal_pool) != VK_SUCCESS
+        || vkCreateShaderModule(p.dev, &mi, NULL, &module) != VK_SUCCESS) {
+        fprintf(stderr, "[NV2A-VK] the display palette is not applied: no pipeline\n");
+        return 0;
+    }
+    ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    ci.stage.module = module;
+    ci.stage.pName = "main";
+    ci.layout = p.pal_layout;
+    r = vkCreateComputePipelines(p.dev, VK_NULL_HANDLE, 1, &ci, NULL, &p.pal_pipe);
+    vkDestroyShaderModule(p.dev, module, NULL);
+    if (r != VK_SUCCESS) {
+        fprintf(stderr, "[NV2A-VK] the display palette is not applied: no pipeline\n");
+        return 0;
+    }
+    p.pal_made = 1;
+    return 1;
+}
+
+/* The slot's descriptor set and palette buffer, once. */
+static int palette_slot(Slot *s)
+{
+    VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    VkBufferCreateInfo bi = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+    VkMemoryAllocateInfo mi = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+    VkMemoryRequirements req;
+
+    if (s->rgb)
+        return 1;
+    ai.descriptorPool = p.pal_pool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &p.pal_set_layout;
+    bi.size = 256 * 4;
+    bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    if (vkAllocateDescriptorSets(p.dev, &ai, &s->set) == VK_SUCCESS
+        && vkCreateBuffer(p.dev, &bi, NULL, &s->rgb_buffer) == VK_SUCCESS) {
+        vkGetBufferMemoryRequirements(p.dev, s->rgb_buffer, &req);
+        mi.allocationSize = req.size;
+        mi.memoryTypeIndex = memory_for(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                                                          | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (mi.memoryTypeIndex != UINT32_MAX
+            && vkAllocateMemory(p.dev, &mi, NULL, &s->rgb_mem) == VK_SUCCESS
+            && vkBindBufferMemory(p.dev, s->rgb_buffer, s->rgb_mem, 0) == VK_SUCCESS
+            && vkMapMemory(p.dev, s->rgb_mem, 0, VK_WHOLE_SIZE, 0, (void **)&s->rgb) == VK_SUCCESS)
+            return 1;
+    }
+    s->rgb = NULL;
+    p.pal_made = -1;
+    fprintf(stderr, "[NV2A-VK] the display palette is not applied: no memory\n");
+    return 0;
+}
+
+/* What the pass writes, the picture's size. */
+static int palette_target(uint32_t w, uint32_t h)
+{
+    VkImageViewCreateInfo vi = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+
+    if (p.pal_view && p.pal_out.w == w && p.pal_out.h == h)
+        return 1;
+    slots_wait();                       /* the old one may still be read */
+    if (p.pal_view)
+        vkDestroyImageView(p.dev, p.pal_view, NULL);
+    p.pal_view = VK_NULL_HANDLE;
+    if (!image_make(&p.pal_out, VK_FORMAT_R8G8B8A8_UNORM, w, h,
+                    VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+                    | VK_IMAGE_USAGE_SAMPLED_BIT))
+        return 0;
+    vi.image = p.pal_out.image;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+    vi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    vi.subresourceRange.levelCount = vi.subresourceRange.layerCount = 1;
+    if (vkCreateImageView(p.dev, &vi, NULL, &p.pal_view) != VK_SUCCESS) {
+        p.pal_view = VK_NULL_HANDLE;
+        return 0;
+    }
+    return 1;
+}
+
+/* The display palette into the slot, for this picture, when a title has set
+ * one that changes anything. 0: the picture goes out as drawn. After the
+ * slot's fence. */
+static int palette_now(Slot *s, const Picture *pic)
+{
+    uint8_t rgb[256 * 3];
+    VkImageViewCreateInfo vi = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+    VkDescriptorImageInfo in = {0}, out = {0};
+    VkDescriptorBufferInfo buf = {0};
+    VkWriteDescriptorSet w[3];
+    uint32_t i;
+
+    if (s->from)
+        vkDestroyImageView(p.dev, s->from, NULL);
+    s->from = VK_NULL_HANDLE;
+    if (p.pal_made < 0 || !nv2a_hook_palette_snapshot(rgb))
+        return 0;
+    for (i = 0; i < 256 * 3 && rgb[i] == i / 3; i++)
+        ;
+    if (i == 256 * 3 || !can_sample(pic->format) || !palette_make() || !palette_slot(s)
+        || !palette_target(pic->w, pic->h))
+        return 0;
+    for (i = 0; i < 256; i++)
+        s->rgb[i] = rgb[i * 3] | (uint32_t)rgb[i * 3 + 1] << 8 | (uint32_t)rgb[i * 3 + 2] << 16;
+    vi.image = pic->image;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = pic->format;
+    vi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    vi.subresourceRange.levelCount = vi.subresourceRange.layerCount = 1;
+    if (vkCreateImageView(p.dev, &vi, NULL, &s->from) != VK_SUCCESS) {
+        s->from = VK_NULL_HANDLE;
+        return 0;
+    }
+    in.imageView = s->from;
+    in.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    out.imageView = p.pal_view;
+    out.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    buf.buffer = s->rgb_buffer;
+    buf.range = VK_WHOLE_SIZE;
+    memset(w, 0, sizeof w);
+    for (i = 0; i < 3; i++) {
+        w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w[i].dstSet = s->set;
+        w[i].dstBinding = i;
+        w[i].descriptorCount = 1;
+    }
+    w[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    w[0].pImageInfo = &in;
+    w[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    w[1].pImageInfo = &out;
+    w[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    w[2].pBufferInfo = &buf;
+    vkUpdateDescriptorSets(p.dev, 3, w, 0, NULL);
+    if (p.pal_made == 1) {
+        p.pal_made = 2;
+        fprintf(stderr, "[NV2A-VK] the title set a display palette: applied\n");
+    }
+    return 1;
+}
+
+/* The picture through the palette into p.pal_out, left for the blit; the
+ * picture is left as it was found. */
+static void palette_record(Slot *s, const Picture *pic)
+{
+    const VkAccessFlags2 rd = VK_ACCESS_2_TRANSFER_READ_BIT;
+    const VkAccessFlags2 sampled = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+    const VkAccessFlags2 stored = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+
+    barrier(s->cmd, pic->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, rd, sampled);
+    barrier(s->cmd, p.pal_out.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, rd,
+            stored);
+    vkCmdBindPipeline(s->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pal_pipe);
+    vkCmdBindDescriptorSets(s->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pal_layout, 0, 1, &s->set,
+                            0, NULL);
+    vkCmdDispatch(s->cmd, (pic->w + 7) / 8, (pic->h + 7) / 8, 1);
+    barrier(s->cmd, pic->image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sampled, rd);
+    barrier(s->cmd, p.pal_out.image, VK_IMAGE_LAYOUT_GENERAL,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, stored, rd);
+}
+
+/* For this picture, or what the palette makes of it; not for the video overlay,
+ * which has no edges of the title's. After palette_now(). */
+static int smooth_now(Slot *s, const Picture *pic, int pal)
+{
+    const Picture *from = pal ? &p.pal_out : pic;
+
+    return nv2a_vk_smooth_prepare((unsigned)(s - p.slot), pic == &p.over ? NV2A_VK_SMOOTH_OFF
+                                  : nv2a_vk_present_smooth_is(), from->image, from->format,
+                                  pic->w, pic->h, slots_wait);
+}
+
+static void record(Slot *s, const Picture *pic, uint32_t image, int panel, Read *read, int pal,
+                   int smooth)
+{
+    VkImage to = p.image[image];
+    static const VkClearColorValue black = { { 0, 0, 0, 1 } };
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    VkImageSubresourceRange all = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+    VkImageLayout now = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    VkAccessFlags2 wrote = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    VkImage from = pal ? p.pal_out.image : pic->image;
+    VkImageBlit b;
+
+    vkResetCommandPool(p.dev, s->pool, 0);
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(s->cmd, &bi);
+    if (pic == &p.over) {
+        VkBufferImageCopy c;
+
+        barrier(s->cmd, pic->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_ACCESS_2_TRANSFER_READ_BIT, wrote);
+        over_copy(&c);
+        vkCmdCopyBufferToImage(s->cmd, p.over_buffer, pic->image,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+        barrier(s->cmd, pic->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, wrote, VK_ACCESS_2_TRANSFER_READ_BIT);
+    }
+    if (pal)
+        palette_record(s, pic);
+    if (smooth)
+        from = nv2a_vk_smooth_record((unsigned)(s - p.slot), s->cmd);
+    barrier(s->cmd, to, VK_IMAGE_LAYOUT_UNDEFINED, now, 0, wrote);
+    vkCmdClearColorImage(s->cmd, to, now, &black, 1, &all);
+    barrier(s->cmd, to, now, now, wrote, wrote);
+    memset(&b, 0, sizeof b);
+    b.srcSubresource.aspectMask = b.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    b.srcSubresource.layerCount = b.dstSubresource.layerCount = 1;
+    nv2a_vk_present_fit(p.size.width, p.size.height, aspect_now(), pic->w, pic->h, pic->rows,
+                        nv2a_vk_present_overscan_is(), b.dstOffsets, b.srcOffsets);
+    if (b.dstOffsets[1].x > b.dstOffsets[0].x && b.dstOffsets[1].y > b.dstOffsets[0].y)
+        vkCmdBlitImage(s->cmd, from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, to, now, 1, &b,
+                       nv2a_vk_present_filter_is() ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+    if (panel) {
+        panel_record(s->cmd, image, now, wrote);
+        now = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        wrote = DRAWN;
+    }
+    if (read) {
+        VkBufferImageCopy c = {0};
+
+        barrier(s->cmd, to, now, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, wrote,
+                VK_ACCESS_2_TRANSFER_READ_BIT);
+        now = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        wrote = 0;
+        c.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        c.imageSubresource.layerCount = 1;
+        c.imageExtent.width = p.size.width;
+        c.imageExtent.height = p.size.height;
+        c.imageExtent.depth = 1;
+        vkCmdCopyImageToBuffer(s->cmd, to, now, read->buffer, 1, &c);
+    }
+    barrier(s->cmd, to, now, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, wrote, 0);
+    vkEndCommandBuffer(s->cmd);
+}
+
+/* Puts a picture in the window, with the panel or not and the video overlay or
+ * not; with that, it may be none. watched: read it back for watch (1), a shot
+ * (2). 0: not now. -1: never again. */
+static int show(Picture *pic, int panel, int overlay, int watched)
+{
+    Slot *s = &p.slot[p.next_slot];
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    VkTimelineSemaphoreSubmitInfo ti = { VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
+    VkPresentInfoKHR pi = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
+    VkSemaphore waits[2], signals[2];
+    VkPipelineStageFlags stages[2] = { VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                       VK_PIPELINE_STAGE_TRANSFER_BIT };
+    uint64_t numbers[2] = { 0, pic ? pic->number : 0 }, after[2] = { 0, p.blit + 1 };
+    uint32_t i = 0, tries;
+    VkResult r;
+    const Picture *from = pic;
+    Read read;
+    int reading, pal, smooth;
+
+    step(STEP_WINDOW);
+    vkWaitForFences(p.dev, 1, &s->fence, VK_TRUE, UINT64_MAX);
+    step(STEP_FENCE);
+    if (overlay && over_draw(pic))
+        from = &p.over;
+    if (!from)
+        return 0;
+    for (tries = 0;; tries++) {
+        if (!p.chain || tries) {
+            int made = tries < 3 ? chain_make() : 0;
+
+            if (made <= 0)
+                return made;
+        }
+        r = vkAcquireNextImageKHR(p.dev, p.chain, 1000000000ull, s->acquired, VK_NULL_HANDLE, &i);
+        if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR)
+            break;
+        if (r == VK_TIMEOUT || r == VK_NOT_READY)
+            return 0;
+        if (r != VK_ERROR_OUT_OF_DATE_KHR && failed(r) < 0)
+            return -1;
+    }
+    step(STEP_ACQUIRE);
+    note_fill();
+    reading = watched && p.can_read && read_make(&read);
+    pal = palette_now(s, from);
+    smooth = smooth_now(s, from, pal);
+    if (pal || smooth)                  /* a pass reads the picture */
+        stages[1] |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    vkResetFences(p.dev, 1, &s->fence);
+    record(s, from, i, panel, reading ? &read : NULL, pal, smooth);
+    waits[0] = s->acquired;
+    waits[1] = p.timeline;
+    ti.waitSemaphoreValueCount = 2;
+    ti.pWaitSemaphoreValues = numbers;
+    ti.signalSemaphoreValueCount = 2;
+    ti.pSignalSemaphoreValues = after;
+    si.pNext = &ti;
+    si.waitSemaphoreCount = 2;
+    si.pWaitSemaphores = waits;
+    si.pWaitDstStageMask = stages;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &s->cmd;
+    signals[0] = p.done[i];
+    signals[1] = p.blits;
+    si.signalSemaphoreCount = 2;
+    si.pSignalSemaphores = signals;
+    pi.waitSemaphoreCount = 1;
+    pi.pWaitSemaphores = &p.done[i];
+    pi.swapchainCount = 1;
+    pi.pSwapchains = &p.chain;
+    pi.pImageIndices = &i;
+    step(STEP_RECORD);
+    nv2a_vk_present_lock(1);
+    step(STEP_LOCK);
+    r = vkQueueSubmit(p.queue, 1, &si, s->fence);
+    step(STEP_SUBMIT);
+    if (r == VK_SUCCESS)
+        r = vkQueuePresentKHR(p.queue, &pi);
+    nv2a_vk_present_unlock(1);
+    step(STEP_PRESENT);
+    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR && r != VK_ERROR_OUT_OF_DATE_KHR
+        && failed(r) < 0)
+        return -1;
+    if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR)
+        nv2a_perf_sent();
+    ++p.blit;
+    if (pic)
+        pic->blit = p.blit;
+    if (reading)
+        read_done(&read, s, watched);
+    p.next_slot = (p.next_slot + 1) % SLOTS;
+    return 1;
+}
+
+/* Those the GPU is done with are free. With the lock. */
+static void collect(void)
+{
+    uint64_t copies = 0, blits = 0;
+    uint32_t i;
+
+    if (!p.opened || vkGetSemaphoreCounterValue(p.dev, p.timeline, &copies) != VK_SUCCESS
+        || vkGetSemaphoreCounterValue(p.dev, p.blits, &blits) != VK_SUCCESS)
+        return;
+    for (i = 0; i < PICTURES; i++)
+        if (s_pic[i].state == RETIRED && s_pic[i].number <= copies && s_pic[i].blit <= blits)
+            s_pic[i].state = FREE;
+}
+
+static Picture *oldest(void)
+{
+    Picture *best = NULL;
+    uint32_t i;
+
+    for (i = 0; i < PICTURES; i++)
+        if (s_pic[i].state == QUEUED && (!best || s_pic[i].order < best->order))
+            best = &s_pic[i];
+    return best;
+}
+
+/* The next to show; those a later one has overtaken are passed over. */
+static Picture *next_picture(void)
+{
+    Picture *pic, *later;
+
+    AcquireSRWLockExclusive(&s_lock);
+    pic = oldest();
+    if (pic)
+        pic->state = HELD;
+    ReleaseSRWLockExclusive(&s_lock);
+    if (!pic)
+        return NULL;
+    for (;;) {
+        AcquireSRWLockExclusive(&s_lock);
+        later = oldest();
+        if (!later)
+            break;
+        later->state = HELD;
+        later->queued = pic->queued;    /* a late thread is seen, not only its last picture */
+        pic->state = RETIRED;
+        s_stats.passed_over++;
+        ReleaseSRWLockExclusive(&s_lock);
+        pic = later;
+    }
+    ReleaseSRWLockExclusive(&s_lock);
+    return pic;
+}
+
+static DWORD WINAPI present_thread(LPVOID unused)
+{
+    Picture *shown = NULL;
+    unsigned count = 0;
+    ULONGLONG at = 0, tick;             /* of the last show() */
+    ULONGLONG drawn = 0;                /* of the title's last picture shown */
+    int was = 0;                        /* and the panel's mode then */
+    Nv2aVkAspect aspect = NV2A_VK_ASPECT_AUTO;   /* and what was asked for */
+    int filter = 0, smooth = 0;
+    unsigned crop = 0;
+
+    (void)unused;
+    for (;;) {
+        Picture *pic;
+        VkSurfaceCapabilitiesKHR c;
+        VkExtent2D size;
+        int ok, quiet, panel, overlay, again, shot, still;
+
+        AcquireSRWLockExclusive(&s_lock);
+        quiet = !oldest();
+        ReleaseSRWLockExclusive(&s_lock);
+        if (quiet) {
+            SetEvent(p.idle);
+            WaitForSingleObject(p.ready, QUIET_MS);
+        }
+        pic = next_picture();
+        if (pic) {
+            s_step_at = pic->queued;
+            step(STEP_WAKE);
+        }
+        ok = xbox_FramebufferWindowHandle() ? window_size(&c, &size) : -1;
+        panel = panel_mode();
+        overlay = xbox_FramebufferOverlayState();
+        /* The last one again, with another panel or overlay, in a new size or on a
+         * new surface. The panel rides on the title's pictures: one of its own would
+         * take a refresh from the title's next, so it is drawn alone only once the
+         * title stops. */
+        tick = GetTickCount64();
+        still = tick - drawn >= (panel & MENU || panel != was ? STILL_MS : PANEL_MS);
+        again = ((panel != was || (panel && tick - at >= (panel & MENU ? MENU_MS : PANEL_MS)))
+                 && still)
+             || overlay == 2 || !p.chain
+             || aspect != nv2a_vk_aspect_is() || filter != nv2a_vk_present_filter_is()
+             || crop != nv2a_vk_present_overscan_is() || smooth != nv2a_vk_present_smooth_is();
+        nv2a_vk_settings_poll();
+        shot_poll();
+        if (s_shot.pending && !p.can_read && p.chain) {
+            if (!s_shot.said++)
+                fprintf(stderr, "[NV2A-VK] shot: the window's pictures cannot be read back\n");
+            s_shot.pending = 0;
+        }
+        shot = s_shot.pending ? 2 : 0;
+        /* The title's next picture, or the last again if it has stopped drawing. */
+        again |= shot && !pic && GetTickCount64() - s_shot.since >= SHOT_IDLE_MS;
+        if (!p.lost && p.vsync != nv2a_vk_present_vsync_is()) {
+            VkPresentModeKHR now = p.mode;
+
+            choose_mode();
+            if (ok > 0 && p.chain && p.mode != now) {
+                ok = chain_make();
+                again = 1;
+            }
+        }
+        if (ok > 0 && p.chain && (size.width != p.size.width || size.height != p.size.height)) {
+            ok = chain_make();
+            again = 1;
+        }
+        if (!pic && (shown || overlay) && again && ok > 0) {
+            aspect = nv2a_vk_aspect_is();
+            filter = nv2a_vk_present_filter_is();
+            crop = nv2a_vk_present_overscan_is();
+            smooth = nv2a_vk_present_smooth_is();
+            ok = show(shown, panel, overlay, (s_watch && s_watch_every == 1) | shot);
+            at = GetTickCount64();
+            was = panel;
+            AcquireSRWLockExclusive(&s_lock);
+            s_stats.redrawn += ok > 0;
+            ReleaseSRWLockExclusive(&s_lock);
+        }
+        if (pic && ok > 0) {
+            aspect = nv2a_vk_aspect_is();
+            filter = nv2a_vk_present_filter_is();
+            crop = nv2a_vk_present_overscan_is();
+            smooth = nv2a_vk_present_smooth_is();
+            ok = show(pic, panel, overlay, (s_watch && count++ % s_watch_every == 0) | shot);
+            at = GetTickCount64();
+            if (ok > 0) {
+                nv2a_perf_shown(pic->frame);
+                late();
+                drawn = at;
+            }
+            was = panel;
+        }
+        if (pic) {
+            AcquireSRWLockExclusive(&s_lock);
+            if (ok > 0) {
+                if (shown)
+                    shown->state = RETIRED;
+                pic->state = SHOWN;
+                shown = pic;
+                s_stats.shown++;
+            } else {
+                pic->state = RETIRED;
+                s_stats.passed_over++;
+            }
+            ReleaseSRWLockExclusive(&s_lock);
+        }
+        if (ok < 0) {
+            if (xbox_FramebufferWindowHandle())
+                stop("the window or the card is lost");
+            panel_stop();               /* closed, and the title goes on */
+            xbox_FramebufferWindowOnKey(NULL);
+#if defined(XBOXRECOMP_IMGUI)
+            xbox_FramebufferWindowOnInput(NULL);
+            xbox_PadHoldHandler(NULL);
+            nv2a_vk_menu_show(0);
+#endif
+            InterlockedExchange(&p.closed, 1);
+            SetEvent(p.idle);
+            return 0;
+        }
+    }
+}
+
+/* ---- the executor's ------------------------------------------------------ */
+
+static void window_opened(void *hwnd);
+
+void nv2a_vk_present_start(VkInstance instance, VkPhysicalDevice phys, VkDevice dev,
+                           uint32_t family, VkQueue queue, int shared, VkSemaphore timeline)
+{
+    p.instance = instance;
+    p.phys = phys;
+    p.dev = dev;
+    p.family = family;
+    p.queue = queue;
+    p.shared = shared;
+    p.timeline = timeline;
+    vkGetPhysicalDeviceMemoryProperties(phys, &p.mem);
+    nv2a_vk_smooth_start(phys, dev, family);
+    if (getenv("RECOMP_NV2A_VK_PRESENT_DUMP"))
+        nv2a_vk_present_watch(dump, 120);
+    s_shot.file = getenv("RECOMP_NV2A_VK_SHOT");
+    if (s_shot.file && !*s_shot.file)
+        s_shot.file = NULL;
+    if (s_shot.file) {                  /* lines from before this process (a relaunch) are done */
+        struct __stat64 st;
+
+        if (_stat64(s_shot.file, &st) == 0)
+            s_shot.pos = st.st_size;
+    }
+    /* The window's pixels are ours from the start, the video overlay too:
+     * until our first picture it shows nothing, never the title's memory. */
+    xbox_FramebufferWindowSetExternal(3);
+    xbox_FramebufferWindowOnOpen(window_opened);
+}
+
+/* RECOMP_PRESENT_VSYNC, `modes` of the window's, n of them. Fifo: each picture
+ * has a refresh of its own, so a title as fast as the display is even. */
+VkPresentModeKHR nv2a_vk_present_mode(const char *e, const VkPresentModeKHR *modes, uint32_t n)
+{
+    VkPresentModeKHR want[2] = { VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_FIFO_KHR };
+    uint32_t k, i;
+
+    if (e && (*e == '0' || strcmp(e, "immediate") == 0)) {
+        want[0] = VK_PRESENT_MODE_IMMEDIATE_KHR;
+        want[1] = VK_PRESENT_MODE_MAILBOX_KHR;
+    } else if (e && strcmp(e, "mailbox") == 0) {
+        want[0] = VK_PRESENT_MODE_MAILBOX_KHR;
+    } else if (e && strcmp(e, "adaptive") == 0) {
+        want[0] = VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+    }
+    for (k = 0; k < 2; k++)
+        for (i = 0; i < n; i++)
+            if (modes[i] == want[k])
+                return want[k];
+    return VK_PRESENT_MODE_FIFO_KHR;
+}
+
+static const char *mode_name(VkPresentModeKHR mode)
+{
+    return mode == VK_PRESENT_MODE_MAILBOX_KHR ? "mailbox"
+         : mode == VK_PRESENT_MODE_IMMEDIATE_KHR ? "immediate"
+         : mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR ? "adaptive" : "fifo";
+}
+
+static void choose_mode(void)
+{
+    VkPresentModeKHR m[16];
+    uint32_t n = 16;
+
+    if (vkGetPhysicalDeviceSurfacePresentModesKHR(p.phys, p.surface, &n, m) < 0)
+        n = 0;
+    p.vsync = nv2a_vk_present_vsync_is();
+    p.mode = nv2a_vk_present_mode(s_vsyncs[p.vsync], m, n);
+}
+
+static const char *choose(void)
+{
+    VkSurfaceFormatKHR f[64];
+    VkSurfaceCapabilitiesKHR c;
+    uint32_t n = 64, i;
+
+    if (vkGetPhysicalDeviceSurfaceFormatsKHR(p.phys, p.surface, &n, f) < 0 || !n)
+        return "the window has no format";
+    p.format.format = VK_FORMAT_UNDEFINED;
+    for (i = 0; i < n; i++)
+        if (f[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR
+            && (f[i].format == VK_FORMAT_B8G8R8A8_UNORM
+                || (f[i].format == VK_FORMAT_R8G8B8A8_UNORM && !p.format.format)))
+            p.format = f[i];
+    if (!p.format.format)
+        return "the window has no 8-bit format";
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(p.phys, p.surface, &c) != VK_SUCCESS
+        || !(c.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+        || !(c.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR))
+        return "the window cannot be copied to";
+    choose_mode();
+    return NULL;
+}
+
+static const char *surface_make(void)
+{
+    VkWin32SurfaceCreateInfoKHR wi = { VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR };
+    VkBool32 can = VK_FALSE;
+
+    wi.hinstance = GetModuleHandleA(NULL);
+    wi.hwnd = p.window;
+    if (vkCreateWin32SurfaceKHR(p.instance, &wi, NULL, &p.surface) != VK_SUCCESS) {
+        p.surface = VK_NULL_HANDLE;
+        return "the window has no surface";
+    }
+    if (vkGetPhysicalDeviceSurfaceSupportKHR(p.phys, p.family, p.surface, &can) != VK_SUCCESS
+        || !can)
+        return "the card cannot draw in this window";
+    return choose();
+}
+
+/* In place of the one lost, without a swap chain yet. 0: not now, and tried again at the
+ * next look. -1: the card is lost too. */
+static int surface_again(void)
+{
+    static int said;
+    VkSurfaceFormatKHR format = p.format;
+    const char *why;
+    VkResult r;
+
+    if (p.chain) {
+        slots_wait();
+        nv2a_vk_present_lock(1);
+        r = vkQueueWaitIdle(p.queue);
+        nv2a_vk_present_unlock(1);
+        if (r != VK_SUCCESS)
+            return -1;
+        views_destroy();
+        vkDestroySwapchainKHR(p.dev, p.chain, NULL);
+        p.chain = VK_NULL_HANDLE;
+    }
+    if (p.surface)
+        vkDestroySurfaceKHR(p.instance, p.surface, NULL);
+    why = surface_make();
+    if (!why && p.format.format != format.format)
+        why = "its format is another";          /* the panel's pipeline has the first */
+    if (why) {
+        p.format = format;
+        if (!said++)
+            fprintf(stderr, "[NV2A-VK] the window's surface is lost, and no new one yet: %s\n",
+                    why);
+        return 0;
+    }
+    p.lost = said = 0;
+    fprintf(stderr, "[NV2A-VK] the window's surface was lost: made again\n");
+    return 1;
+}
+
+static const char *slot_make(Slot *s)
+{
+    VkCommandPoolCreateInfo pi = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+    VkCommandBufferAllocateInfo ai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+    VkFenceCreateInfo fi = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    VkSemaphoreCreateInfo si = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+
+    pi.queueFamilyIndex = p.family;
+    if (vkCreateCommandPool(p.dev, &pi, NULL, &s->pool) != VK_SUCCESS)
+        return "no command pool";
+    ai.commandPool = s->pool;
+    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    ai.commandBufferCount = 1;
+    fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+    if (vkAllocateCommandBuffers(p.dev, &ai, &s->cmd) != VK_SUCCESS
+        || vkCreateFence(p.dev, &fi, NULL, &s->fence) != VK_SUCCESS
+        || vkCreateSemaphore(p.dev, &si, NULL, &s->acquired) != VK_SUCCESS)
+        return "no command buffer";
+    return NULL;
+}
+
+/* Esc: the settings menu, or shuts either. F1: the developer options. F10: the
+ * performance panel. F8: a frame capture, when capture
+ * is on (RECOMP_FRAME_CAPTURE, or the menu). Pause: an audio mark. */
+static int key_pressed(unsigned key)
+{
+    if (key == VK_F8 && nv2a_capture_on()) {
+        nv2a_capture_request();
+        return 1;
+    }
+#if defined(XBOXRECOMP_IMGUI)
+    if (key == VK_F10) {
+        nv2a_vk_panel_next();
+        return 1;
+    }
+    if (key == VK_ESCAPE) {
+        nv2a_vk_menu_show(nv2a_vk_menu_open() ? 0 : NV2A_VK_MENU_SETTINGS);
+        return 1;
+    }
+    if (key == VK_F1) {
+        nv2a_vk_menu_show(nv2a_vk_menu_open() == NV2A_VK_MENU_DEBUG ? 0 : NV2A_VK_MENU_DEBUG);
+        return 1;
+    }
+    if (key == VK_PAUSE) {
+        nv2a_vk_audio_mark();
+        return 1;
+    }
+#endif
+    (void)key;
+    return 0;
+}
+
+#if defined(XBOXRECOMP_IMGUI)
+/* Back held on a pad (pad_hold.h) is Esc, sent to the window: the menu is its
+ * thread's. */
+static int pad_menu(void)
+{
+    nv2a_vk_menu_by_pad();
+    return PostMessageA(p.window, WM_KEYDOWN, VK_ESCAPE, 0);
+}
+#endif
+
+void nv2a_vk_present_close(void)
+{
+    if (p.window)
+        PostMessageA(p.window, WM_CLOSE, 0, 0);
+}
+
+static const char *open_window(void)
+{
+    VkSemaphoreCreateInfo si = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+    VkSemaphoreTypeCreateInfo ti = { VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO };
+    const char *why;
+    uint32_t i;
+    HANDLE th;
+
+#define NEED_I(name) \
+    if (!(name = (PFN_##name)vkGetInstanceProcAddr(p.instance, #name))) \
+        return "no " #name;
+#define NEED_D(name) \
+    if (!(name = (PFN_##name)vkGetDeviceProcAddr(p.dev, #name))) \
+        return "no " #name;
+    CHAIN_INSTANCE(NEED_I)
+    CHAIN_DEVICE(NEED_D)
+    why = surface_make();
+    if (why)
+        return why;
+    for (i = 0; i < SLOTS; i++) {
+        why = slot_make(&p.slot[i]);
+        if (why)
+            return why;
+    }
+    ti.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+    si.pNext = &ti;
+    if (vkCreateSemaphore(p.dev, &si, NULL, &p.blits) != VK_SUCCESS)
+        return "no semaphore";
+    if (chain_make() < 0)
+        return "no swap chain";
+    p.ready = CreateEventA(NULL, FALSE, FALSE, NULL);
+    p.idle = CreateEventA(NULL, FALSE, FALSE, NULL);
+    th =p.ready && p.idle ? CreateThread(NULL, 0, present_thread, NULL, 0, NULL) : NULL;
+    if (!th)
+        return "no thread";
+    CloseHandle(th);
+    xbox_FramebufferWindowOnKey(key_pressed);
+#if defined(XBOXRECOMP_IMGUI)
+    xbox_FramebufferWindowOnInput(nv2a_vk_menu_message);
+    xbox_PadHoldHandler(pad_menu);
+#endif
+    nv2a_vk_settings_window();
+    fprintf(stderr, "[NV2A-VK] presenting with Vulkan: %ux%u, %s, %s queue\n", p.size.width,
+            p.size.height, mode_name(p.mode), p.shared ? "the only" : "its own");
+    return NULL;
+}
+
+/* 0: not started, 1: opening, 2: open (or closed since). */
+static volatile LONG s_opening;
+
+static DWORD WINAPI open_thread(LPVOID unused)
+{
+    const char *why;
+
+    (void)unused;
+    p.opened = 1;                       /* before the present thread starts */
+    why = open_window();
+    if (why)
+        stop(why);
+    InterlockedExchange(&s_opening, 2);
+    return 0;
+}
+
+/* Surface, swap chain and present thread take the driver a few hundred ms
+ * the first time (it loads its window-system half). Made when the window is,
+ * on a thread of their own, as D3D11's are: never on a flip's path, where a
+ * movie player that times from its first picture stays behind for good.
+ * Pictures before they are done are not shown. */
+static void window_opened(void *hwnd)
+{
+    HANDLE th;
+
+    if (InterlockedCompareExchange(&s_opening, 1, 0) != 0)
+        return;
+    p.window = (HWND)hwnd;
+    th = CreateThread(NULL, 0, open_thread, NULL, 0, NULL);
+    if (!th) {
+        stop("no thread to open the window with");
+        return;
+    }
+    CloseHandle(th);
+}
+
+int nv2a_vk_present_on(void)
+{
+    /* An acquire: what open_thread made is seen with it. */
+    return InterlockedCompareExchange(&s_opening, 2, 2) == 2 && !p.closed;
+}
+
+/* The format can be read by the palette's pass. */
+static int can_sample(VkFormat format)
+{
+    VkFormatProperties fp;
+
+    vkGetPhysicalDeviceFormatProperties(p.phys, format, &fp);
+    return (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
+}
+
+static int image_make(Picture *pic, VkFormat format, uint32_t w, uint32_t h,
+                      VkImageUsageFlags usage);
+
+static int picture_make(Picture *pic, VkFormat format, uint32_t w, uint32_t h)
+{
+    return image_make(pic, format, w, h, VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+                      | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                      | (can_sample(format) ? VK_IMAGE_USAGE_SAMPLED_BIT : 0));
+}
+
+static int image_make(Picture *pic, VkFormat format, uint32_t w, uint32_t h,
+                      VkImageUsageFlags usage)
+{
+    VkImageCreateInfo ci = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+    VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+    VkMemoryRequirements req;
+
+    if (pic->image) {
+        vkDestroyImage(p.dev, pic->image, NULL);
+        vkFreeMemory(p.dev, pic->mem, NULL);
+        pic->image = VK_NULL_HANDLE;
+    }
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = format;
+    ci.extent.width = w;
+    ci.extent.height = h;
+    ci.extent.depth = 1;
+    ci.mipLevels = ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = usage;
+    if (vkCreateImage(p.dev, &ci, NULL, &pic->image) != VK_SUCCESS) {
+        pic->image = VK_NULL_HANDLE;
+        return 0;
+    }
+    vkGetImageMemoryRequirements(p.dev, pic->image, &req);
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = memory_for(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (ai.memoryTypeIndex == UINT32_MAX
+        || vkAllocateMemory(p.dev, &ai, NULL, &pic->mem) != VK_SUCCESS) {
+        vkDestroyImage(p.dev, pic->image, NULL);
+        pic->image = VK_NULL_HANDLE;
+        return 0;
+    }
+    vkBindImageMemory(p.dev, pic->image, pic->mem, 0);
+    pic->format = format;
+    pic->w = w;
+    pic->h = h;
+    return 1;
+}
+
+int nv2a_vk_present_take(VkFormat format, uint32_t w, uint32_t h, VkImage *image)
+{
+    Picture *pic = NULL;
+    uint32_t i;
+
+    AcquireSRWLockExclusive(&s_lock);
+    collect();
+    for (i = 0; i < PICTURES; i++) {
+        Picture *q = &s_pic[i];
+
+        if (q->state != FREE)
+            continue;
+        if (!pic)
+            pic = q;
+        if (q->image && q->format == format && q->w == w && q->h == h) {
+            pic = q;
+            break;
+        }
+    }
+    if (!pic) {
+        /* The one waiting the longest gives way. Its image may still be copied
+         * into, by commands ahead of the ones that will now. */
+        pic = oldest();
+        if (pic && (pic->format != format || pic->w != w || pic->h != h))
+            pic = NULL;
+        s_stats.passed_over++;
+    }
+    if (pic)
+        pic->state = TAKEN;
+    ReleaseSRWLockExclusive(&s_lock);
+    if (!pic)
+        return -1;
+    if ((!pic->image || pic->format != format || pic->w != w || pic->h != h)
+        && !picture_make(pic, format, w, h)) {
+        nv2a_vk_present_drop((int)(pic - s_pic));
+        return -1;
+    }
+    *image = pic->image;
+    return (int)(pic - s_pic);
+}
+
+void nv2a_vk_present_show(int picture, uint64_t number, uint32_t rows, uint32_t frame)
+{
+    Picture *pic = &s_pic[picture];
+
+    AcquireSRWLockExclusive(&s_lock);
+    pic->number = number;
+    pic->blit = 0;
+    pic->rows = rows ? rows : 1;
+    pic->frame = frame;
+    pic->order = ++s_order;
+    pic->queued = xbox_HostNowNs();
+    pic->state = QUEUED;
+    ReleaseSRWLockExclusive(&s_lock);
+    SetEvent(p.ready);
+}
+
+void nv2a_vk_present_drop(int picture)
+{
+    AcquireSRWLockExclusive(&s_lock);
+    s_pic[picture].number = s_pic[picture].blit = 0;
+    s_pic[picture].state = FREE;
+    ReleaseSRWLockExclusive(&s_lock);
+}
+
+void nv2a_vk_present_wait(void)
+{
+    while (p.opened && !p.closed) {
+        int busy = 0;
+        uint32_t i;
+
+        AcquireSRWLockExclusive(&s_lock);
+        for (i = 0; i < PICTURES; i++)
+            busy |= s_pic[i].state == QUEUED || s_pic[i].state == HELD;
+        ReleaseSRWLockExclusive(&s_lock);
+        if (!busy)
+            return;
+        WaitForSingleObject(p.idle, 20);
+    }
+}
+
+void nv2a_vk_present_stats(Nv2aVkPresentStats *out)
+{
+    AcquireSRWLockExclusive(&s_lock);
+    *out = s_stats;
+    ReleaseSRWLockExclusive(&s_lock);
+}
+
+#else   /* other hosts: not done yet */
+
+int nv2a_vk_present_possible(void) { return 0; }
+int nv2a_vk_present_can(VkInstance instance, VkPhysicalDevice phys, uint32_t family)
+{
+    (void)instance; (void)phys; (void)family;
+    return 1;
+}
+const char *const *nv2a_vk_present_instance_extensions(uint32_t *n) { *n = 0; return NULL; }
+const char *const *nv2a_vk_present_device_extensions(uint32_t *n) { *n = 0; return NULL; }
+void nv2a_vk_present_start(VkInstance instance, VkPhysicalDevice phys, VkDevice dev,
+                           uint32_t family, VkQueue queue, int shared, VkSemaphore timeline)
+{
+    (void)instance; (void)phys; (void)dev; (void)family; (void)queue; (void)shared;
+    (void)timeline;
+}
+void nv2a_vk_present_lock(int always) { (void)always; }
+void nv2a_vk_present_unlock(int always) { (void)always; }
+int nv2a_vk_present_on(void) { return 0; }
+int nv2a_vk_present_take(VkFormat format, uint32_t w, uint32_t h, VkImage *image)
+{
+    (void)format; (void)w; (void)h; (void)image;
+    return -1;
+}
+void nv2a_vk_present_show(int picture, uint64_t number, uint32_t rows, uint32_t frame)
+{
+    (void)picture; (void)number; (void)rows; (void)frame;
+}
+void nv2a_vk_present_drop(int picture) { (void)picture; }
+int nv2a_vk_present_scale(void) { return 1; }
+void nv2a_vk_present_wait(void) {}
+void nv2a_vk_present_stats(Nv2aVkPresentStats *out) { memset(out, 0, sizeof *out); }
+void nv2a_vk_present_watch(void (*fn)(const uint32_t *px, uint32_t w, uint32_t h),
+                           unsigned every)
+{
+    (void)fn; (void)every;
+}
+
+#endif

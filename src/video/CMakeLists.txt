@@ -47,6 +47,42 @@ if(WIN32)
         target_compile_definitions(xbox_video PRIVATE XBOXRECOMP_NV2A_GL=1)
         target_link_libraries(xbox_video PUBLIC opengl32)
     endif()
+    # nv2a_vk: the Vulkan back end (RECOMP_NV2A_BACKEND=vk), 64-bit hosts
+    # only. The loader is opened at run time, so nothing is linked and the
+    # program starts without one; building needs the Khronos headers. In the
+    # build by default where those are found (the Vulkan SDK, or
+    # XBOXRECOMP_VULKAN_INCLUDE).
+    find_path(XBOXRECOMP_VULKAN_INCLUDE vulkan/vulkan_core.h
+        PATHS "$ENV{VULKAN_SDK}/Include")
+    if(XBOXRECOMP_VULKAN_INCLUDE AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+        option(XBOXRECOMP_NV2A_VK "Build the NV2A executor's Vulkan back end" ON)
+    else()
+        option(XBOXRECOMP_NV2A_VK "Build the NV2A executor's Vulkan back end" OFF)
+    endif()
+    if(XBOXRECOMP_NV2A_VK)
+        if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+            message(FATAL_ERROR "XBOXRECOMP_NV2A_VK needs a 64-bit build")
+        endif()
+        if(NOT XBOXRECOMP_VULKAN_INCLUDE)
+            message(FATAL_ERROR "XBOXRECOMP_NV2A_VK: set XBOXRECOMP_VULKAN_INCLUDE to the "
+                                "folder that holds vulkan/vulkan_core.h (Vulkan-Headers)")
+        endif()
+        set(_vk ${CMAKE_CURRENT_SOURCE_DIR}/../nv2a_vk)
+        # A library of its own: its interface headers share names with
+        # src/kernel's (nv2a_vk/host/nv2a_vk_host.c).
+        add_library(xbox_nv2a_vk OBJECT
+            ${_vk}/nv2a_vk.c ${_vk}/nv2a_vk_api.c ${_vk}/nv2a_vk_tex.c
+            ${_vk}/nv2a_vk_vtx.c ${_vk}/nv2a_vk_unroll.c ${_vk}/nv2a_vk_present.c ${_vk}/nv2a_vk_settings.c
+            ${_vk}/nv2a_vk_pipeline_cache.c ${_vk}/nv2a_vk_pipelines.c
+            ${_vk}/nv2a_vk_progress.c ${_vk}/nv2a_vk_smooth.c ${_vk}/nv2a_vk_mods.c
+            ${_vk}/host/nv2a_vk_host.c)
+        target_include_directories(xbox_nv2a_vk PRIVATE
+            ${_vk}/host/inc ${_vk}/host ${_vk} ${CMAKE_CURRENT_SOURCE_DIR}/..
+            ${CMAKE_CURRENT_SOURCE_DIR}/../kernel ${XBOXRECOMP_VULKAN_INCLUDE})
+        target_compile_definitions(xbox_nv2a_vk PRIVATE _CRT_SECURE_NO_WARNINGS)
+        target_sources(xbox_video PRIVATE $<TARGET_OBJECTS:xbox_nv2a_vk>)
+        target_compile_definitions(xbox_video PRIVATE XBOXRECOMP_NV2A_VK=1)
+    endif()
     if(XBOXRECOMP_NV2A_D3D9 OR XBOXRECOMP_NV2A_GL)
         # The vertex paths both of them draw with.
         target_sources(xbox_video PRIVATE nv2a_d3d9_verts.c nv2a_d3d9_vs11.c)

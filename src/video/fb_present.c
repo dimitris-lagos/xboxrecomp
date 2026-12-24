@@ -42,6 +42,7 @@
 #include "nv2a_d3d11.h"     /* the GPU back end presents into this window */
 #include "nv2a_d3d9.h"      /* same for the D3D9 fixed-function path */
 #include "nv2a_gl.h"        /* and the OpenGL back end */
+#include "../nv2a_vk/host/nv2a_vk_host.h"
 #include "recomp_exit_hook.h"   /* src/platform */
 #include "recomp_snapshot_hook.h"   /* src/platform: F12 */
 #include <stdbool.h>
@@ -659,6 +660,7 @@ static DWORD WINAPI fb_thread(LPVOID unused)
     nv2a_d3d11_set_window(hwnd);
     nv2a_d3d9_set_window(hwnd);
     nv2a_gl_set_window(hwnd);
+    nv2a_vk_set_window(hwnd);
 
     /* On one busy processor a key waits for this thread's turn, up to a
      * tenth of a second, and a release that comes late is a longer press.
@@ -671,7 +673,8 @@ static DWORD WINAPI fb_thread(LPVOID unused)
             TranslateMessage(&msg);
             DispatchMessageA(&msg);
         }
-        if (nv2a_d3d11_presenting() || nv2a_d3d9_presenting() || nv2a_gl_presenting()) {
+        if (nv2a_d3d11_presenting() || nv2a_d3d9_presenting() || nv2a_gl_presenting()
+            || nv2a_vk_presenting()) {
             /* The GPU back end presents straight into this window. */
             if (!above)
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
