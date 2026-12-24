@@ -48,6 +48,22 @@ void xbox_HostTimerThreadInit(void);
 void xbox_HostTimerSleepNs(uint64_t ns);
 void xbox_HostTimerWake(void);
 
+/* Windows only: have the system tick come every millisecond, which is what
+ * Sleep and a wait's timeout are rounded up to; by default it comes every
+ * 15.6 ms. It changes how long every short sleep in the process lasts. Once
+ * is enough; later calls do nothing, also when Windows refused. */
+#ifdef _WIN32
+void xbox_HostTickOneMs(void);
+
+/* Wait for the event handle `event`, at most about `ns` nanoseconds; 1 when
+ * the event ended the wait. WaitForSingleObject's timeout ends on the system
+ * tick, so 1 ms can last 15.6 ms. With a processor free this ends within
+ * about a millisecond of `ns`, and it leaves the process's other sleeps
+ * alone, except where Windows has no high-resolution timer (before Windows 10
+ * 1803): there it asks for the 1 ms tick. */
+int xbox_HostWaitEventNs(void *event, uint64_t ns);
+#endif
+
 /* Whether a thread may spin (pause in a loop) for an event that another
  * thread of ours is about to cause. Only with at least four logical
  * processors for this process: with one, the thread that would end the wait

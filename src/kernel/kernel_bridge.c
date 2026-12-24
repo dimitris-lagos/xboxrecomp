@@ -4102,15 +4102,7 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
     /* Sleep(1) is 15.6 ms on native Windows without this. The loop sleeps
      * on a high-resolution waitable timer, and wants it for the Sleep
      * fallback where there is none. Wine needs nothing. */
-    {
-        typedef unsigned (WINAPI *tbp_fn)(unsigned);
-        HMODULE winmm = LoadLibraryA("winmm.dll");
-        tbp_fn tbp = winmm ? (tbp_fn)(void *)GetProcAddress(winmm,
-                                                           "timeBeginPeriod")
-                           : NULL;
-        if (tbp)
-            tbp(1);
-    }
+    xbox_HostTickOneMs();
 #endif
 
     kernel_timer_loop_ns();

@@ -15,7 +15,7 @@ One test per mode, one process each, because the switches are read once and cach
 
 | Test | What it checks |
 |---|---|
-| `memory_regressions_default` | No switch set. Pins what every title gets today: reuse splits a freed block with 64 KB or more to spare and hands a smaller one over whole, an explicit high base is not honoured; a freed contiguous block is reused (`MmFreeContiguousMemory` returns the pages, as the console's does; `RECOMP_CONTIG_RECLAIM=0` keeps them instead). A change to the default fails here. |
+| `memory_regressions_default` | No switch set. Pins what every title gets today: reuse splits a freed block with 64 KB or more to spare and hands a smaller one over whole, an explicit high base is not honoured; a status bit the idle GPU holds set is back within milliseconds of the title clearing it (every mode); a freed contiguous block is reused (`MmFreeContiguousMemory` returns the pages, as the console's does; `RECOMP_CONTIG_RECLAIM=0` keeps them instead). A change to the default fails here. |
 | `memory_regressions_heap_split_off` | `RECOMP_HEAP_SPLIT=0`: reuse hands a freed block over whole, as before the split. |
 | `memory_regressions_heap_reclaim` | `RECOMP_HEAP_RECLAIM=1`. The first table below. |
 | `memory_regressions_contig_avoid_image` | `RECOMP_CONTIG_AVOID_IMAGE=1`: a contiguous block lands outside the loaded image. The default and heap-reclaim modes check that a block still fills from the bottom. |

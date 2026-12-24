@@ -59,6 +59,11 @@
  *      and freed come back writable and zeroed, reused by the allocator or
  *      asked for by physical range. Zeroing them faulted.
  *
+ *  13. (every mode) A status bit the idle GPU holds set comes back within
+ *      milliseconds of the title clearing it. The GPU thread's wait between
+ *      passes was meant to last 1 ms, but on Windows its timeout ended on the
+ *      15.6 ms system tick.
+ *
  *   ext-vma       RECOMP_EXT_VMA=1. A title that reserves a specific address
  *                 above the RAM mirrors gets it, can commit inside it and use
  *                 the memory, is told the truth when it asks, and is refused
@@ -71,6 +76,7 @@
 #include "kernel.h"
 #include "xbox_memory_layout.h"
 #include "guest_vmem.h"
+#include "../platform/host_time.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -227,6 +233,12 @@ static void set_env(const char *name, const char *value)
 #else
     setenv(name, value, 1);
 #endif
+}
+
+static int by_value(const void *a, const void *b)
+{
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
 }
 
 int main(int argc, char **argv)
@@ -676,6 +688,28 @@ int main(int argc, char **argv)
             check(xbox_Nv2aPfbTrapFaults() - faults0 == 5,
                   "each of those accesses went through the trap", d);
         }
+    }
+
+    /* 13. An idle GPU still answers within milliseconds. The loop yields: on
+     * one processor the GPU thread cannot run while this one spins. A quarter
+     * of the answers decides, because a busy machine only makes one later;
+     * with no processor free most of the time this check still fails. */
+    {
+        enum { SAMPLES = 31, EMPTY = 0x10 };
+        volatile uint32_t *status = G(0xFD003214u);
+        double ms[SAMPLES], quarter;
+
+        for (i = 0; i < SAMPLES; i++) {
+            uint64_t t0 = xbox_HostNowNs();
+            *status = 0;
+            while (!(*status & EMPTY) && xbox_HostNowNs() - t0 < 1000000000ull)
+                SwitchToThread();
+            ms[i] = (double)(xbox_HostNowNs() - t0) / 1e6;
+        }
+        qsort(ms, SAMPLES, sizeof ms[0], by_value);
+        quarter = ms[SAMPLES / 4];
+        snprintf(d, sizeof d, "a quarter within %.2f ms, longest %.2f ms", quarter, ms[SAMPLES - 1]);
+        check(quarter < 5.0, "the idle GPU sets a status bit again within 5 ms", d);
     }
 
     xbox_MemoryLayoutShutdown();

@@ -2412,9 +2412,11 @@ void xbox_Nv2aPfbFlush(uint32_t spin_va)
  * ran. With the PFB page trapped every submission announces itself -- XDK
  * D3D's KickOff flushes before it writes DMA_PUT -- so an idle pass waits on
  * an event instead, set by that flush and by every vblank (a held flip ends
- * at one). The wait is bounded at 1 ms, the period the kernel timer sets,
- * because the pass also keeps plain-memory registers and KeTickCount moving
- * and covers a title that writes DMA_PUT without the flush. A woken pass
+ * at one). The wait is bounded at 1 ms, because the pass also keeps
+ * plain-memory registers and KeTickCount moving and covers a title that
+ * writes DMA_PUT without the flush. The bound is xbox_HostWaitEventNs's: a
+ * plain wait's timeout lasts up to 15.6 ms unless something in the process
+ * asked for the 1 ms tick, as the paced vblank does. A woken pass
  * after a flush gives the DMA_PUT write that follows within a few
  * instructions a moment to land. A pass that executed something goes round
  * again at once, as before; without the trap nothing announces anything and
@@ -2422,7 +2424,7 @@ void xbox_Nv2aPfbFlush(uint32_t spin_va)
 static HANDLE s_exec_wake;          /* auto reset */
 static volatile LONG s_exec_kicked;
 static uint32_t s_exec_last_put;    /* DMA_PUT as the last pass executed it */
-enum { EXEC_IDLE_WAIT_MS = 1, EXEC_KICK_PUT_WAIT_NS = 200000 };
+enum { EXEC_IDLE_WAIT_NS = 1000000, EXEC_KICK_PUT_WAIT_NS = 200000 };
 
 void xbox_Nv2aExecWake(void)
 {
@@ -2443,6 +2445,16 @@ static void nv2a_exec_kicked(void)
 static volatile LONG64 s_ei_yields, s_ei_waits, s_ei_timeouts, s_ei_kicks,
                        s_ei_spin_ns, s_ei_spin_max_ns, s_ei_spin_gaveup;
 
+/* 1 when the event ended the wait, 0 when its bound did. */
+static int nv2a_exec_wait(void)
+{
+#if defined(_WIN32)
+    return xbox_HostWaitEventNs(s_exec_wake, EXEC_IDLE_WAIT_NS);
+#else
+    return WaitForSingleObject(s_exec_wake, EXEC_IDLE_WAIT_NS / 1000000) == WAIT_OBJECT_0;
+#endif
+}
+
 static void nv2a_exec_idle(volatile uint32_t *regs, int worked, int held)
 {
     volatile uint32_t *put = (volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT);
@@ -2458,7 +2470,7 @@ static void nv2a_exec_idle(volatile uint32_t *regs, int worked, int held)
         return;
     }
     s_ei_waits++;
-    if (WaitForSingleObject(s_exec_wake, EXEC_IDLE_WAIT_MS) != WAIT_OBJECT_0) {
+    if (!nv2a_exec_wait()) {
         s_ei_timeouts++;
         return;
     }

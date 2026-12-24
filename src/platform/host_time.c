@@ -146,32 +146,96 @@ int xbox_HostClockUsesTick(void)
 #endif
 }
 
+#ifdef _WIN32
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+/* The calling thread's high-resolution timer, set to go off in `ns`; NULL
+ * where Windows has none. */
+static HANDLE host_timer_set(uint64_t ns)
+{
+    static HOST_THREAD_LOCAL HANDLE timer;
+    static HOST_THREAD_LOCAL int timer_failed;
+    LARGE_INTEGER due;
+
+    if (!timer && !timer_failed) {
+        timer = CreateWaitableTimerExW(NULL, NULL,
+                                       CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                       TIMER_ALL_ACCESS);
+        timer_failed = !timer;
+    }
+    due.QuadPart = -(LONGLONG)((ns + 99u) / 100u);   /* relative, 100 ns */
+    if (!timer || !SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE))
+        return NULL;
+    return timer;
+}
+
+/* Whether Windows itself has CreateWaitableTimerEx (Vista and later). The XP
+ * build links a stand-in (XBOXRECOMP_XP_TARGET) that answers the call above
+ * with an ordinary timer, and that one ends on the system tick. */
+static int host_has_timer_ex(void)
+{
+    static volatile LONG has;           /* 0 not asked, 1 yes, 2 no */
+
+    if (!has) {
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        has = k32 && GetProcAddress(k32, "CreateWaitableTimerExW") ? 1 : 2;
+    }
+    return has == 1;
+}
+
+static DWORD host_ms_up(uint64_t ns)
+{
+    return (DWORD)((ns + 999999u) / 1000000u);
+}
+
+static volatile LONG s_tick_one_ms;
+
+void xbox_HostTickOneMs(void)
+{
+    typedef unsigned (WINAPI *begin_period_fn)(unsigned);
+    static volatile LONG asked;
+    HMODULE winmm;
+    begin_period_fn begin_period;
+
+    if (InterlockedExchange(&asked, 1))
+        return;
+    winmm = LoadLibraryA("winmm.dll");
+    begin_period = winmm ? (begin_period_fn)(void *)GetProcAddress(winmm,
+                                                            "timeBeginPeriod")
+                         : NULL;
+    if (begin_period && begin_period(1) == 0)
+        s_tick_one_ms = 1;
+}
+
+int xbox_HostWaitEventNs(void *event, uint64_t ns)
+{
+    HANDLE hs[2];
+
+    /* With the 1 ms tick the plain wait is on time and one system call. */
+    if (!s_tick_one_ms) {
+        hs[0] = event;
+        hs[1] = host_has_timer_ex() ? host_timer_set(ns) : NULL;
+        if (hs[1])
+            return WaitForMultipleObjects(2, hs, FALSE, INFINITE) == WAIT_OBJECT_0;
+        xbox_HostTickOneMs();
+    }
+    return WaitForSingleObject(event, host_ms_up(ns)) == WAIT_OBJECT_0;
+}
+#endif
+
 void xbox_HostSleepNs(uint64_t ns)
 {
     if (!ns)
         return;
 #ifdef _WIN32
-#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
-#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
-#endif
     {
-        static HOST_THREAD_LOCAL HANDLE timer;
-        static HOST_THREAD_LOCAL int timer_failed;
+        HANDLE timer = host_timer_set(ns);
 
-        if (!timer && !timer_failed) {
-            timer = CreateWaitableTimerExW(NULL, NULL,
-                                           CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                                           TIMER_ALL_ACCESS);
-            timer_failed = !timer;
-        }
-        if (timer) {
-            LARGE_INTEGER due;
-            due.QuadPart = -(LONGLONG)((ns + 99u) / 100u);   /* relative, 100 ns */
-            if (SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE) &&
-                WaitForSingleObject(timer, INFINITE) == WAIT_OBJECT_0)
-                return;
-        }
-        Sleep((DWORD)((ns + 999999u) / 1000000u));
+        if (timer && WaitForSingleObject(timer, INFINITE) == WAIT_OBJECT_0)
+            return;
+        Sleep(host_ms_up(ns));
     }
 #else
     {
@@ -204,8 +268,6 @@ static BOOL CALLBACK timer_wake_init(PINIT_ONCE once, PVOID param, PVOID *ctx)
 
 void xbox_HostTimerSleepNs(uint64_t ns)
 {
-    static HOST_THREAD_LOCAL HANDLE timer;
-    static HOST_THREAD_LOCAL int timer_failed;
     HANDLE hs[2];
 
     InitOnceExecuteOnce(&s_timer_wake_once, timer_wake_init, NULL, NULL);
@@ -213,23 +275,12 @@ void xbox_HostTimerSleepNs(uint64_t ns)
         xbox_HostSleepNs(ns);
         return;
     }
-    if (!timer && !timer_failed) {
-        timer = CreateWaitableTimerExW(NULL, NULL,
-                                       CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                                       TIMER_ALL_ACCESS);
-        timer_failed = !timer;
-    }
-    if (timer) {
-        LARGE_INTEGER due;
-        due.QuadPart = -(LONGLONG)((ns + 99u) / 100u);
-        if (SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) {
-            hs[0] = s_timer_wake;
-            hs[1] = timer;
-            WaitForMultipleObjects(2, hs, FALSE, INFINITE);
-            return;
-        }
-    }
-    WaitForSingleObject(s_timer_wake, (DWORD)((ns + 999999u) / 1000000u));
+    hs[0] = s_timer_wake;
+    hs[1] = host_timer_set(ns);
+    if (hs[1])
+        WaitForMultipleObjects(2, hs, FALSE, INFINITE);
+    else
+        WaitForSingleObject(s_timer_wake, host_ms_up(ns));
 }
 
 void xbox_HostTimerWake(void)
