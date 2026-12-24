@@ -41,7 +41,7 @@ typedef struct {
     const char *low_pc;      /* title-specific preset value, if specified */
     int on;                  /* 1 + the setting it depends on (0: none): listed only
                                 while that one is listed and holds on_value */
-    const char *on_value;
+    const char *on_value;    /* or one of several: "a|b" */
     int before;              /* a title's setting: 1 + the runtime setting it is
                                 listed before (0: under "Game") */
     int ctl;                 /* its label in s_gfx_ctl; its list is the next */
@@ -80,7 +80,7 @@ static PathSetting s_paths[] = {
                         " language='*'\"")
 #endif
 
-enum { S_PRESET, S_API, S_RES, S_ASPECT, S_DISPLAY, S_AA, S_ANISO, S_ATEST, S_SNAP, S_TEXCACHE, S_FPS, S_VSYNC, S_PRECACHE, S_AUDIO,
+enum { S_PRESET, S_API, S_RES, S_ASPECT, S_DISPLAY, S_AA, S_SMOOTH, S_ANISO, S_ATEST, S_TEXCACHE, S_FPS, S_VSYNC, S_PRECACHE, S_AUDIO,
        S_AUDIO_MIX, S_AUDIO_OUTPUT,
        S_LOG_ALL, S_RUN_LOG, S_LOG_GFX, S_LOG_AUDIO, S_LOG_SYS, S_LOG_GAME, S_OVERLAY, S_SPIKES,
        S_INCIDENT, S_SAMPLE, S_AUDIO_HOST, S_DEBUG_WIN, S_PIPELINE, S_PACKET_RUN,
@@ -93,6 +93,8 @@ static const struct { int first; const char *title; } s_sections[] = {
 };
 #define SECTION_COUNT ((int)(sizeof s_sections / sizeof s_sections[0]))
 
+/* A row that not every graphics back end acts on names those that do
+ * (on_value of S_API): the others would leave it without effect. */
 static Setting s_set[S_COUNT] = {
     { "Performance preset", "preset", { "Custom", "Low PC" },
       { "custom", "low_pc" }, 2, 0, NULL },
@@ -107,30 +109,28 @@ static Setting s_set[S_COUNT] = {
     { "Display mode", "display", { "Windowed", "Fullscreen (borderless)" },
       { "windowed", "borderless" }, 2, 0, NULL },
     { "Anti-aliasing", "antialiasing", { "Off", "SSAA 4x (2x2 supersampling)" },
-      { "off", "ssaa2" }, 2, 0, NULL },
+      { "off", "ssaa2" }, 2, 0, NULL, .on = 1 + S_API, .on_value = "d3d11|vk" },
+    /* RECOMP_PRESENT_SMOOTHING (nv2a_vk_smooth.c): of the finished picture,
+     * with anti-aliasing or without. */
+    { "Edge smoothing", "edge_smoothing",
+      { "Off", "FXAA (fastest, slightly softer)", "SMAA (sharper)" },
+      { "off", "fxaa", "smaa" }, 3, 0, NULL, .on = 1 + S_API, .on_value = "vk" },
     { "Anisotropic filtering", "anisotropic", { "Off", "2x", "4x", "8x", "16x" },
-      { "0", "2", "4", "8", "16" }, 5, 0, NULL },
+      { "0", "2", "4", "8", "16" }, 5, 0, NULL, .on = 1 + S_API, .on_value = "d3d11|vk" },
     /* RECOMP_NV2A_D3D11_ATEST_LOD: the mip level of alpha-tested textures
      * (fences, crowds, road markings) per screen pixel, or as coarse as the
      * console's 480-line picture (steadier fine wires, but distant cut-outs
      * look unloaded at high resolutions). */
     { "Cut-out textures", "atest_lod",
       { "Sharp (screen resolution)", "Console (480-line, steadier fences)" },
-      { "screen", "console" }, 2, 0, NULL },
-    /* RECOMP_NV2A_D3D11_QUAD_EDGE: 2D quads (HUD, text) sampled no nearer
-     * their edges than the console's pixel centres; without it a high
-     * resolution filters in the next gauge or glyph of a texture atlas
-     * along the quad's edge (a thin line beside the gauge or text). */
-    { "HUD and text edges", "hud_edges",
-      { "Clean (as on the console)", "Unclamped (may show thin lines)" },
-      { "on", "off" }, 2, 0, NULL },
+      { "screen", "console" }, 2, 0, NULL, .on = 1 + S_API, .on_value = "d3d11" },
     /* RECOMP_NV2A_D3D11_TEX_CACHE (nv2a_d3d11.c): how many textures the
      * renderer keeps on the GPU. A scene with many cars at high detail can
      * use more than 2048; the renderer then makes hundreds again every frame
      * (the [TEX-CACHE] line counts the evictions). More takes video memory. */
     { "Texture cache", "tex_cache",
       { "2048 textures", "4096 textures", "8192 textures (many cars, more video memory)" },
-      { "2048", "4096", "8192" }, 3, 0, NULL },
+      { "2048", "4096", "8192" }, 3, 0, NULL, .on = 1 + S_API, .on_value = "d3d11" },
     /* 30 is the console's pace. Any other entry unlocks the game's time step
      * (FZ_TIME_STEP=measured) and caps the presented frames at that rate
      * (RECOMP_FPS_CAP); Uncapped keeps the old value "unlocked". */
@@ -138,14 +138,16 @@ static Setting s_set[S_COUNT] = {
       { "30 FPS (original)", "60 FPS", "90 FPS", "120 FPS", "144 FPS", "160 FPS", "180 FPS",
         "Uncapped" },
       { "30", "60", "90", "120", "144", "160", "180", "unlocked" }, 8, 0, NULL },
-    { "VSync", "vsync", { "On", "Off" }, { "on", "off" }, 2, 0, NULL },
+    /* OpenGL waits for the vertical blank unless RECOMP_NV2A_GL_VSYNC=0
+     * (nv2a_gl.c says what that costs an old PC); Direct3D 9 never waits. */
+    { "VSync", "vsync", { "On", "Off" }, { "on", "off" }, 2, 0, NULL, .on = 1 + S_API, .on_value = "d3d11|vk" },
     /* RECOMP_SHADER_PRECACHE (nv2a_d3d11.c): at start every shader the disk
      * cache holds is created on the GPU in the background, so an effect seen
      * for the first time in a session (a collision's sparks) does not wait
      * for a file read and the driver's compile mid-race. */
     { "Shader precache", "shader_precache",
       { "On (shaders loaded into GPU memory at start)", "Off (loaded when first used)" },
-      { "on", "off" }, 2, 0, NULL },
+      { "on", "off" }, 2, 0, NULL, .on = 1 + S_API, .on_value = "d3d11" },
     { "Audio effects (DSP)", "audio_dsp", { "Off (plain mix)", "On - reverb (experimental)" },
       { "off", "on" }, 2, 0, NULL },
     /* RECOMP_APU_HWMIX (apu_openal.c, apu_fx_stage.c): with the effects on,
@@ -186,13 +188,14 @@ static Setting s_set[S_COUNT] = {
     { "Game log lines", "log_game",
       { "On (the title's own code)", "Off" }, { "on", "off" }, 2, 0, NULL, PAGE_DIAG, 2 },
     { "Performance overlay", "perf_overlay",
-      { "Off", "On (frame time, VRAM, GPU, CPU, threads)" }, { "off", "on" }, 2, 0, NULL, PAGE_DIAG },
+      { "Off", "On (frame time, VRAM, GPU, CPU, threads)" }, { "off", "on" }, 2, 0, NULL, PAGE_DIAG,
+      .on = 1 + S_API, .on_value = "d3d11" },
     /* Diagnosis: every frame over twice the average goes to the run log
      * with what the renderer did for it, and a [PERF] line of where the
      * frame time went (RECOMP_NV2A_D3D11_SPIKES). */
     { "Frame-time log", "spike_log",
       { "Off", "On (spikes and [PERF] lines in the run log)" }, { "off", "on" }, 2, 0, NULL,
-      PAGE_DIAG, 1 },
+      PAGE_DIAG, 1, .on = 1 + S_API, .on_value = "d3d11" },
     /* RECOMP_INCIDENT (recomp_incident.h): a crash, a stall, a lost GPU
      * device or F10 writes a folder of evidence (minidump, guest threads,
      * GPU targets, the last 30 s of audio) under RECOMP_INCIDENT_DIR. */
@@ -211,11 +214,12 @@ static Setting s_set[S_COUNT] = {
      * the renderer's state. */
     { "Debug window", "debug_window", { "Off", "On" }, { "off", "on" }, 2, 0, NULL, PAGE_DIAG },
     /* RECOMP_PB_PIPELINE (nv2a_pb_exec.c): the pushbuffer is decoded on one
-     * thread and handed to D3D11 on another; "alternate" switches every
+     * thread and handed to the renderer on another (OpenGL and Direct3D 9
+     * turn it off); "alternate" switches every
      * second for an A/B in one run ([PIPE] lines). */
     { "Executor pipeline", "pb_pipeline",
       { "Off", "On (decode and submit on two threads)", "Alternate every second (A/B)" },
-      { "0", "1", "alt" }, 3, 0, NULL, PAGE_DIAG },
+      { "0", "1", "alt" }, 3, 0, NULL, PAGE_DIAG, .on = 1 + S_API, .on_value = "d3d11|vk" },
     { "Batch pushbuffer uploads", "pb_upload_run",
       { "On (faster)", "Off" }, { "1", "0" }, 2, 0, NULL, PAGE_DIAG },
 };
@@ -223,8 +227,8 @@ static Setting s_set[S_COUNT] = {
 /* The settings used for the old-PC graphics and audio path. */
 static const char *const s_low_pc[S_COUNT] = {
     [S_API] = "gl", [S_RES] = "640x480", [S_ASPECT] = "4:3",
-    [S_DISPLAY] = "windowed", [S_AA] = "off", [S_ANISO] = "0",
-    [S_ATEST] = "console", [S_SNAP] = "on", [S_TEXCACHE] = "2048",
+    [S_DISPLAY] = "windowed", [S_AA] = "off", [S_SMOOTH] = "off", [S_ANISO] = "0",
+    [S_ATEST] = "console", [S_TEXCACHE] = "2048",
     [S_FPS] = "unlocked", [S_VSYNC] = "off", [S_PRECACHE] = "off",
     [S_AUDIO] = "off", [S_AUDIO_MIX] = "auto", [S_AUDIO_OUTPUT] = "waveout",
     [S_LOG_ALL] = "on", [S_RUN_LOG] = "off", [S_LOG_GFX] = "off",
@@ -307,6 +311,21 @@ int recomp_launcher_place_title_setting(const char *key, const char *before_key)
     return 1;
 }
 
+/* Whether `value` is one of "a|b|c". */
+static int one_of(const char *list, const char *value)
+{
+    const size_t n = strlen(value);
+
+    while (list) {
+        if (!strncmp(list, value, n) && (list[n] == '|' || !list[n]))
+            return 1;
+        list = strchr(list, '|');
+        if (list)
+            list++;
+    }
+    return 0;
+}
+
 int recomp_launcher_show_only_with(const char *key, const char *on_key, const char *value)
 {
     int i = find_setting(key, S_COUNT, ALL_COUNT), on = find_setting(on_key, S_COUNT, ALL_COUNT), k;
@@ -320,7 +339,7 @@ int recomp_launcher_show_only_with(const char *key, const char *on_key, const ch
         return 0;
     o = setting_at(on);
     for (k = 0; k < o->count; k++)
-        if (!strcmp(o->values[k], value))
+        if (one_of(value, o->values[k]))
             break;
     if (o->count && k == o->count)          /* a list filled at run has none yet */
         return 0;
@@ -349,7 +368,7 @@ static int setting_listed(int i)
         i = s->on - 1;
         sel = setting_sel(i);
         if (sel < 0 || sel >= setting_at(i)->count
-            || strcmp(setting_at(i)->values[sel], s->on_value))
+            || !one_of(s->on_value, setting_at(i)->values[sel]))
             return 0;
     }
     return 1;                              /* they depend on each other: shown */
@@ -587,8 +606,7 @@ static void load(void)
                 e = *e == '1' ? "16:9" : "4:3";
             if (i == S_INCIDENT && (e = getenv("RECOMP_INCIDENT")) != NULL)
                 e = *e == '0' ? "off" : "on";
-            if (i == S_SNAP && (e = getenv("RECOMP_NV2A_D3D11_QUAD_EDGE")) != NULL)
-                e = *e == '0' ? "off" : "on";
+            if (i == S_SMOOTH) e = getenv("RECOMP_PRESENT_SMOOTHING");
             if (i == S_TEXCACHE && (e = getenv("RECOMP_NV2A_D3D11_TEX_CACHE")) != NULL)
                 e = atoi(e) >= 8192 ? "8192" : atoi(e) >= 4096 ? "4096" : "2048";
             if (i == S_ATEST && (e = getenv("RECOMP_NV2A_D3D11_ATEST_LOD")) != NULL)
@@ -808,9 +826,9 @@ static void apply(void)
     _putenv_s("RECOMP_WIDESCREEN", s_set[S_ASPECT].sel == 1 ? "1" : "0");
     _putenv_s("RECOMP_FULLSCREEN", s_set[S_DISPLAY].sel == 1 ? "1" : "0");
     _putenv_s("RECOMP_NV2A_D3D11_SSAA", s_set[S_AA].sel == 1 ? "2" : "1");
+    _putenv_s("RECOMP_PRESENT_SMOOTHING", s_set[S_SMOOTH].values[s_set[S_SMOOTH].sel]);
     _putenv_s("RECOMP_NV2A_D3D11_ANISO", s_set[S_ANISO].values[s_set[S_ANISO].sel]);
     _putenv_s("RECOMP_NV2A_D3D11_ATEST_LOD", s_set[S_ATEST].values[s_set[S_ATEST].sel]);
-    _putenv_s("RECOMP_NV2A_D3D11_QUAD_EDGE", s_set[S_SNAP].sel == 0 ? "1" : "0");
     _putenv_s("RECOMP_NV2A_D3D11_TEX_CACHE", s_set[S_TEXCACHE].values[s_set[S_TEXCACHE].sel]);
     _putenv_s("RECOMP_NV2A_D3D11_VSYNC", s_set[S_VSYNC].sel == 0 ? "1" : "0");
     _putenv_s("RECOMP_SHADER_PRECACHE", s_set[S_PRECACHE].sel == 0 ? "1" : "0");
@@ -848,6 +866,8 @@ static void apply(void)
                     s_tset[i].values[s_tset[i].sel], s_tset_env[i]);
         }
     }
+    if (!strcmp(s_set[S_API].values[s_set[S_API].sel], "vk"))
+        fprintf(stderr, "  [LAUNCHER] edge smoothing %s\n", s_set[S_SMOOTH].values[s_set[S_SMOOTH].sel]);
     fprintf(stderr, "  [LAUNCHER] %s %s %s, %s, AA %s, anisotropic %s, %s, vsync %s (%s)\n",
             s_set[S_API].values[s_set[S_API].sel], res, s_set[S_ASPECT].values[s_set[S_ASPECT].sel],
             s_set[S_DISPLAY].values[s_set[S_DISPLAY].sel], s_set[S_AA].values[s_set[S_AA].sel],

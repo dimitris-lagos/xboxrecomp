@@ -291,6 +291,7 @@ static void host_flip(const Nv2aGpuSurface *front)
             p.aa_sy = 1;
         }
     }
+    frame_cap_wait();
     s_vk->flip(&p);
     frame_times_flip();
 }

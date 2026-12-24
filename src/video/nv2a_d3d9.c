@@ -2168,6 +2168,7 @@ static void d3d9_dump_target(const D3D9TargetEntry *t, uint32_t flip)
 
 static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
 {
+    frame_cap_wait();
     frame_times_flip();
     s_flip_count++;
     s_frame_no++;

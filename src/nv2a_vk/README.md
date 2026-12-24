@@ -49,6 +49,7 @@ The runtime's own variables are used where the renderer's are not set:
 | `RECOMP_NV2A_D3D11_ANISO` | `RECOMP_NV2A_VK_ANISO` | |
 | `RECOMP_NV2A_D3D11_VSYNC=0` | `RECOMP_PRESENT_VSYNC` | `immediate`, else `fifo` |
 | `RECOMP_WIDESCREEN=1` | `RECOMP_NV2A_VK_ASPECT` | `16:9`, else `4:3` |
+| | `RECOMP_PRESENT_SMOOTHING` | `off`, `fxaa` or `smaa`: the settings window's "Edge smoothing" |
 
 `RECOMP_NV2A_VK_STATS=1` logs what it drew and dropped.
 

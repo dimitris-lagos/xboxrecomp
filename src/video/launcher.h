@@ -43,10 +43,11 @@ int recomp_launcher_add_title_setting(const char *label, const char *key, const 
 int recomp_launcher_place_title_setting(const char *key, const char *before_key);
 
 /* List a setting (the title's or the runtime's, by its ini key) only while
- * the setting on_key has this value and is listed itself. For settings that
+ * the setting on_key has this value, or one of several ("d3d11|vk"), and is
+ * listed itself. For settings that
  * do nothing otherwise: the page closes up over the row, and the choice is
  * kept and saved. One condition per setting; a second call replaces the
- * first. Returns 0 if a key or the value is unknown. */
+ * first. Returns 0 if a key is unknown, or every value. */
 int recomp_launcher_show_only_with(const char *key, const char *on_key, const char *value);
 
 /* Override a registered title setting's value in the Low PC preset.

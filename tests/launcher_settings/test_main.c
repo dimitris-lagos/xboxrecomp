@@ -146,6 +146,43 @@ static void api_list(void)
 #endif
 }
 
+/* Each back end's rows: only what it acts on (the RECOMP_* variables its own
+ * source reads). What the title and the window do is there with all of them. */
+static void backend_rows(void)
+{
+    static const struct { const char *api, *image, *timing, *diag, *tests; } of[] = {
+        { "d3d11", "antialiasing anisotropic atest_lod tex_cache ", "framerate vsync shader_precache ",
+          "perf_overlay spike_log ", "pb_pipeline pb_upload_run " },
+        { "vk", "antialiasing edge_smoothing anisotropic ", "framerate vsync ", "",
+          "pb_pipeline pb_upload_run " },
+        { "gl", "", "framerate ", "", "pb_upload_run " },
+        { "d3d9", "", "framerate ", "", "pb_upload_run " },
+    };
+    char want[256];
+    int i, k;
+
+    fill_backends(1, 1);
+    for (i = 0; i < 4; i++) {
+        for (k = 0; k < s_set[S_API].count && strcmp(s_set[S_API].values[k], of[i].api); k++)
+            ;
+        if (k == s_set[S_API].count)
+            continue;                               /* not in this build */
+        s_set[S_API].sel = k;
+        CHECK(!strcmp(section_text(page_text(PAGE_VIDEO, 0), "# Display"),
+                      "api resolution aspect display "));
+        CHECK(!strcmp(section_text(page_text(PAGE_VIDEO, 0), "# Image quality"), of[i].image));
+        CHECK(!strcmp(section_text(page_text(PAGE_VIDEO, 0), "# Timing"), of[i].timing));
+        snprintf(want, sizeof want, "log_all run_log log_graphics log_audio log_system log_game "
+                 "%sincidents sampler audio_host debug_window ", of[i].diag);
+        CHECK(!strcmp(section_text(page_text(PAGE_DIAG, 0), "# Logging and profiling"), want));
+        CHECK(!strcmp(section_text(page_text(PAGE_DIAG, 0), "# Experiments"), of[i].tests));
+    }
+    s_set[S_API].sel = 0;
+
+    CHECK(one_of("a|bc", "a") && one_of("a|bc", "bc"));
+    CHECK(!one_of("a|bc", "b") && !one_of("a|bc", "c") && !one_of("ab", "a"));
+}
+
 int main(void)
 {
     static const char *const names[] = { "First", "Second" };
@@ -154,6 +191,7 @@ int main(void)
 
     setvbuf(stdout, NULL, _IONBF, 0);
     api_list();
+    backend_rows();
 
     /* The runtime alone: the effects' engine only with the effects on. */
     choose("audio_dsp", "off");
@@ -179,6 +217,7 @@ int main(void)
     CHECK(recomp_launcher_show_only_with("audio_host", "engine", "0"));
     CHECK(!recomp_launcher_place_title_setting("engine", "nothing"));
     CHECK(!recomp_launcher_place_title_setting("audio_dsp", "audio_output"));    /* not the title's */
+    CHECK(recomp_launcher_show_only_with("effects", "engine", "2|1"));
     CHECK(!recomp_launcher_show_only_with("effects", "engine", "2"));
     CHECK(!recomp_launcher_show_only_with("effects", "effects", "1"));
     CHECK(!recomp_launcher_show_only_with("nothing", "engine", "1"));
