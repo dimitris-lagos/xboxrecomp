@@ -76,6 +76,17 @@ Derived algorithms — credited, independently implemented
   label.
 
 
+MIT — sound chip and immediate vertices
+---------------------------------------
+
+  src/apu/, src/kernel/nv2a_pb_exec.c
+                          parts of the voice queue, resampling and immediate
+                          vertices, from
+                          https://github.com/recomplicated/xboxrecomp at
+                          3edebb760357, a fork of this project under the same MIT
+                          licence
+
+
 Reference material (no code taken)
 -----------------------------------
 
