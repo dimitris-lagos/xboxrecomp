@@ -107,6 +107,9 @@ The executor is itself opt-in: set `RECOMP_PB_EXEC=1` to execute the pushbuffer.
 | `RECOMP_TEX_ANISO=8\|16` | off | Anisotropic filtering on the CPU rasteriser; implies `RECOMP_TEX_BILINEAR`. Slower. | `nv2a_pb_exec.c` |
 | `RECOMP_STRIP_ALT_WINDING` | off | Odd triangles of a strip keep the strip's winding, as on hardware. | `nv2a_pb_exec.c` |
 | `RECOMP_PB_CONST_FAST=0` | on | Sends every `SET_TRANSFORM_CONSTANT` word through the general dispatcher. | `nv2a_pb_exec.c` |
+| `RECOMP_PB_IMM_COMPACT=0` | on | Immediate vertices carry all sixteen attributes, not only those the title wrote. | `nv2a_pb_exec.c` |
+| `RECOMP_PB_CAPTURE=<folder>` | off | When a file `now` appears in the folder, the next frames are kept there as the executor got them, to be played again without the title. They hold the title's data. | `nv2a_pb_capture.h` |
+| `RECOMP_PB_CAPTURE_FRAMES=N` | 2 | How many frames one capture holds. | `nv2a_pb_capture.h` |
 | `RECOMP_RASTER_TEST` | off | Bring-up aid: draws a magenta triangle after every clear, to prove the rasteriser and presenter work. | `nv2a_pb_exec.c` |
 | `RECOMP_FFP_TRACE` | off | Matrix and first vertices of the first fixed-function batches. | `nv2a_pb_exec.c` |
 | `RECOMP_VSH_TRACE=N` | 0 | Prints N vertex-program batches. | `nv2a_pb_exec.c` |

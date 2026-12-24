@@ -229,6 +229,95 @@ static void test_index_packets(void)
     nv2a_gpu_backend_register(NULL);
 }
 
+/* Immediate vertices: every vertex reaches a GPU back end with the value each
+ * attribute had when it was emitted, laid out per vertex or as the batch's
+ * current value; packets taken whole and word by word alike. */
+static float s_imm_now[16][4], s_imm_want[64][16][4];
+static uint32_t s_imm_n, s_imm_stride;
+
+static void check_imm(const Nv2aGpuSurface *surf, const Nv2aGpuDraw *d)
+{
+    uint32_t v, a;
+    (void)surf;
+    s_gpu_draws++;
+    s_imm_stride = d->attr[0].stride;
+    CHECK(d->index_count == s_imm_n && d->vertex_count == s_imm_n);
+    for (v = 0; v < s_imm_n; v++)
+        for (a = 0; a < 16; a++) {
+            const float *got = d->attr[a].data
+                ? (const float *)(d->attr[a].data + v * d->attr[a].stride) : d->attr[a].current;
+            CHECK(!memcmp(got, s_imm_want[v][a], 16));
+        }
+    for (a = 0; a < 16; a++)            /* what decides lighting, colour and texturing */
+        if (a == 0 || a == 2 || a == 3 || a == 9)
+            CHECK(d->attr[a].data != NULL);
+}
+
+static void imm_packet(uint32_t method, const uint32_t *p, uint32_t n, int whole)
+{
+    extern uint32_t nv2a_pb_exec_fast_run(uint32_t, uint32_t, const uint32_t *, uint32_t);
+    uint32_t i;
+    if (whole && n > 1)
+        CHECK(nv2a_pb_exec_fast_run(method, 4, p, n) == n);
+    else
+        for (i = 0; i < n; i++)
+            m(method + 4 * i, p[i]);
+}
+
+static void imm_4f(uint32_t a, float x, int whole)
+{
+    uint32_t p[4], i;
+    for (i = 0; i < 4; i++) { s_imm_now[a][i] = x + i; p[i] = f2u(x + i); }
+    imm_packet(0x1A00 + 16 * a, p, 4, whole);
+}
+
+static void test_immediate(void)
+{
+    static const Nv2aGpuBackend gpu = { NULL, check_imm, NULL };
+    int whole, round, i;
+    uint32_t a, p[4], draws;
+
+    nv2a_gpu_backend_register(&gpu);
+    m(0x1E94, 2);
+    for (whole = 0; whole < 2; whole++) {
+        for (a = 0; a < 16; a++)
+            imm_4f(a, 100.0f * a + whole, 0);       /* standing values, before BEGIN */
+        for (round = 0; round < 2; round++) {
+            draws = s_gpu_draws;
+            m(0x17FC, 5);
+            s_imm_n = 0;
+            for (i = 0; i < 12; i++) {
+                float x = (float)(i * 7 + round);
+                imm_4f(3, x, whole);
+                p[0] = f2u(x); p[1] = f2u(-x);                      /* DATA2F */
+                s_imm_now[9][0] = x; s_imm_now[9][1] = -x;
+                s_imm_now[9][2] = 0; s_imm_now[9][3] = 1;
+                imm_packet(0x1880 + 8 * 9, p, 2, whole);
+                p[0] = 0xFFFE0003u + i; p[1] = 0x00058000u;         /* DATA4S */
+                s_imm_now[11][0] = (float)(3 + i); s_imm_now[11][1] = -2;
+                s_imm_now[11][2] = -32768; s_imm_now[11][3] = 5;
+                imm_packet(0x1980 + 8 * 11, p, 2, whole);
+                p[0] = 0x80FF0001u;                                 /* DATA4UB */
+                s_imm_now[4][0] = 1 / 255.0f; s_imm_now[4][1] = 0;
+                s_imm_now[4][2] = 1; s_imm_now[4][3] = 128 / 255.0f;
+                imm_packet(0x1940 + 4 * 4, p, 1, whole);
+                if (round && i == 5)            /* first written after five vertices */
+                    imm_4f(13, 900.0f + whole, whole);
+                p[0] = f2u(x); p[1] = f2u(2 * x); p[2] = f2u(3);    /* VERTEX3F */
+                s_imm_now[0][0] = x; s_imm_now[0][1] = 2 * x;
+                s_imm_now[0][2] = 3; s_imm_now[0][3] = 1;
+                memcpy(s_imm_want[s_imm_n++], s_imm_now, sizeof s_imm_now);
+                imm_packet(0x1500, p, 3, whole);
+            }
+            m(0x17FC, 0);
+            CHECK(s_gpu_draws == draws + 1);
+            /* position, normal, diffuse, 4, texture coordinate 0, 11 (and 13) */
+            CHECK(s_imm_stride == 16u * (6 + round));
+        }
+    }
+    nv2a_gpu_backend_register(NULL);
+}
+
 int main(void)
 {
     g_xbox_mem_offset = xbox_GetMemoryOffset();
@@ -676,6 +765,7 @@ int main(void)
 
     test_index_ranges();
     test_index_packets();
+    test_immediate();
 
     if (!s_fail)
         printf("nv2a fixed-function path through a back end: ok\n");
