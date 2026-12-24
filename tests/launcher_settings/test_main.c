@@ -6,6 +6,7 @@
  */
 #include "../../src/video/launcher_win32.c"
 #include "nv2a_d3d9.h"
+#include "../../src/nv2a_vk/host/nv2a_vk_host.h"
 #include "nv2a_gl.h"
 
 /* The Controller tab and the log are not part of this. */
@@ -85,10 +86,21 @@ static void choose(const char *key, const char *value)
     CHECK(!"no such value");
 }
 
+/* The list's values for a host with and without the two libraries. */
+static const char *apis(int have_d3d11, int have_vulkan)
+{
+    static char v[64];
+    int i;
+
+    fill_backends(have_d3d11, have_vulkan);
+    for (v[0] = 0, i = 0; i < s_set[S_API].count; i++)
+        strcat(strcat(v, s_set[S_API].values[i]), " ");
+    return v;
+}
+
 static void api_list(void)
 {
-    char v[64] = "";
-    int i;
+    char v[64];
 
 #if defined(XBOXRECOMP_NV2A_GL) && defined(XBOXRECOMP_NV2A_D3D9)
     const char *with = "d3d11 gl d3d9 ", *without = "gl d3d9 ";
@@ -99,14 +111,16 @@ static void api_list(void)
 #else
     const char *with = "d3d11 ", *without = "d3d11 ";      /* never an empty list */
 #endif
-    fill_backends(0);
-    for (i = 0; i < s_set[S_API].count; i++)
-        strcat(strcat(v, s_set[S_API].values[i]), " ");
-    CHECK(!strcmp(v, without));
-    fill_backends(1);
-    for (v[0] = 0, i = 0; i < s_set[S_API].count; i++)
-        strcat(strcat(v, s_set[S_API].values[i]), " ");
-    CHECK(!strcmp(v, with));
+    CHECK(!strcmp(apis(0, 0), without));
+    CHECK(!strcmp(apis(1, 0), with));
+
+    /* Vulkan: after Direct3D 11, in a build and on a host that have it. */
+#if defined(XBOXRECOMP_NV2A_VK)
+    snprintf(v, sizeof v, "d3d11 vk %s", with + strlen("d3d11 "));
+#else
+    snprintf(v, sizeof v, "%s", with);
+#endif
+    CHECK(!strcmp(apis(1, 1), v));
 
     /* The Low PC preset asks for OpenGL and keeps the choice without it. */
     s_set[S_API].sel = 0;
@@ -125,6 +139,10 @@ static void api_list(void)
 #if !defined(XBOXRECOMP_NV2A_D3D9)
     _putenv_s("RECOMP_NV2A_BACKEND", "d3d9");
     CHECK(!nv2a_d3d9_install_from_env() && !nv2a_d3d9_presenting());
+#endif
+#if !defined(XBOXRECOMP_NV2A_VK)
+    _putenv_s("RECOMP_NV2A_BACKEND", "vk");
+    CHECK(!nv2a_vk_install_from_env() && !nv2a_vk_presenting());
 #endif
 }
 

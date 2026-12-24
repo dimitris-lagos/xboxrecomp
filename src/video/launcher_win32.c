@@ -266,17 +266,23 @@ static const struct { const char *name, *value; } s_backends[] = {
 /* The Graphics API list: what is built in and can start here. Its first entry
  * is the default, and stands in for a saved choice that is not listed: without
  * Direct3D 11 (Windows XP) that is OpenGL. */
-static void fill_backends(int have_d3d11)
+static void fill_backends(int have_d3d11, int have_vulkan)
 {
     Setting *s = &s_set[S_API];
     int i;
 
     s->count = 0;
     for (i = 0; i < BACKEND_COUNT; i++) {
-        if (!have_d3d11 && BACKEND_COUNT > 1 && !strcmp(s_backends[i].value, "d3d11"))
+        if (!have_d3d11 && !strcmp(s_backends[i].value, "d3d11"))
+            continue;
+        if (!have_vulkan && !strcmp(s_backends[i].value, "vk"))
             continue;
         s->names[s->count] = s_backends[i].name;
         s->values[s->count++] = s_backends[i].value;
+    }
+    if (!s->count) {                        /* never an empty list */
+        s->names[0] = s_backends[0].name;
+        s->values[s->count++] = s_backends[0].value;
     }
 }
 
@@ -1510,7 +1516,7 @@ static int show(const char *title)
 int recomp_launcher_run(const char *title)
 {
     const char *skip = getenv("RECOMP_LAUNCHER");
-    HMODULE d3d11;
+    HMODULE d3d11, vulkan;
 
     if (skip && *skip == '0') {
         /* Scripts and tests set the variables themselves (RECOMP_RUN_LOG=1
@@ -1524,7 +1530,10 @@ int recomp_launcher_run(const char *title)
     ini_path();
     fill_resolutions();
     d3d11 = LoadLibraryA("d3d11.dll");
-    fill_backends(d3d11 != NULL);
+    vulkan = LoadLibraryA("vulkan-1.dll");      /* the graphics driver installs it */
+    fill_backends(d3d11 != NULL, vulkan != NULL);
+    if (vulkan)
+        FreeLibrary(vulkan);
     load();
     if (d3d11)
         FreeLibrary(d3d11);

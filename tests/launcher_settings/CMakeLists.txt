@@ -3,7 +3,7 @@ project(launcher_settings_regression C)
 # The settings window's rows (src/video/launcher_win32.c, compiled into the
 # test): a title's settings placed in the runtime's sections, rows listed only
 # with another choice, and the Graphics API list of builds with and without
-# the OpenGL and Direct3D 9 back ends. No window opens.
+# the Vulkan, OpenGL and Direct3D 9 back ends. No window opens.
 if(NOT WIN32)
     message(FATAL_ERROR "launcher_settings needs Windows")
 endif()
@@ -21,7 +21,10 @@ function(launcher_settings_test name)
     endif()
     add_test(NAME ${name} COMMAND ${name})
 endfunction()
-launcher_settings_test(launcher_settings_all XBOXRECOMP_NV2A_GL=1 XBOXRECOMP_NV2A_D3D9=1)
+launcher_settings_test(launcher_settings_all XBOXRECOMP_NV2A_VK=1 XBOXRECOMP_NV2A_GL=1
+                       XBOXRECOMP_NV2A_D3D9=1)
+launcher_settings_test(launcher_settings_vk XBOXRECOMP_NV2A_VK=1)
+launcher_settings_test(launcher_settings_old_gpus XBOXRECOMP_NV2A_GL=1 XBOXRECOMP_NV2A_D3D9=1)
 launcher_settings_test(launcher_settings_gl XBOXRECOMP_NV2A_GL=1)
 launcher_settings_test(launcher_settings_d3d9 XBOXRECOMP_NV2A_D3D9=1)
 launcher_settings_test(launcher_settings_d3d11)
