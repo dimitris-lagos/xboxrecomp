@@ -55,6 +55,7 @@
 #define NV_PAPU_SECTL                                    0x00002000
 #   define NV_PAPU_SECTL_XCNTMODE                           0x00000018
 #       define NV_PAPU_SECTL_XCNTMODE_OFF                       0
+#       define NV_PAPU_SECTL_XCNTMODE_ON                        (1 << 3)
 #define NV_PAPU_SSL                                      0x00002008
 #define NV_PAPU_XGSCNT                                   0x0000200C
 #define NV_PAPU_VPVADDR                                  0x0000202C
@@ -139,6 +140,12 @@
 #   define NV1BA0_PIO_VOICE_ON_HANDLE                       0x0000FFFF
 #   define NV1BA0_PIO_VOICE_ON_ENVF                         0x0F000000
 #   define NV1BA0_PIO_VOICE_ON_ENVA                         0xF0000000
+/* SYNC (argument 2): the first notifier at FENADDR says done once the methods
+ * before it have run. LIST_PROCESSING: 0 switches SECTL's XCNTMODE off, which
+ * stops the voice lists from being walked, 1 sets them going again. */
+#define NV1BA0_PIO_SYNC                                  0x00000104
+#   define NV1BA0_PIO_SYNC_NOTIFY                           2
+#define NV1BA0_PIO_LIST_PROCESSING                       0x0000010C
 #define NV1BA0_PIO_VOICE_OFF                             0x00000128
 #   define NV1BA0_PIO_VOICE_OFF_HANDLE                      0x0000FFFF
 #define NV1BA0_PIO_VOICE_RELEASE                           0x0000012C

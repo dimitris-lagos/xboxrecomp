@@ -6,7 +6,8 @@
  * as one). Each frame of the frame thread is one mcpx_apu_seq_tick: the
  * counter must advance by every frame's samples, the tick must fire once per
  * SSL samples, and neither may pull the other back. A write of XGSCNT
- * restarts both. */
+ * restarts both. The tick is off unless RECOMP_APU_SSL_TICK=1, which this
+ * test sets: DirectSound answers it by restarting the DSPs. */
 #include "apu_state.h"
 #include "apu.h"
 #include "apu_regs.h"
@@ -52,6 +53,11 @@ int main(void)
     qemu_cond_init(&d->cond);
     qemu_cond_init(&d->idle_cond);
     printf("apu_seq: running\n");
+#if defined(_WIN32)
+    _putenv("RECOMP_APU_SSL_TICK=1");
+#else
+    setenv("RECOMP_APU_SSL_TICK", "1", 1);
+#endif
 
     /* DirectSound's order: the counter reset, SSL, then the sequencer on.
      * SECTL is set directly so no frame thread starts beside the test. */
@@ -83,9 +89,11 @@ int main(void)
     ticks = run(d, 1);
     CHECK("the tick at SSL samples after the reset", ticks == 1);
 
-    /* 4. The sequencer off: no tick. */
+    /* 4. The sequencer off: no tick, and the counter stands still. */
     d->regs[NV_PAPU_SECTL] = 0;
+    last = xgscnt(d);
     ticks = run(d, 200);
+    CHECK("XGSCNT stands still with the sequencer off", xgscnt(d) == last);
     CHECK("no SSL tick with the sequencer off", ticks == 0);
 
     printf(failures ? "apu_seq: %d failure(s)\n" : "apu_seq: all passed\n", failures);

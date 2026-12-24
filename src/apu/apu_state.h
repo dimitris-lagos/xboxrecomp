@@ -187,7 +187,7 @@ static inline void setup_svf(sv_filter *sv, float fc, float q, int t) {
 static inline float run_svf(sv_filter *sv, float in) {
     float out;
     for (int i = 0; i < F_R; i++) {
-        sv->h = flush_to_zero(in - sv->l - sv->q * sv->b);
+        sv->h = flush_to_zero(fminf(fmaxf(in - sv->l - sv->q * sv->b, -1.0f), 1.0f));
         sv->b = sv->b + sv->f * sv->h;
         sv->l = flush_to_zero(sv->l + sv->f * sv->b);
         sv->n = sv->l + sv->h;
@@ -410,10 +410,10 @@ typedef struct MCPXAPUVoiceFilter {
     uint16_t voice;
     float resample_buf[NUM_SAMPLES_PER_FRAME * 2];
     SRC_STATE *resampler;
-    /* Linear-interpolation resampler state (voice_resample): the two source
-     * samples the output sits between, the output's position in [0,1)
-     * between them, and whether they have been fetched yet. */
-    float rs_last[2], rs_next[2], rs_pos;
+    /* Resampler state (voice_resample): the source samples at nodes -3..4
+     * around the output (by channel), the output's position past node 0, and
+     * whether the voice has started (until then the history is silence). */
+    float rs_hist[2][8], rs_pos;
     int   rs_have;
     sv_filter svf[2];
     float peq_s1, peq_s2;   /* the parametric EQ band's state (mono 2D voices) */
@@ -463,6 +463,9 @@ typedef struct MCPXAPUVPState {
     volatile uint8_t voice_locked[MCPX_HW_MAX_VOICES];
     volatile LONG voice_spin[MCPX_HW_MAX_VOICES];   /* see voice_spin_lock */
     uint16_t idle_trap_last;   /* the idle voice trapped last; see mcpx_apu_vp_frame */
+    volatile uint8_t voice_starting[MCPX_HW_MAX_VOICES]; /* inside VOICE_ON */
+    volatile LONG walking;      /* the frame thread is in the voice lists;
+                                   written under s_fe_lock (apu_vp.c) */
 
     struct {
         int current_entry;
@@ -579,10 +582,20 @@ struct MCPXAPUState {
 void mcpx_apu_seq_tick(MCPXAPUState *d);
 
 /* VP functions */
+/* The sequencer runs: SECTL's XCNTMODE is not off. */
+static inline bool mcpx_apu_seq_on(MCPXAPUState *d)
+{
+    return (*(volatile uint32_t *)&d->regs[NV_PAPU_SECTL] & NV_PAPU_SECTL_XCNTMODE)
+           != NV_PAPU_SECTL_XCNTMODE_OFF;
+}
+
 void mcpx_apu_vp_init(MCPXAPUState *d);
 void mcpx_apu_vp_finalize(MCPXAPUState *d);
-void mcpx_apu_vp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME]);
+/* False, with nothing done, while the sequencer is off. */
+bool mcpx_apu_vp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME]);
 void mcpx_apu_vp_reset(MCPXAPUState *d);
+/* FECTL was written: runs the methods queued while the front end was trapped. */
+void mcpx_apu_fe_resumed(MCPXAPUState *d);
 
 /* DSP functions (stubbed) */
 void mcpx_apu_dsp_init(MCPXAPUState *d);

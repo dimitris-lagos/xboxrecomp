@@ -171,7 +171,8 @@ static float vp_rate(uint16_t v, float x)
     float r;
     if (s_vp_fast > 0 && have[v] && last_x[v] == x)
         return last_r[v];
-    r = 1.0f / powf(2.0f, x / 4096.0f);
+    /* A console's voice plays at most 3.8125 source samples per output. */
+    r = 1.0f / fminf(powf(2.0f, x / 4096.0f), 3.8125f);
     last_x[v] = x;
     last_r[v] = r;
     have[v] = 1;
@@ -207,7 +208,7 @@ static void vp_lowpass(sv_filter *sv, float samples[][2], int ch)
     for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
         float in = samples[i][ch];
         for (int r = 0; r < F_R; r++) {
-            h = vp_flush(in - l - q * b);
+            h = vp_flush(fminf(fmaxf(in - l - q * b, -1.0f), 1.0f));
             b = b + f * h;
             l = vp_flush(l + f * b);
             in = l;
@@ -405,6 +406,9 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         bool locked = is_voice_locked(d, (uint16_t)selected_handle);
         if (!locked) voice_lock(d, (uint16_t)selected_handle, true);
 
+        /* Listed below, active only at the end: no idle voice meanwhile. */
+        if (selected_handle < MCPX_HW_MAX_VOICES)
+            d->vp.voice_starting[selected_handle] = 1;
         list = GET_MASK(d->regs[NV_PAPU_FEAV], NV_PAPU_FEAV_LST);
         if (list != NV1BA0_PIO_SET_ANTECEDENT_VOICE_LIST_INHERIT) {
             unsigned int top_reg = voice_list_regs[list - 1].top;
@@ -479,6 +483,8 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         voice_reset_filters(d, (uint16_t)selected_handle);
         voice_set_mask(d, (uint16_t)selected_handle, NV_PAVS_VOICE_PAR_STATE,
                        NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE, 1);
+        if (selected_handle < MCPX_HW_MAX_VOICES)
+            d->vp.voice_starting[selected_handle] = 0;
 
         if (!locked) voice_lock(d, (uint16_t)selected_handle, false);
         break;
@@ -510,6 +516,28 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         if (!locked) voice_lock(d, (uint16_t)selected_handle, false);
         break;
     }
+
+    case NV1BA0_PIO_SYNC:
+        /* DirectSound polls this status after it pauses the lists. */
+        if (argument == NV1BA0_PIO_SYNC_NOTIFY)
+            stb_phys(address_space_memory, d->regs[NV_PAPU_FENADDR] + 15,
+                     NV1BA0_NOTIFICATION_STATUS_DONE_SUCCESS);
+        break;
+
+    case NV1BA0_PIO_LIST_PROCESSING:
+        /* DirectSound takes a voice out of a list by itself between a pause
+         * and a resume. The pause is the sequencer's own switch (SECTL goes
+         * from 0x0F to 0x07), and any XCNTMODE written on ends it. */
+        if (argument == 1) {
+            if (!mcpx_apu_seq_on(d))
+                qatomic_or(&d->regs[NV_PAPU_SECTL], NV_PAPU_SECTL_XCNTMODE_ON);
+        } else if (argument == 0) {
+            static unsigned pauses;
+            qatomic_and(&d->regs[NV_PAPU_SECTL], ~NV_PAPU_SECTL_XCNTMODE);
+            if ((++pauses & (pauses - 1)) == 0)
+                fprintf(stderr, "[APU] the title paused its voice lists (%u)\n", pauses);
+        }
+        break;
 
     case NV1BA0_PIO_VOICE_OFF:
         voice_off(d, (uint16_t)(argument & NV1BA0_PIO_VOICE_OFF_HANDLE));
@@ -785,17 +813,42 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
  * VP MMIO read/write (exposed to apu_core.c)
  * ============================================================ */
 
-uint64_t mcpx_apu_vp_read(void *opaque, hwaddr addr, unsigned int size)
-{
-    (void)opaque; (void)size;
+/* The front end's method queue while it is trapped.
+ *
+ * On an idle voice the front end traps (SE2FE_IDLE_VOICE) and DirectSound's
+ * interrupt routine takes the voice out of its list -- reading the list top
+ * or the voice before it and writing the link past it -- then resumes the
+ * front end through FECTL. The hardware runs no method meanwhile: the
+ * title's methods wait in the PIO FIFO. Here they ran at once, on the
+ * title's own thread, beside the routine on another host thread (the
+ * console had one CPU, so the two never overlapped there). A VOICE_ON that
+ * put a new voice at the top of a list between the routine's read of the
+ * top and its write lost the voice: active, in no list, never played. JSRF
+ * lost its level music that way: the BGM's ADX stream voice dropped out,
+ * the decoder stopped, and after five seconds ADX's stall watchdog closed
+ * the stream for good. So while trapped the methods queue, and resuming the
+ * front end runs them in order. s_fe_lock makes "trapped? run : queue"
+ * one step against the trap being set and the queue being drained. */
+#define FE_QUEUE_MAX 4096
+static SRWLOCK  s_fe_lock = SRWLOCK_INIT;
+static uint32_t s_feq[FE_QUEUE_MAX][2];
+static int      s_feq_n;
+static unsigned s_feq_total, s_feq_peak;
 
-    switch (addr) {
-    case NV1BA0_PIO_FREE:
-        return 0x80; /* Always pretend queue is empty */
-    default:
-        break;
-    }
-    return 0;
+static bool fe_trapped(MCPXAPUState *d)
+{
+    return (*(volatile uint32_t *)&d->regs[NV_PAPU_FECTL] & NV_PAPU_FECTL_FEMETHMODE)
+           == NV_PAPU_FECTL_FEMETHMODE_TRAPPED;
+}
+
+/* Run the queued methods, in order. Call with s_fe_lock held. */
+static void fe_drain(MCPXAPUState *d)
+{
+    int i;
+
+    for (i = 0; i < s_feq_n; i++)
+        fe_method(d, s_feq[i][0], s_feq[i][1]);
+    s_feq_n = 0;
 }
 
 void mcpx_apu_vp_write(void *opaque, hwaddr addr, uint64_t val,
@@ -804,8 +857,130 @@ void mcpx_apu_vp_write(void *opaque, hwaddr addr, uint64_t val,
     MCPXAPUState *d = (MCPXAPUState *)opaque;
     (void)size;
 
-    /* Dispatch known methods through fe_method */
-    fe_method(d, (uint32_t)addr, (uint32_t)val);
+    AcquireSRWLockExclusive(&s_fe_lock);
+    /* The FECTL write stores "running" before mcpx_apu_fe_resumed takes the
+     * lock. A method that lands in between drains the queue first, so it
+     * cannot run ahead of the methods sent before it. */
+    if (s_feq_n && !fe_trapped(d))
+        fe_drain(d);
+    if (fe_trapped(d) && s_feq_n < FE_QUEUE_MAX) {
+        s_feq[s_feq_n][0] = (uint32_t)addr;
+        s_feq[s_feq_n][1] = (uint32_t)val;
+        s_feq_n++;
+        s_feq_total++;
+        if ((unsigned)s_feq_n > s_feq_peak)
+            s_feq_peak = (unsigned)s_feq_n;
+    } else {
+        if (s_feq_n == FE_QUEUE_MAX) {
+            static int warned;
+            if (!warned++)
+                fprintf(stderr, "[APU] front end trapped with %d methods queued;"
+                                " running the rest at once\n", s_feq_n);
+        }
+        fe_method(d, (uint32_t)addr, (uint32_t)val);
+    }
+    ReleaseSRWLockExclusive(&s_fe_lock);
+
+    /* A pause returns once the walk under way has ended: DirectSound changes
+     * the lists next. Waited for without s_fe_lock, which the walk takes to
+     * end. No walk is under way while methods queue. */
+    if (addr == NV1BA0_PIO_LIST_PROCESSING)
+        while (!mcpx_apu_seq_on(d) && d->vp.walking)
+            SwitchToThread();
+}
+
+/* PIO_FREE: the bytes free in the PIO FIFO, 4 a method. The methods waiting
+ * behind a trap count: DirectSound takes no voice out of a list until this
+ * says a start it sent has run. Told "empty" while the start still waited, it
+ * took a voice out too soon, the start then linked its own voice to the one
+ * taken out, and every voice behind that one was lost. */
+#define PIO_FIFO_BYTES 0x80u
+
+/* kernel/kernel.h, declared here as apu_core.c declares the rest. */
+extern void xbox_IrqSafePoint(void);
+
+/* The front end's PIO bytes in use. */
+static unsigned fe_queued_bytes(MCPXAPUState *d)
+{
+    unsigned used;
+
+    AcquireSRWLockExclusive(&s_fe_lock);
+    if (s_feq_n && !fe_trapped(d))
+        fe_drain(d);
+    used = 4u * (unsigned)s_feq_n;
+    ReleaseSRWLockExclusive(&s_fe_lock);
+    return used;
+}
+
+uint64_t mcpx_apu_vp_read(void *opaque, hwaddr addr, unsigned int size)
+{
+    MCPXAPUState *d = (MCPXAPUState *)opaque;
+    unsigned used;
+    (void)size;
+
+    switch (addr) {
+    case NV1BA0_PIO_FREE:
+        /* DirectSound reads this at DISPATCH until there is room for its
+         * next methods. Behind a trap the room comes from the APU's interrupt
+         * routine, which on the console breaks into that loop. Where it has
+         * been posted to this thread, the loop has no kernel call to run it
+         * at, so it runs here; without it the loop never ends. */
+        used = fe_queued_bytes(d);
+        if (used) {
+            xbox_IrqSafePoint();
+            used = fe_queued_bytes(d);
+        }
+        return used < PIO_FIFO_BYTES ? PIO_FIFO_BYTES - used : 0;
+    default:
+        break;
+    }
+    return 0;
+}
+
+/* FECTL was written: if the front end runs again, the methods the title
+ * sent while it was trapped run now, in order. */
+void mcpx_apu_fe_resumed(MCPXAPUState *d)
+{
+    AcquireSRWLockExclusive(&s_fe_lock);
+    if (s_feq_n && !fe_trapped(d))
+        fe_drain(d);
+    ReleaseSRWLockExclusive(&s_fe_lock);
+}
+
+#ifndef VP_WALK_HOOK        /* tests/apu_vp steps in at each voice walked */
+#define VP_WALK_HOOK(d, v) ((void)0)
+#endif
+
+/* The walk of the voice lists starts, unless the sequencer is off. What the
+ * title sent behind a trap runs first: a pause may be in there. */
+static bool walk_begin(MCPXAPUState *d)
+{
+    bool run;
+
+    AcquireSRWLockExclusive(&s_fe_lock);
+    if (s_feq_n && !fe_trapped(d))
+        fe_drain(d);
+    run = mcpx_apu_seq_on(d);
+    d->vp.walking = run;
+    ReleaseSRWLockExclusive(&s_fe_lock);
+    return run;
+}
+
+/* The voice `prev` links to, or the list's top if it is none. */
+static uint16_t list_after(MCPXAPUState *d, hwaddr top, uint16_t prev)
+{
+    return prev == 0xFFFF ? (uint16_t)d->regs[top]
+        : (uint16_t)voice_get_mask(d, prev, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                                   NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE);
+}
+
+/* The walk came to a voice linked to itself. Counted; logged at 1, 2, 4... */
+static void walk_fault(unsigned *count, int list, uint16_t v, uint16_t prev,
+                       const char *what)
+{
+    if ((++*count & (*count - 1)) == 0)
+        fprintf(stderr, "[APU] list %d: voice %04X after %04X links to itself but %s (%u)\n",
+                list, v, prev, what, *count);
 }
 
 /* ============================================================
@@ -908,8 +1083,10 @@ static float voice_step_envelope(MCPXAPUState *d, uint16_t v, uint32_t reg_0,
         if (decay_rate == 0) {
             value = 0.0f;
         } else {
-            value = 255.0f * powf(0.99988799f, (decay_rate * 16 - count) *
-                                                   4096.0f / decay_rate);
+            /* exp(-t / (2 rate)), t in frames since the decay began: the
+             * console's law. */
+            value = 255.0f * expf(-(float)(decay_rate * 16 - count) /
+                                  (2.0f * decay_rate));
         }
         if (value <= (sustain_level + 0.2f) || (value > 255.0f)) {
             cur++;
@@ -939,9 +1116,10 @@ static float voice_step_envelope(MCPXAPUState *d, uint16_t v, uint32_t reg_0,
         if (count == 0) {
             voice_set_mask(d, v, NV_PAVS_VOICE_PAR_STATE, cur_mask, ++cur);
         } else {
-            float pos = clampf(1 - count / (release_rate * 16.0f), 0, 1);
+            /* The decay's law, from the level held at the release. */
             uint8_t lvl = (uint8_t)voice_get_mask(d, v, lvl_reg, lvl_mask);
-            value = powf((float)M_E, -6.91f * pos) * lvl;
+            value = expf(-(float)(release_rate * 16 - count) /
+                         (2.0f * release_rate)) * lvl;
             count--;
             voice_set_mask(d, v, NV_PAVS_VOICE_CUR_ECNT, count_mask, count);
         }
@@ -1655,61 +1833,145 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
 }
 
 /* ============================================================
- * Voice resampling (linear interpolation in place of libsamplerate)
+ * Voice resampling (8-point Lagrange interpolation, the console's kernel)
  *
- * libsamplerate is stubbed; voice_resample below interpolates linearly
- * between source frames at the pitch's ratio, keeping its position and
- * the last frame across calls in the voice's filter state.
+ * voice_resample interpolates between source frames at the pitch's ratio,
+ * keeping its position and the last eight frames across calls in the
+ * voice's filter state.
  * ============================================================ */
+
+/* RECOMP_APU_RESAMPLE=linear interpolates between two samples only, for a
+ * host short of CPU; the timing is the same. */
+static int vp_resample_linear(void)
+{
+    static int linear = -1;
+    if (linear < 0) {
+        const char *e = getenv("RECOMP_APU_RESAMPLE");
+        linear = e && !strcmp(e, "linear");
+    }
+    return linear;
+}
+
+/* Weights for the samples at nodes -3..4 of an output at u in [0,1) past
+ * node 0: 8-point Lagrange interpolation. */
+static void lagrange8_weights(float u, float w[8])
+{
+    static const float inv[8] = { -1.0f / 5040, 1.0f / 720, -1.0f / 240, 1.0f / 144,
+                                  -1.0f / 144, 1.0f / 240, -1.0f / 720, 1.0f / 5040 };
+    float pre[9], suf[9];
+
+    pre[0] = suf[8] = 1.0f;
+    for (int k = 0; k < 8; k++) pre[k + 1] = pre[k] * (u - (float)(k - 3));
+    for (int k = 7; k >= 0; k--) suf[k] = suf[k + 1] * (u - (float)(k - 3));
+    for (int k = 0; k < 8; k++) w[k] = pre[k] * suf[k + 1] * inv[k];
+}
+
+static inline float dot8(const float *w, const float *x)
+{
+#ifdef VP_SSE
+    __m128 a = _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(w), _mm_loadu_ps(x)),
+                          _mm_mul_ps(_mm_loadu_ps(w + 4), _mm_loadu_ps(x + 4)));
+    a = _mm_add_ps(a, _mm_movehl_ps(a, a));
+    a = _mm_add_ss(a, _mm_shuffle_ps(a, a, 1));
+    return _mm_cvtss_f32(a);
+#else
+    float r = 0.0f;
+    for (int k = 0; k < 8; k++) r += w[k] * x[k];
+    return r;
+#endif
+}
+
+/* The most source samples one call takes in: 31 steps at the pitch ceiling
+ * (3.8125) and a new voice's pending sample fit. */
+#define RS_MAX_SRC (NUM_SAMPLES_PER_FRAME * 4 + 6)
+
+/* Up to n outputs, stepping `step` source samples each, from the history and
+ * `got` new source samples, taken in as the outputs reach them. Returns the
+ * outputs made: fewer once the source runs out. A mono voice's two channels
+ * are the same, so one is worked out. */
+static int resample_run(float hist[2][8], float *pos, const float src[][2], int got,
+                        float out[][2], int n, float step, int channels, int linear)
+{
+    float x[2][8 + RS_MAX_SRC], p = *pos;
+    int in = 0, o;
+
+    for (int ch = 0; ch < channels; ch++) {
+        memcpy(x[ch], hist[ch], sizeof(hist[ch]));
+        for (int i = 0; i < got; i++) x[ch][8 + i] = src[i][ch];
+    }
+    for (o = 0; o < n; o++) {
+        float w[8];
+        if (p >= 1.0f) {
+            int adv = (int)p;
+            if (adv > got - in) {           /* the source ran out */
+                p -= (float)(got - in);
+                in = got;
+                break;
+            }
+            in += adv;
+            p -= (float)adv;
+        }
+        if (p == 0.0f) {                    /* on a sample: no pitch change */
+            for (int ch = 0; ch < channels; ch++) out[o][ch] = x[ch][in + 3];
+        } else if (linear) {
+            for (int ch = 0; ch < channels; ch++)
+                out[o][ch] = x[ch][in + 3] + p * (x[ch][in + 4] - x[ch][in + 3]);
+        } else {
+            lagrange8_weights(p, w);
+            for (int ch = 0; ch < channels; ch++) out[o][ch] = dot8(w, x[ch] + in);
+        }
+        if (channels == 1) out[o][1] = out[o][0];
+        p += step;
+    }
+    for (int ch = 0; ch < 2; ch++)
+        memcpy(hist[ch], x[ch < channels ? ch : 0] + in, sizeof(hist[ch]));
+    *pos = p;
+    return o;
+}
 
 static int voice_resample(MCPXAPUState *d, uint16_t v, float samples[][2],
                           int requested_num, float rate)
 {
-    /* Linear interpolation in place of libsamplerate. `rate` is the output
-     * to source ratio the VP's pitch encodes (libsamplerate's src_ratio):
-     * 1.088 for 44.1 kHz material at the 48 kHz frame rate, so
-     * each output consumes 1/rate source samples. Fetching one source sample
-     * per output, as the stub before did, played everything a semitone and a
-     * half high, 8.8 % too fast -- and drained each stream buffer faster than
-     * the title filled it, which is where the periodic dropouts came from.
+    /* `rate` is the output to source ratio the VP's pitch encodes
+     * (libsamplerate's src_ratio): 1.088 for 44.1 kHz material at the 48 kHz
+     * frame rate, so each output consumes 1/rate source samples.
      *
-     * State per voice: the two source samples the output sits between
-     * (rs_last at 0, rs_next at 1) and the output's position rs_pos in
-     * [0,1). Source samples arrive from voice_get_samples in the voice's own
+     * State per voice: the source samples at nodes -3..4 around the output
+     * and the output's position rs_pos past node 0. A new voice starts on
+     * silence with one sample pending, so it plays 4 samples late (node 4,
+     * the newest, is the one fetched) and fetches, at pitch 1, exactly a
+     * frame's samples each frame from where the last frame stopped. One more
+     * pending would read a frame ahead by that sample for as long as the
+     * voice plays: a voice that loops a 32-sample buffer rewritten every
+     * frame (DirectSound plays mixbins back through the GP's scratch) then
+     * mixes two frames in each, a click every 32 samples.
+     * Source samples arrive from voice_get_samples in the voice's own
      * units; a shortfall (the voice ended or its stream ran dry) returns the
-     * outputs that could be made, and a fetch failure with nothing made is
-     * passed through as it was. */
+     * outputs that could be made, and keeps what was fetched. */
     MCPXAPUVoiceFilter *f = &d->vp.filters[v];
-    float src[NUM_SAMPLES_PER_FRAME * 4 + 2][2];
-    const int max_src = (int)(sizeof(src) / sizeof(src[0]));
+    float src[RS_MAX_SRC][2];
+    const int max_src = RS_MAX_SRC;
+    int channels = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
+                                  NV_PAVS_VOICE_CFG_FMT_STEREO) ? 2 : 1;
     float step;
-    int need, got, in, out;
+    int need, got, out;
 
     if (!(rate > 0.0f)) rate = 1.0f;
     step = 1.0f / rate;
 
     if (!f->rs_have) {
-        got = voice_get_samples(d, v, src, 2);
-        /* A first fetch that gets one sample returns no output and drops
-         * that sample: the next call fetches two afresh. A voice whose
-         * stream starts one sample at a time loses its first sample. */
-        if (got < 2) return got < 0 ? got : 0;
-        f->rs_last[0] = src[0][0]; f->rs_last[1] = src[0][1];
-        f->rs_next[0] = src[1][0]; f->rs_next[1] = src[1][1];
-        f->rs_pos = 0.0f;
+        memset(f->rs_hist, 0, sizeof(f->rs_hist));
+        f->rs_pos = 1.0f;
         f->rs_have = 1;
     }
 
     /* Source samples the next requested_num outputs will step past, exactly:
-     * output k sits at rs_pos + k * step, and every whole unit that position
-     * reaches before the last output is a source sample consumed. The last
-     * output's own step is left pending in rs_pos for the next call, so
-     * nothing fetched here goes unused -- fetching floor(rs_pos + n * step)
-     * instead over-read by up to one sample a frame, which was dropped: the
-     * music came out 3 % fast. A step above about 4.2 (rate below 0.24, a
-     * voice pitched more than two octaves up) wants more than the 130-frame
-     * buffer holds over 31 steps; make fewer outputs rather than lose
-     * source, so such a voice comes out short (and late) each frame. */
+     * every whole unit the last output's position reaches is a source sample
+     * consumed. The last output's own step is left pending in rs_pos for the
+     * next call, so nothing fetched here goes unused: fetching floor(rs_pos +
+     * n * step) instead over-read by up to one sample a frame, which was
+     * dropped, and the music came out 3 % fast. A step larger than the
+     * buffer holds makes fewer outputs rather than lose source. */
     for (;;) {
         need = (int)floorf(f->rs_pos + (float)(requested_num - 1) * step);
         if (need <= max_src || requested_num <= 1) break;
@@ -1721,19 +1983,8 @@ static int voice_resample(MCPXAPUState *d, uint16_t v, float samples[][2],
     got = need > 0 ? voice_get_samples(d, v, src, need) : 0;
     if (got < 0) got = 0;
 
-    for (in = 0, out = 0; out < requested_num; out++) {
-        while (f->rs_pos >= 1.0f) {
-            if (in >= got) goto done;
-            f->rs_last[0] = f->rs_next[0]; f->rs_last[1] = f->rs_next[1];
-            f->rs_next[0] = src[in][0];    f->rs_next[1] = src[in][1];
-            in++;
-            f->rs_pos -= 1.0f;
-        }
-        samples[out][0] = f->rs_last[0] + f->rs_pos * (f->rs_next[0] - f->rs_last[0]);
-        samples[out][1] = f->rs_last[1] + f->rs_pos * (f->rs_next[1] - f->rs_last[1]);
-        f->rs_pos += step;
-    }
-done:
+    out = resample_run(f->rs_hist, &f->rs_pos, (const float (*)[2])src, got,
+                       samples, requested_num, step, channels, vp_resample_linear());
     if (out == 0 && got == 0) {
         /* Nothing new and nothing left to interpolate: the voice has stopped
          * or its stream is empty. voice_process treats 0 as an underrun and
@@ -1930,7 +2181,7 @@ static struct {
     unsigned frames, voice_frames, clamped;
     float in_peak, out_peak, fc_max, q_min;
     /* All voices: how many a frame mixes, and how far up they are pitched
-     * (the linear interpolation in voice_resample aliases above 1). */
+     * (voice_resample does not band-limit, so above 1 aliases). */
     unsigned mixed, in_frame, most_in_frame, octave_up;
     float step_max;
 } s_flt = { 0, 0, 0, 0.0f, 0.0f, 0.0f, 1.0f, 0, 0, 0, 0, 0.0f };
@@ -2363,14 +2614,19 @@ static void vp_trace_positions(MCPXAPUState *d)
     }
 }
 
-void mcpx_apu_vp_frame(MCPXAPUState *d,
+/* False, with nothing done, while the sequencer is off. */
+bool mcpx_apu_vp_frame(MCPXAPUState *d,
                         float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
 {
     /* Idle voices found by the walk: the first in walk order, and the first
      * after the voice trapped last time. */
     uint16_t first_idle = 0xFFFF, next_idle = 0xFFFF;
     bool past_last = d->vp.idle_trap_last == 0xFFFF;
+    bool first_starting = false, next_starting = false;
+    static unsigned left_in_walk, self_linked;
 
+    if (!walk_begin(d))
+        return false;
     memset(d->vp.sample_buf, 0, sizeof(d->vp.sample_buf));
     if (s_vp_fast < 0)
         vp_fast_init();
@@ -2386,6 +2642,7 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
         next = voice_list_regs[list].next;
 
         d->regs[current] = d->regs[top];
+        uint16_t prev = 0xFFFF;
 
         for (int i = 0; d->regs[current] != 0xFFFF; i++) {
             if (i >= MCPX_HW_MAX_VOICES) {
@@ -2394,15 +2651,45 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
             }
 
             uint16_t v = (uint16_t)d->regs[current];
+            VP_WALK_HOOK(d, v);
             d->regs[next] = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
                                NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE);
+            /* Read before the active bit: VOICE_ON clears it after. */
+            bool starting = v < MCPX_HW_MAX_VOICES && d->vp.voice_starting[v];
+            bool idle = !voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
+                                        NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
 
-            if (!voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
-                                NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE)) {
-                if (first_idle == 0xFFFF)
+            /* A voice linked to itself, as DirectSound links one it takes out.
+             * If the list has been led past it since, go on from there. If
+             * not, the list and DirectSound's own order have come apart: the
+             * walk ends here, or it would go round for ever. An idle one is
+             * not trapped on, as the title has taken it out already. The
+             * list is never written here: it is the title's. */
+            if (d->regs[next] == v) {
+                uint16_t now = list_after(d, top, prev);
+
+                if (now != v) {
+                    walk_fault(&left_in_walk, list, v, prev,
+                               "was taken out while the lists were walked");
+                    d->regs[current] = now;
+                    continue;
+                }
+                walk_fault(&self_linked, list, v, prev,
+                           "is still listed: the voices behind it are lost");
+                d->regs[next] = 0xFFFF;
+                if (idle)
+                    break;
+            }
+
+            if (idle) {
+                if (first_idle == 0xFFFF) {
                     first_idle = v;
-                if (past_last && next_idle == 0xFFFF)
+                    first_starting = starting;
+                }
+                if (past_last && next_idle == 0xFFFF) {
                     next_idle = v;
+                    next_starting = starting;
+                }
             } else {
                 /* Process voice directly (single-threaded) */
                 voice_spin_lock(d, v);
@@ -2411,6 +2698,7 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
             }
             if (v == d->vp.idle_trap_last)
                 past_last = true;
+            prev = v;
             d->regs[current] = d->regs[next];
         }
     }
@@ -2426,12 +2714,28 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
      * never). */
     {
         uint16_t pick = next_idle != 0xFFFF ? next_idle : first_idle;
-        if (pick != 0xFFFF
-                && (d->regs[NV_PAPU_FECTL] & NV_PAPU_FECTL_FEMETHMODE)
-                       != NV_PAPU_FECTL_FEMETHMODE_TRAPPED) {
-            fe_method(d, SE2FE_IDLE_VOICE, pick);
-            d->vp.idle_trap_last = pick;
+        /* Under s_fe_lock: a title method is either done before the trap or
+         * queued behind it (mcpx_apu_vp_write). The walk ends in the same
+         * step, so a title that sees the trap or the pause has the lists to
+         * itself. */
+        AcquireSRWLockExclusive(&s_fe_lock);
+        if (pick != 0xFFFF) {
+            /* Not idle: a title's VOICE_ON had listed it and not yet made it
+             * active when the walk passed, or has made it active since. No
+             * trap then: DirectSound's routine would take a playing voice out
+             * of its list, and a buffer stopped later would wait for ever for
+             * it to go idle. The voice is walked again next frame. */
+            bool started = (next_idle != 0xFFFF ? next_starting : first_starting)
+                || voice_get_mask(d, pick, NV_PAVS_VOICE_PAR_STATE,
+                                  NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
+            /* Stopped during this walk: the title wants no trap now either. */
+            if (!fe_trapped(d) && !started && mcpx_apu_seq_on(d)) {
+                fe_method(d, SE2FE_IDLE_VOICE, pick);
+                d->vp.idle_trap_last = pick;
+            }
         }
+        d->vp.walking = 0;
+        ReleaseSRWLockExclusive(&s_fe_lock);
     }
 
     if (g_apu_hwmix)
@@ -2471,6 +2775,7 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
         memset(d->vp.sample_buf, 0, sizeof(d->vp.sample_buf));
         memset(mixbins, 0, sizeof(float) * NUM_MIXBINS * NUM_SAMPLES_PER_FRAME);
     }
+    return true;
 }
 
 /* ============================================================

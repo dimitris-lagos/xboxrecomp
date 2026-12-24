@@ -35,7 +35,19 @@
  *   - hwmix_*: a voice the host mixer (RECOMP_APU_HWMIX) takes must not be
  *     rendered into the bins too, and must take its offset and end from it.
  *
+ *   - pio_free_*: PIO_FREE said "empty" while methods waited behind a trap,
+ *     so DirectSound took a voice out of a list before its start had run.
+ *   - voice_taken_out_*, self_linked_*: a voice linked to itself.
+ *   - starting_voice_*: a voice VOICE_ON had listed but not yet made active
+ *     was trapped as idle.
+ *   - paused_*, a_pause_*, a_sync_*: methods 0x10C and 0x104 did nothing.
+ *   - decay_*, release_*, resampler_*, pitch_*: the envelope laws, the
+ *     resampling kernel and the pitch ceiling differed from the console's.
+ *
  * Run with: ctest --test-dir <build> */
+struct MCPXAPUState;
+static void walk_hook(struct MCPXAPUState *d, unsigned v);
+#define VP_WALK_HOOK(d, v) walk_hook(d, v)
 #include "../../src/apu/apu_vp.c"
 
 #include <stdio.h>
@@ -49,10 +61,31 @@ int g_dbg_voice_monitor = -1;
 uint64_t g_dbg_muted_voices[4];
 uint8_t *g_apu_ram_ptr;
 
+/* The kernel's safe point: runs the interrupt posted to this thread, if any. */
+static MCPXAPUState *s_posted_isr;
+void xbox_IrqSafePoint(void)
+{
+    MCPXAPUState *d = s_posted_isr;
+
+    s_posted_isr = NULL;
+    if (d) {
+        d->regs[NV_PAPU_FECTL] &= ~NV_PAPU_FECTL_FEMETHMODE;
+        mcpx_apu_fe_resumed(d);
+    }
+}
+
 #define RAM_SIZE   0x100000u
 #define VOICE_BASE 0x10000u   /* NV_PAPU_VPVADDR */
 #define SGE_BASE   0x20000u   /* NV_PAPU_VPSGEADDR */
 #define DATA_BASE  0x30000u   /* what SGE entry 0 names */
+#define NOTIFIER_BASE 0x50000u   /* NV_PAPU_FENADDR */
+
+/* Called as the walk of the voice lists comes to a voice. */
+static void (*s_walk_hook)(MCPXAPUState *d, unsigned v);
+static void walk_hook(struct MCPXAPUState *d, unsigned v)
+{
+    if (s_walk_hook) s_walk_hook(d, v);
+}
 
 static uint8_t *s_ram;
 static int s_failures;
@@ -335,6 +368,7 @@ static void idle_traps_take_turns(void)
 
     memset(s_ram, 0, RAM_SIZE);
     memset(&d, 0, sizeof(d));
+    d.regs[NV_PAPU_SECTL] = NV_PAPU_SECTL_XCNTMODE_ON;
     d.regs[NV_PAPU_VPVADDR] = VOICE_BASE;
     d.regs[NV_PAPU_FETFORCE1] = NV_PAPU_FETFORCE1_SE2FE_IDLE_VOICE;
     d.regs[NV_PAPU_TVL2D] = 0xF2;
@@ -429,6 +463,397 @@ static void ssl_empty_list_passes_on(void)
     ssl_set(&d, 1, 2, 1);
     CHECK(ssl_frame(&d) == 0.0f && ssl_frame(&d) == 0.0f,
           "default: the voice left the empty list");
+}
+
+/* While the front end is trapped, the hardware decodes no method: the
+ * title's wait in the PIO FIFO and run, in order, once the ISR resumes it.
+ * Run at once, they raced the ISR's unlinking of the trapped voice (JSRF lost
+ * a VOICE_ON's voice that way, and with it its level music). */
+static void fe_methods_wait_while_trapped(void)
+{
+    static MCPXAPUState d;
+
+    memset(&d, 0, sizeof(d));
+    d.regs[NV_PAPU_VPVADDR] = VOICE_BASE;
+
+    mcpx_apu_vp_write(&d, NV1BA0_PIO_SET_CURRENT_VOICE, 3, 4);
+    CHECK(d.regs[NV_PAPU_FECV] == 3, "a method did not run on a running front end");
+
+    d.regs[NV_PAPU_FECTL] |= NV_PAPU_FECTL_FEMETHMODE_TRAPPED;
+    mcpx_apu_vp_write(&d, NV1BA0_PIO_SET_CURRENT_VOICE, 5, 4);
+    mcpx_apu_vp_write(&d, NV1BA0_PIO_SET_ANTECEDENT_VOICE, 6, 4);
+    mcpx_apu_vp_write(&d, NV1BA0_PIO_SET_CURRENT_VOICE, 7, 4);
+    CHECK(d.regs[NV_PAPU_FECV] == 3 && d.regs[NV_PAPU_FEAV] == 0,
+          "a method ran while the front end was trapped (FECV %u, FEAV %u)",
+          d.regs[NV_PAPU_FECV], d.regs[NV_PAPU_FEAV]);
+
+    /* A FECTL write that leaves it trapped runs nothing. */
+    mcpx_apu_fe_resumed(&d);
+    CHECK(d.regs[NV_PAPU_FECV] == 3, "the queue ran while still trapped");
+
+    d.regs[NV_PAPU_FECTL] &= ~NV_PAPU_FECTL_FEMETHMODE;   /* the ISR resumes */
+    mcpx_apu_fe_resumed(&d);
+    CHECK(d.regs[NV_PAPU_FECV] == 7 && d.regs[NV_PAPU_FEAV] == 6,
+          "the queued methods did not run in order on resume (FECV %u, FEAV %u)",
+          d.regs[NV_PAPU_FECV], d.regs[NV_PAPU_FEAV]);
+
+    mcpx_apu_vp_write(&d, NV1BA0_PIO_SET_CURRENT_VOICE, 9, 4);
+    CHECK(d.regs[NV_PAPU_FECV] == 9, "a method after the resume did not run at once");
+
+    /* The ISR's FECTL write stores "running" before mcpx_apu_fe_resumed
+     * takes the lock. A method from another thread in between must not run
+     * ahead of the ones still queued: it drains them first. */
+    d.regs[NV_PAPU_FEAV] = 0;
+    d.regs[NV_PAPU_FECTL] |= NV_PAPU_FECTL_FEMETHMODE_TRAPPED;
+    mcpx_apu_vp_write(&d, NV1BA0_PIO_SET_CURRENT_VOICE, 11, 4);
+    mcpx_apu_vp_write(&d, NV1BA0_PIO_SET_ANTECEDENT_VOICE, 12, 4);
+    d.regs[NV_PAPU_FECTL] &= ~NV_PAPU_FECTL_FEMETHMODE;   /* resumed, not yet drained */
+    mcpx_apu_vp_write(&d, NV1BA0_PIO_SET_CURRENT_VOICE, 13, 4);
+    CHECK(d.regs[NV_PAPU_FECV] == 13 && d.regs[NV_PAPU_FEAV] == 12,
+          "a method between the resume and the drain ran ahead of the queue"
+          " (FECV %u, FEAV %u)", d.regs[NV_PAPU_FECV], d.regs[NV_PAPU_FEAV]);
+    mcpx_apu_fe_resumed(&d);                              /* the late drain */
+    CHECK(d.regs[NV_PAPU_FECV] == 13,
+          "the late drain replayed methods already run (FECV %u)",
+          d.regs[NV_PAPU_FECV]);
+}
+
+static uint16_t link_of(MCPXAPUState *d, uint16_t v)
+{
+    return (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                                    NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE);
+}
+
+static void link_to(MCPXAPUState *d, uint16_t v, uint16_t next)
+{
+    voice_set_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                   NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE, next);
+}
+
+static float s_bins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
+
+/* 2D list 0x13 -> 0x17 -> 0x20, all idle, with the idle trap on. */
+static void three_idle_voices(MCPXAPUState *d)
+{
+    memset(s_ram, 0, RAM_SIZE);
+    memset(d, 0, sizeof(*d));
+    d->regs[NV_PAPU_SECTL] = NV_PAPU_SECTL_XCNTMODE_ON | 7;
+    d->regs[NV_PAPU_VPVADDR] = VOICE_BASE;
+    d->regs[NV_PAPU_FENADDR] = NOTIFIER_BASE;
+    d->regs[NV_PAPU_FETFORCE1] = NV_PAPU_FETFORCE1_SE2FE_IDLE_VOICE;
+    d->regs[NV_PAPU_TVL2D] = 0x13;
+    d->regs[NV_PAPU_TVL3D] = 0xFFFF;
+    d->regs[NV_PAPU_TVLMP] = 0xFFFF;
+    d->vp.idle_trap_last = 0xFFFF;
+    link_to(d, 0x13, 0x17);
+    link_to(d, 0x17, 0x20);
+    link_to(d, 0x20, 0xFFFF);
+}
+
+/* The list and DirectSound's own order have come apart: 0x13 still links to
+ * 0x17, which links to itself. The walk ends there, traps on the 3D list's
+ * 0x20 and not on 0x17, and writes nothing into the list. */
+static void self_linked_voice_ends_the_walk(void)
+{
+    static MCPXAPUState d;
+
+    three_idle_voices(&d);
+    link_to(&d, 0x17, 0x17);
+    d.regs[NV_PAPU_TVL3D] = 0x20;
+    d.vp.idle_trap_last = 0x13;
+    mcpx_apu_vp_frame(&d, s_bins);
+    CHECK(fe_trapped(&d) && d.regs[NV_PAPU_FEDECPARAM] == 0x20,
+          "trapped on voice 0x%X, expected 0x20 behind the self-linked 0x17",
+          d.regs[NV_PAPU_FEDECPARAM]);
+    CHECK(link_of(&d, 0x13) == 0x17, "the walk wrote the title's list");
+}
+
+/* The title takes 0x17 out as the walk, which has read the link to it, gets there. */
+static void take_out_0x17(MCPXAPUState *d, unsigned v)
+{
+    if (v != 0x17 || link_of(d, 0x17) == 0x17)
+        return;
+    if (d->regs[NV_PAPU_TVL2D] == 0x17)
+        d->regs[NV_PAPU_TVL2D] = 0x20;
+    else
+        link_to(d, 0x13, 0x20);
+    link_to(d, 0x17, 0x17);
+}
+
+/* The voices behind one taken out during the walk stay listed and are walked
+ * in the same frame, wherever in the list it was. */
+static void voice_taken_out_during_the_walk_loses_none(void)
+{
+    static MCPXAPUState d;
+
+    for (int at_top = 0; at_top < 2; at_top++) {
+        three_idle_voices(&d);
+        if (at_top)
+            d.regs[NV_PAPU_TVL2D] = 0x17;
+        else
+            d.vp.idle_trap_last = 0x13;
+        s_walk_hook = take_out_0x17;
+        mcpx_apu_vp_frame(&d, s_bins);
+        s_walk_hook = NULL;
+        CHECK((at_top ? d.regs[NV_PAPU_TVL2D] : link_of(&d, 0x13)) == 0x20,
+              "0x20 fell off the list (0x17 at its top: %d)", at_top);
+        CHECK(d.regs[NV_PAPU_FEDECPARAM] == 0x20,
+              "trapped on voice 0x%X, expected 0x20", d.regs[NV_PAPU_FEDECPARAM]);
+    }
+}
+
+/* Each waiting method takes 4 of the FIFO's 0x80 bytes. */
+static void pio_free_counts_waiting_methods(void)
+{
+    static MCPXAPUState d;
+
+    memset(&d, 0, sizeof(d));
+    d.regs[NV_PAPU_VPVADDR] = VOICE_BASE;
+    CHECK(mcpx_apu_vp_read(&d, NV1BA0_PIO_FREE, 4) == 0x80, "a running front end is not empty");
+    d.regs[NV_PAPU_FECTL] |= NV_PAPU_FECTL_FEMETHMODE_TRAPPED;
+    for (unsigned i = 1; i <= 40; i++) {
+        unsigned want = i < 32 ? 0x80 - 4 * i : 0, got;
+        mcpx_apu_vp_write(&d, NV1BA0_PIO_SET_CURRENT_VOICE, 5, 4);
+        got = (unsigned)mcpx_apu_vp_read(&d, NV1BA0_PIO_FREE, 4);
+        CHECK(got == want, "PIO_FREE 0x%X with %u methods waiting, expected 0x%X", got, i, want);
+    }
+    d.regs[NV_PAPU_FECTL] &= ~NV_PAPU_FECTL_FEMETHMODE;
+    mcpx_apu_fe_resumed(&d);
+    CHECK(mcpx_apu_vp_read(&d, NV1BA0_PIO_FREE, 4) == 0x80, "not empty after the resume");
+}
+
+/* The title waits at DISPATCH for room behind a trap, and the interrupt that
+ * resumes the front end is posted to that same thread: a title hung there as
+ * its track loaded. */
+static void pio_free_wait_runs_the_interrupt(void)
+{
+    static MCPXAPUState d;
+    unsigned reads = 0;
+
+    memset(&d, 0, sizeof(d));
+    d.regs[NV_PAPU_VPVADDR] = VOICE_BASE;
+    d.regs[NV_PAPU_FECTL] |= NV_PAPU_FECTL_FEMETHMODE_TRAPPED;
+    for (int i = 0; i < 32; i++)
+        mcpx_apu_vp_write(&d, NV1BA0_PIO_SET_CURRENT_VOICE, 5, 4);
+    s_posted_isr = &d;
+    while (mcpx_apu_vp_read(&d, NV1BA0_PIO_FREE, 4) < 0x40 && ++reads < 1000)
+        ;
+    CHECK(reads < 1000, "no room after %u reads: the posted interrupt never ran", reads);
+    s_posted_isr = NULL;
+    d.regs[NV_PAPU_FECTL] &= ~NV_PAPU_FECTL_FEMETHMODE;
+    mcpx_apu_fe_resumed(&d);
+}
+
+/* The title starts 0x13 at the top of 0x17 -> 0x20 while the front end is
+ * trapped on the idle 0x17. DirectSound takes 0x17 out only once PIO_FREE
+ * says the start has run; sooner, 0x13 gets linked to 0x17 and 0x20 is lost. */
+static void voice_started_behind_a_trap_loses_none(void)
+{
+    static MCPXAPUState d;
+
+    three_idle_voices(&d);
+    d.regs[NV_PAPU_TVL2D] = 0x17;
+    d.regs[NV_PAPU_FECTL] |= NV_PAPU_FECTL_FEMETHMODE_TRAPPED;
+    mcpx_apu_vp_write(&d, NV1BA0_PIO_SET_ANTECEDENT_VOICE, 0x1FFFF, 4);
+    mcpx_apu_vp_write(&d, NV1BA0_PIO_VOICE_ON, 0x13, 4);
+    for (int pass = 0; pass < 2; pass++) {          /* the interrupt routine, twice */
+        if (mcpx_apu_vp_read(&d, NV1BA0_PIO_FREE, 4) == 0x80 && link_of(&d, 0x17) != 0x17) {
+            link_to(&d, 0x13, 0x20);
+            link_to(&d, 0x17, 0x17);
+        }
+        d.regs[NV_PAPU_FECTL] &= ~NV_PAPU_FECTL_FEMETHMODE;
+        mcpx_apu_fe_resumed(&d);
+    }
+    CHECK(d.regs[NV_PAPU_TVL2D] == 0x13 && link_of(&d, 0x13) == 0x20,
+          "top 0x%X, 0x13 links to 0x%X: 0x20 fell off the list",
+          d.regs[NV_PAPU_TVL2D], link_of(&d, 0x13));
+}
+
+/* A voice inside VOICE_ON is listed and not yet active: no trap for it. */
+static void starting_voice_is_not_idle(void)
+{
+    static MCPXAPUState d;
+
+    three_idle_voices(&d);
+    link_to(&d, 0x13, 0xFFFF);
+    d.vp.voice_starting[0x13] = 1;
+    mcpx_apu_vp_frame(&d, s_bins);
+    CHECK(!fe_trapped(&d), "trapped on a voice that is being started");
+    d.vp.voice_starting[0x13] = 0;
+    mcpx_apu_vp_frame(&d, s_bins);
+    CHECK(fe_trapped(&d), "no trap for the voice once it is idle");
+}
+
+static unsigned s_walked;
+static void count_walked(MCPXAPUState *d, unsigned v) { (void)d; (void)v; s_walked++; }
+
+/* A pause switches the sequencer off: the lists are not walked and trap on
+ * nothing until a resume, or SECTL, switches it on. One sent behind a trap
+ * holds from the next frame on. */
+static void paused_lists_are_not_walked(void)
+{
+    static MCPXAPUState d;
+
+    three_idle_voices(&d);
+    s_walked = 0;
+    s_walk_hook = count_walked;
+    mcpx_apu_vp_write(&d, NV1BA0_PIO_LIST_PROCESSING, 0, 4);
+    CHECK(!mcpx_apu_vp_frame(&d, s_bins) && s_walked == 0, "a paused list was walked");
+    CHECK(!fe_trapped(&d), "a paused list trapped");
+    CHECK(d.regs[NV_PAPU_SECTL] == 7, "SECTL %08X under a pause", d.regs[NV_PAPU_SECTL]);
+    mcpx_apu_vp_write(&d, NV1BA0_PIO_LIST_PROCESSING, 1, 4);
+    CHECK(mcpx_apu_vp_frame(&d, s_bins) && s_walked == 3, "a resumed list was not walked");
+    CHECK(fe_trapped(&d), "a resumed list did not trap");
+    mcpx_apu_vp_write(&d, NV1BA0_PIO_LIST_PROCESSING, 0, 4);
+    CHECK(mcpx_apu_seq_on(&d), "the pause ran while trapped");
+    d.regs[NV_PAPU_FECTL] &= ~NV_PAPU_FECTL_FEMETHMODE;     /* not yet drained */
+    CHECK(!mcpx_apu_vp_frame(&d, s_bins) && s_walked == 3,
+          "the list was walked ahead of the pause behind the trap");
+    d.regs[NV_PAPU_SECTL] |= NV_PAPU_SECTL_XCNTMODE_ON;
+    CHECK(mcpx_apu_vp_frame(&d, s_bins) && s_walked == 6, "a pause outlived SECTL's start");
+    s_walk_hook = NULL;
+}
+
+static HANDLE s_pause_start, s_pause_done;
+static bool s_done_during_walk;
+
+static DWORD WINAPI pause_lists(LPVOID arg)
+{
+    WaitForSingleObject(s_pause_start, INFINITE);
+    mcpx_apu_vp_write(arg, NV1BA0_PIO_LIST_PROCESSING, 0, 4);
+    SetEvent(s_pause_done);
+    return 0;
+}
+
+static void pause_at_0x17(MCPXAPUState *d, unsigned v)
+{
+    if (v != 0x17)
+        return;
+    SetEvent(s_pause_start);
+    while (mcpx_apu_seq_on(d))
+        SwitchToThread();
+    s_done_during_walk = WaitForSingleObject(s_pause_done, 50) == WAIT_OBJECT_0;
+}
+
+/* The title's pause returns only when the walk under way has ended, and that
+ * walk traps on nothing. */
+static void a_pause_waits_for_the_walk(void)
+{
+    static MCPXAPUState d;
+    HANDLE t;
+
+    three_idle_voices(&d);
+    s_pause_start = CreateEvent(NULL, TRUE, FALSE, NULL);
+    s_pause_done = CreateEvent(NULL, TRUE, FALSE, NULL);
+    t = CreateThread(NULL, 0, pause_lists, &d, 0, NULL);
+    s_walk_hook = pause_at_0x17;
+    mcpx_apu_vp_frame(&d, s_bins);
+    s_walk_hook = NULL;
+    CHECK(!s_done_during_walk, "the pause was over with the walk still in the lists");
+    CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0, "the pause never returned");
+    CHECK(!fe_trapped(&d), "the walk trapped after the pause");
+    CloseHandle(t);
+    CloseHandle(s_pause_start);
+    CloseHandle(s_pause_done);
+}
+
+/* A sync behind a trap is done once the methods before it have run. */
+static void a_sync_waits_behind_a_trap(void)
+{
+    static MCPXAPUState d;
+    uint8_t *status;
+
+    three_idle_voices(&d);
+    status = &s_ram[NOTIFIER_BASE + 15];
+    *status = 0x80;
+    d.regs[NV_PAPU_FECTL] |= NV_PAPU_FECTL_FEMETHMODE_TRAPPED;
+    mcpx_apu_vp_write(&d, NV1BA0_PIO_LIST_PROCESSING, 0, 4);
+    mcpx_apu_vp_write(&d, NV1BA0_PIO_SYNC, NV1BA0_PIO_SYNC_NOTIFY, 4);
+    CHECK(*status == 0x80, "the sync ran while trapped");
+    d.regs[NV_PAPU_FECTL] &= ~NV_PAPU_FECTL_FEMETHMODE;
+    mcpx_apu_fe_resumed(&d);
+    CHECK(*status == NV1BA0_NOTIFICATION_STATUS_DONE_SUCCESS && !mcpx_apu_seq_on(&d),
+          "the sync was not done after the resume");
+    CHECK(!d.set_irq && !d.regs[NV_PAPU_ISTS], "the sync raised an interrupt");
+}
+
+static float step_amplitude(MCPXAPUState *d, uint16_t v)
+{
+    return voice_step_envelope(
+        d, v, NV_PAVS_VOICE_CFG_ENV0, NV_PAVS_VOICE_CFG_ENVA,
+        NV_PAVS_VOICE_TAR_LFO_ENV, NV_PAVS_VOICE_TAR_LFO_ENV_EA_RELEASERATE,
+        NV_PAVS_VOICE_PAR_OFFSET, NV_PAVS_VOICE_PAR_OFFSET_EALVL,
+        NV_PAVS_VOICE_CUR_ECNT_EACOUNT, NV_PAVS_VOICE_PAR_STATE_EACUR);
+}
+
+/* Decay and release both fall as exp(-t / (2 rate)), t in frames: decay from
+ * full, release from the level held, over rate * 16 frames and one more. */
+static void decay_and_release_match_console(void)
+{
+    static MCPXAPUState d;
+    const uint16_t v = 100;
+    float level = 0.0f, held = 128.0f / 255.0f * expf(-1.0f);
+    int frames;
+
+    memset(s_ram, 0, RAM_SIZE);
+    memset(&d, 0, sizeof(d));
+    d.regs[NV_PAPU_VPVADDR] = VOICE_BASE;
+    set_voice_reg(v, NV_PAVS_VOICE_CFG_ENVA, 32);
+    set_voice_reg(v, NV_PAVS_VOICE_PAR_STATE, NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE |
+                  (NV_PAVS_VOICE_PAR_STATE_EFCUR_DECAY << 28));
+    set_voice_reg(v, NV_PAVS_VOICE_CUR_ECNT, 32 * 16);
+    for (int t = 0; t <= 64; t++) level = step_amplitude(&d, v);
+    CHECK(fabsf(level - expf(-1.0f)) < 0.002f, "decay at frame 64 is %f, expected %f",
+          level, expf(-1.0f));
+
+    set_voice_reg(v, NV_PAVS_VOICE_TAR_LFO_ENV, 16);
+    set_voice_reg(v, NV_PAVS_VOICE_PAR_OFFSET, 0x80u << 24);
+    set_voice_reg(v, NV_PAVS_VOICE_PAR_STATE, NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE |
+                  (NV_PAVS_VOICE_PAR_STATE_EFCUR_RELEASE << 28));
+    set_voice_reg(v, NV_PAVS_VOICE_CUR_ECNT, 16 * 16);
+    for (int t = 0; t <= 32; t++) level = step_amplitude(&d, v);
+    CHECK(fabsf(level - held) < 0.002f, "release at frame 32 is %f, expected %f", level, held);
+    for (frames = 33; frames < 1000 &&
+         voice_get_mask(&d, v, NV_PAVS_VOICE_PAR_STATE, NV_PAVS_VOICE_PAR_STATE_EACUR) ==
+             NV_PAVS_VOICE_PAR_STATE_EFCUR_RELEASE; frames++)
+        step_amplitude(&d, v);
+    CHECK(frames == 16 * 16 + 1, "release ended after %d frames, expected %d",
+          frames, 16 * 16 + 1);
+}
+
+/* Halfway between two samples the kernel's weights are -5, 49, -245, 1225,
+ * 1225, -245, 49, -5 over 2048; an impulse at half speed comes out as them. */
+static void resampler_matches_console(void)
+{
+    static const float half[8] = { -5, 49, -245, 1225, 1225, -245, 49, -5 };
+    float w[8], hist[2][8], pos = 5.0f, src[16][2], out[16][2];
+    int n;
+
+    lagrange8_weights(0.5f, w);
+    for (int k = 0; k < 8; k++)
+        CHECK(fabsf(w[k] - half[k] / 2048.0f) < 1e-6f, "halfway weight %d is %f", k, w[k]);
+    memset(hist, 0, sizeof(hist));
+    memset(src, 0, sizeof(src));
+    src[0][0] = src[0][1] = 1.0f;
+    n = resample_run(hist, &pos, (const float (*)[2])src, 9, out, 9, 0.5f, 2, 0);
+    CHECK(n == 9, "%d outputs from 9 samples, expected 9", n);
+    for (int i = 0; i < n; i++) {
+        float expect = (i & 1) ? half[3 - i / 2] / 2048.0f : (i == 0 ? 1.0f : 0.0f);
+        CHECK(fabsf(out[i][0] - expect) < 1e-6f && out[i][1] == out[i][0],
+              "output %d is %f, expected %f", i, out[i][0], expect);
+    }
+    CHECK(pos == 0.5f, "position %f after the run, expected 0.5", pos);
+    n = resample_run(hist, &pos, (const float (*)[2])src, 0, out, 2, 0.5f, 2, 0);
+    CHECK(n == 1, "%d outputs with the source run out, expected 1", n);
+}
+
+static void pitch_stops_at_console_ceiling(void)
+{
+    vp_fast_init();
+    CHECK(fabsf(vp_rate(9, 4096.0f) - 0.5f) < 1e-6f, "an octave up is not 2");
+    CHECK(fabsf(vp_rate(9, -4096.0f) - 2.0f) < 1e-5f, "an octave down is not 1/2");
+    CHECK(fabsf(vp_rate(9, 32767.0f) - 1.0f / 3.8125f) < 1e-6f,
+          "the highest pitch's rate is %f", vp_rate(9, 32767.0f));
 }
 
 /* A 3D voice in filter mode 3 (I3DL2 only) with poles 0.5 (direct, FCB low
@@ -784,6 +1209,19 @@ int main(void)
     mono_hrtf_keeps_binaural_channels();
     voice_fields_survive_concurrent_writes();
     idle_traps_take_turns();
+    fe_methods_wait_while_trapped();
+    self_linked_voice_ends_the_walk();
+    voice_taken_out_during_the_walk_loses_none();
+    pio_free_counts_waiting_methods();
+    pio_free_wait_runs_the_interrupt();
+    voice_started_behind_a_trap_loses_none();
+    starting_voice_is_not_idle();
+    paused_lists_are_not_walked();
+    a_pause_waits_for_the_walk();
+    a_sync_waits_behind_a_trap();
+    decay_and_release_match_console();
+    resampler_matches_console();
+    pitch_stops_at_console_ceiling();
     ssl_empty_list_passes_on();
     hrtf_keeps_the_level_between_the_ears();
     i3dl2_filters_both_paths();
@@ -806,6 +1244,8 @@ int main(void)
          "idle-voice traps take turns; "
          "a stream voice passes through an empty segment list; "
          "the parametric EQ follows its documented centre, gain and width; "
-         "the DLS2 lowpass keeps 0 dB below its cutoff and its resonance at it; a voice on the host mixer leaves the software mix.");
+         "the DLS2 lowpass keeps 0 dB below its cutoff and its resonance at it; a voice on the host mixer leaves the software mix; "
+         "methods wait behind a trap and PIO_FREE counts them; list pauses and "
+         "syncs hold; envelopes, resampler and pitch ceiling follow the console.");
     return 0;
 }
