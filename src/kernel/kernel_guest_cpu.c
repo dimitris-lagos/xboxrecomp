@@ -41,7 +41,46 @@
  *    through a whole decode burst while the main thread lost frames, and a
  *    guest loop spinning on another guest thread's flag with no kernel call
  *    in it deadlocked.
- *  - NtYieldExecution and the thread's end hand over at once.
+ *  - NtYieldExecution and the thread's end hand over at once (with
+ *    priorities a yield does only to an equal or higher thread).
+ *  - NtSuspendThread stops its target here, where the target next takes the
+ *    CPU, and never the host thread: one stopped by the host while it sat in
+ *    the queue kept its ticket, the CPU was never granted past it, and every
+ *    guest thread waited for good (a middleware whose lock suspends a helper
+ *    thread that spins). The suspender holds the CPU once its call returns,
+ *    so its target runs no guest instruction from there on. A suspended
+ *    thread gives its place in the queue away and queues anew on resume.
+ *
+ * RECOMP_GUEST_PRIORITY=1 adds the console's thread priorities. Without it
+ * the queue is first come, first served, which is enough for a title whose
+ * threads lock what they share. Some do not: a middleware can raise its
+ * thread to the highest priority around its shared state, sure that nothing
+ * else runs until it lowers it again, and here a lower thread got in at the
+ * end of the quantum and read a half-built object. With it:
+ *  - the queue is ordered by priority, first come first served in each;
+ *  - a holder is never made to hand over to a lower thread, and a higher
+ *    one asks for the CPU at once;
+ *  - a call that makes a higher thread ready (a resume, a raise), or lowers
+ *    the caller below a waiter, hands over before it returns. A resumed
+ *    thread is in the queue from the resume on, not from when the host gets
+ *    round to waking it: on a busy host that is hundreds of milliseconds
+ *    later. So is one raised while it is in a kernel call that does not
+ *    wait, for as long as the call may keep the CPU (below);
+ *  - a kernel call other than a wait keeps the free CPU from every thread
+ *    but a higher one until it returns or is seen to block
+ *    (xbox_GuestCpuBlocked), or for GUEST_CPU_RESERVE_NS where a bridge
+ *    blocks without saying so;
+ *  - the calls that change who runs next, those a title makes around them,
+ *    and those that raise the IRQL (ordinal_keeps), do not let go of the CPU
+ *    at all: a thread raising itself must not find another one running when
+ *    the call returns. A higher thread that took the CPU inside a raise kept
+ *    it reserved at its own raise and waited there for the gate, whose holder
+ *    waited for the CPU: 100 ms each time, and a title's decoder thread below
+ *    both starved;
+ *  - the queue alone keeps a low thread waiting. Its host thread is never
+ *    below normal (xbox_KeSetBasePriorityThread): one that had the CPU and
+ *    lowered itself then waited behind every busy program on the host, and
+ *    the title stood still for the seconds it did.
  *
  * RECOMP_GUEST_QUANTUM (ms, default 4) is the quantum; RECOMP_GUEST_CPU_TRACE
  * (ms) prints each turn held at least that long and where it ended.
@@ -108,6 +147,10 @@ static int spin_edge(uint32_t va)
 }
 
 #define GUEST_CPU_POLL_MS 2             /* a waiter's own look at a free CPU */
+#define GUEST_CPU_RESERVE_NS 100000000ull       /* a kernel call may keep the others out this long: */
+#define GUEST_CPU_RESERVE_BLOCK_NS 5000000ull   /* any, and one that may block. The first is for a
+                                                 * bridge that blocks without saying so; the host
+                                                 * can take a thread off its CPU for tens of ms. */
 
 static CRITICAL_SECTION s_lock;
 static CONDITION_VARIABLE s_cv;
@@ -115,15 +158,40 @@ static INIT_ONCE s_once = INIT_ONCE_STATIC_INIT;
 static int s_on;
 static uint64_t s_trace_ns;                 /* RECOMP_GUEST_CPU_TRACE; 0 = off */
 static uint64_t s_quantum_ns;               /* RECOMP_GUEST_QUANTUM */
+static int s_prio_on;                       /* RECOMP_GUEST_PRIORITY */
 
-/* Under s_lock. The queue is tickets: a waiter takes next_ticket and runs
- * when it is head and the CPU is free; granted says a hand-off reserved the
- * free CPU for the head, so a returning caller may not barge. */
+/* Under s_lock. The queue is a list of the waiters themselves, by priority
+ * and then by arrival; its first runs when the CPU is free. granted says a
+ * hand-off reserved the free CPU for the first, so a returning caller may
+ * not barge. Every priority is 0 with RECOMP_GUEST_PRIORITY off. */
+typedef struct waiter { struct waiter *next; DWORD tid; LONG prio; } waiter;
+static waiter *s_first;
 static int s_free = 1;
 static int s_granted;
-static unsigned s_next_ticket, s_head, s_waiting;
+static unsigned s_waiting;
+static DWORD s_holder_tid;                  /* has the free CPU, or had it last */
+static LONG s_holder_prio;
+static int s_reserved;                      /* free, but only for a thread above s_holder_prio */
+static uint64_t s_release_ns, s_reserve_ns;
 static unsigned s_acquires;                 /* every take of the CPU, for the turn record */
 static volatile LONG s_owner_tid;
+
+/* Guest threads the title suspended or gave a priority, under s_lock. */
+#define GC_STATES 64
+static struct thread_state {
+    DWORD tid;
+    DWORD suspended;
+    LONG prio;
+    int parked;                             /* sleeps until it is resumed, then takes the CPU */
+    int placed;                             /* place is in the queue for it */
+    waiter place;
+    uint64_t place_ns;                      /* until when; 0 = until it comes */
+    uint64_t away_ns;                       /* ready until then: in a kernel call that does not
+                                             * wait, and another thread has the CPU */
+} s_state[GC_STATES];
+static int s_nplaced;                       /* entries with placed set */
+static int s_nsusp;                         /* entries with a suspend count */
+static CONDITION_VARIABLE s_resume_cv;
 
 static XBOX_THREAD_LOCAL int t_guest;       /* this host thread runs a guest thread */
 static XBOX_THREAD_LOCAL int t_held;        /* and holds the guest CPU */
@@ -172,15 +240,18 @@ static void guest_cpu_config(void)
     const char *e = getenv("RECOMP_GUEST_LOCK");
     const char *t = getenv("RECOMP_GUEST_CPU_TRACE");
     const char *q = getenv("RECOMP_GUEST_QUANTUM");
+    const char *p = getenv("RECOMP_GUEST_PRIORITY");
     long qms = q && *q ? strtol(q, NULL, 0) : 4;
 
     s_on = e && *e == '1';
+    s_prio_on = p && *p == '1';
     s_trace_ns = t ? (uint64_t)(*t ? strtoul(t, NULL, 0) : 1) * 1000000ull : 0;
     s_quantum_ns = (uint64_t)(qms >= 0 ? qms : 4) * 1000000ull;   /* 0: hand over at every call */
     if (s_on) {
         fprintf(stderr, "  [KERNEL] guest CPU lock on: one guest thread runs"
-                        " guest code at a time, %lu ms quantum\n",
-                (unsigned long)(s_quantum_ns / 1000000ull));
+                        " guest code at a time, %lu ms quantum%s\n",
+                (unsigned long)(s_quantum_ns / 1000000ull),
+                s_prio_on ? ", by thread priority" : "");
         fflush(stderr);
     }
 }
@@ -193,6 +264,7 @@ static BOOL CALLBACK guest_cpu_init(PINIT_ONCE o, PVOID p, PVOID *c)
     (void)o; (void)p; (void)c;
     InitializeCriticalSection(&s_lock);
     InitializeConditionVariable(&s_cv);
+    InitializeConditionVariable(&s_resume_cv);
     guest_cpu_config();
     return TRUE;
 }
@@ -272,6 +344,170 @@ static void turn_ended(uint64_t end_ns, int kind, uint32_t where)
     }
 }
 
+/* Under s_lock: what the title set on the thread; NULL when it set nothing
+ * and make is 0, or the table is full. */
+static struct thread_state *state_of(DWORD tid, int make)
+{
+    struct thread_state *unused = NULL;
+    int i;
+
+    for (i = 0; i < GC_STATES; i++) {
+        if (s_state[i].tid == tid)
+            return &s_state[i];
+        if (!s_state[i].tid && !unused)
+            unused = &s_state[i];
+    }
+    if (!make || !unused)
+        return NULL;
+    unused->tid = tid;
+    return unused;
+}
+
+static int is_suspended(DWORD tid)
+{
+    struct thread_state *s = s_nsusp ? state_of(tid, 0) : NULL;
+    return s && s->suspended;
+}
+
+static LONG prio_of(DWORD tid)
+{
+    struct thread_state *s = s_prio_on ? state_of(tid, 0) : NULL;
+    return s ? s->prio : 0;
+}
+
+/* Under s_lock: wait out the calling thread's suspension. takes: it asks for
+ * the CPU once it is resumed, so the resume may queue it. */
+static void suspended_wait(DWORD tid, int takes)
+{
+    struct thread_state *s = state_of(tid, 0);
+
+    if (s)
+        s->parked = takes;
+    while (is_suspended(tid))
+        SleepConditionVariableCS(&s_resume_cv, &s_lock, INFINITE);
+    if (s)
+        s->parked = 0;
+}
+
+static void queue_add(waiter *w)
+{
+    waiter **at = &s_first;
+
+    while (*at && (*at)->prio >= w->prio)
+        at = &(*at)->next;
+    w->next = *at;
+    *at = w;
+    s_waiting++;
+}
+
+static void queue_remove(waiter *w)
+{
+    waiter **at = &s_first;
+
+    while (*at && *at != w)
+        at = &(*at)->next;
+    if (*at)
+        *at = w->next;
+    s_waiting--;
+}
+
+/* Under s_lock: queue a ready thread the host has yet to bring here. Nobody
+ * takes the CPU past it. A resumed one will come, for nothing but its own
+ * suspension keeps it (place_drop): until_ns is 0. One in a kernel call may
+ * be blocked in it without having said so. */
+static void place_add(struct thread_state *s, uint64_t until_ns)
+{
+    s->place_ns = until_ns;
+    s->place.tid = s->tid;
+    s->place.prio = s->prio;
+    s->placed = 1;
+    s_nplaced++;
+    queue_add(&s->place);
+    /* It cannot ask the holder to hand over yet. */
+    if (!s_free && s->prio > s_holder_prio)
+        preempt_set(PREEMPT_QUANTUM);
+}
+
+/* Under s_lock: the thread is here and takes its place over. */
+static int place_take(waiter *me)
+{
+    struct thread_state *s = s_prio_on ? state_of(me->tid, 0) : NULL;
+    waiter **at = &s_first;
+
+    if (!s)
+        return 0;
+    s->away_ns = 0;
+    if (!s->placed)
+        return 0;
+    while (*at != &s->place)
+        at = &(*at)->next;
+    me->next = s->place.next;
+    *at = me;
+    s->placed = 0;
+    s_nplaced--;
+    return 1;
+}
+
+/* Under s_lock: suspended again before it woke, blocked, or gone. */
+static void place_drop(struct thread_state *s)
+{
+    if (!s->placed)
+        return;
+    queue_remove(&s->place);
+    s->placed = 0;
+    s_nplaced--;
+    /* A CPU granted to it is the next one's. */
+    if (!s_waiting)
+        s_granted = 0;
+    else if (s_free)
+        WakeAllConditionVariable(&s_cv);
+}
+
+/* Under s_lock: drop the places of threads whose call blocked after all. */
+static void places_expire(void)
+{
+    uint64_t now = xbox_HostNowNs();
+    int i;
+
+    for (i = 0; i < GC_STATES; i++)
+        if (s_state[i].placed && s_state[i].place_ns && now >= s_state[i].place_ns)
+            place_drop(&s_state[i]);
+}
+
+/* Under s_lock: the free CPU may go to a thread of this priority. */
+static int open_to(LONG prio)
+{
+    return s_free && !(s_reserved && prio <= s_holder_prio
+                       && xbox_HostNowNs() - s_release_ns < s_reserve_ns);
+}
+
+/* Whether the holder is to hand over to the first waiter: read without the
+ * lock when priorities are off, where any waiter will do. */
+static int first_may_follow(void)
+{
+    int yes;
+
+    if (!s_waiting || !s_prio_on)
+        return s_waiting != 0;
+    EnterCriticalSection(&s_lock);
+    yes = s_first && s_first->prio >= s_holder_prio;
+    LeaveCriticalSection(&s_lock);
+    return yes;
+}
+
+/* With priorities: whether a thread above the holder waits. */
+static int higher_waits(void)
+{
+    int yes;
+
+    if (!s_waiting)
+        return 0;
+    EnterCriticalSection(&s_lock);
+    yes = s_first && s_first->prio > s_holder_prio;
+    LeaveCriticalSection(&s_lock);
+    return yes;
+}
+
 /* Take the CPU. barge: a returning caller (back from a kernel call or into
  * a callback) takes a free, ungranted CPU past the queue, and when the CPU
  * is held it asks for it now: its wait just completed, and the console's
@@ -280,24 +516,59 @@ static void turn_ended(uint64_t end_ns, int kind, uint32_t where)
  * at once and the holder waits. A joining or handing-over thread (a
  * preemption) queues behind every waiter and asks only past the quantum,
  * the round robin of equal priorities. */
-static void guest_cpu_acquire(int barge)
+/* Under s_lock: the free CPU goes to the first waiter, not to whoever comes. */
+static void grant_first(void)
 {
-    unsigned my;
+    preempt_set(0);                     /* the waiter's turn comes now */
+    s_free = 1;
+    s_reserved = 0;
+    InterlockedExchange(&s_owner_tid, 0);
+    if (s_waiting) {
+        s_granted = 1;
+        WakeAllConditionVariable(&s_cv);
+    }
+}
+
+/* yield: the caller holds the CPU and hands over first. In one step with its
+ * place in the queue, so no lower thread gets in between the two. */
+static void guest_cpu_take(int barge, int yield)
+{
+    waiter me;
     uint64_t t0 = 0;
-    int away;
+    int away, placed;
+    DWORD self = GetCurrentThreadId();
 
     EnterCriticalSection(&s_lock);
-    if (s_free && !s_granted && (barge || !s_waiting)) {
+    if (yield)
+        grant_first();
+again:
+    if (is_suspended(self)) {
+        suspended_wait(self, 1);
+        barge = 0;                      /* made ready again, not woken */
+    }
+    me.tid = self;
+    me.prio = prio_of(self);
+    placed = place_take(&me);
+    if (placed)
+        barge = 0;
+    if (s_holder_tid == self)
+        s_reserved = 0;                 /* back from the call it was kept for */
+    if (!placed && open_to(me.prio) && !s_granted
+        && (!s_waiting || (barge && s_first->prio <= me.prio))) {
         s_free = 0;
     } else {
-        my = s_next_ticket++;
-        s_waiting++;
-        t0 = xbox_HostNowNs();
-        if (barge && !s_free)
+        if (!placed)
+            queue_add(&me);
+        if (!t0)
+            t0 = xbox_HostNowNs();
+        /* Not for this thread, but for one that sleeps until its poll. */
+        if (s_first != &me && open_to(s_first->prio))
+            WakeAllConditionVariable(&s_cv);
+        if (!s_free && (me.prio > s_holder_prio || (barge && me.prio == s_holder_prio)))
             preempt_set(PREEMPT_QUANTUM);
-        else if (s_nspin && !preempt_get())
+        else if (s_nspin && me.prio == s_holder_prio && !preempt_get())
             preempt_set(PREEMPT_SPIN);
-        while (!(s_free && my == s_head)) {
+        while (!(s_first == &me && open_to(me.prio))) {
             SleepConditionVariableCS(&s_cv, &s_lock, GUEST_CPU_POLL_MS);
             /* Ask the holder to hand over at its next loop back edge
              * (RECOMP_BACK_EDGE) or kernel call: a woken thread at once,
@@ -305,23 +576,44 @@ static void guest_cpu_acquire(int barge)
              * and before that at a spin edge. The holder clears the flag
              * when it cannot (at DISPATCH, or a spin request at another
              * edge), and the waiter raises it again at its next poll. */
-            if (s_free && my == s_head)
+            if (s_nplaced)
+                places_expire();
+            if (s_first == &me && open_to(me.prio))
                 break;
+            if (me.prio < s_holder_prio)
+                continue;
             if (preempt_get() != PREEMPT_QUANTUM
-                && (barge || xbox_HostNowNs() - t0 >= s_quantum_ns))
+                && (barge || me.prio > s_holder_prio
+                    || xbox_HostNowNs() - t0 >= s_quantum_ns))
                 preempt_set(PREEMPT_QUANTUM);
             else if (s_nspin && !preempt_get())
                 preempt_set(PREEMPT_SPIN);
         }
-        s_free = 0;
         s_granted = 0;
-        s_head++;
-        s_waiting--;
+        queue_remove(&me);
+        if (is_suspended(self)) {
+            /* Suspended while it queued: the turn goes to the next one. */
+            if (s_waiting) {
+                s_granted = 1;
+                WakeAllConditionVariable(&s_cv);
+            }
+            goto again;
+        }
+        s_free = 0;
     }
     /* Taken back without a wait, the turn still ended at the soft release
      * if another thread had the CPU meanwhile (this one blocked in the
      * call): otherwise the record counts the time away as one turn -- a
      * thread back from a 96 s critical-section wait read as a 96 s turn. */
+    if (s_reserved && s_holder_tid != self) {
+        /* Taken from a thread that is in a call the CPU was kept for. */
+        struct thread_state *s = state_of(s_holder_tid, 0);
+        if (s)
+            s->away_ns = s_release_ns + s_reserve_ns;
+    }
+    s_holder_tid = self;
+    s_holder_prio = me.prio;
+    s_reserved = 0;
     away = t_turn_open && s_acquires != t_soft_acquires;
     s_acquires++;
     InterlockedExchange(&s_owner_tid, (LONG)GetCurrentThreadId());
@@ -338,7 +630,8 @@ static void guest_cpu_acquire(int barge)
             InterlockedIncrement(&s_thr[t_slot].waits);
             InterlockedExchangeAdd64(&s_thr[t_slot].wait_us, wus);
             raise_max(&s_thr[t_slot].max_wait_us, wus);
-            s_thr[t_slot].prio = GetThreadPriority(GetCurrentThread());
+            s_thr[t_slot].prio = s_prio_on ? me.prio
+                                           : GetThreadPriority(GetCurrentThread());
         }
         /* Someone else ran: the turn that was open ended at its soft
          * release, and a new one starts now. */
@@ -357,27 +650,40 @@ static void guest_cpu_acquire(int barge)
 }
 
 /* Hand the CPU over: the oldest waiter is granted it, and nobody barges
- * until it has taken it. The turn ends here. */
-static void guest_cpu_handoff(int kind, uint32_t where)
+ * until it has taken it. The turn ends here. ready_ns: how long the caller
+ * counts as ready in the call it goes on with, 0 for one that waits. */
+static void guest_cpu_handoff(int kind, uint32_t where, uint64_t ready_ns)
+{
+    uint64_t now = xbox_HostNowNs();
+    struct thread_state *s;
+
+    t_held = 0;
+    turn_ended(now, kind, where);
+    EnterCriticalSection(&s_lock);
+    if (ready_ns && s_prio_on && (s = state_of(GetCurrentThreadId(), 0)) != NULL)
+        s->away_ns = now + ready_ns;
+    grant_first();
+    LeaveCriticalSection(&s_lock);
+}
+
+static void guest_cpu_acquire(int barge)
+{
+    guest_cpu_take(barge, 0);
+}
+
+/* The turn ends here and the caller queues for its next one. */
+static void guest_cpu_yield(int kind, uint32_t where)
 {
     t_held = 0;
     turn_ended(xbox_HostNowNs(), kind, where);
-    EnterCriticalSection(&s_lock);
-    preempt_set(0);                     /* the waiter's turn comes now */
-    s_free = 1;
-    InterlockedExchange(&s_owner_tid, 0);
-    if (s_waiting) {
-        s_granted = 1;
-        WakeAllConditionVariable(&s_cv);
-    }
-    LeaveCriticalSection(&s_lock);
+    guest_cpu_take(0, 1);
 }
 
 /* Let go for a kernel call: free, taken straight back on return unless a
  * waiter got there first. The waiters are told only when the call may
  * block; otherwise their own 2 ms look finds it, should the call take that
  * long. */
-static void guest_cpu_soft_release(int kind, uint32_t where, int wake)
+static void guest_cpu_soft_release(int kind, uint32_t where, int wake, int reserve)
 {
     t_held = 0;
     InterlockedIncrement(&s_releases);
@@ -386,6 +692,9 @@ static void guest_cpu_soft_release(int kind, uint32_t where, int wake)
     t_soft_where = where;
     EnterCriticalSection(&s_lock);
     s_free = 1;
+    s_reserved = reserve && s_prio_on;
+    s_release_ns = t_soft_ns;
+    s_reserve_ns = wake ? GUEST_CPU_RESERVE_BLOCK_NS : GUEST_CPU_RESERVE_NS;
     t_soft_acquires = s_acquires;
     InterlockedExchange(&s_owner_tid, 0);
     if (wake && s_waiting)
@@ -415,6 +724,45 @@ static int ordinal_may_block(uint32_t ordinal)
     }
 }
 
+/* Of those, the ones a caller makes to wait: they open the CPU to every
+ * thread. The rest usually return at once, and on the console no lower
+ * thread ran meanwhile. */
+static int ordinal_waits(uint32_t ordinal)
+{
+    switch (ordinal) {
+    case 99: case 158: case 159: case 223: case 230:
+    case 233: case 234: case 235:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* The calls that set or read what the scheduler goes by; none blocks,
+ * except NtSuspendThread on the caller itself, which lets go there. With them
+ * the two the XDK's SetThreadPriority and its like make around each: a title
+ * that sets a flag, raises the thread below it and resumes it counts on that
+ * thread not to run before the raise, and the flag was seen and taken back
+ * in the first of the two when the host kept the caller off its core past
+ * the reservation. They look a handle up and count, and never wait. And the
+ * calls that take the one-CPU gate: they return at DISPATCH_LEVEL or above
+ * (or run a routine there), where the console switches no threads. They let
+ * go only while another guest thread has the gate (xbox_GuestCpuBlocked). */
+static int ordinal_keeps(uint32_t ordinal)
+{
+    switch (ordinal) {
+    case 129: case 130: case 160:       /* KeRaiseIrqlTo{Dpc,Synch}Level, KfRaiseIrql */
+    case 153:                           /* KeSynchronizeExecution */
+    case 124:                           /* KeQueryBasePriorityThread */
+    case 143: case 144:                 /* KeSet{BasePriority,DisableBoost}Thread */
+    case 224: case 231:                 /* NtResumeThread, NtSuspendThread */
+    case 246: case 250:                 /* ObReferenceObjectByHandle, ObfDereferenceObject */
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 /* ── The entry points (kernel.h) ─────────────────────────── */
 
 void xbox_GuestCpuJoin(void)
@@ -426,10 +774,29 @@ void xbox_GuestCpuJoin(void)
         guest_cpu_acquire(0);
 }
 
+/* The host reuses thread ids: nothing set may outlive its thread. */
+static void state_forget(void)
+{
+    struct thread_state *s;
+
+    if (!xbox_GuestCpuOn())
+        return;
+    EnterCriticalSection(&s_lock);
+    s = state_of(GetCurrentThreadId(), 0);
+    if (s) {
+        if (s->suspended)
+            s_nsusp--;
+        place_drop(s);
+        memset(s, 0, sizeof *s);
+    }
+    LeaveCriticalSection(&s_lock);
+}
+
 void xbox_GuestCpuPart(void)
 {
     if (t_held)
-        guest_cpu_handoff(XBOX_GUEST_CPU_EXIT, 0);
+        guest_cpu_handoff(XBOX_GUEST_CPU_EXIT, 0, 0);
+    state_forget();
     t_guest = 0;
 }
 
@@ -448,8 +815,10 @@ int xbox_GuestCpuRelease(int kind, uint32_t where)
     if (!t_held)
         return 0;
     if (kind == XBOX_GUEST_CPU_KERNEL) {
-        if (where == 258 /* PsTerminateSystemThread: ExitThread, no return */)
-            guest_cpu_handoff(XBOX_GUEST_CPU_EXIT, where);
+        if (where == 258 /* PsTerminateSystemThread: ExitThread, no return */) {
+            guest_cpu_handoff(XBOX_GUEST_CPU_EXIT, where, 0);
+            state_forget();             /* xbox_GuestCpuPart is never reached */
+        }
         /* Not at DISPATCH: the thunk gets here at every ordinal, KfLowerIrql
          * and KeReleaseSpinLock included, while the caller still holds the
          * one-CPU gate; a hand-off there queues the gate holder behind
@@ -468,15 +837,34 @@ int xbox_GuestCpuRelease(int kind, uint32_t where)
          * that blocks inside a quick one (xbox_GuestCpuBlocked). */
         else if (xbox_IrqlThisThreadBlocksDpcs() && !ordinal_may_block(where))
             t_kept = 1;
+        /* With priorities a yield gives way to an equal or higher thread
+         * only, as on the console: a hand-over with nobody of the kind
+         * waiting left the CPU to a lower one during the bridge's
+         * SwitchToThread. */
+        else if (where == 238 && s_prio_on && !first_may_follow())
+            t_kept = 1;
         else if (where == 238 /* NtYieldExecution */
             || (s_waiting && !xbox_IrqlThisThreadBlocksDpcs()
                 && (preempt_get() == PREEMPT_QUANTUM
-                    || xbox_HostNowNs() - t_turn_ns >= s_quantum_ns)))
-            guest_cpu_handoff(kind, where);
+                    || xbox_HostNowNs() - t_turn_ns >= s_quantum_ns)
+                && first_may_follow())) {
+            if (s_prio_on && ordinal_keeps(where)) {
+                /* The turn ends before the call, not in it. */
+                guest_cpu_yield(kind, where);
+                t_kept = 1;
+            } else {
+                guest_cpu_handoff(kind, where,
+                                  ordinal_waits(where) ? 0 :
+                                  ordinal_may_block(where) ? GUEST_CPU_RESERVE_BLOCK_NS
+                                                           : GUEST_CPU_RESERVE_NS);
+            }
+        } else if (s_prio_on && ordinal_keeps(where))
+            t_kept = 1;
         else
-            guest_cpu_soft_release(kind, where, ordinal_may_block(where));
+            guest_cpu_soft_release(kind, where, ordinal_may_block(where),
+                                   !ordinal_waits(where));
     } else {
-        guest_cpu_soft_release(kind, where, 0);
+        guest_cpu_soft_release(kind, where, 0, 0);
     }
     return 1;
 }
@@ -491,9 +879,18 @@ int xbox_GuestCpuKeeps(void)
 
 void xbox_GuestCpuAcquire(void)
 {
+    int kept = t_kept;
+
     t_kept = 0;
-    if (!t_held && xbox_GuestCpuOn())
-        guest_cpu_acquire(1);
+    if (!t_held) {
+        if (xbox_GuestCpuOn())
+            guest_cpu_acquire(1);
+    } else if (kept && s_prio_on && higher_waits()
+               && !xbox_IrqlThisThreadBlocksDpcs()) {
+        /* The call made a higher thread ready, or lowered this one below a
+         * waiter: the console switches before it returns. */
+        guest_cpu_yield(XBOX_GUEST_CPU_KERNEL, 0);
+    }
 }
 
 /* The creating call is about to start a new guest thread. On the console a
@@ -517,15 +914,29 @@ void xbox_GuestCpuReadyThread(void)
 void xbox_GuestCpuBlocked(void)
 {
     if (t_held && t_kept) {
-        /* Kept over a call at DISPATCH that blocks after all: let go now,
-         * as at any call that may block. The thunk takes it back. */
+        /* Kept over a call that blocks after all: let go now, as at any
+         * call that may block. The thunk takes it back. */
         t_kept = 0;
-        guest_cpu_soft_release(XBOX_GUEST_CPU_KERNEL, 0, 1);
+        guest_cpu_soft_release(XBOX_GUEST_CPU_KERNEL, 0, 1, 0);
         return;
     }
-    if (t_held || !t_guest || !s_waiting || !xbox_GuestCpuOn())
+    if (t_held || !t_guest || !xbox_GuestCpuOn())
+        return;
+    /* Nobody queued and nothing reserved: nothing to tell. A reservation is
+     * dropped even with nobody queued: the thread this one waits for may be
+     * away in a kernel call of its own and come for the CPU later. */
+    if (!s_waiting && !s_reserved && !s_prio_on)
         return;
     EnterCriticalSection(&s_lock);
+    if (s_prio_on) {
+        struct thread_state *s = state_of(GetCurrentThreadId(), 0);
+        if (s) {                        /* waits: not ready until it is back */
+            s->away_ns = 0;
+            place_drop(s);
+        }
+    }
+    if (s_holder_tid == GetCurrentThreadId())
+        s_reserved = 0;                 /* this call's, not another thread's */
     if (s_free && s_waiting)
         WakeAllConditionVariable(&s_cv);
     LeaveCriticalSection(&s_lock);
@@ -543,7 +954,7 @@ void xbox_GuestCpuPreempt(uint32_t va)
 
     if (!t_held)
         return;
-    if (!s_waiting || xbox_IrqlThisThreadBlocksDpcs()) {
+    if (!first_may_follow() || xbox_IrqlThisThreadBlocksDpcs()) {
         preempt_set(0);
         return;
     }
@@ -558,8 +969,7 @@ void xbox_GuestCpuPreempt(uint32_t va)
         return;
     }
     InterlockedIncrement(&s_preempts);
-    guest_cpu_handoff(XBOX_GUEST_CPU_PREEMPT, va);
-    guest_cpu_acquire(0);
+    guest_cpu_yield(XBOX_GUEST_CPU_PREEMPT, va);
 }
 
 /* Guest code a bridge runs on a guest thread (an unwind handler, a
@@ -581,7 +991,106 @@ void xbox_GuestCpuLeaveCallback(int took)
 {
     xbox_SnapshotGuestLeave();
     if (took && t_held)
-        guest_cpu_soft_release(XBOX_GUEST_CPU_CALLBACK, 0, 0);
+        guest_cpu_soft_release(XBOX_GUEST_CPU_CALLBACK, 0, 0, 0);
+}
+
+DWORD xbox_GuestCpuSuspendThread(DWORD tid)
+{
+    struct thread_state *s;
+    DWORD prev = (DWORD)-1;
+    int takes = t_held;                 /* the thunk gets the CPU back for it */
+
+    if (!tid || !xbox_GuestCpuOn())
+        return prev;
+    if (tid == GetCurrentThreadId())
+        xbox_GuestCpuBlocked();
+    EnterCriticalSection(&s_lock);
+    s = state_of(tid, 1);
+    if (s) {
+        prev = s->suspended++;
+        if (!prev)
+            s_nsusp++;
+        place_drop(s);
+        if (tid == GetCurrentThreadId())
+            suspended_wait(tid, takes);
+    }
+    LeaveCriticalSection(&s_lock);
+    return prev;
+}
+
+DWORD xbox_GuestCpuResumeThread(DWORD tid)
+{
+    struct thread_state *s;
+    DWORD prev = 0;
+
+    if (!tid || !xbox_GuestCpuOn())
+        return 0;
+    EnterCriticalSection(&s_lock);
+    s = state_of(tid, 0);
+    if (s && s->suspended) {
+        prev = s->suspended--;
+        if (!s->suspended) {
+            s_nsusp--;
+            WakeAllConditionVariable(&s_resume_cv);
+            /* Ready from here on, as on the console, whenever the host wakes
+             * it: a higher thread gets the CPU before this call returns
+             * (xbox_GuestCpuAcquire hands over to the first of the queue).
+             * A caller that went on meanwhile did its next step first, and
+             * one that raises a server and resumes it until it answers
+             * raised it again after the answer, for good. */
+            if (s_prio_on && s->parked && !s->placed)
+                place_add(s, 0);
+        }
+    }
+    LeaveCriticalSection(&s_lock);
+    return prev;
+}
+
+/* KeSetBasePriorityThread. It holds from here on for the thread wherever it
+ * is: holding the CPU, away in a kernel call, queued, or not started yet. */
+int xbox_GuestCpuPriority(DWORD tid, LONG *increment)
+{
+    struct thread_state *s;
+
+    if (!tid || !xbox_GuestCpuOn() || !s_prio_on)
+        return 0;
+    EnterCriticalSection(&s_lock);
+    s = state_of(tid, 0);
+    *increment = s ? s->prio : 0;
+    LeaveCriticalSection(&s_lock);
+    return 1;
+}
+
+void xbox_GuestCpuSetPriority(DWORD tid, LONG increment)
+{
+    struct thread_state *s;
+    waiter *w;
+
+    if (!tid || !xbox_GuestCpuOn() || !s_prio_on)
+        return;
+    EnterCriticalSection(&s_lock);
+    s = state_of(tid, 1);
+    if (s) {
+        s->prio = increment;
+        if (tid == s_holder_tid)        /* the CPU is kept at its new priority */
+            s_holder_prio = increment;
+        for (w = s_first; w && w->tid != tid; w = w->next)
+            ;
+        if (w) {
+            queue_remove(w);
+            w->prio = increment;
+            queue_add(w);
+        } else if (tid != s_holder_tid && increment > s_holder_prio
+                   && !s->suspended && s->away_ns > xbox_HostNowNs()) {
+            /* The console's thread was interrupted inside the call, and runs
+             * now. A caller that went on would find it come at any later
+             * step, in the middle of the next raise too. */
+            place_add(s, s->away_ns);
+        }
+        if (s_first && open_to(s_first->prio))
+            WakeAllConditionVariable(&s_cv);
+    }
+    LeaveCriticalSection(&s_lock);
 }
 
 unsigned long xbox_GuestCpuOwner(void)

@@ -2929,13 +2929,21 @@ extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_ebx, g_esi, g_edi;
  * guest-only longjmp is not enough; in short, the recompiled frames are C
  * frames and something has to unwind them.
  *
- * Keyed by guest buffer address, per thread. Buffers nest, so jumping to an
- * outer one discards every inner entry -- those frames are gone.
+ * Per thread, keyed by the guest buffer's address and the esp the guest's
+ * setjmp saves in it. The address alone does not name the frame: a title may
+ * copy a buffer away, arm the same one again deeper in the stack, and copy the
+ * first contents back when it returns (a task scheduler that runs inside its
+ * own tasks). The guest's next longjmp then means the outer frame, and the
+ * native buffer has to be that frame's, not the last one armed.
+ *
+ * Buffers nest, so jumping to an outer one discards every inner entry --
+ * those frames are gone.
  */
 #define RECOMP_JMPBUF_SLOTS 32
 
 typedef struct {
     uint32_t buf_va;
+    uint32_t esp;                   /* as the guest's setjmp stores it */
     jmp_buf  native;
 } recomp_jmp_slot;
 
@@ -2944,24 +2952,39 @@ static RECOMP_TLS int             s_jmp_used;
 
 jmp_buf *recomp_setjmp_slot(uint32_t buf_va)
 {
-    int i;
+    /* Called with the arguments pushed; the call then pushes its return
+     * address, and setjmp saves the esp that points at it. */
+    uint32_t esp = g_esp - 4;
+    int i, n = 0;
 
     for (i = 0; i < s_jmp_used; i++)
-        if (s_jmp[i].buf_va == buf_va)
-            return &s_jmp[i].native;      /* the same buffer, re-armed */
-    if (s_jmp_used >= RECOMP_JMPBUF_SLOTS)
-        s_jmp_used = RECOMP_JMPBUF_SLOTS - 1;   /* keep the deepest */
+        if (s_jmp[i].buf_va == buf_va && s_jmp[i].esp == esp)
+            return &s_jmp[i].native;      /* the same frame, re-armed */
+    if (s_jmp_used >= RECOMP_JMPBUF_SLOTS) {
+        /* Entries of this buffer below esp belong to frames that returned. */
+        for (i = 0; i < s_jmp_used; i++) {
+            if (s_jmp[i].buf_va == buf_va && s_jmp[i].esp < esp)
+                continue;
+            if (n != i)
+                s_jmp[n] = s_jmp[i];
+            n++;
+        }
+        s_jmp_used = n < RECOMP_JMPBUF_SLOTS ? n
+                   : RECOMP_JMPBUF_SLOTS - 1;   /* give up the newest */
+    }
     s_jmp[s_jmp_used].buf_va = buf_va;
+    s_jmp[s_jmp_used].esp = esp;
     return &s_jmp[s_jmp_used++].native;
 }
 
 int recomp_guest_longjmp(uint32_t buf_va, uint32_t value)
 {
-    const uint8_t *mem = (const uint8_t *)g_memory_offset;
+    const uint8_t *mem = (const uint8_t *)g_xbox_mem_offset;
     int i;
 
     for (i = s_jmp_used - 1; i >= 0; i--) {
-        if (s_jmp[i].buf_va != buf_va)
+        if (s_jmp[i].buf_va != buf_va
+            || s_jmp[i].esp != *(const uint32_t *)(mem + buf_va + 0x10))
             continue;
 
         /* The callee-saved registers and the stack, exactly as the CRT's

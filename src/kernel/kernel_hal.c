@@ -231,6 +231,7 @@ static XBOX_THREAD_LOCAL int t_dispatch_gate_held;
  * runs a posted interrupt (see xbox_IrqPost). */
 static XBOX_THREAD_LOCAL int t_gate_depth;
 static volatile LONG s_gate_owner;
+static volatile LONG s_gate_guest;             /* the owner is a guest thread */
 
 static BOOL CALLBACK dispatch_gate_init(PINIT_ONCE once, PVOID param, PVOID *ctx)
 {
@@ -246,8 +247,10 @@ static void dispatch_gate_once(void)
 
 static void gate_entered(void)
 {
-    if (t_gate_depth++ == 0)
+    if (t_gate_depth++ == 0) {
         InterlockedExchange(&s_gate_owner, (LONG)GetCurrentThreadId());
+        InterlockedExchange(&s_gate_guest, xbox_GuestCpuIsGuestThread());
+    }
 }
 
 static int gate_try(void)
@@ -259,17 +262,41 @@ static int gate_try(void)
     return 1;
 }
 
+/* How long a thread that has the guest CPU keeps it for a host thread's DPC
+ * or ISR to give the gate back. */
+#define GATE_KEEP_CPU_NS 20000000ull
+
 static void gate_enter(void)
 {
-    dispatch_gate_once();
+    if (gate_try())
+        return;
+    /* Held by a host thread: a DPC or an ISR, which needs no guest CPU and
+     * is over soon. On the console it ran and the raise went on, with no
+     * thread switch, so a caller that has the CPU keeps it meanwhile. */
+    if (xbox_GuestCpuHeld()) {
+        uint64_t t0 = xbox_HostNowNs();
+        while (!InterlockedCompareExchange(&s_gate_guest, 0, 0)
+               && xbox_HostNowNs() - t0 < GATE_KEEP_CPU_NS) {
+            SwitchToThread();
+            if (gate_try())
+                return;
+        }
+        xbox_GuestCpuBlocked();
+    } else if (InterlockedCompareExchange(&s_gate_guest, 0, 0)) {
+        /* A guest thread needs the CPU to give the gate back; this one must
+         * not keep it reserved while it waits here. */
+        xbox_GuestCpuBlocked();
+    }
     EnterCriticalSection(&s_dispatch_gate);
     gate_entered();
 }
 
 static void gate_leave_raw(void)
 {
-    if (--t_gate_depth == 0)
+    if (--t_gate_depth == 0) {
+        InterlockedExchange(&s_gate_guest, 0);
         InterlockedExchange(&s_gate_owner, 0);
+    }
     LeaveCriticalSection(&s_dispatch_gate);
 }
 

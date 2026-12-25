@@ -865,6 +865,16 @@ int      xbox_GuestCpuEnterCallback(void);      /* 1 when it took the CPU */
 void     xbox_GuestCpuLeaveCallback(int took);
 unsigned long xbox_GuestCpuOwner(void);         /* the holder's tid, 0 when free */
 int      xbox_GuestCpuWaiting(void);            /* threads queued for it */
+/* NtSuspendThread and NtResumeThread with the lock on: the previous suspend
+ * count, or (DWORD)-1 when no count could be kept. A suspended thread stops
+ * where it would next take the CPU; a thread suspending itself returns once
+ * it is resumed. Resume returns 0 for a thread this did not suspend. */
+DWORD    xbox_GuestCpuSuspendThread(DWORD tid);
+/* The thread's base priority, for RECOMP_GUEST_PRIORITY=1. */
+void     xbox_GuestCpuSetPriority(DWORD tid, LONG increment);
+/* The increment last set, as the title gave it; 0 when it is not kept. */
+int      xbox_GuestCpuPriority(DWORD tid, LONG *increment);
+DWORD    xbox_GuestCpuResumeThread(DWORD tid);
 /* Read by RECOMP_BACK_EDGE: a waiter has waited its quantum; the holder
  * hands over at its next loop back edge. Only ever accessed atomically: a
  * relaxed load in lifted code (templates/runtime/recomp_types.h), the

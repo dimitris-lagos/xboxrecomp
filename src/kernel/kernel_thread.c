@@ -258,9 +258,18 @@ LONG __stdcall xbox_KeSetBasePriorityThread(PVOID Thread, LONG Increment)
     /* Get previous priority before setting new one */
     int prev_win32 = GetThreadPriority(hThread);
     previous = win32_priority_to_xbox(prev_win32);
+    int queued = xbox_GuestCpuPriority(GetThreadId(hThread), &previous);
 
     int new_win32 = xbox_priority_to_win32(Increment);
+    /* Where the guest CPU's queue goes by priority, the title's threads give
+     * way to each other there. A host thread below normal would give way to
+     * every other program too, also while it has the guest CPU, and then the
+     * whole title waits: on a busy host seconds, until the host's starvation
+     * boost. Above normal it stays: a high thread is woken sooner. */
+    if (queued && new_win32 < THREAD_PRIORITY_NORMAL)
+        new_win32 = THREAD_PRIORITY_NORMAL;
     SetThreadPriority(hThread, new_win32);
+    xbox_GuestCpuSetPriority(GetThreadId(hThread), Increment);
 
     xbox_log(XBOX_LOG_DEBUG, XBOX_LOG_THREAD,
         "KeSetBasePriorityThread: thread=%p, increment=%d (win32=%d), prev=%d",
@@ -273,8 +282,12 @@ LONG __stdcall xbox_KeSetBasePriorityThread(PVOID Thread, LONG Increment)
 LONG __stdcall xbox_KeQueryBasePriorityThread(PVOID Thread)
 {
     HANDLE hThread = (HANDLE)Thread;
-    int win32_priority = GetThreadPriority(hThread);
-    return win32_priority_to_xbox(win32_priority);
+    LONG increment;
+
+    /* The host has fewer levels than the console (16 comes back as 15). */
+    if (xbox_GuestCpuPriority(GetThreadId(hThread), &increment))
+        return increment;
+    return win32_priority_to_xbox(GetThreadPriority(hThread));
 }
 
 /* ============================================================================
@@ -369,8 +382,14 @@ NTSTATUS __stdcall xbox_NtSuspendThread(
      * failure. The Xbox call reports that count through an out-parameter, so
      * the two are not interchangeable: -1 must become an error status rather
      * than a suspend count of 0xFFFFFFFF.
+     *
+     * With the guest CPU lock on, the lock stops the thread: the host would
+     * stop it anywhere, the lock's own queue included (kernel_guest_cpu.c).
      */
-    prev = SuspendThread(ThreadHandle);
+    if (xbox_GuestCpuOn())
+        prev = xbox_GuestCpuSuspendThread(GetThreadId(ThreadHandle));
+    else
+        prev = SuspendThread(ThreadHandle);
     if (prev == (DWORD)-1) {
         xbox_log(XBOX_LOG_ERROR, XBOX_LOG_THREAD,
             "NtSuspendThread: SuspendThread failed (error %u)", GetLastError());
@@ -392,8 +411,12 @@ NTSTATUS __stdcall xbox_NtResumeThread(
 {
     DWORD prev;
 
-    /* Mirror of NtSuspendThread: (DWORD)-1 is failure, not a count. */
-    prev = ResumeThread(ThreadHandle);
+    /* Mirror of NtSuspendThread: (DWORD)-1 is failure, not a count. A thread
+     * the lock did not suspend may still be waiting for its first resume:
+     * one created suspended is a suspended host thread. */
+    prev = xbox_GuestCpuResumeThread(GetThreadId(ThreadHandle));
+    if (prev == 0)
+        prev = ResumeThread(ThreadHandle);
     if (prev == (DWORD)-1) {
         xbox_log(XBOX_LOG_ERROR, XBOX_LOG_THREAD,
             "NtResumeThread: ResumeThread failed (error %u)", GetLastError());

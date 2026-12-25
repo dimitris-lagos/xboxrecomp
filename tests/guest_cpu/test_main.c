@@ -26,6 +26,21 @@
  *  - a back edge registered as a spin hands over as soon as a thread waits,
  *    long before the quantum; any other edge keeps the CPU and drops that
  *    request;
+ *  - a thread suspended while it queues gives its place away, runs nothing
+ *    until its resume and then runs; one that suspends itself waits for the
+ *    resume, and counts nest;
+ *  - RECOMP_GUEST_PRIORITY=1: a lower thread gets the CPU neither past the
+ *    quantum nor in the middle of a quick kernel call, but does at a wait;
+ *    a higher one gets it at the next back edge, before older lower ones;
+ *    and a raise keeps the CPU, so a higher thread woken meanwhile cannot take
+ *    it and then wait for the gate the raise took, each waiting for the other;
+ *  - a resumed higher thread runs before its resumer goes on however late the
+ *    host wakes it, the calls around a change of priority keep the CPU however
+ *    long the host takes the caller off its core, a raise waits for a thread
+ *    in the middle of such a call, and the host never runs a
+ *    thread below normal for a low guest priority; the three together, with
+ *    every core the test has busy: a server raised, resumed until it answers
+ *    and lowered again is never left raised;
  *  - the counters: holds, waits, yields, the longest hold and where it ended.
  * A watchdog fails the test instead of hanging it.
  */
@@ -125,7 +140,7 @@ static int wait_for(volatile LONG *w, LONG v, int ms)
 static DWORD WINAPI watchdog(LPVOID unused)
 {
     (void)unused;
-    Sleep(60000);
+    Sleep(90000);
     fprintf(stderr, "guest_cpu: watchdog: a case hung\n");
     fflush(stderr);
     _Exit(1);
@@ -793,6 +808,823 @@ static void dispatch_call(void)
     set_lock("0");
 }
 
+/* ── Suspended by another guest thread, and by itself ───────────── */
+
+static volatile LONG s_su_ran, s_su_next, s_su_back;
+static volatile LONG s_su_tid;
+
+static DWORD WINAPI suspended_thread(LPVOID unused)
+{
+    (void)unused;
+    InterlockedExchange(&s_su_tid, (LONG)GetCurrentThreadId());
+    xbox_GuestCpuJoin();
+    InterlockedExchange(&s_su_ran, 1);
+    if (xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 231)) {
+        xbox_GuestCpuSuspendThread(GetCurrentThreadId());
+        xbox_GuestCpuAcquire();
+    }
+    InterlockedExchange(&s_su_back, 1);
+    xbox_GuestCpuPart();
+    return 0;
+}
+
+static DWORD WINAPI behind_thread(LPVOID unused)
+{
+    (void)unused;
+    xbox_GuestCpuJoin();
+    InterlockedExchange(&s_su_next, 1);
+    xbox_GuestCpuPart();
+    return 0;
+}
+
+static void suspended(void)
+{
+    HANDLE a, b;
+    DWORD tid;
+    int queued;
+
+    set_lock("1");
+    xbox_GuestCpuJoin();
+    a = CreateThread(NULL, 0, suspended_thread, NULL, 0, NULL);
+    queued = wait_waiting(1, 5000);
+    b = CreateThread(NULL, 0, behind_thread, NULL, 0, NULL);
+    queued &= wait_waiting(2, 5000);
+    tid = (DWORD)s_su_tid;
+    check(queued && xbox_GuestCpuSuspendThread(tid) == 0
+          && xbox_GuestCpuSuspendThread(tid) == 1,
+          "suspend: the oldest waiter, twice; the previous counts");
+    xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 159);
+    check(wait_for(&s_su_next, 1, 5000),
+          "suspend: the waiter behind it gets the CPU");
+    Sleep(20);
+    check(s_su_ran == 0 && xbox_GuestCpuResumeThread(tid) == 2,
+          "suspend: it ran nothing");
+    Sleep(20);
+    check(s_su_ran == 0 && xbox_GuestCpuResumeThread(tid) == 1
+          && wait_for(&s_su_ran, 1, 5000),
+          "suspend: it runs after as many resumes, not before");
+    Sleep(20);
+    check(s_su_back == 0, "suspend: a thread that suspends itself stops there");
+    while (xbox_GuestCpuResumeThread(tid) == 0)
+        Sleep(1);
+    check(wait_for(&s_su_back, 1, 5000), "suspend: and goes on when resumed");
+    xbox_GuestCpuAcquire();
+    xbox_GuestCpuPart();
+    join(a);
+    join(b);
+    set_lock("0");
+}
+
+/* ── Thread priorities ─────────────────────────────────────────── */
+
+static volatile LONG s_pr_order, s_pr_low, s_pr_high;
+
+static DWORD WINAPI prio_thread(LPVOID p)
+{
+    volatile LONG *slot = p;
+    xbox_GuestCpuSetPriority(GetCurrentThreadId(), slot == &s_pr_high ? 2 : -2);
+    xbox_GuestCpuJoin();
+    InterlockedExchange(slot, InterlockedIncrement(&s_pr_order));
+    xbox_GuestCpuPart();
+    return 0;
+}
+
+/* A lock made of priorities, as a middleware builds it: the thread notes its
+ * own priority in a shared cell, raises itself to the top, and counts itself
+ * in; the last one out puts the noted priority back. Nothing but the
+ * scheduler keeps the others out. */
+static volatile LONG s_pl_depth, s_pl_saved, s_pl_inside, s_pl_both, s_pl_mixed;
+static volatile LONG s_pl_stop, s_pl_rounds[5];
+
+static void pl_call(uint32_t ordinal)
+{
+    if (xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, ordinal)) {
+        SwitchToThread();
+        xbox_GuestCpuAcquire();
+    }
+}
+
+static void pl_set(LONG *mine, LONG prio)
+{
+    int let_go = xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 143);
+    SwitchToThread();
+    xbox_GuestCpuSetPriority(GetCurrentThreadId(), prio);
+    *mine = prio;
+    SwitchToThread();
+    if (let_go)
+        xbox_GuestCpuAcquire();
+}
+
+static DWORD WINAPI prio_locker(LPVOID p)
+{
+    static const LONG prio[5] = { 1, 1, 0, -1, -2 };
+    int i, rounds, me = (int)(LONG_PTR)p;
+    LONG base = prio[me], mine = base;
+
+    xbox_GuestCpuSetPriority(GetCurrentThreadId(), base);
+    xbox_GuestCpuJoin();
+    for (rounds = 0; !s_pl_stop && rounds < 100000; rounds++) {
+        if (!s_pl_depth) {
+            LONG was = mine;
+            pl_call(246);
+            pl_set(&mine, 15);
+            pl_call(250);
+            s_pl_saved = was;
+        }
+        s_pl_depth++;
+        if (InterlockedIncrement(&s_pl_inside) != 1)
+            InterlockedIncrement(&s_pl_both);
+        for (i = 0; i < 3; i++) {
+            pl_call(161);
+            if (g_xbox_guest_cpu_preempt)
+                xbox_GuestCpuPreempt(0x1000);
+        }
+        InterlockedDecrement(&s_pl_inside);
+        if (!--s_pl_depth)
+            pl_set(&mine, s_pl_saved);
+        if (mine != base)
+            InterlockedIncrement(&s_pl_mixed);
+        xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 99);
+        SwitchToThread();
+        xbox_GuestCpuAcquire();
+    }
+    s_pl_rounds[me] = rounds;
+    xbox_GuestCpuPart();
+    return 0;
+}
+
+static void priority_lock(void)
+{
+    HANDLE h[5];
+    int i, idle = 0;
+
+    set_env("RECOMP_GUEST_PRIORITY", "1");
+    set_lock("1");
+    for (i = 0; i < 5; i++)
+        h[i] = CreateThread(NULL, 0, prio_locker, (LPVOID)(LONG_PTR)i, 0, NULL);
+    Sleep(2000);
+    s_pl_stop = 1;
+    for (i = 0; i < 5; i++)
+        join(h[i]);
+    for (i = 0; i < 5; i++)
+        idle += !s_pl_rounds[i];
+    printf("  (priority lock: %ld times two inside, %ld times a changed priority;"
+           " rounds %ld %ld %ld %ld %ld)\n", (long)s_pl_both, (long)s_pl_mixed,
+           (long)s_pl_rounds[0], (long)s_pl_rounds[1], (long)s_pl_rounds[2],
+           (long)s_pl_rounds[3], (long)s_pl_rounds[4]);
+    check(!s_pl_both && !s_pl_mixed && !idle,
+          "priority: a lock made of priorities keeps the others out");
+    set_env("RECOMP_GUEST_PRIORITY", NULL);
+    set_lock("0");
+}
+
+static void priorities(void)
+{
+    HANDLE lo, hi;
+    int queued;
+
+    set_env("RECOMP_GUEST_PRIORITY", "1");
+    set_env("RECOMP_GUEST_QUANTUM", "0");
+    set_lock("1");
+    xbox_GuestCpuJoin();
+    xbox_GuestCpuSetPriority(GetCurrentThreadId(), 1);
+    yield_cpu();                        /* takes it again at the new priority */
+    lo = CreateThread(NULL, 0, prio_thread, (LPVOID)&s_pr_low, 0, NULL);
+    queued = wait_waiting(1, 5000);
+    preempt_flag_set(1);
+    xbox_GuestCpuPreempt(0x1000);
+    {
+        /* The end of a lock made of priorities, many times over: the thread
+         * lowers itself inside the call that keeps the CPU for it. */
+        ULONGLONG t0 = GetTickCount64();
+        int i;
+        for (i = 0; i < 200; i++) {
+            xbox_GuestCpuSetPriority(GetCurrentThreadId(), 15);
+            if (xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 161))
+                xbox_GuestCpuAcquire();
+            xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 143);
+            xbox_GuestCpuSetPriority(GetCurrentThreadId(), 1);
+            xbox_GuestCpuAcquire();
+        }
+        check(GetTickCount64() - t0 < 200,
+              "priority: a thread that lowers itself is not kept out by itself");
+    }
+    if (xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 161))
+        xbox_GuestCpuAcquire();
+    check(queued && s_pr_low == 0,
+          "priority: past the quantum a lower thread gets nothing");
+    xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 219);
+    SwitchToThread();
+    xbox_GuestCpuAcquire();
+    check(s_pr_low == 0, "priority: nor in a kernel call that returns at once");
+    {
+        /* The bridge calls SwitchToThread in the middle of the yield. */
+        int i;
+        for (i = 0; i < 20; i++) {
+            int let_go = xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 238);
+            Sleep(1);
+            if (let_go)
+                xbox_GuestCpuAcquire();
+        }
+        check(s_pr_low == 0, "priority: nor at a yield of a higher thread");
+    }
+    hi = CreateThread(NULL, 0, prio_thread, (LPVOID)&s_pr_high, 0, NULL);
+    queued = wait_waiting(2, 5000);
+    check(queued && wait_for((volatile LONG *)&g_xbox_guest_cpu_preempt, 1, 5000),
+          "priority: a higher thread asks at once");
+    xbox_GuestCpuPreempt(0x1000);
+    check(s_pr_high == 1 && s_pr_low == 0,
+          "priority: it runs at the back edge, before the older lower one");
+    xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 159);
+    check(wait_for(&s_pr_low, 2, 5000), "priority: the lower one runs at a wait");
+    xbox_GuestCpuAcquire();
+    xbox_GuestCpuPart();
+    join(lo);
+    join(hi);
+    set_env("RECOMP_GUEST_PRIORITY", NULL);
+    set_env("RECOMP_GUEST_QUANTUM", NULL);
+    set_lock("0");
+}
+
+/* ── A resumed or raised thread runs at once, with priorities ─────── */
+
+static volatile LONG s_boost_flag, s_boost_end;
+
+static void set_priority(DWORD tid, LONG prio)
+{
+    int let_go = xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 143);
+    xbox_GuestCpuSetPriority(tid, prio);
+    if (let_go)
+        xbox_GuestCpuAcquire();
+}
+
+static void resume(DWORD tid)
+{
+    int let_go = xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 224);
+    xbox_GuestCpuResumeThread(tid);
+    if (let_go)
+        xbox_GuestCpuAcquire();
+}
+
+/* A middleware's server: takes back the priority it was given for one round
+ * and sleeps until it is resumed. */
+static DWORD WINAPI boost_server(LPVOID p)
+{
+    DWORD self = GetCurrentThreadId();
+
+    (void)p;
+    xbox_GuestCpuSetPriority(self, -1);
+    xbox_GuestCpuJoin();
+    while (!s_boost_end) {
+        int let_go;
+        if (s_boost_flag) {
+            s_boost_flag = 0;
+            set_priority(self, -1);
+        }
+        let_go = xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 231);
+        xbox_GuestCpuSuspendThread(self);
+        if (let_go)
+            xbox_GuestCpuAcquire();
+    }
+    xbox_GuestCpuPart();
+    return 0;
+}
+
+/* The caller raises the server and resumes it until it has answered. On the
+ * console the resume of a higher thread runs it before it returns, so the
+ * loop never raises a server that has already lowered itself again. When the
+ * resumed thread only got going some time later, the second raise came after
+ * the answer: the server stayed at the highest priority with nobody left to
+ * lower it, and everything below it stood still. */
+static void resume_runs_now(void)
+{
+    enum { ROUNDS = 5000 };
+    HANDLE t;
+    DWORD tid;
+    int i, k, left_high = 0, again = 0;
+
+    set_env("RECOMP_GUEST_PRIORITY", "1");
+    set_env("RECOMP_GUEST_QUANTUM", "4");
+    set_lock("1");
+    s_boost_flag = s_boost_end = 0;
+    t = CreateThread(NULL, 0, boost_server, NULL, 0, &tid);
+    Sleep(20);
+    xbox_GuestCpuJoin();
+    for (i = 0; i < ROUNDS; i++) {
+        LONG prio = 0;
+        s_boost_flag = 1;
+        for (k = 0; k < 100000; k++) {
+            set_priority(tid, 15);
+            resume(tid);
+            if (!s_boost_flag)
+                break;
+            if (g_xbox_guest_cpu_preempt)
+                xbox_GuestCpuPreempt(0x1000);
+        }
+        again += k > 1;
+        xbox_GuestCpuPriority(tid, &prio);
+        left_high += prio != -1;
+        set_priority(tid, -1);
+    }
+    printf("  (resume: %d of %d rounds left the server raised, %d took over two resumes)\n",
+           left_high, ROUNDS, again);
+    check(left_high == 0, "resume: a higher thread runs before the resume returns");
+    s_boost_end = 1;
+    for (i = 0; i < 1000 && WaitForSingleObject(t, 0) != WAIT_OBJECT_0; i++) {
+        resume(tid);
+        xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 159);
+        Sleep(1);
+        xbox_GuestCpuAcquire();
+    }
+    check(i < 1000, "resume: and ends when told to");
+    xbox_GuestCpuPart();
+    join(t);
+    set_env("RECOMP_GUEST_PRIORITY", NULL);
+    set_env("RECOMP_GUEST_QUANTUM", NULL);
+    set_lock("0");
+}
+
+/* ── The same on a busy host ───────────────────────────────────── */
+
+static volatile LONG s_lt_ran, s_lt_low, s_lt_stop;
+static HANDLE s_lt_thread;
+
+/* The thread's guest priority as the title sets it: the kernel call's own
+ * routine, which sets the host thread's too. */
+static void title_priority(HANDLE t, LONG prio)
+{
+    int let_go = xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 246);
+    if (let_go)
+        xbox_GuestCpuAcquire();
+    let_go = xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 143);
+    xbox_KeSetBasePriorityThread(t, prio);
+    if (let_go)
+        xbox_GuestCpuAcquire();
+    let_go = xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 250);
+    if (let_go)
+        xbox_GuestCpuAcquire();
+}
+
+static void suspend_self(void)
+{
+    int let_go = xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 231);
+    xbox_GuestCpuSuspendThread(GetCurrentThreadId());
+    if (let_go)
+        xbox_GuestCpuAcquire();
+}
+
+static DWORD WINAPI late_thread(LPVOID unused)
+{
+    (void)unused;
+    xbox_GuestCpuSetPriority(GetCurrentThreadId(), 15);
+    xbox_GuestCpuJoin();
+    suspend_self();
+    InterlockedExchange(&s_lt_ran, 1);
+    xbox_GuestCpuPart();
+    return 0;
+}
+
+/* The host gets round to the resumed thread only now. */
+static DWORD WINAPI late_waker(LPVOID unused)
+{
+    (void)unused;
+    Sleep(150);
+    ResumeThread(s_lt_thread);
+    return 0;
+}
+
+static DWORD WINAPI late_low(LPVOID unused)
+{
+    (void)unused;
+    xbox_GuestCpuSetPriority(GetCurrentThreadId(), -1);
+    xbox_GuestCpuJoin();
+    InterlockedExchange(&s_lt_low, 1);
+    xbox_GuestCpuPart();
+    return 0;
+}
+
+/* In a kernel call with nothing to wait for, the CPU taken from it by a higher
+ * thread meanwhile: ready, on the console, not away. */
+static volatile LONG s_aw_in, s_aw_ran;
+static volatile LONG s_aw_ms, s_aw_asked;
+
+static DWORD WINAPI away_thread(LPVOID unused)
+{
+    int let_go;
+
+    (void)unused;
+    xbox_GuestCpuSetPriority(GetCurrentThreadId(), -1);
+    xbox_GuestCpuJoin();
+    if (s_aw_asked) {                   /* hands over at the call: it is asked to */
+        InterlockedExchange(&s_aw_in, 1);
+        wait_for((volatile LONG *)&g_xbox_guest_cpu_preempt, 1, 5000);
+    }
+    let_go = xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 145);
+    InterlockedExchange(&s_aw_in, 1);
+    Sleep((DWORD)s_aw_ms);              /* off its core inside the call */
+    if (let_go)
+        xbox_GuestCpuAcquire();
+    InterlockedExchange(&s_aw_ran, 1);
+    xbox_GuestCpuPart();
+    return 0;
+}
+
+static void raise_away(void)
+{
+    int i;
+
+    set_env("RECOMP_GUEST_PRIORITY", "1");
+    set_lock("1");
+    for (i = 0; i < 3; i++) {
+        HANDLE t;
+        DWORD tid;
+        uint64_t t0;
+        double ms;
+        int in;
+
+        s_aw_in = s_aw_ran = 0;
+        s_aw_asked = i == 1;
+        s_aw_ms = i == 2 ? 600 : 40;
+        xbox_GuestCpuJoin();
+        t = CreateThread(NULL, 0, away_thread, NULL, 0, &tid);
+        xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 159);
+        in = wait_for(&s_aw_in, 1, 5000);
+        xbox_GuestCpuAcquire();
+        t0 = xbox_HostNowNs();
+        set_priority(tid, 15);
+        ms = (xbox_HostNowNs() - t0) / 1e6;
+        if (i < 2)
+            check(in && s_aw_ran == 1, i ? "busy host: also one that handed the CPU over there"
+                  : "busy host: a raise waits for a thread inside a kernel call"
+                    " that does not wait");
+        else
+            check(in && ms < 400, "busy host: but not for one whose call blocks after all");
+        xbox_GuestCpuPart();
+        join(t);
+    }
+    set_env("RECOMP_GUEST_PRIORITY", NULL);
+    set_lock("0");
+}
+
+/* What a busy host does, made to happen: a thread kept off its core. */
+static void late_host(void)
+{
+    static const uint32_t around[2] = { 246, 250 };
+    HANDLE low, waker, self = GetCurrentThread();
+    DWORD tid;
+    LONG prio;
+    int i, queued, host_low;
+
+    set_env("RECOMP_GUEST_PRIORITY", "1");
+    set_lock("1");
+    s_lt_ran = s_lt_low = 0;
+    s_lt_thread = CreateThread(NULL, 0, late_thread, NULL, 0, &tid);
+    Sleep(50);                          /* it has suspended itself */
+    xbox_GuestCpuJoin();
+    low = CreateThread(NULL, 0, late_low, NULL, 0, NULL);
+    queued = wait_waiting(1, 5000);
+    SuspendThread(s_lt_thread);         /* the host, not the title */
+    waker = CreateThread(NULL, 0, late_waker, NULL, 0, NULL);
+    resume(tid);
+    check(queued && s_lt_ran == 1 && s_lt_low == 0,
+          "busy host: a resume waits for a higher thread the host wakes late");
+    join(waker);
+    for (i = 0; i < 2; i++) {
+        int let_go = xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, around[i]);
+        Sleep(150);
+        if (let_go)
+            xbox_GuestCpuAcquire();
+        check(s_lt_low == 0, i ? "busy host: nor one in ObfDereferenceObject"
+              : "busy host: a caller kept off its core in ObReferenceObjectByHandle"
+                " lets no lower thread in");
+    }
+    xbox_KeSetBasePriorityThread(self, -2);
+    prio = xbox_KeQueryBasePriorityThread(self);
+    host_low = GetThreadPriority(self);
+    xbox_KeSetBasePriorityThread(self, 0);
+    check(prio == -2 && host_low == THREAD_PRIORITY_NORMAL,
+          "busy host: a low guest priority is the queue's, not the host thread's");
+    xbox_GuestCpuPart();
+    join(low);
+    join(s_lt_thread);
+    set_env("RECOMP_GUEST_PRIORITY", NULL);
+    set_lock("0");
+    xbox_KeSetBasePriorityThread(self, -2);
+    prio = xbox_KeQueryBasePriorityThread(self);
+    host_low = GetThreadPriority(self);
+    xbox_KeSetBasePriorityThread(self, 0);
+    check(prio == -2 && host_low < THREAD_PRIORITY_NORMAL,
+          "busy host: without RECOMP_GUEST_PRIORITY it is the host thread's");
+}
+
+/* A middleware's decoder: it runs at the bottom, and a caller that needs it
+ * now raises it, sets a flag and resumes it until the flag is taken back.
+ * Raised with no flag set it would decode for as long as there is work, with
+ * nobody able to lower it: the title stands still. Counted here instead. */
+static volatile LONG s_ld_flag, s_ld_end, s_ld_stuck, s_ld_answers;
+static uint64_t s_ld_until;
+
+static DWORD WINAPI load_burner(LPVOID prio)
+{
+    volatile uint32_t x = 1;
+    SetThreadPriority(GetCurrentThread(), (int)(LONG_PTR)prio);
+    while (!s_lt_stop && xbox_HostNowNs() < s_ld_until) {
+        int i;
+        for (i = 0; i < 100000; i++)
+            x = x * 1664525u + 1013904223u;
+    }
+    return 0;
+}
+
+static DWORD WINAPI load_server(LPVOID unused)
+{
+    HANDLE self = GetCurrentThread();
+
+    (void)unused;
+    title_priority(self, -1);
+    xbox_GuestCpuJoin();
+    while (!s_ld_end) {
+        LONG prio = 0;
+        int let_go, i;
+        if (s_ld_flag) {
+            s_ld_flag = 0;
+            s_ld_answers++;
+            title_priority(self, -1);
+        }
+        xbox_GuestCpuPriority(GetCurrentThreadId(), &prio);
+        if (prio == 15 && !s_ld_flag) {
+            s_ld_stuck++;
+            title_priority(self, -1);   /* the title would not get here */
+        }
+        /* Its work at the bottom: the caller finds it anywhere in here. */
+        for (i = 0; i < 200 && !s_ld_flag && !s_ld_end; i++) {
+            let_go = xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 145);  /* KeSetEvent */
+            if (let_go)
+                xbox_GuestCpuAcquire();
+            if (g_xbox_guest_cpu_preempt)
+                xbox_GuestCpuPreempt(0x2000);
+        }
+        if (i == 200 || s_ld_flag == 0)
+            suspend_self();
+    }
+    xbox_GuestCpuPart();
+    return 0;
+}
+
+/* burners threads at the host priority given, over the cores of mask. */
+static void loaded(const char *what, int burners, int host_prio, DWORD_PTR mask)
+{
+    HANDLE t, b[128];
+    DWORD tid;
+    DWORD_PTR proc = 0, sys = 0;
+    uint64_t t0 = xbox_HostNowNs(), worst = 0;
+    int i, k, rounds = 0, again = 0;
+
+    set_env("RECOMP_GUEST_PRIORITY", "1");
+    set_lock("1");
+    s_ld_flag = s_ld_end = s_ld_stuck = s_ld_answers = s_lt_stop = 0;
+    s_ld_until = t0 + 12000000000ull;   /* whatever becomes of the test */
+    GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys);
+    if (!mask)
+        mask = proc;
+    SetThreadAffinityMask(GetCurrentThread(), mask);
+    t = CreateThread(NULL, 0, load_server, NULL, CREATE_SUSPENDED, &tid);
+    SetThreadAffinityMask(t, mask);
+    ResumeThread(t);
+    Sleep(20);
+    for (i = 0; i < burners; i++) {
+        b[i] = CreateThread(NULL, 0, load_burner, (LPVOID)(LONG_PTR)host_prio,
+                            CREATE_SUSPENDED, NULL);
+        SetThreadAffinityMask(b[i], mask);
+        ResumeThread(b[i]);
+    }
+    xbox_GuestCpuJoin();
+    while (xbox_HostNowNs() - t0 < 5000000000ull) {
+        uint64_t r0 = xbox_HostNowNs();
+        s_ld_flag = 1;
+        for (k = 0; k < 100000; k++) {
+            title_priority(t, 15);
+            resume(tid);
+            if (!s_ld_flag)
+                break;
+            if (g_xbox_guest_cpu_preempt)
+                xbox_GuestCpuPreempt(0x1000);
+        }
+        title_priority(t, -1);
+        rounds++;
+        again += k > 0;
+        r0 = xbox_HostNowNs() - r0;
+        if (r0 > worst)
+            worst = r0;
+        /* The rest of the frame: the server works meanwhile. */
+        resume(tid);
+        xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 159);
+        Sleep(rounds % 8 == 0);
+        xbox_GuestCpuAcquire();
+    }
+    s_lt_stop = 1;
+    s_ld_end = 1;
+    for (i = 0; i < 5000 && WaitForSingleObject(t, 0) != WAIT_OBJECT_0; i++) {
+        resume(tid);
+        xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 159);
+        Sleep(1);
+        xbox_GuestCpuAcquire();
+    }
+    xbox_GuestCpuPart();
+    for (i = 0; i < burners; i++)
+        join(b[i]);
+    join(t);
+    SetThreadAffinityMask(GetCurrentThread(), proc);
+    printf("  (%s: %ld of %d rounds left the server raised with nothing to answer,"
+           " %d took over one resume, longest round %.1f ms)\n", what,
+           (long)s_ld_stuck, rounds, again, worst / 1e6);
+    /* A host thread below normal gets nothing beside these until the host's
+     * starvation boost, after about 4 s: the round took 5 to 6. */
+    check(s_ld_stuck == 0 && rounds > 0
+          && (host_prio > THREAD_PRIORITY_NORMAL || worst < 4000000000ull), what);
+    set_env("RECOMP_GUEST_PRIORITY", NULL);
+    set_lock("0");
+}
+
+static void busy_host(void)
+{
+    DWORD_PTR proc = 0, sys = 0, one;
+    const char *all;
+    int cores = 0;
+
+    GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys);
+    one = proc & (DWORD_PTR)(-(intptr_t)proc);
+    for (sys = proc; sys; sys &= sys - 1)
+        cores++;
+    loaded("busy host: the server at work, quiet", 0, 0, 0);
+    if (one) {
+        /* One core stands for all of them, so a run disturbs nobody. */
+        loaded("busy core: threads of normal priority", 8,
+               THREAD_PRIORITY_NORMAL, one);
+        loaded("busy core: threads of the highest priority", 4,
+               THREAD_PRIORITY_TIME_CRITICAL, one);
+    }
+    all = getenv("GUEST_CPU_TEST_ALL_CORES");
+    if (all && *all == '1')
+        loaded("every core busy", cores * 4 > 128 ? 128 : cores * 4,
+               THREAD_PRIORITY_HIGHEST, 0);
+}
+
+/* ── A raise and the one-CPU gate, with priorities ──────────────── */
+
+/* The thunk around one of the calls that take the gate or give it back. */
+static void gate_raise(void)
+{
+    int let_go = xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 129);
+    xbox_KeRaiseIrqlToDpcLevel();
+    if (let_go)
+        xbox_GuestCpuAcquire();
+}
+
+static void gate_lower(void)
+{
+    int let_go = xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 161);
+    xbox_KfLowerIrql(0);
+    if (let_go)
+        xbox_GuestCpuAcquire();
+}
+
+static HANDLE s_ga_go;
+static volatile LONG s_ga_woke, s_ga_done, s_ga_low;
+
+/* Waits in the kernel, then raises: the thread a vblank wakes. */
+static DWORD WINAPI gate_woken(LPVOID p)
+{
+    (void)p;
+    g_fs_base = 0;
+    xbox_GuestCpuSetPriority(GetCurrentThreadId(), 1);
+    xbox_GuestCpuJoin();
+    xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 159);
+    WaitForSingleObject(s_ga_go, 10000);
+    xbox_GuestCpuAcquire();
+    InterlockedExchange(&s_ga_woke, 1);
+    gate_raise();
+    gate_lower();
+    InterlockedExchange(&s_ga_done, 1);
+    xbox_GuestCpuPart();
+    return 0;
+}
+
+static DWORD WINAPI gate_low(LPVOID p)
+{
+    (void)p;
+    xbox_GuestCpuSetPriority(GetCurrentThreadId(), -1);
+    xbox_GuestCpuJoin();
+    InterlockedExchange(&s_ga_low, 1);
+    xbox_GuestCpuPart();
+    return 0;
+}
+
+/* A host thread's DPC: it holds the gate and needs no guest CPU. */
+static DWORD WINAPI gate_host(LPVOID p)
+{
+    (void)p;
+    xbox_DispatchGateEnter();
+    SetEvent(s_ga_go);
+    Sleep(10);
+    xbox_DispatchGateLeave();
+    return 0;
+}
+
+static void gate_start(HANDLE *t)
+{
+    s_ga_woke = s_ga_done = s_ga_low = 0;
+    s_ga_go = CreateEventA(NULL, TRUE, FALSE, NULL);
+    *t = CreateThread(NULL, 0, gate_woken, NULL, 0, NULL);
+    Sleep(20);                          /* in its wait, the CPU let go of */
+    xbox_GuestCpuJoin();
+}
+
+static void gate_priority(void)
+{
+    HANDLE t, h;
+    uint64_t t0;
+    double ms;
+    int let_go, woke;
+
+    set_env("RECOMP_GUEST_PRIORITY", "1");
+    set_env("RECOMP_GUEST_QUANTUM", "1000");
+    set_lock("1");
+    g_fs_base = 0;
+
+    /* A thread raises; a higher one wakes while it is in that call and
+     * raises too. On the console the raise switches nobody. When the raise
+     * let the CPU go, the higher thread took it, kept it reserved for itself
+     * at its own raise and waited there for the gate, whose holder waited
+     * for the CPU: both stood still until the reservation ran out, 100 ms. */
+    gate_start(&t);
+    let_go = xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 129);
+    xbox_KeRaiseIrqlToDpcLevel();
+    SetEvent(s_ga_go);
+    Sleep(20);
+    t0 = xbox_HostNowNs();
+    if (let_go)
+        xbox_GuestCpuAcquire();
+    ms = (xbox_HostNowNs() - t0) / 1e6;
+    woke = s_ga_woke;
+    gate_lower();
+    printf("  (gate: back from the raise after %.1f ms)\n", ms);
+    check(ms < 20, "gate: a thread that raised is not kept from the CPU");
+    check(!woke, "gate: nor does a higher one run while it is at DISPATCH");
+    xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 159);
+    check(wait_for(&s_ga_done, 1, 5000), "gate: the higher one has its turn after");
+    xbox_GuestCpuAcquire();
+    xbox_GuestCpuPart();
+    join(t);
+    CloseHandle(s_ga_go);
+
+    /* The gate's holder lets the CPU go in a call that may block, and the
+     * higher thread runs into the gate: it has to let go in turn. */
+    gate_start(&t);
+    gate_raise();
+    let_go = xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 219);
+    SetEvent(s_ga_go);
+    woke = wait_for(&s_ga_woke, 1, 5000);
+    Sleep(20);
+    t0 = xbox_HostNowNs();
+    if (let_go)
+        xbox_GuestCpuAcquire();
+    ms = (xbox_HostNowNs() - t0) / 1e6;
+    gate_lower();
+    printf("  (gate: back from the blocking call after %.1f ms)\n", ms);
+    check(woke && ms < 20, "gate: a thread waiting for the gate lets its holder run");
+    xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 159);
+    check(wait_for(&s_ga_done, 1, 5000), "gate: and gets the gate after it");
+    xbox_GuestCpuAcquire();
+    xbox_GuestCpuPart();
+    join(t);
+    CloseHandle(s_ga_go);
+
+    /* A host thread's DPC holds the gate: it comes back by itself, and no
+     * lower thread runs meanwhile. */
+    s_ga_low = 0;
+    s_ga_go = CreateEventA(NULL, TRUE, FALSE, NULL);
+    xbox_GuestCpuJoin();
+    t = CreateThread(NULL, 0, gate_low, NULL, 0, NULL);
+    let_go = wait_waiting(1, 5000);
+    h = CreateThread(NULL, 0, gate_host, NULL, 0, NULL);
+    WaitForSingleObject(s_ga_go, 5000);
+    gate_raise();
+    check(let_go && !s_ga_low && xbox_GuestCpuHeld(),
+          "gate: held by a DPC, no lower thread runs in the raise");
+    gate_lower();
+    xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 159);
+    check(wait_for(&s_ga_low, 1, 5000), "gate: the lower one runs at a wait");
+    xbox_GuestCpuAcquire();
+    xbox_GuestCpuPart();
+    join(t);
+    join(h);
+    CloseHandle(s_ga_go);
+    set_env("RECOMP_GUEST_PRIORITY", NULL);
+    set_env("RECOMP_GUEST_QUANTUM", NULL);
+    set_lock("0");
+}
+
 int main(void)
 {
     HANDLE wd;
@@ -807,6 +1639,13 @@ int main(void)
     wd = CreateThread(NULL, 0, watchdog, NULL, 0, NULL);
     CloseHandle(wd);
 
+    /* Read once, at the first raise. */
+#ifdef _WIN32
+    _putenv_s("RECOMP_DISPATCH_GATE", "1");
+#else
+    setenv("RECOMP_DISPATCH_GATE", "1", 1);
+#endif
+
     printf("guest_cpu\n");
     switched_off();
     exclusion();
@@ -819,6 +1658,14 @@ int main(void)
     callback();
     ready_thread();
     spin_edge();
+    suspended();
+    priorities();
+    priority_lock();
+    resume_runs_now();
+    late_host();
+    raise_away();
+    busy_host();
+    gate_priority();
 
     /* The dispatch case reset the counters last, so only it and the
      * callback case are in here. */

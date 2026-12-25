@@ -842,7 +842,8 @@ static DWORD WINAPI bridge_thread_main(LPVOID param)
 
 static HANDLE bridge_spawn_thread(recomp_func_t fn, uint32_t ctx1,
                                   uint32_t ctx2, uint32_t stack_top,
-                                  uint32_t obj_va, uint32_t tls_size)
+                                  uint32_t obj_va, uint32_t tls_size,
+                                  int suspended)
 {
     struct bridge_thread_start *s = malloc(sizeof(*s));
     HANDLE th;
@@ -852,7 +853,8 @@ static HANDLE bridge_spawn_thread(recomp_func_t fn, uint32_t ctx1,
     s->obj_va = obj_va;
     s->tls_size = tls_size;
 
-    th = CreateThread(NULL, 0, bridge_thread_main, s, 0, NULL);
+    th = CreateThread(NULL, 0, bridge_thread_main, s,
+                      suspended ? CREATE_SUSPENDED : 0, NULL);
     if (!th) free(s);
     /* Record the game thread so a host-tick-driven title's watchdog can sample
      * it via xbox_thread_debug_handle. Harmless for default-model titles: they
@@ -867,7 +869,8 @@ static HANDLE bridge_spawn_thread(recomp_func_t fn, uint32_t ctx1,
  * of the host thread handle, which is what KeWaitForSingleObject waits on. */
 static HANDLE bridge_spawn_guest_thread(recomp_func_t fn, uint32_t ctx1,
                                         uint32_t ctx2, uint32_t stack_top,
-                                        uint32_t handle_va, uint32_t tls_size)
+                                        uint32_t handle_va, uint32_t tls_size,
+                                        int suspended)
 {
     uint32_t obj = thobj_alloc();
     HANDLE th, shadow = NULL;
@@ -876,7 +879,8 @@ static HANDLE bridge_spawn_guest_thread(recomp_func_t fn, uint32_t ctx1,
     /* The new thread runs once its creator lets the CPU go, not before
      * (RECOMP_GUEST_LOCK; kernel_guest_cpu.c). */
     xbox_GuestCpuReadyThread();
-    th = bridge_spawn_thread(fn, ctx1, ctx2, stack_top, obj, tls_size);
+    th = bridge_spawn_thread(fn, ctx1, ctx2, stack_top, obj, tls_size,
+                             suspended);
     if (!th) {
         thobj_unref(obj);   /* the thread's own: it never ran */
     } else {
@@ -913,6 +917,9 @@ static void bridge_PsCreateSystemThreadEx(void)
     uint32_t tls_size        = STACK_ARG(3);
     uint32_t start_context1  = STACK_ARG(5);
     uint32_t start_context2  = STACK_ARG(6);
+    /* A BOOLEAN: the caller's upper bytes are not part of it. The title
+     * resumes the thread when what it reads is ready (NtResumeThread). */
+    int      suspended       = (STACK_ARG(7) & 0xFFu) != 0;
     uint32_t start_routine   = STACK_ARG(9);
     /* In SPAWN mode there is no privileged "first call": every thread is real,
      * so the entry can return. In INLINE mode the first call runs the game. */
@@ -1016,10 +1023,11 @@ static void bridge_PsCreateSystemThreadEx(void)
                 } else {
                     bridge_spawn_guest_thread(fn, start_context1, start_context2,
                                               stack_top, xbox_handle_ptr,
-                                              tls_size);
+                                              tls_size, suspended);
                     fprintf(stderr, "  [KERNEL] PsCreateSystemThreadEx: spawned "
-                            "worker 0x%08X (ctx=0x%08X, stack top 0x%08X)\n",
-                            start_routine, start_context1, stack_top);
+                            "worker 0x%08X (ctx=0x%08X, stack top 0x%08X)%s\n",
+                            start_routine, start_context1, stack_top,
+                            suspended ? ", suspended" : "");
                     fflush(stderr);
                 }
             }
@@ -10349,7 +10357,7 @@ static void bridge_PsCreateSystemThread(void)
                     bridge_no_thread_stack("PsCreateSystemThread", start_routine);
                 } else {
                     bridge_spawn_guest_thread(fn, start_context1, start_context2,
-                                              stack_top, xbox_handle_ptr, 0);
+                                              stack_top, xbox_handle_ptr, 0, 0);
                 }
             }
         } else {
@@ -11934,7 +11942,7 @@ static void kernel_thunk_dispatch(void)
     uint64_t t0 = 0, dt;
     switch (ordinal) {
     case 99: case 158: case 159: case 223: case 230:
-    case 233: case 234: case 235: case 238: case 258:
+    case 231: case 233: case 234: case 235: case 238: case 258:
     case 160: case 161: case 277: case 294: case 306:
         timed = 0;
         break;
