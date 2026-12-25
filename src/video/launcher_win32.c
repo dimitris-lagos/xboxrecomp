@@ -46,6 +46,8 @@ typedef struct {
                                 listed before (0: under "Game") */
     int ctl;                 /* its label in s_gfx_ctl; its list is the next */
     int y;                   /* its row on the page, -1 while it is not listed */
+    int hidden;              /* the title has no use for it: never listed, held at
+                                sel, and neither read from the ini nor written */
 } Setting;
 
 enum { PAGE_VIDEO, PAGE_PAD, PAGE_DIAG, PAGE_FILES, PAGE_COUNT };
@@ -266,23 +268,42 @@ static const struct { const char *name, *value; } s_backends[] = {
 #endif
 };
 #define BACKEND_COUNT ((int)(sizeof s_backends / sizeof s_backends[0]))
+static int s_backend_hidden[BACKEND_COUNT];     /* recomp_launcher_hide_backend */
 
-/* The Graphics API list: what is built in and can start here. Its first entry
- * is the default, and stands in for a saved choice that is not listed: without
- * Direct3D 11 (Windows XP) that is OpenGL. */
+int recomp_launcher_hide_backend(const char *value)
+{
+    int i;
+
+    for (i = 0; value && i < BACKEND_COUNT; i++)
+        if (!strcmp(s_backends[i].value, value))
+            return s_backend_hidden[i] = 1;
+    return 0;
+}
+
+/* The Graphics API list: what is built in, can start here and draws the title.
+ * Its first entry is the default, and stands in for a saved choice that is not
+ * listed: without Direct3D 11 (Windows XP) that is OpenGL. A host that can
+ * start only what the title hides gets those: a flawed picture, not none. */
 static void fill_backends(int have_d3d11, int have_vulkan)
 {
     Setting *s = &s_set[S_API];
-    int i;
+    int i, all = 0;
 
+again:
     s->count = 0;
     for (i = 0; i < BACKEND_COUNT; i++) {
+        if (s_backend_hidden[i] && !all)
+            continue;
         if (!have_d3d11 && !strcmp(s_backends[i].value, "d3d11"))
             continue;
         if (!have_vulkan && !strcmp(s_backends[i].value, "vk"))
             continue;
         s->names[s->count] = s_backends[i].name;
         s->values[s->count++] = s_backends[i].value;
+    }
+    if (!s->count && !all) {
+        all = 1;
+        goto again;
     }
     if (!s->count) {                        /* never an empty list */
         s->names[0] = s_backends[0].name;
@@ -348,6 +369,23 @@ int recomp_launcher_show_only_with(const char *key, const char *on_key, const ch
     return 1;
 }
 
+int recomp_launcher_hide_setting(const char *key, const char *value)
+{
+    int i = find_setting(key, 0, S_COUNT), k;
+    Setting *s;
+
+    if (i < 0 || !value)
+        return 0;
+    s = &s_set[i];
+    for (k = 0; k < s->count; k++)
+        if (!strcmp(s->values[k], value)) {
+            s->sel = k;
+            s->hidden = 1;
+            return 1;
+        }
+    return 0;                               /* or a list that is filled at run */
+}
+
 /* The choice in the window, or before it opens the loaded one. */
 static int setting_sel(int i)
 {
@@ -356,10 +394,12 @@ static int setting_sel(int i)
 }
 
 /* Whether the setting's row is listed: the one it depends on holds the value
- * it asks for, and is listed itself. */
+ * it asks for, and is listed itself (or held at that value by the title). */
 static int setting_listed(int i)
 {
     int n;
+    if (setting_at(i)->hidden)
+        return 0;
     for (n = 0; n < ALL_COUNT; n++) {
         const Setting *s = setting_at(i);
         int sel;
@@ -431,7 +471,7 @@ static int layout_rows(int top, int row_h, int head_h, int all, int *bottom)
     for (k = 0; k < n; k++) {
         Setting *s = setting_at(order[k]);
         int h = head_of(order[k]), p = s->page, y = -1;
-        if (all || setting_listed(order[k])) {
+        if (all ? !s->hidden : setting_listed(order[k])) {
             if (h != head[p]) {
                 head[p] = h;
                 s_head_y[h] = bottom[p];
@@ -452,6 +492,8 @@ static void select_low_pc(void)
     for (i = 1; i < ALL_COUNT; ++i) {
         Setting *s = setting_at(i);
         const char *value = i < S_COUNT ? s_low_pc[i] : s->low_pc;
+        if (s->hidden)
+            continue;
         if (!value)
             value = s->values[s->log_off ? s->log_off - 1 : 0];
         for (k = 0; k < s->count; ++k)
@@ -593,6 +635,8 @@ static void load(void)
     for (i = 0; i < S_COUNT; i++) {
         Setting *s = &s_set[i];
         char v[64] = "";
+        if (s->hidden)
+            continue;
         GetPrivateProfileStringA("graphics", s->key, "", v, sizeof v, s_ini);
         if (!*v) {
             const char *e = NULL;
@@ -719,8 +763,9 @@ static void save(void)
         WritePrivateProfileStringA("paths", s_paths[i].key, v, s_ini);
     }
     for (i = 0; i < S_COUNT; i++)
-        WritePrivateProfileStringA("graphics", s_set[i].key,
-                                   s_set[i].values[s_set[i].sel], s_ini);
+        if (!s_set[i].hidden)
+            WritePrivateProfileStringA("graphics", s_set[i].key,
+                                       s_set[i].values[s_set[i].sel], s_ini);
     for (i = 0; i < s_tset_n; i++)
         WritePrivateProfileStringA("game", s_tset[i].key,
                                    s_tset[i].values[s_tset[i].sel], s_ini);
@@ -871,7 +916,8 @@ static void apply(void)
     fprintf(stderr, "  [LAUNCHER] %s %s %s, %s, AA %s, anisotropic %s, %s, vsync %s (%s)\n",
             s_set[S_API].values[s_set[S_API].sel], res, s_set[S_ASPECT].values[s_set[S_ASPECT].sel],
             s_set[S_DISPLAY].values[s_set[S_DISPLAY].sel], s_set[S_AA].values[s_set[S_AA].sel],
-            s_set[S_ANISO].values[s_set[S_ANISO].sel], s_set[S_FPS].values[s_set[S_FPS].sel],
+            s_set[S_ANISO].values[s_set[S_ANISO].sel],
+            s_set[S_FPS].hidden ? "the title's own rate" : s_set[S_FPS].values[s_set[S_FPS].sel],
             s_set[S_VSYNC].values[s_set[S_VSYNC].sel], s_ini);
 }
 
@@ -1557,7 +1603,7 @@ int recomp_launcher_run(const char *title)
     load();
     if (d3d11)
         FreeLibrary(d3d11);
-    else if (GetFileAttributesA(s_ini) == INVALID_FILE_ATTRIBUTES)
+    else if (!s_set[S_PRESET].hidden && GetFileAttributesA(s_ini) == INVALID_FILE_ATTRIBUTES)
         s_set[S_PRESET].sel = 1;            /* an old PC's first start */
     if (s_set[S_PRESET].sel == 1)
         select_low_pc();

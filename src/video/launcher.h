@@ -50,6 +50,21 @@ int recomp_launcher_place_title_setting(const char *key, const char *before_key)
  * first. Returns 0 if a key is unknown, or every value. */
 int recomp_launcher_show_only_with(const char *key, const char *on_key, const char *value);
 
+/* Leave one of the runtime's settings out, for a title it does nothing for
+ * or would break (a frame rate above the pace a title's fixed time step
+ * needs): it is never listed and always has this value, whatever the ini,
+ * the environment or the Low PC preset asks for. Rows that depend on it are
+ * listed by that value. Call before recomp_launcher_run. Returns 0 if the
+ * key or value is unknown, and for the lists filled from the host
+ * ("api", "resolution"). */
+int recomp_launcher_hide_setting(const char *key, const char *value);
+
+/* Leave a graphics back end ("vk", "gl", "d3d9") out of the Graphics API list,
+ * for a title it does not draw right yet. Listed all the same on a host that
+ * can start no other. Call before recomp_launcher_run. Returns 0 if the build
+ * does not hold it. */
+int recomp_launcher_hide_backend(const char *value);
+
 /* Override a registered title setting's value in the Low PC preset.
  * Returns 0 if the key or value is unavailable. */
 int recomp_launcher_set_title_low_pc(const char *key, const char *value);

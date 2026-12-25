@@ -183,6 +183,69 @@ static void backend_rows(void)
     CHECK(!one_of("a|bc", "b") && !one_of("a|bc", "c") && !one_of("ab", "a"));
 }
 
+/* Settings the title leaves out: no row, no heading of their own, the title's
+ * value whatever the ini and the preset say, and the ini left alone. */
+static void hidden_settings(void)
+{
+    char dir[MAX_PATH], v[32];
+
+    GetTempPathA(sizeof dir, dir);
+    snprintf(s_ini, sizeof s_ini, "%slauncher_settings_%lu.ini", dir, GetCurrentProcessId());
+    WritePrivateProfileStringA("graphics", "framerate", "unlocked", s_ini);
+    WritePrivateProfileStringA("graphics", "aspect", "16:9", s_ini);
+    WritePrivateProfileStringA("graphics", "audio_dsp", "off", s_ini);
+
+    CHECK(!recomp_launcher_hide_setting("nothing", "30"));
+    CHECK(!recomp_launcher_hide_setting("framerate", "31"));
+    CHECK(!recomp_launcher_hide_setting("cars", "0"));                /* the title's own */
+    CHECK(strstr(page_text(PAGE_VIDEO, 0), " framerate ") != NULL);
+
+    CHECK(recomp_launcher_hide_setting("framerate", "30"));
+    CHECK(recomp_launcher_hide_setting("vsync", "on"));
+    CHECK(recomp_launcher_hide_setting("shader_precache", "on"));
+    CHECK(recomp_launcher_hide_setting("audio_dsp", "on"));
+    load();
+    CHECK(s_set[S_FPS].sel == 0 && s_set[S_ASPECT].sel == 1 && s_set[S_AUDIO].sel == 1);
+    choose("engine", "0");
+    CHECK(!strstr(page_text(PAGE_VIDEO, 0), "# Timing"));
+    CHECK(!strstr(page_text(PAGE_VIDEO, 1), "framerate"));
+    CHECK(!strcmp(section_text(page_text(PAGE_VIDEO, 0), "# Audio"),
+                  "engine audio_mix distance audio_output "));       /* its engine follows it */
+
+    select_low_pc();
+    CHECK(s_set[S_FPS].sel == 0 && s_set[S_AUDIO].sel == 1 && s_set[S_ASPECT].sel == 0);
+    save();
+    GetPrivateProfileStringA("graphics", "framerate", "", v, sizeof v, s_ini);
+    CHECK(!strcmp(v, "unlocked"));
+    GetPrivateProfileStringA("graphics", "aspect", "", v, sizeof v, s_ini);
+    CHECK(!strcmp(v, "4:3"));
+    DeleteFileA(s_ini);
+}
+
+/* A back end the title leaves out is listed only where no other can start. */
+static void hidden_backends(void)
+{
+    CHECK(!recomp_launcher_hide_backend("nothing") && !recomp_launcher_hide_backend(NULL));
+#if defined(XBOXRECOMP_NV2A_GL)
+    CHECK(strstr(apis(1, 1), "gl ") != NULL);
+    CHECK(recomp_launcher_hide_backend("gl"));
+    CHECK(!strstr(apis(1, 1), "gl ") && !strncmp(apis(1, 1), "d3d11 ", 6));
+#if defined(XBOXRECOMP_NV2A_D3D9)
+    CHECK(!strcmp(apis(0, 0), "d3d9 "));
+    CHECK(recomp_launcher_hide_backend("d3d9"));
+    CHECK(!strcmp(apis(0, 0), "gl d3d9 "));
+#else
+    CHECK(!strcmp(apis(0, 0), "gl "));
+#endif
+    fill_backends(1, 1);
+    s_set[S_API].sel = 0;
+    select_low_pc();                        /* asks for OpenGL: keeps the choice */
+    CHECK(!strcmp(s_set[S_API].values[s_set[S_API].sel], "d3d11"));
+#else
+    CHECK(!recomp_launcher_hide_backend("gl"));
+#endif
+}
+
 int main(void)
 {
     static const char *const names[] = { "First", "Second" };
@@ -250,6 +313,9 @@ int main(void)
     CHECK(recomp_launcher_show_only_with("cars", "sound_log", "0"));
     CHECK(recomp_launcher_show_only_with("sound_log", "cars", "0"));
     CHECK(strstr(page_text(PAGE_VIDEO, 0), "# Game cars ") != NULL);
+
+    hidden_settings();
+    hidden_backends();
 
     printf(s_failed ? "%d checks failed\n" : "ok\n", s_failed);
     return s_failed != 0;
