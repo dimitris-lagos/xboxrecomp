@@ -4615,6 +4615,7 @@ static int card_copy(size_t i, size_t end)
     VkDeviceSize at, bytes = (VkDeviceSize)(end - i) * CARD_PAGE;
     VkBufferCopy *c;
     uint8_t *map;
+    size_t k;
 
     if (s_card.memory_count == CARD_COPIES || bytes > (4u << 20))
         return 0;
@@ -4626,14 +4627,14 @@ static int card_copy(size_t i, size_t end)
     c->srcOffset = at;
     c->dstOffset = s_card.at + (VkDeviceSize)i * CARD_PAGE;
     c->size = bytes;
-    guest_dirty_watch_pages(i, end - 1);
     s_stats.card_bytes += bytes;
-    for (; i < end; i++, map += CARD_PAGE) {
-        s_card.page[i].gen = guest_dirty_page_gen(i) + 1;
-        s_card.page[i].frame = (uint32_t)g.frame;
-        s_card.page[i].used = g.submits + 1;
-        memcpy(map, guest_dirty_base() + i * CARD_PAGE, CARD_PAGE);
+    for (k = i; k < end; k++) {         /* the generations before the watch: guest_dirty.h */
+        s_card.page[k].gen = guest_dirty_page_gen(k) + 1;
+        s_card.page[k].frame = (uint32_t)g.frame;
+        s_card.page[k].used = g.submits + 1;
     }
+    guest_dirty_watch_pages(i, end - 1);
+    memcpy(map, guest_dirty_base() + i * CARD_PAGE, (size_t)bytes);
     return 1;
 }
 

@@ -13,8 +13,9 @@
  * the generations over its range (guest_dirty_watch) and compares it later
  * (guest_dirty_changed): a different sum means some page was written since.
  * A page stays writable, and costs nothing, until someone watches it again;
- * watching protects first and reads the generations after, so a write that
- * races with the consumer's read of the data shows up as a change next time.
+ * watching protects the pages and reads their generations in one step, so a
+ * write that races with the consumer's read of the data shows up as a change
+ * next time.
  *
  * The tracked memory is the contiguous window (the NV2A's view of physical
  * memory) and its alias, the tiled aperture: both host views are protected
@@ -46,6 +47,14 @@ int guest_dirty_changed(const void *p, size_t n, uint64_t sig);
  * pages count as written and are made writable. Harmless for any range. */
 void guest_dirty_touch(void *p, size_t n);
 
+/* VirtualProtect for the title's own protection of [p, p + n): where that
+ * replaces a watch, the pages count as written, in one step with the change.
+ * After a guest_dirty_touch of its own a watcher could come in between, and
+ * the page would be writable while it still counts as watched: no write to it
+ * would be seen again. Any range; `prot` and *old (may be NULL) are the host's
+ * PAGE_ values. Returns 0 when the host refused. */
+int guest_dirty_protect(void *p, size_t n, uint32_t prot, uint32_t *old);
+
 /* Page by page, for a consumer that mirrors the memory (a GPU copy kept in
  * step with the guest): the pages [*first, *last] that [p, p + n) covers in
  * either view and its byte offset in the window; 0 when it is not tracked. */
@@ -54,7 +63,10 @@ int guest_dirty_page_range(const void *p, size_t n, size_t *first, size_t *last,
 /* Writes seen on `page` so far (it only grows). */
 uint32_t guest_dirty_page_gen(size_t page);
 /* Watch pages [first, last]: protected before the call returns, so after it
- * the caller may read them and remember their generations. */
+ * the caller may read them. The generations to remember are those read before
+ * the call: a write that faults right after it moves the generation before the
+ * store lands, and a generation read then would stand for the old bytes. One
+ * read before can only be too old, and the page is taken once more. */
 void guest_dirty_watch_pages(size_t first, size_t last);
 /* The window's first byte (the main view). */
 const uint8_t *guest_dirty_base(void);

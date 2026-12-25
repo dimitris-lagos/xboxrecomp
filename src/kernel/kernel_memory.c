@@ -11,6 +11,7 @@
 
 #include "kernel.h"
 #include "xbox_memory_layout.h"   /* xbox_PhysNoteRamName */
+#include "guest_dirty.h"
 #if defined(_WIN32)
 /* _aligned_malloc/_aligned_free; POSIX gets them from win32_compat.h */
 #include <malloc.h>
@@ -210,8 +211,8 @@ ULONG __stdcall xbox_MmQueryAddressProtect(PVOID VirtualAddress)
 
 VOID __stdcall xbox_MmSetAddressProtect(PVOID BaseAddress, ULONG NumberOfBytes, ULONG NewProtect)
 {
-    DWORD old_protect;
-    VirtualProtect(BaseAddress, NumberOfBytes, xbox_protect_to_win32(NewProtect), &old_protect);
+    /* It replaces a GPU back end's write watch there: guest_dirty.h. */
+    guest_dirty_protect(BaseAddress, NumberOfBytes, xbox_protect_to_win32(NewProtect), NULL);
     XBOX_TRACE(XBOX_LOG_MEM, "MmSetAddressProtect(%p, %u, 0x%X)", BaseAddress, NumberOfBytes, NewProtect);
 }
 

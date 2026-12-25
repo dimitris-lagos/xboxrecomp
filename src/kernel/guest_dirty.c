@@ -212,12 +212,11 @@ static uint64_t signature(size_t a, size_t b)
     return sum;
 }
 
-/* Protect the unprotected pages among [a, b]. */
+/* Protect the unprotected pages among [a, b]. Under s_lock. */
 static void protect_pages(size_t a, size_t b)
 {
     size_t i, j;
 
-    AcquireSRWLockExclusive(&s_lock);
     for (i = a; i <= b; i = j) {
         if (s_prot[i]) {
             j = i + 1;
@@ -228,19 +227,24 @@ static void protect_pages(size_t a, size_t b)
         set_prot(i, j - i, PAGE_READONLY);
         trace("protected", i, j - 1);
     }
-    ReleaseSRWLockExclusive(&s_lock);
 }
 
 int guest_dirty_watch(const void *p, size_t n, uint64_t *sig)
 {
     size_t a, b;
+    uint64_t sum;
 
     if (!page_range(p, n, &a, &b))
         return 0;
-    /* Protect first, then read the generations: a write after this point
-     * faults and moves the signature. */
+    /* Both under the lock the fault handler counts a write under. Were it
+     * released in between, a write could fault there: its new generation would
+     * be in the signature while the store itself, now to a writable page, is
+     * still to come, and no one would ever be told of it. */
+    AcquireSRWLockExclusive(&s_lock);
     protect_pages(a, b);
-    *sig = signature(a, b);
+    sum = signature(a, b);
+    ReleaseSRWLockExclusive(&s_lock);
+    *sig = sum;                         /* may itself lie in a watched page */
     return 1;
 }
 
@@ -263,8 +267,11 @@ uint32_t guest_dirty_page_gen(size_t page)
 
 void guest_dirty_watch_pages(size_t first, size_t last)
 {
-    if (s_gen && first <= last && last < s_pages)
-        protect_pages(first, last);
+    if (!s_gen || first > last || last >= s_pages)
+        return;
+    AcquireSRWLockExclusive(&s_lock);
+    protect_pages(first, last);
+    ReleaseSRWLockExclusive(&s_lock);
 }
 
 const uint8_t *guest_dirty_base(void)
@@ -298,6 +305,25 @@ void guest_dirty_touch(void *p, size_t n)
     ReleaseSRWLockExclusive(&s_lock);
 }
 
+int guest_dirty_protect(void *p, size_t n, uint32_t prot, uint32_t *old)
+{
+    size_t a, b;
+    DWORD was = 0;
+    int ok, tracked = page_range(p, n, &a, &b);
+
+    if (tracked) {
+        AcquireSRWLockExclusive(&s_lock);
+        trace("title protects", a, b);
+        mark_written(a, b);
+    }
+    ok = VirtualProtect(p, n, (DWORD)prot, &was) != 0;
+    if (tracked)
+        ReleaseSRWLockExclusive(&s_lock);
+    if (ok && old)
+        *old = (uint32_t)was;
+    return ok;
+}
+
 uint32_t guest_dirty_epoch(void)
 {
     return (uint32_t)s_epoch;
@@ -325,6 +351,8 @@ unsigned guest_dirty_page_state(size_t page)
 
 #else /* !_WIN32: no tracking, callers compare bytes */
 
+#include "../platform/win32_compat.h"
+
 int guest_dirty_init(void *host, size_t bytes, void *alias, size_t alias_bytes)
 {
     (void)host; (void)bytes; (void)alias; (void)alias_bytes;
@@ -342,6 +370,15 @@ int guest_dirty_changed(const void *p, size_t n, uint64_t sig)
     return 1;
 }
 void guest_dirty_touch(void *p, size_t n) { (void)p; (void)n; }
+int guest_dirty_protect(void *p, size_t n, uint32_t prot, uint32_t *old)
+{
+    DWORD was = 0;
+    int ok = VirtualProtect(p, n, (DWORD)prot, &was) != 0;
+
+    if (ok && old)
+        *old = (uint32_t)was;
+    return ok;
+}
 int guest_dirty_page_range(const void *p, size_t n, size_t *first, size_t *last,
                            size_t *offset)
 {

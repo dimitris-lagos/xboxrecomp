@@ -3,6 +3,7 @@
  * aperture are. */
 #include <windows.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "guest_dirty.h"
 
@@ -32,6 +33,140 @@ static DWORD WINAPI stress_writer(LPVOID arg)
         s->writes++;
     }
     return 0;
+}
+
+/* A write that faults while a watcher is between protecting its page and
+ * remembering the page's generation. The handler has counted the write and
+ * unprotected the page, the store itself is still to come: the watcher reads
+ * the old bytes, and has to be told of the store afterwards. The writer is
+ * held right there, after the handler, by a vectored continue handler. The
+ * written page is the last of a long range, whose signature takes longer to
+ * add up than the fault to arrive: the interval is hit nearly every round. */
+#define LONG_PAGES 65536u
+static DWORD s_writer;
+static HANDLE s_store;                  /* the pending store may go on */
+static volatile uint32_t *s_word;
+static volatile LONG s_stop, s_held;
+
+/* One turn of a wait that has begun at `since`. A minute is far more than any
+ * takes: the other thread will not come, and the test ends instead of hanging. */
+static void turn(ULONGLONG since, const char *what)
+{
+    if (GetTickCount64() - since > 60000) {
+        printf("FAIL: %s\n", what);
+        exit(1);
+    }
+    YieldProcessor();
+}
+
+static LONG CALLBACK hold_store(EXCEPTION_POINTERS *x)
+{
+    (void)x;
+    if (GetCurrentThreadId() == s_writer) {
+        InterlockedExchange(&s_held, 1);
+        WaitForSingleObject(s_store, INFINITE);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static DWORD WINAPI word_writer(LPVOID arg)
+{
+    uint32_t v = 0;
+    (void)arg;
+    while (!s_stop)
+        *s_word = ++v;
+    return 0;
+}
+
+/* `pages`: with guest_dirty_page_gen and guest_dirty_watch_pages, as a mirror
+ * of the memory does it. Returns the writes nobody was told of. */
+static int missed_writes(uint8_t *mem, int pages)
+{
+    PVOID veh = AddVectoredContinueHandler(1, hold_store);
+    int round, missed = 0;
+    HANDLE t;
+
+    s_word = (volatile uint32_t *)(mem + (LONG_PAGES - 1) * (size_t)4096);
+    s_store = CreateEventA(NULL, FALSE, FALSE, NULL);
+    s_stop = s_held = 0;
+    t = CreateThread(NULL, 0, word_writer, NULL, CREATE_SUSPENDED, &s_writer);
+    if (!veh || !s_store || !t || ResumeThread(t) == (DWORD)-1) {
+        printf("FAIL: no writer thread to hold\n");
+        exit(1);                                /* the rounds would wait for it for good */
+    }
+    for (round = 0; round < 200; round++) {
+        uint64_t sig = 0;
+        uint32_t gen = 0, was;
+        ULONGLONG since = GetTickCount64();
+        if (pages) {
+            gen = guest_dirty_page_gen(LONG_PAGES - 1);
+            guest_dirty_watch_pages(0, LONG_PAGES - 1);
+        } else if (!guest_dirty_watch(mem, LONG_PAGES * (size_t)4096, &sig)) {
+            printf("FAIL: the range is not watched\n");
+            exit(1);
+        }
+        was = *s_word;                          /* what the watcher keeps */
+        while (!s_held)                         /* the write has faulted by now, or will */
+            turn(since, "the write to a watched page never faulted");
+        InterlockedExchange(&s_held, 0);
+        SetEvent(s_store);
+        while (*s_word == was)                  /* the store lands */
+            turn(since, "the held store never landed");
+        if (pages ? guest_dirty_page_gen(LONG_PAGES - 1) == gen
+                  : !guest_dirty_changed(mem, LONG_PAGES * (size_t)4096, sig))
+            missed++;
+    }
+    InterlockedExchange(&s_stop, 1);
+    SetEvent(s_store);
+    WaitForSingleObject(t, INFINITE);
+    CloseHandle(t);
+    CloseHandle(s_store);
+    RemoveVectoredContinueHandler(veh);
+    return missed;
+}
+
+/* The title protects a page while a watcher takes it: whichever is last, the
+ * page must not be left writable and counted as watched, for then no write to
+ * it is seen again. Returns the rounds that left it so. */
+static volatile LONG s_go, s_done;
+
+static DWORD WINAPI protector(LPVOID page)
+{
+    LONG seen = 0;
+    for (;;) {
+        while (s_go == seen)
+            YieldProcessor();
+        seen = s_go;
+        if (seen < 0)
+            return 0;
+        if (!guest_dirty_protect(page, 4096, PAGE_READWRITE, NULL))
+            printf("FAIL: guest_dirty_protect\n"), s_fail = 1;
+        InterlockedExchange(&s_done, seen);
+    }
+}
+
+static int lost_watches(uint8_t *mem)
+{
+    HANDLE t = CreateThread(NULL, 0, protector, mem, 0, NULL);
+    int round, lost = 0;
+
+    if (!t) {
+        printf("FAIL: no protecting thread\n");
+        exit(1);
+    }
+    for (round = 1; round <= 20000; round++) {
+        ULONGLONG since = GetTickCount64();
+        InterlockedExchange(&s_go, round);
+        while (s_done != round) {
+            guest_dirty_watch_pages(0, 0);
+            turn(since, "the protecting thread never came back");
+        }
+        lost += guest_dirty_page_state(0) == 3;
+    }
+    InterlockedExchange(&s_go, -1);
+    WaitForSingleObject(t, INFINITE);
+    CloseHandle(t);
+    return lost;
 }
 
 int main(void)
@@ -166,6 +301,42 @@ int main(void)
     UnmapViewOfFile((void *)a);
     UnmapViewOfFile((void *)b);
     CloseHandle(map);
+
+    {
+        uint8_t *mem = (uint8_t *)VirtualAlloc(NULL, LONG_PAGES * (size_t)4096,
+                                               MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        int missed[2], lost;
+        uint64_t sum = 0;
+        uint32_t old = 0;
+        if (!mem || !guest_dirty_init(mem, LONG_PAGES * (size_t)4096, NULL, 0)) {
+            printf("FAIL: no write tracking\n");
+            return 1;
+        }
+        /* The signature may be kept in the watched range itself; storing it
+         * is a write like any other. */
+        CHECK(guest_dirty_watch(mem, 4096, (uint64_t *)mem));
+        memcpy(&sum, mem, sizeof sum);
+        CHECK(guest_dirty_changed(mem, 4096, sum));
+
+        /* The title's own protection counts as a write, and stays. */
+        CHECK(guest_dirty_watch(mem, 4096, &sum));
+        CHECK(guest_dirty_protect(mem, 4096, PAGE_READONLY, &old) && old == PAGE_READWRITE);
+        CHECK(guest_dirty_changed(mem, 4096, sum) && guest_dirty_page_state(0) == 0);
+        CHECK(guest_dirty_protect(mem, 4096, PAGE_READWRITE, &old) && old == PAGE_READONLY);
+        CHECK(guest_dirty_page_state(0) == 2);
+        lost = lost_watches(mem);
+        if (lost)
+            printf("  a watched page left writable in %d of 20000 rounds\n", lost);
+        CHECK(lost == 0);
+        missed[0] = missed_writes(mem, 0);
+        missed[1] = missed_writes(mem, 1);
+        if (missed[0] || missed[1])
+            printf("  writes missed in 200 rounds: %d by range, %d by page\n", missed[0], missed[1]);
+        CHECK(missed[0] == 0);
+        CHECK(missed[1] == 0);
+        guest_dirty_shutdown();
+        VirtualFree(mem, 0, MEM_RELEASE);
+    }
     if (!s_fail)
         printf("guest_dirty: page write tracking over two views: ok\n");
     return s_fail;

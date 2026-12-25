@@ -1193,14 +1193,15 @@ static int64_t mirror_range(const uint8_t *p, size_t n)
         }
         for (j = i; j <= b && s_mirror_gen[j] != guest_dirty_page_gen(j) + 1u; j++)
             ;
-        /* Protect, then note the generations, then copy: a write from here
-         * on moves a generation and the page is sent again. */
-        guest_dirty_watch_pages(i, j - 1);
+        /* Note the generations, then protect, then copy: a write after the
+         * protection moves a generation and the page is sent again, one
+         * before it is in the copy. */
         {
             D3D11_BOX box;
             size_t k;
             for (k = i; k < j; k++)
                 s_mirror_gen[k] = guest_dirty_page_gen(k) + 1u;
+            guest_dirty_watch_pages(i, j - 1);
             if (s_mirror_shadow)
                 memcpy(s_mirror_shadow + i * 4096u, guest_dirty_base() + i * 4096u,
                        (j - i) * 4096u);

@@ -1084,6 +1084,8 @@ static void bridge_NtClose(void)
  * writable before it zeroes them; this applies the requested protection. */
 static void contig_protect(uint32_t xbox_va, uint32_t size, uint32_t prot)
 {
+    /* Pages at an address the title pinned may still be watched for their
+     * last owner; that is taken care of there (guest_dirty_protect). */
     if (xbox_va && size)
         xbox_MmSetAddressProtect(XBOX_TO_NATIVE(xbox_va), size, prot);
 }
@@ -2570,7 +2572,6 @@ static void bridge_MmSetAddressProtect(void)
     uint32_t size = STACK_ARG(1);
     uint32_t prot = STACK_ARG(2);
 
-    guest_dirty_touch(XBOX_TO_NATIVE(addr), size);   /* see bridge_NtProtectVirtualMemory */
     xbox_MmSetAddressProtect(XBOX_TO_NATIVE(addr), size, prot);
     g_eax = 0;
 }
@@ -10029,8 +10030,8 @@ static void bridge_NtOpenDirectoryObject(void)
 /* --- NtProtectVirtualMemory (ordinal 204, 4 args = 16 bytes)
  * NTSTATUS NtProtectVirtualMemory(PVOID* BaseAddress, PSIZE_T RegionSize,
  *                                 ULONG NewProtect, PULONG OldProtect);
- * Both pointers live in guest memory; translate and let VirtualProtect do the
- * work. (No xbox_NtProtectVirtualMemory() exists in kernel.h; done inline.) */
+ * Both pointers live in guest memory; translate and let the host protect the
+ * pages. (No xbox_NtProtectVirtualMemory() exists in kernel.h; done inline.) */
 static void bridge_NtProtectVirtualMemory(void)
 {
     uint32_t base_ptr = STACK_ARG(0);
@@ -10039,14 +10040,12 @@ static void bridge_NtProtectVirtualMemory(void)
     uint32_t old_ptr  = STACK_ARG(3);
     uint32_t base_va = base_ptr ? BRIDGE_MEM32(base_ptr) : 0;
     uint32_t size    = size_ptr ? BRIDGE_MEM32(size_ptr) : 0;
-    DWORD old = 0;
+    uint32_t old = 0;
 
-    /* The title's protection replaces a GPU back end's write watch there:
-     * count the pages as written so nothing is missed (guest_dirty.h). */
-    guest_dirty_touch(XBOX_TO_NATIVE(base_va), size);
-    if (VirtualProtect(XBOX_TO_NATIVE(base_va), size, (DWORD)new_prot, &old)) {
+    /* The title's protection replaces a GPU back end's write watch there. */
+    if (guest_dirty_protect(XBOX_TO_NATIVE(base_va), size, new_prot, &old)) {
         if (old_ptr)
-            BRIDGE_MEM32(old_ptr) = (uint32_t)old;
+            BRIDGE_MEM32(old_ptr) = old;
         g_eax = 0;  /* STATUS_SUCCESS */
     } else {
         g_eax = 0xC0000005u;  /* STATUS_ACCESS_VIOLATION */
