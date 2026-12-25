@@ -127,6 +127,8 @@ The executor is itself opt-in: set `RECOMP_PB_EXEC=1` to execute the pushbuffer.
 | `RECOMP_NV2A_GL_S3TC=0` | on where the card has it | OpenGL back end: decodes DXT textures on the CPU instead of handing them to the card compressed. | `nv2a_gl.c` |
 | `RECOMP_NV2A_GL_WDEPTH=0` | on | OpenGL back end: w-buffered draws keep the title's z / w as their depth instead of one computed from w. | `nv2a_gl.c` |
 | `RECOMP_NV2A_BACKEND=vk` | off | Draws with the Vulkan back end, in a build that has it (`XBOXRECOMP_NV2A_VK`). Its settings are in `src/nv2a_vk/README.md`. | `nv2a_vk_host.c` |
+| `RECOMP_NV2A_D3D9_TEXCACHE=frame` | `dirty` | Direct3D 9 back end: when a texture is read from guest memory again. `dirty`: when the title wrote to the pages of its bytes or palette since (memory whose writes are not tracked: as `frame`); `frame`: on its first use in every frame; `static`: never (benchmarks only, a texture rewritten in place keeps its first picture). | `nv2a_d3d9.c` |
+| `RECOMP_NV2A_D3D9_DXT=0` | on where the card has the format | Direct3D 9 back end: decodes 2D DXT textures on the CPU instead of handing them to the card as stored. | `nv2a_d3d9.c` |
 | `RECOMP_NV2A_VK_CARD_VERTICES=0` | on | Vulkan back end: copies the vertices for every draw, instead of keeping them on the card and sending only pages of guest memory that were written. | `nv2a_vk.c` |
 | `RECOMP_NV2A_VK_STATS=1` | off | Vulkan back end: what it drew, copied and waited for, in the run log. | `nv2a_vk.c` |
 | `RECOMP_TEX_STATE` | off | Texture state per report. | `nv2a_pb_exec.c` |

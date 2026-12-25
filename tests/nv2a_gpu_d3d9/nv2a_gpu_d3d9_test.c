@@ -33,6 +33,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "nv2a_d3d9.h"
@@ -194,6 +195,8 @@ static Nv2aGpuClear make_clear(uint32_t flags, uint32_t argb,
 /* frame_times.c reports each flip to the host sampler, which the tests leave out. */
 void host_sampler_mark(uint32_t tag) { (void)tag; }
 void host_sampler_frame(double ms) { (void)ms; }
+/* The guest memory's place in the host's: textures here have no bytes at all. */
+ptrdiff_t g_xbox_mem_offset;
 
 int main(int argc, char **argv)
 {

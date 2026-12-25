@@ -26,7 +26,7 @@ add_test(NAME nv2a-gpu-d3d9-960 COMMAND nv2a-gpu-d3d9-test 960)
 
 # The D3D11 test's scenes, through the executor, against its CPU path.
 set(S ../../src)
-add_executable(nv2a-gpu-d3d9-scenes ../nv2a_gpu_gl/nv2a_gpu_legacy_scenes_test.c
+set(RUNTIME
     ${S}/kernel/nv2a_pb_exec.c ${S}/kernel/nv2a_vsh_interp.c ${S}/kernel/nv2a_combiner.c
     ${S}/kernel/nv2a_flip_hold.c ${S}/kernel/guest_dirty.c ${S}/video/frame_times.c
     ${S}/video/slow_frame.c ${S}/kernel/host_thread_cpu.c ${S}/platform/recomp_exit_hook.c
@@ -34,6 +34,7 @@ add_executable(nv2a-gpu-d3d9-scenes ../nv2a_gpu_gl/nv2a_gpu_legacy_scenes_test.c
     ${S}/video/nv2a_ffp_vsh.c
     ${S}/video/nv2a_d3d9.c ${S}/video/nv2a_d3d9_ps11.c
     ${S}/video/nv2a_d3d9_ps2x.c ${S}/video/nv2a_gl_rcfp.c)
+add_executable(nv2a-gpu-d3d9-scenes ../nv2a_gpu_gl/nv2a_gpu_legacy_scenes_test.c ${RUNTIME})
 target_include_directories(nv2a-gpu-d3d9-scenes PRIVATE
     ${S}/kernel ${S} ${S}/video ../nv2a_gpu_d3d11)
 target_compile_definitions(nv2a-gpu-d3d9-scenes PRIVATE _CRT_SECURE_NO_WARNINGS
@@ -42,3 +43,14 @@ target_compile_definitions(nv2a-gpu-d3d9-scenes PRIVATE _CRT_SECURE_NO_WARNINGS
 target_link_libraries(nv2a-gpu-d3d9-scenes PRIVATE d3d9 user32 gdi32)
 add_test(NAME nv2a-gpu-d3d9-scenes COMMAND nv2a-gpu-d3d9-scenes)
 set_tests_properties(nv2a-gpu-d3d9-scenes PROPERTIES SKIP_RETURN_CODE 77)
+
+# When a texture is read from guest memory again, and DXT as stored.
+add_executable(nv2a-d3d9-texcache-test nv2a_d3d9_texcache_test.c ${RUNTIME})
+target_include_directories(nv2a-d3d9-texcache-test PRIVATE
+    ${S}/kernel ${S} ${S}/video ../nv2a_gpu_d3d11)
+target_compile_definitions(nv2a-d3d9-texcache-test PRIVATE _CRT_SECURE_NO_WARNINGS
+                           WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(nv2a-d3d9-texcache-test PRIVATE d3d9 user32 gdi32)
+add_test(NAME nv2a-d3d9-texcache COMMAND nv2a-d3d9-texcache-test)
+add_test(NAME nv2a-d3d9-no-volumes COMMAND nv2a-d3d9-texcache-test no-volumes)
+set_tests_properties(nv2a-d3d9-texcache nv2a-d3d9-no-volumes PROPERTIES SKIP_RETURN_CODE 77)

@@ -46,5 +46,14 @@ int nv2a_d3d9_read_surface(uint32_t color_va, uint32_t x, uint32_t y,
 typedef int (*Nv2aD3d9TexDecoder)(const Nv2aGpuTexture *tex, uint32_t *argb_out);
 void nv2a_d3d9_set_texture_decoder(Nv2aD3d9TexDecoder fn);
 
+/* For tests: 0, as on a device without volume textures (the first slice as a
+ * 2D texture). */
+void nv2a_d3d9_set_volumes_enabled(int on);
+
+/* Textures (or cube faces) read from guest memory since the start: decoded on
+ * the CPU, one that failed counted too; DXT sent to the card as stored; and how
+ * many of those were not the texture's first read in their frame. */
+void nv2a_d3d9_texture_reads(uint32_t reads[3]);
+
 #endif
 #endif
