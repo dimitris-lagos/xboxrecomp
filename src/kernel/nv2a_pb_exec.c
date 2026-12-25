@@ -200,6 +200,9 @@ static int surface_write_refused(uint32_t base, uint32_t bytes, const char *what
 
 #define NV097_SET_SURFACE_CLIP_HORIZONTAL 0x0200
 #define NV097_SET_SURFACE_CLIP_VERTICAL   0x0204
+#define NV097_SET_WINDOW_CLIP_TYPE        0x02B4
+#define NV097_SET_WINDOW_CLIP_HORIZONTAL  0x02C0   /* eight, to 0x02DC */
+#define NV097_SET_WINDOW_CLIP_VERTICAL    0x02E0   /* eight, to 0x02FC */
 #define NV097_SET_SURFACE_FORMAT          0x0208
 #define NV097_SET_SURFACE_PITCH           0x020C
 #define NV097_SET_SURFACE_COLOR_OFFSET    0x0210
@@ -388,6 +391,15 @@ static struct {
      * applies once both have been. */
     uint32_t clear_rect_h, clear_rect_v;
     int clear_rect_set;
+    /* SET_WINDOW_CLIP_TYPE / _HORIZONTAL / _VERTICAL as sent (min | max << 16,
+     * inclusive, logical pixels), and what they leave: the window in real
+     * pixels with exclusive ends, and with the surface clip the rectangle
+     * the rasteriser may write (window_clip_update). win_sent: bit 0 a
+     * horizontal range sent, bit 1 a vertical one. */
+    uint32_t win_type, win_h[8], win_v[8];
+    int win_sent, win_set;
+    uint32_t win_x0, win_y0, win_x1, win_y1;
+    uint32_t sc_x0, sc_y0, sc_x1, sc_y1;
     /* Fixed-function transform: the composite matrix (world * view *
      * projection * viewport, as D3D uploads it) and whether the title has
      * sent one. The viewport offset is the constant-file entry c[59]. */
@@ -920,6 +932,75 @@ static void raster_triangle(const float a[2], const float b[2],
                             const float c[2], uint32_t argb,
                             const float uv[3][2]);
 
+/* The window clip: up to eight rectangles, drawing inside their union (type
+ * 0) or outside it (type 1). D3D's viewport arrives here: a triangle is not
+ * cut at the viewport by anything else, and the XDK decides which clip carries
+ * it. The 5849 library narrows the surface clip and leaves the window clip as
+ * wide as the surface; the 4831 one leaves the surface clip whole and sends
+ * the viewport only here (Sega GT 2002's mirror, drawn over the whole frame
+ * while this was ignored).
+ *
+ * In logical pixels, scaled like the surface clip: Forza sends 0..640 for a
+ * 1280x480 surface with 2x1 anti-aliasing. Its library puts one and the same
+ * word, the surface's width << 16, into the window clip when the viewport
+ * narrows the surface clip, and into the surface clip when scissor rectangles
+ * narrow the window clip: the two count in the same units.
+ *
+ * One rectangle is exact. Several become their bounding box, and "outside"
+ * does not clip: neither has been seen in a title, and both are reported. */
+static void window_clip_update(void)
+{
+    uint32_t x0 = 0xFFF, y0 = 0xFFF, x1 = 0, y1 = 0, i, several = 0;
+
+    s_gpu.win_set = 0;
+    s_gpu.sc_x0 = s_gpu.clip_x;
+    s_gpu.sc_y0 = s_gpu.clip_y;
+    s_gpu.sc_x1 = s_gpu.clip_x + s_gpu.clip_w;
+    s_gpu.sc_y1 = s_gpu.clip_y + s_gpu.clip_h;
+    if (s_gpu.win_sent != 3)
+        return;
+    if (s_gpu.win_type & 1) {
+        static int said;
+        if (!said++)
+            fprintf(stderr, "  [GPU] window clip type 1 (draw outside) is not applied\n");
+        return;
+    }
+    for (i = 0; i < 8; i++) {
+        uint32_t h = s_gpu.win_h[i], v = s_gpu.win_v[i];
+        if ((h & 0xFFF) < x0) x0 = h & 0xFFF;
+        if ((v & 0xFFF) < y0) y0 = v & 0xFFF;
+        if (((h >> 16) & 0xFFF) > x1) x1 = (h >> 16) & 0xFFF;
+        if (((v >> 16) & 0xFFF) > y1) y1 = (v >> 16) & 0xFFF;
+        several |= h != s_gpu.win_h[0] || v != s_gpu.win_v[0];
+    }
+    if (several) {
+        /* Also true between the two writes that replace a rectangle, so it
+         * is said for what a draw meets (gpu_current_surface). */
+        s_gpu.win_set = 2;
+    } else {
+        s_gpu.win_set = 1;
+    }
+    s_gpu.win_x0 = x0 * (uint32_t)s_gpu.aa_sx;
+    s_gpu.win_y0 = y0 * (uint32_t)s_gpu.aa_sy;
+    s_gpu.win_x1 = (x1 + 1) * (uint32_t)s_gpu.aa_sx;
+    s_gpu.win_y1 = (y1 + 1) * (uint32_t)s_gpu.aa_sy;
+    if (s_gpu.win_x0 > s_gpu.sc_x0) s_gpu.sc_x0 = s_gpu.win_x0;
+    if (s_gpu.win_y0 > s_gpu.sc_y0) s_gpu.sc_y0 = s_gpu.win_y0;
+    if (s_gpu.win_x1 < s_gpu.sc_x1) s_gpu.sc_x1 = s_gpu.win_x1;
+    if (s_gpu.win_y1 < s_gpu.sc_y1) s_gpu.sc_y1 = s_gpu.win_y1;
+}
+
+/* A write of rectangle `slot` also sets the ones after it: the library sends
+ * only the rectangles it uses and no count, so one rectangle after two has to
+ * replace both. */
+static void window_clip_write(uint32_t *range, uint32_t slot, uint32_t param, int sent)
+{
+    for (; slot < 8; slot++)
+        range[slot] = param;
+    s_gpu.win_sent |= sent;
+    window_clip_update();
+}
+
 /* The surface rectangle in real pixels.
  *
  * SET_SURFACE_CLIP_* is in logical pixels; with anti-aliasing on, the surface
@@ -941,6 +1022,7 @@ static void surface_apply_clip(void)
     s_gpu.clip_w = ((s_gpu.clip_raw_h >> 16) & 0xFFFF) * sx;
     s_gpu.clip_y = (s_gpu.clip_raw_v & 0xFFFF) * sy;
     s_gpu.clip_h = ((s_gpu.clip_raw_v >> 16) & 0xFFFF) * sy;
+    window_clip_update();
 }
 
 /* ---- Render back end (nv2a_backend.h) ------------------------------- */
@@ -2377,35 +2459,69 @@ static void surface_swizzle_update(void)
                            &s_swz_mx, &s_swz_my);
 }
 
+/* What CLEAR_SURFACE covers, as r = x0, y0, x1, y1 in real pixels with
+ * exclusive ends: CLEAR_RECT, which D3D sends with every clear (its rectangles
+ * cut to the viewport), or the surface clip before the first one.
+ *
+ * On a swizzled surface the rect is not bounded by the clip: SSX 3 clears its
+ * 128x128 shadow maps whole but draws them through a 124x124 clip, and samples
+ * them clamped -- the ring the clip leaves must be the clear colour, or
+ * everything outside a shadow is dark. A linear surface's size is only known
+ * by its clip, so the rect stays within it. It is in logical pixels like the
+ * clips. A title that clears a part of a frame it has already drawn (a mirror,
+ * a split screen) lost the rest when the rect was ignored here.
+ *
+ * Returns 0 when nothing is covered. */
+static int clear_area(uint32_t r[4])
+{
+    int sent = (s_gpu.clear_rect_set & 3) == 3;
+    uint32_t x0 = s_gpu.clear_rect_h & 0xFFFF, x1 = (s_gpu.clear_rect_h >> 16) + 1;
+    uint32_t y0 = s_gpu.clear_rect_v & 0xFFFF, y1 = (s_gpu.clear_rect_v >> 16) + 1;
+
+    r[0] = s_gpu.clip_x; r[2] = s_gpu.clip_x + s_gpu.clip_w;
+    r[1] = s_gpu.clip_y; r[3] = s_gpu.clip_y + s_gpu.clip_h;
+    if (((s_gpu.format >> 8) & 0xF) == 2) {
+        uint32_t sw = 1u << ((s_gpu.format >> 16) & 0xF);
+        uint32_t sh = 1u << ((s_gpu.format >> 24) & 0xF);
+        if (sent) {
+            r[0] = x0; r[2] = x1;
+            r[1] = y0; r[3] = y1;
+        }
+        if (r[2] > sw) r[2] = sw;
+        if (r[3] > sh) r[3] = sh;
+    } else if (sent) {
+        x0 *= (uint32_t)s_gpu.aa_sx; x1 *= (uint32_t)s_gpu.aa_sx;
+        y0 *= (uint32_t)s_gpu.aa_sy; y1 *= (uint32_t)s_gpu.aa_sy;
+        if (x0 > r[0]) r[0] = x0;
+        if (y0 > r[1]) r[1] = y0;
+        if (x1 < r[2]) r[2] = x1;
+        if (y1 < r[3]) r[3] = y1;
+    }
+    return r[0] < r[2] && r[1] < r[3];
+}
+
 static void clear_surface(uint32_t param)
 {
+    uint32_t area[4];
     uint32_t bpp = surface_bpp();
     uint32_t y, x;
 
     /* A GPU-level back end clears its own targets; guest memory is not
-     * touched. The rectangle is the one the CPU path below would fill. */
+     * touched. The rectangle is the one the CPU path below fills. */
     if (s_gpu_backend && s_gpu_backend->clear) {
         Nv2aGpuSurface surf;
         Nv2aRenderState rs;
         Nv2aGpuClear c;
 
-        if (!s_gpu.color_offset || !s_gpu.pitch || !s_gpu.clip_h || bpp == 0)
+        if (!s_gpu.color_offset || !s_gpu.pitch || !s_gpu.clip_h || bpp == 0
+            || !clear_area(area))
             return;
         gpu_current_surface(&surf);
         current_render_state(&rs);
         c.flags = param;
         c.argb = s_gpu.clear_color;
         c.zstencil = s_gpu.zstencil_clear;
-        c.x0 = s_gpu.clip_x; c.x1 = s_gpu.clip_x + s_gpu.clip_w;
-        c.y0 = s_gpu.clip_y; c.y1 = s_gpu.clip_y + s_gpu.clip_h;
-        if (surf.swizzled) {
-            if ((s_gpu.clear_rect_set & 3) == 3) {
-                c.x0 = s_gpu.clear_rect_h & 0xFFFF; c.x1 = (s_gpu.clear_rect_h >> 16) + 1;
-                c.y0 = s_gpu.clear_rect_v & 0xFFFF; c.y1 = (s_gpu.clear_rect_v >> 16) + 1;
-            }
-            if (c.x1 > surf.swz_width)  c.x1 = surf.swz_width;
-            if (c.y1 > surf.swz_height) c.y1 = surf.swz_height;
-        }
+        c.x0 = area[0]; c.y0 = area[1]; c.x1 = area[2]; c.y1 = area[3];
         s_gpu_backend->clear(&surf, &rs, &c);
         s_gpu.clears++;
         /* The window shows what the back end presents; it still has to be
@@ -2430,7 +2546,8 @@ static void clear_surface(uint32_t param)
     }
     if (!(param & NV097_CLEAR_COLOR_MASK))
         return;                            /* depth/stencil only */
-    if (!s_gpu.color_offset || !s_gpu.pitch || !s_gpu.clip_h || bpp == 0)
+    if (!s_gpu.color_offset || !s_gpu.pitch || !s_gpu.clip_h || bpp == 0
+        || !clear_area(area))
         return;
     {
         uint32_t base = dma_resolve(s_gpu.color_offset);
@@ -2443,26 +2560,12 @@ static void clear_surface(uint32_t param)
 
     surface_swizzle_update();
     if (s_swz_on) {
-        /* The clear covers CLEAR_RECT, not the surface clip: SSX 3 clears
-         * its 128x128 shadow maps whole but draws them through a 124x124
-         * clip, and samples them clamped -- the ring the clip leaves must be
-         * the clear colour, or everything outside a shadow is dark. */
         uint8_t *base = pb_host(s_gpu.color_base);
-        uint32_t sw = 1u << ((s_gpu.format >> 16) & 0xF);
-        uint32_t sh = 1u << ((s_gpu.format >> 24) & 0xF);
-        uint32_t x0 = s_gpu.clip_x, x1 = s_gpu.clip_x + s_gpu.clip_w;
-        uint32_t y0 = s_gpu.clip_y, y1 = s_gpu.clip_y + s_gpu.clip_h;
         uint16_t v16 = (uint16_t)(((s_gpu.clear_color >> 8) & 0xF800)
                                 | ((s_gpu.clear_color >> 5) & 0x07E0)
                                 | ((s_gpu.clear_color >> 3) & 0x001F));
-        if ((s_gpu.clear_rect_set & 3) == 3) {
-            x0 = s_gpu.clear_rect_h & 0xFFFF; x1 = (s_gpu.clear_rect_h >> 16) + 1;
-            y0 = s_gpu.clear_rect_v & 0xFFFF; y1 = (s_gpu.clear_rect_v >> 16) + 1;
-        }
-        if (x1 > sw) x1 = sw;
-        if (y1 > sh) y1 = sh;
-        for (y = y0; y < y1; y++)
-            for (x = x0; x < x1; x++) {
+        for (y = area[1]; y < area[3]; y++)
+            for (x = area[0]; x < area[2]; x++) {
                 size_t i = swizzle_deposit(x, s_swz_mx) | swizzle_deposit(y, s_swz_my);
                 if (bpp == 4)
                     ((uint32_t *)base)[i] = s_gpu.clear_color;
@@ -2470,12 +2573,11 @@ static void clear_surface(uint32_t param)
                     ((uint16_t *)base)[i] = v16;
             }
     } else
-    for (y = 0; y < s_gpu.clip_h; y++) {
-        uint8_t *row = pb_host(s_gpu.color_base)
-                     + (size_t)(s_gpu.clip_y + y) * s_gpu.pitch;
+    for (y = area[1]; y < area[3]; y++) {
+        uint8_t *row = pb_host(s_gpu.color_base) + (size_t)y * s_gpu.pitch;
         if (bpp == 4) {
-            uint32_t *p = (uint32_t *)row + s_gpu.clip_x;
-            for (x = 0; x < s_gpu.clip_w; x++)
+            uint32_t *p = (uint32_t *)row;
+            for (x = area[0]; x < area[2]; x++)
                 p[x] = s_gpu.clear_color;
         } else if (bpp == 2) {
             /* The clear value is always given as A8R8G8B8; a 16-bit surface
@@ -2483,8 +2585,8 @@ static void clear_surface(uint32_t param)
             uint16_t v = (uint16_t)(((s_gpu.clear_color >> 8) & 0xF800)
                                   | ((s_gpu.clear_color >> 5) & 0x07E0)
                                   | ((s_gpu.clear_color >> 3) & 0x001F));
-            uint16_t *p = (uint16_t *)row + s_gpu.clip_x;
-            for (x = 0; x < s_gpu.clip_w; x++)
+            uint16_t *p = (uint16_t *)row;
+            for (x = area[0]; x < area[2]; x++)
                 p[x] = v;
         }
     }
@@ -3022,9 +3124,9 @@ static void put_pixel(uint8_t *mem, uint32_t bpp, int x, int y, uint32_t argb)
     size_t xi;
 
     (void)mem;
-    if (x < (int)s_gpu.clip_x || x >= (int)(s_gpu.clip_x + s_gpu.clip_w))
+    if (x < (int)s_gpu.sc_x0 || x >= (int)s_gpu.sc_x1)
         return;
-    if (y < (int)s_gpu.clip_y || y >= (int)(s_gpu.clip_y + s_gpu.clip_h))
+    if (y < (int)s_gpu.sc_y0 || y >= (int)s_gpu.sc_y1)
         return;
     /* A swizzled target is 1<<log on a side, whatever the clip says: past
      * it the swizzle index wraps onto other texels (xemu bounds it too). */
@@ -3248,10 +3350,10 @@ static void raster_triangle(const float a[2], const float b[2],
     miny = (int)floorf(fminf(a[1], fminf(b[1], c[1])));
     maxy = (int)ceilf (fmaxf(a[1], fmaxf(b[1], c[1])));
 
-    if (minx < (int)s_gpu.clip_x) minx = (int)s_gpu.clip_x;
-    if (miny < (int)s_gpu.clip_y) miny = (int)s_gpu.clip_y;
-    if (maxx > (int)(s_gpu.clip_x + s_gpu.clip_w)) maxx = (int)(s_gpu.clip_x + s_gpu.clip_w);
-    if (maxy > (int)(s_gpu.clip_y + s_gpu.clip_h)) maxy = (int)(s_gpu.clip_y + s_gpu.clip_h);
+    if (minx < (int)s_gpu.sc_x0) minx = (int)s_gpu.sc_x0;
+    if (miny < (int)s_gpu.sc_y0) miny = (int)s_gpu.sc_y0;
+    if (maxx > (int)s_gpu.sc_x1) maxx = (int)s_gpu.sc_x1;
+    if (maxy > (int)s_gpu.sc_y1) maxy = (int)s_gpu.sc_y1;
     if (minx >= maxx || miny >= maxy) {
         s_gpu.tris_skipped_offscreen++;
         return;
@@ -3621,6 +3723,23 @@ static void texture_generation(uint32_t index, Nv2aVshOutput *out)
     }
 }
 
+/* Whether texture_generation() makes stage 0's S or T: the stage is then
+ * sampled although the mesh brings no coordinates. */
+static int texgen_stage0(void)
+{
+    uint32_t i;
+
+    if (!s_gpu.attr[2].offset || !s_gpu.attr[2].stride)
+        return 0;
+    for (i = 0; i < 2; i++) {
+        uint32_t mode = s_reg[0x03C0 / 4 + i];
+
+        if (mode == TEXGEN_NORMAL || mode == TEXGEN_REFLECTION || mode == TEXGEN_SPHERE)
+            return 1;
+    }
+    return 0;
+}
+
 /* SET_TEXTURE_MATRIX_ENABLE and SET_TEXTURE_MATRIX, laid out as the composite. */
 static void texture_matrix(uint32_t st, float tc[4])
 {
@@ -3775,8 +3894,9 @@ static int s_drawn_dumps;
 
 static void dump_surface_bmp(void);
 
-/* A fixed-function batch without texture coordinates is drawn untextured, as
- * the screen-space path does, whatever stale texture the stage still holds. */
+/* A fixed-function batch without texture coordinates, of its own or made by
+ * the hardware, is drawn untextured, as the screen-space path does, whatever
+ * stale texture the stage still holds. */
 static int s_xf_no_tex;
 
 /* Triangles bound for a back end: collected for the whole batch, handed over
@@ -3991,10 +4111,23 @@ static float *zbuf_current(int create)
 static void zbuf_clear(void)
 {
     float *z = zbuf_current(1), v = zclear_value();
-    size_t k;
-    if (z)
-        for (k = 0; k < (size_t)NV_ZBUF_W * NV_ZBUF_H; k++)
-            z[k] = v;
+    uint32_t r[4], x, y;
+
+    if (!z)
+        return;
+    /* Before the first CLEAR_RECT the whole buffer, whatever the clip. */
+    if ((s_gpu.clear_rect_set & 3) != 3) {
+        r[0] = r[1] = 0;
+        r[2] = NV_ZBUF_W;
+        r[3] = NV_ZBUF_H;
+    } else if (!clear_area(r)) {
+        return;
+    }
+    if (r[2] > NV_ZBUF_W) r[2] = NV_ZBUF_W;
+    if (r[3] > NV_ZBUF_H) r[3] = NV_ZBUF_H;
+    for (y = r[1]; y < r[3]; y++)
+        for (x = r[0]; x < r[2]; x++)
+            z[(size_t)y * NV_ZBUF_W + x] = v;
 }
 
 static int depth_pass(float z, float stored)
@@ -4940,10 +5073,10 @@ static void raster_xf_triangle(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
     T.maxx = (int)ceilf (fmaxf(a[0], fmaxf(b[0], c[0])));
     T.miny = (int)floorf(fminf(a[1], fminf(b[1], c[1])));
     T.maxy = (int)ceilf (fmaxf(a[1], fmaxf(b[1], c[1])));
-    if (T.minx < (int)s_gpu.clip_x) T.minx = (int)s_gpu.clip_x;
-    if (T.miny < (int)s_gpu.clip_y) T.miny = (int)s_gpu.clip_y;
-    if (T.maxx > (int)(s_gpu.clip_x + s_gpu.clip_w)) T.maxx = (int)(s_gpu.clip_x + s_gpu.clip_w);
-    if (T.maxy > (int)(s_gpu.clip_y + s_gpu.clip_h)) T.maxy = (int)(s_gpu.clip_y + s_gpu.clip_h);
+    if (T.minx < (int)s_gpu.sc_x0) T.minx = (int)s_gpu.sc_x0;
+    if (T.miny < (int)s_gpu.sc_y0) T.miny = (int)s_gpu.sc_y0;
+    if (T.maxx > (int)s_gpu.sc_x1) T.maxx = (int)s_gpu.sc_x1;
+    if (T.maxy > (int)s_gpu.sc_y1) T.maxy = (int)s_gpu.sc_y1;
     if (T.maxx > NV_ZBUF_W) T.maxx = NV_ZBUF_W;
     if (T.maxy > NV_ZBUF_H) T.maxy = NV_ZBUF_H;
     if (T.minx >= T.maxx || T.miny >= T.maxy) {
@@ -5176,7 +5309,7 @@ static void raster_batch_program(void)
     xf_set_viewport();
     {
         const VertexAttr *tc = texcoord_attr();
-        s_xf_no_tex = !batch_uses_program() && !(tc->offset && tc->stride);
+        s_xf_no_tex = !batch_uses_program() && !(tc->offset && tc->stride) && !texgen_stage0();
     }
     if (batch_uses_program()) {
         s_gpu.batches_program++;
@@ -5352,6 +5485,14 @@ static void gpu_current_surface(Nv2aGpuSurface *o)
 {
     gpu_surface_from(o, s_gpu.color_offset, s_gpu.pitch, surface_bpp(),
                      s_gpu.clip_x, s_gpu.clip_y, s_gpu.clip_w, s_gpu.clip_h);
+    if (s_gpu.win_set) {
+        static int said;
+        if (s_gpu.win_set == 2 && !said++)
+            fprintf(stderr, "  [GPU] several window clip rectangles: their bounding box is used\n");
+        o->win_set = 1;
+        o->win_x0 = s_gpu.win_x0; o->win_y0 = s_gpu.win_y0;
+        o->win_x1 = s_gpu.win_x1; o->win_y1 = s_gpu.win_y1;
+    }
 }
 
 static void gpu_texture(int st, Nv2aGpuTexture *o)
@@ -5525,7 +5666,8 @@ static void gpu_draw_batch(void)
     /* Stage 0 is sampled when the CPU path would sample it: a usable image,
      * and, outside vertex programs, texture coordinates to sample it with. */
     d->textured = d->tex[0].valid
-               && (mode == NV2A_GPU_XF_PROGRAM || d->attr[d->xf.texcoord_attr].data);
+               && (mode == NV2A_GPU_XF_PROGRAM || d->attr[d->xf.texcoord_attr].data
+                   || (mode == NV2A_GPU_XF_FIXED && texgen_stage0()));
     d->combiner        = &s_gpu.rc;
     d->combiner_active = (uint32_t)s_gpu.rc_seen;
     current_render_state(&rs);
@@ -6850,7 +6992,20 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         note_unhandled(method, param);
         return;
     }
+    if (method >= NV097_SET_WINDOW_CLIP_HORIZONTAL
+        && method < NV097_SET_WINDOW_CLIP_VERTICAL + 0x20) {
+        uint32_t slot = (method & 0x1C) / 4;
+        if (method < NV097_SET_WINDOW_CLIP_VERTICAL)
+            window_clip_write(s_gpu.win_h, slot, param, 1);
+        else
+            window_clip_write(s_gpu.win_v, slot, param, 2);
+        return;
+    }
     switch (method) {
+    case NV097_SET_WINDOW_CLIP_TYPE:
+        s_gpu.win_type = param;
+        window_clip_update();
+        break;
     case NV097_SET_SURFACE_CLIP_HORIZONTAL:
         s_gpu.clip_raw_h = param;
         surface_apply_clip();

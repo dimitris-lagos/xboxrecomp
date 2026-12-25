@@ -3,7 +3,7 @@
  *
  * GeForce 3 / GeForce 4 under Windows XP has no vertex shaders here; every
  * vertex is computed on the CPU and fed to D3D9 as pre-transformed, lit
- * vertices (D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1).  This file is
+ * vertices (Nv2aD3d9Vtx).  This file is
  * pure C with no Direct3D and no windows.h so it can be unit-tested anywhere.
  *
  * Three XF modes are supported:
@@ -14,6 +14,7 @@
 #include "nv2a_d3d9_verts.h"
 #include "../kernel/nv2a_gpu_backend.h"
 #include "../kernel/nv2a_vsh_interp.h"
+#include <math.h>
 #include <string.h>
 #include <stdlib.h>
 
@@ -24,6 +25,10 @@
 /* Clamp four [0,1] floats to [0,255] with rounding and pack as 0xAARRGGBB. */
 static uint32_t pack_color(float r, float g, float b, float a)
 {
+    r = r > 0.0f ? r : 0.0f;            /* a negative float to unsigned is not 0 */
+    g = g > 0.0f ? g : 0.0f;
+    b = b > 0.0f ? b : 0.0f;
+    a = a > 0.0f ? a : 0.0f;
     uint32_t ur = (uint32_t)(r * 255.0f + 0.5f);
     uint32_t ug = (uint32_t)(g * 255.0f + 0.5f);
     uint32_t ub = (uint32_t)(b * 255.0f + 0.5f);
@@ -33,6 +38,162 @@ static uint32_t pack_color(float r, float g, float b, float a)
     if (ub > 255) ub = 255;
     if (ua > 255) ua = 255;
     return (ua << 24) | (ur << 16) | (ug << 8) | ub;
+}
+
+/* The fog factor for a fog distance, from SET_FOG_ENABLE, _MODE and _PARAMS:
+ * the executor's fog_factor(). */
+float nv2a_d3d9_fog_factor(const uint32_t *regs, float dist)
+{
+    uint32_t mode;
+    float p[2], f;
+
+    if (!regs || !regs[0x02A4 / 4])
+        return 1.0f;
+    mode = regs[0x029C / 4];
+    memcpy(p, &regs[0x09C0 / 4], sizeof p);
+    if (isinf(dist))
+        return mode >= 0x801 && mode <= 0x803 ? 0.0f : 1.0f;
+    if (mode == 0x800 || mode == 0x802)                     /* EXP, EXP_ABS */
+        f = p[0] + exp2f(dist * p[1] * 16.0f) - 1.5f;
+    else if (mode == 0x801 || mode == 0x803)                /* EXP2, EXP2_ABS */
+        f = p[0] + exp2f(-dist * dist * p[1] * p[1] * 32.0f) - 1.5f;
+    else                                                    /* LINEAR, LINEAR_ABS */
+        f = p[0] + dist * p[1] - 1.0f;
+    if (mode >= 0x802 && mode <= 0x804)
+        f = fabsf(f);
+    return f >= 0.0f && f <= 1.0f ? f : f < 0.0f ? 0.0f : 1.0f;
+}
+
+/* ---- triangles ------------------------------------------------------------
+ *
+ * A transformed vertex keeps rhw = 1 / w whatever the sign: negative is behind
+ * the eye, 0 has no image. Pre-transformed vertices are not clipped by
+ * Direct3D 9, so a triangle that reaches behind the eye is cut here, as the
+ * executor's raster_xf_clipped() does it: with every corner taken to
+ * (x * w, y * w, z * w, w), an affine image of clip space, where colours and
+ * coordinates are linear too. Dropping such triangles left the ground under a
+ * chase camera out.
+ *
+ * So is one that reaches further than GUARD pixels off the target: close to
+ * the eye a corner lands a hundred thousand pixels away, past what the
+ * rasteriser of a pre-transformed vertex can hold, and the triangle came out
+ * somewhere else (a building seen through the wall in front of it). */
+#define CLIP_W 1e-3f
+#define GUARD  4096.0f
+
+typedef struct { float p[4], c[8], uv[2]; } ClipVtx;       /* 14 floats */
+
+static void clip_load(const Nv2aD3d9Vtx *v, ClipVtx *o)
+{
+    float w = 1.0f / v->rhw;
+    int i;
+
+    o->p[0] = v->x * w; o->p[1] = v->y * w; o->p[2] = v->z * w; o->p[3] = w;
+    for (i = 0; i < 4; i++) {
+        o->c[i] = (float)((v->diffuse >> (8 * i)) & 0xFF) / 255.0f;
+        o->c[4 + i] = (float)((v->specular >> (8 * i)) & 0xFF) / 255.0f;
+    }
+    o->uv[0] = v->u; o->uv[1] = v->v;
+}
+
+static void clip_store(const ClipVtx *v, Nv2aD3d9Vtx *o)
+{
+    o->rhw = 1.0f / v->p[3];
+    o->x = v->p[0] * o->rhw; o->y = v->p[1] * o->rhw; o->z = v->p[2] * o->rhw;
+    o->diffuse = pack_color(v->c[2], v->c[1], v->c[0], v->c[3]);
+    o->specular = pack_color(v->c[6], v->c[5], v->c[4], v->c[7]);
+    o->u = v->uv[0]; o->v = v->uv[1];
+}
+
+/* What is left of clip plane `pl` at v: w = CLIP_W, z = near_z * w, and the
+ * four sides of the guard band. */
+static float clip_dist(const ClipVtx *v, int pl, float near_z)
+{
+    switch (pl) {
+    case 0:  return v->p[3] - CLIP_W;
+    case 1:  return v->p[2] - near_z * v->p[3];
+    case 2:  return v->p[0] + GUARD * v->p[3];
+    case 3:  return GUARD * v->p[3] - v->p[0];
+    case 4:  return v->p[1] + GUARD * v->p[3];
+    default: return GUARD * v->p[3] - v->p[1];
+    }
+}
+
+/* Sutherland-Hodgman: polygon in[0..n) against one plane. */
+static int clip_plane(const ClipVtx *in, int n, int pl, float near_z, ClipVtx *out)
+{
+    int i, m = 0;
+    size_t k;
+
+    for (i = 0; i < n; i++) {
+        const ClipVtx *a = &in[i], *b = &in[(i + 1) % n];
+        float da = clip_dist(a, pl, near_z), db = clip_dist(b, pl, near_z);
+        if (da >= 0.0f)
+            out[m++] = *a;
+        if ((da >= 0.0f) != (db >= 0.0f)) {
+            const float *fa = (const float *)a, *fb = (const float *)b;
+            float s = db / (db - da), t = da / (da - db), *o = (float *)&out[m];
+            for (k = 0; k < sizeof *a / sizeof(float); k++)
+                o[k] = fa[k] * s + fb[k] * t;
+            if (pl == 0)
+                out[m].p[3] = CLIP_W;           /* the lerp's rounding can reach 0 */
+            else if (pl == 1)
+                out[m].p[2] = near_z * out[m].p[3];
+            m++;
+        }
+    }
+    return m;
+}
+
+typedef struct {
+    Nv2aD3d9Vtx *out;
+    uint32_t n, cap;
+    float near_z;
+    Nv2aD3d9VtxStats *st;
+} TriOut;
+
+static int in_guard(const Nv2aD3d9Vtx *v)
+{
+    return v->x >= -GUARD && v->x <= GUARD && v->y >= -GUARD && v->y <= GUARD;
+}
+
+static void tri(TriOut *t, const Nv2aD3d9Vtx *a, const Nv2aD3d9Vtx *b, const Nv2aD3d9Vtx *c)
+{
+    ClipVtx p[10], q[10];                       /* a corner more per plane */
+    int i, n = 3, front = a->rhw > 0.0f && b->rhw > 0.0f && c->rhw > 0.0f;
+
+    if (front && in_guard(a) && in_guard(b) && in_guard(c)) {
+        if (t->n + 3 > t->cap)
+            return;
+        t->out[t->n++] = *a;
+        t->out[t->n++] = *b;
+        t->out[t->n++] = *c;
+        t->st->triangles++;
+        return;
+    }
+    if (a->rhw == 0.0f || b->rhw == 0.0f || c->rhw == 0.0f
+        || (a->rhw < 0.0f && b->rhw < 0.0f && c->rhw < 0.0f)) {
+        t->st->behind_eye++;
+        return;
+    }
+    clip_load(a, &p[0]);
+    clip_load(b, &p[1]);
+    clip_load(c, &p[2]);
+    for (i = front ? 2 : 0; i < 6 && n; i += 2) {
+        n = clip_plane(p, n, i, t->near_z, q);
+        n = clip_plane(q, n, i + 1, t->near_z, p);
+    }
+    if (n < 3) {
+        t->st->behind_eye++;
+        return;
+    }
+    t->st->clipped++;
+    for (i = 1; i + 1 < n && t->n + 3 <= t->cap; i++) {
+        clip_store(&p[0], &t->out[t->n++]);
+        clip_store(&p[i], &t->out[t->n++]);
+        clip_store(&p[i + 1], &t->out[t->n++]);
+        t->st->triangles++;
+    }
 }
 
 /* Scratch storage: one transformed vertex per input vertex number.
@@ -74,6 +235,10 @@ uint32_t nv2a_d3d9_build_triangles(const Nv2aGpuDraw *d, float scale_x, float sc
         scratch_cap = v_count;
     }
 
+    /* No fog coordinate comes with these, as in the executor's ffp_vertex(). */
+    int fog_on = d->regs && d->regs[0x02A4 / 4];
+    uint32_t no_spec = pack_color(0.0f, 0.0f, 0.0f, nv2a_d3d9_fog_factor(d->regs, 0.0f));
+
     for (uint32_t i = 0; i < v_count; i++) {
         /* global vertex number           */
         float in[NV2A_VSH_INPUTS][4];        /* inputs for the vertex program    */
@@ -107,20 +272,22 @@ uint32_t nv2a_d3d9_build_triangles(const Nv2aGpuDraw *d, float scale_x, float sc
              * bad vertex and skip it. */
             Nv2aVshOutput vout;
             if (!nv2a_vsh_run(in, &vout)) {
-                scratch_vtx[i].rhw = -1.0f;   /* sentinel: skip later       */
+                scratch_vtx[i].rhw = 0.0f;    /* no position: left out      */
                 continue;
             }
             /* out.pos.x/y are logical pixels, out.pos.z is depth units,
              * out.pos.w is clip-space w.  When w is +0.0 the title did not
              * perturb it (identical bits to +0.0f); replace by 1 so rhw is
-             * finite.  Scale x/y by the surface's aa factor, normalise z to
-             * [0,1] via zmax, and compute rhw = 1/w. */
+             * finite, and +inf too, the reciprocal of a pre-transformed
+             * vertex's 0 (as the executor's transform_vertex).  Scale x/y by
+             * the surface's aa factor, normalise z to [0,1] via zmax, and
+             * compute rhw = 1/w. */
             float w = vout.pos[3];
             uint32_t w_bits;
             memcpy(&w_bits, &w, sizeof(w_bits));
-            if (w_bits == 0) w = 1.0f;
-            if (w <= 0.0f) {
-                scratch_vtx[i].rhw = -1.0f;
+            if (w_bits == 0 || w_bits == 0x7F800000u) w = 1.0f;
+            if (w == 0.0f || w != w) {
+                scratch_vtx[i].rhw = 0.0f;
                 continue;
             }
             scratch_vtx[i].x      = vout.pos[0] * scale_x;
@@ -129,6 +296,9 @@ uint32_t nv2a_d3d9_build_triangles(const Nv2aGpuDraw *d, float scale_x, float sc
             scratch_vtx[i].rhw    = 1.0f / w;
             scratch_vtx[i].diffuse = pack_color(vout.d0[0], vout.d0[1],
                                                 vout.d0[2], vout.d0[3]);
+            scratch_vtx[i].specular = pack_color(vout.d1[0], vout.d1[1], vout.d1[2],
+                                                 fog_on ? nv2a_d3d9_fog_factor(d->regs, vout.fog[0])
+                                                        : vout.d1[3]);
             scratch_vtx[i].u = vout.tex[0][0];
             scratch_vtx[i].v = vout.tex[0][1];
 
@@ -142,10 +312,9 @@ uint32_t nv2a_d3d9_build_triangles(const Nv2aGpuDraw *d, float scale_x, float sc
                 c[j] = mat[j*4+0]*p[0] + mat[j*4+1]*p[1] +
                        mat[j*4+2]*p[2] + mat[j*4+3]*p[3];
             }
-            /* c.w <= 0 means the vertex is behind the eye; D3D9 will not
-             * rasterise pre-transformed vertices with w <= 0. */
-            if (c[3] <= 0.0f) {
-                scratch_vtx[i].rhw = -1.0f;
+            /* c.w < 0 is behind the eye, for tri() to cut; 0 has no image. */
+            if (!(fabsf(c[3]) > 1e-6f)) {
+                scratch_vtx[i].rhw = 0.0f;
                 continue;
             }
             /* Screen-space: divide by w and add viewport offset. */
@@ -161,6 +330,7 @@ uint32_t nv2a_d3d9_build_triangles(const Nv2aGpuDraw *d, float scale_x, float sc
              * attribute. */
             const float *col = in[d->xf.color_attr];
             scratch_vtx[i].diffuse = pack_color(col[0], col[1], col[2], col[3]);
+            scratch_vtx[i].specular = no_spec;
             const float *tc = in[d->xf.texcoord_attr];
             scratch_vtx[i].u = tc[0];
             scratch_vtx[i].v = tc[1];
@@ -175,6 +345,7 @@ uint32_t nv2a_d3d9_build_triangles(const Nv2aGpuDraw *d, float scale_x, float sc
             scratch_vtx[i].rhw    = 1.0f;
             const float *col = in[d->xf.color_attr];
             scratch_vtx[i].diffuse = pack_color(col[0], col[1], col[2], col[3]);
+            scratch_vtx[i].specular = no_spec;
             const float *tc = in[d->xf.texcoord_attr];
             scratch_vtx[i].u = tc[0];
             scratch_vtx[i].v = tc[1];
@@ -182,145 +353,54 @@ uint32_t nv2a_d3d9_build_triangles(const Nv2aGpuDraw *d, float scale_x, float sc
         }
     }
 
-    /* ---- Phase 2: expand the index list into triangle vertices -------------
-     *
-     * Each primitive type consumes a different number of indices per triangle
-     * and may emit more than one triangle per "step".  We check cap before
-     * emitting each triangle so we never overflow the caller's buffer. */
+    /* ---- Phase 2: expand the index list into triangle vertices ---------- */
+    {
+        const uint32_t *I = d->indices;
+        const Nv2aD3d9Vtx *v = scratch_vtx;
+        uint32_t c = d->index_count, f = d->first, k;
+        TriOut t;
 
-    uint32_t out_idx = 0;
-    uint32_t k = 0;
-
-    while (k < d->index_count) {
-        uint32_t i0, i1, i2;
-        int emit_one = 0;
-
-        if (d->primitive == 5) {               /* triangle list, step 3      */
-            if (k + 2 >= d->index_count) break;
-            i0 = d->indices[k];   i1 = d->indices[k+1];   i2 = d->indices[k+2];
-            k += 3;
-            emit_one = 1;
-        } else if (d->primitive == 6) {         /* triangle strip, step 1     */
-            if (k + 2 >= d->index_count) break;
-            i0 = d->indices[k];   i1 = d->indices[k+1];   i2 = d->indices[k+2];
-            k += 1;
-            emit_one = 1;
-        } else if (d->primitive == 7 || d->primitive == 10) { /* fan / polygon */
-            /* Fan/polygon: first vertex is indices[0], then each pair
-             * (indices[k], indices[k+1]) forms a triangle. */
-            if (k == 0 && d->index_count < 3) break;
-            if (k + 1 >= d->index_count) break;
-            i0 = d->indices[0];
-            i1 = d->indices[k];
-            i2 = d->indices[k+1];
-            k += 1;
-            emit_one = 1;
-        } else if (d->primitive == 8) {         /* quad list, step 4          */
-            /* Two triangles per quad: (i,i+1,i+2) and (i,i+2,i+3). */
-            if (k + 3 >= d->index_count) break;
-            i0 = d->indices[k];   i1 = d->indices[k+1];   i2 = d->indices[k+2];
-            /* Triangle 1 */
-            if (out_idx + 3 > cap) break;
-            {
-                uint32_t vi[3] = {i0, i1, i2};
-                uint32_t bi = 0;
-                for (int t = 0; t < 3; t++) {
-                    uint32_t vi2 = vi[t];
-                    if (scratch_vtx[vi2 - d->first].rhw < 0.0f) { bi = 1; break; }
-                }
-                if (!bi) {
-                    out[out_idx++] = scratch_vtx[i0 - d->first];
-                    out[out_idx++] = scratch_vtx[i1 - d->first];
-                    out[out_idx++] = scratch_vtx[i2 - d->first];
-                    st->triangles++;
-                } else {
-                    st->behind_eye++;
-                }
+        t.out = out;
+        t.n = 0;
+        t.cap = cap;
+        t.near_z = d->xf.viewport_offset[2] / zmax;
+        t.st = st;
+#define TRI(a, b, e) do { uint32_t i0 = I[a] - f, i1 = I[b] - f, i2 = I[e] - f; \
+        if (i0 < v_count && i1 < v_count && i2 < v_count) tri(&t, &v[i0], &v[i1], &v[i2]); \
+    } while (0)
+        switch (d->primitive) {
+        case 5:                                 /* triangle list */
+            for (k = 0; k + 2 < c; k += 3)
+                TRI(k, k + 1, k + 2);
+            break;
+        case 6:
+            /* A strip: every second triangle has its first two corners
+             * swapped, so that all wind the same way. Left as they come, a
+             * strip drawn with culling lost every second triangle. */
+            for (k = 0; k + 2 < c; k++)
+                if (k & 1)
+                    TRI(k + 1, k, k + 2);
+                else
+                    TRI(k, k + 1, k + 2);
+            break;
+        case 7: case 10:                        /* fan, polygon */
+            for (k = 1; k + 1 < c; k++)
+                TRI(0, k, k + 1);
+            break;
+        case 8:                                 /* quad list */
+            for (k = 0; k + 3 < c; k += 4) {
+                TRI(k, k + 1, k + 2);
+                TRI(k, k + 2, k + 3);
             }
-            /* Triangle 2 */
-            if (out_idx + 3 > cap) break;
-            i0 = d->indices[k];   i1 = d->indices[k+2];   i2 = d->indices[k+3];
-            {
-                uint32_t vi[3] = {i0, i1, i2};
-                uint32_t bi = 0;
-                for (int t = 0; t < 3; t++) {
-                    uint32_t vi2 = vi[t];
-                    if (scratch_vtx[vi2 - d->first].rhw < 0.0f) { bi = 1; break; }
-                }
-                if (!bi) {
-                    out[out_idx++] = scratch_vtx[i0 - d->first];
-                    out[out_idx++] = scratch_vtx[i1 - d->first];
-                    out[out_idx++] = scratch_vtx[i2 - d->first];
-                    st->triangles++;
-                } else {
-                    st->behind_eye++;
-                }
+            break;
+        default:                                /* 9: quad strip */
+            for (k = 0; k + 3 < c; k += 2) {
+                TRI(k, k + 1, k + 3);
+                TRI(k, k + 3, k + 2);
             }
-            k += 4;
-            continue;
-        } else if (d->primitive == 9) {         /* quad strip, step 2         */
-            /* Two triangles per quad: (i,i+1,i+3) and (i,i+3,i+2). */
-            if (k + 3 >= d->index_count) break;
-            i0 = d->indices[k];   i1 = d->indices[k+1]; i2 = d->indices[k+3];
-            /* Triangle 1 */
-            if (out_idx + 3 > cap) break;
-            {
-                uint32_t vi[3] = {i0, i1, i2};
-                uint32_t bi = 0;
-                for (int t = 0; t < 3; t++) {
-                    uint32_t vi2 = vi[t];
-                    if (scratch_vtx[vi2 - d->first].rhw < 0.0f) { bi = 1; break; }
-                }
-                if (!bi) {
-                    out[out_idx++] = scratch_vtx[i0 - d->first];
-                    out[out_idx++] = scratch_vtx[i1 - d->first];
-                    out[out_idx++] = scratch_vtx[i2 - d->first];
-                    st->triangles++;
-                } else {
-                    st->behind_eye++;
-                }
-            }
-            /* Triangle 2 */
-            if (out_idx + 3 > cap) break;
-            i0 = d->indices[k];   i1 = d->indices[k+3]; i2 = d->indices[k+2];
-            {
-                uint32_t vi[3] = {i0, i1, i2};
-                uint32_t bi = 0;
-                for (int t = 0; t < 3; t++) {
-                    uint32_t vi2 = vi[t];
-                    if (scratch_vtx[vi2 - d->first].rhw < 0.0f) { bi = 1; break; }
-                }
-                if (!bi) {
-                    out[out_idx++] = scratch_vtx[i0 - d->first];
-                    out[out_idx++] = scratch_vtx[i1 - d->first];
-                    out[out_idx++] = scratch_vtx[i2 - d->first];
-                    st->triangles++;
-                } else {
-                    st->behind_eye++;
-                }
-            }
-            k += 2;
-            continue;
-        } else {
             break;
         }
-
-        if (!emit_one) continue;
-
-        /* Drop the triangle when any vertex is behind the eye; pre-transformed
-         * vertices are not clipped by D3D9. */
-        if (scratch_vtx[i0 - d->first].rhw < 0.0f ||
-            scratch_vtx[i1 - d->first].rhw < 0.0f ||
-            scratch_vtx[i2 - d->first].rhw < 0.0f) {
-            st->behind_eye++;
-            continue;
-        }
-        if (out_idx + 3 > cap) break;
-        out[out_idx++] = scratch_vtx[i0 - d->first];
-        out[out_idx++] = scratch_vtx[i1 - d->first];
-        out[out_idx++] = scratch_vtx[i2 - d->first];
-        st->triangles++;
+#undef TRI
+        return t.n;
     }
-
-    return out_idx;
 }

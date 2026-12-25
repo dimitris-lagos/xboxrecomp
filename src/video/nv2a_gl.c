@@ -42,6 +42,7 @@
 #include "platform/host_time.h"
 #include "nv2a_d3d9_verts.h"     /* the CPU vertex path (API independent) */
 #include "nv2a_combiner.h"       /* nv2a_rc_eval: stage 0 from the combiners */
+#include "nv2a_ffp_vsh.h"       /* the fixed-function unit as one of them */
 #include "nv2a_d3d9_vs11.h"      /* the vertex programs, translated once for both APIs */
 #include "nv2a_res_scale.h"
 #include "nv2a_gl_rcfp.h"        /* the combiners as ARB fragment programs */
@@ -4870,13 +4871,16 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     static uint32_t cap;
     GlTarget *t;
     Nv2aD3d9VtxStats st;
-    uint32_t n, need, i;
+    uint32_t n, need, i, clip[4];
     float sx, sy, zmax, su, sv;
     GLenum target;
+    Nv2aGpuDraw ffp;
     int textured, use_fp, magenta = 0;
 
     if (!s || !d)
         return;
+    if (!nv2a_gpu_surface_scissor(s, clip) && s->clip_w)
+        return;                         /* the window clip leaves nothing */
     cube_make_pending();
     s_part_on = !(s_draws & 15);
     if (s_part_on)
@@ -4889,7 +4893,7 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     t->draws++;
     t->indices += d->index_count;
     s_last_draw_va = s->color_va;
-    need = 3 * d->index_count + 6;
+    need = NV2A_D3D9_MAX_VERTS(d->index_count);
     if (cap < need) {
         Nv2aD3d9Vtx *nb = (Nv2aD3d9Vtx *)realloc(buf, need * sizeof *buf);
         if (!nb)
@@ -4903,6 +4907,10 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     s_draw_wnear = wdepth_near(d->state, t->zeta_va, t->zeta_format);
     if (!target_draw_on(t))
         return;
+    /* The fixed-function unit as a program of ours, so that lighting, the
+     * coordinates it makes and stages 1-3 reach the card. */
+    if (nv2a_ffp_program(d, 0.0f, &ffp) && vp_will_run(&ffp))
+        d = &ffp;
     part_done(PART_TARGET);
     if (!apply_state(d, t))
         return;
@@ -4910,11 +4918,10 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     t->drawn_frame = s_frame_no;
     if (t->cube)
         t->cube->drawn_frame = s_frame_no;
-    /* The surface clip: a title draws a small view (a track map) whose
-     * geometry reaches past it. */
-    if (s->clip_w && (s->clip_x || s->clip_y || s->clip_x + s->clip_w < t->pw
-                      || s->clip_y + s->clip_h < t->ph))
-        scissor_on(s->clip_x, s->clip_y, s->clip_w, s->clip_h);
+    /* The surface and window clips: a title draws a small view (a track map,
+     * a mirror) whose geometry reaches past it. */
+    if (s->clip_w && (clip[0] || clip[1] || clip[2] < t->pw || clip[3] < t->ph))
+        scissor_on(clip[0], clip[1], clip[2] - clip[0], clip[3] - clip[1]);
     else
         scissor_off();
     part_done(PART_STATE);

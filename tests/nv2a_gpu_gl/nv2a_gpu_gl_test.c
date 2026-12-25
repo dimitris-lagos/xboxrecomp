@@ -14,6 +14,8 @@
  *   - runs a vertex program with relative constant reads (c[a0.x + n]);
  *   - runs a 2-slot MOV program with a D3DCOLOR attribute and swaps x/z when
  *     the BGRA extension is unavailable;
+ *   - at RECOMP_RESOLUTION=960 (run with the argument 960): draws at twice the
+ *     guest's size, and keeps a surface's pixels when its size changes;
  *   - flips without a window.
  *
  * The back end is used through its vtable: nv2a_gpu_backend_register() and
@@ -394,8 +396,9 @@ int nv2a_gpu_decode_texture_face(const Nv2aGpuTexture *tex, uint32_t face, uint3
     return 1;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    const int twice = argc > 1 && !strcmp(argv[1], "960");
     const Nv2aGpuBackend *b;
     static uint32_t px[64 * 48];
     static const float white[4] = { 1, 1, 1, 1 }, red[4] = { 1, 0, 0, 1 };
@@ -409,6 +412,7 @@ int main(void)
     /* the GeForce3/4 path: D3DCOLOR without vertex_array_bgra (read before
      * the back end initialises) */
     _putenv("RECOMP_NV2A_GL_NO_BGRA_EXT=1");
+    _putenv(twice ? "RECOMP_RESOLUTION=1280x960" : "RECOMP_RESOLUTION=");
     b = nv2a_gl_backend();
     c = clear_of(0xF3, 0xFF336699u, 0, 0, 64, 48);
     b->clear(&s1, NULL, &c);
@@ -431,6 +435,52 @@ int main(void)
         printf("  row 5: 0x%08X, row 20: 0x%08X, row 2: 0x%08X\n", px[5 * 64 + 10],
                px[20 * 64 + 10], px[2 * 64 + 10]);
     check("clear a rectangle (guest rows 4-11)", ok);
+
+    if (twice) {
+        /* An edge in the middle of a guest pixel: half of it is drawn, where
+         * the guest's own size gives all of it or nothing. The title's 2x1
+         * anti-aliasing takes the doubling across, until it uses the surface
+         * without; then what the surface holds stays, and so does the depth. */
+        Nv2aGpuSurface a = surface(0x31000, 0x32000, 64, 48);
+        Nv2aRenderState rs;
+        uint32_t aa, r, g;
+        for (aa = 2; aa; aa--) {
+            a.aa_sx = aa;
+            c = clear_of(0xF3, 0xFF000000u, 0, 0, 64, 48);
+            c.zstencil = 0xFFFFFF00u;
+            b->clear(&a, NULL, &c);
+            quad(&d, pos, NULL, 10.5f / (float)aa, 10.5f, 50.0f / (float)aa, 40, red);
+            b->draw(&a, &d);
+            nv2a_gl_read_surface(0x31000, 0, 0, 64, 48, px);
+            r = (px[25 * 64 + 10] >> 16) & 0xFF;
+            g = (px[10 * 64 + 30] >> 16) & 0xFF;
+            printf("  %ux1: the edges' pixels %02X across, %02X down\n", aa, r, g);
+            check(aa == 2 ? "960 lines: twice the lines, the title's own 2x1 across"
+                          : "960 lines: twice the guest's size on both axes",
+                  (aa == 2 ? r == 0 || r == 0xFF : r > 0x70 && r < 0x90) && g > 0x70 && g < 0x90
+                  && px[25 * 64 + 30] == 0xFFFF0000u);
+        }
+        /* remade by a wider use: colour and depth are still there */
+        a = surface(0x33000, 0x34000, 64, 48);
+        a.aa_sx = 2;
+        c = clear_of(0xF3, 0xFF336699u, 0, 0, 64, 48);
+        b->clear(&a, NULL, &c);                 /* depth 0: nothing passes LESS */
+        a.aa_sx = 1;
+        a.width = 100;
+        memset(&rs, 0, sizeof rs);
+        rs.depth_test_enable = 1;
+        rs.depth_func = 0x201;
+        rs.color_mask = 0x01010101u;
+        quad(&d, pos, NULL, 0, 0, 64, 48, red);
+        d.state = &rs;
+        b->draw(&a, &d);
+        nv2a_gl_read_surface(0x33000, 0, 0, 64, 48, px);
+        for (ok = 1, i = 0; i < 64 * 48; i++)
+            ok &= px[i] == 0xFF336699u;
+        if (!ok)
+            printf("  pixel 0 is 0x%08X\n", px[0]);
+        check("960 lines: a surface made larger keeps its colour and depth", ok);
+    }
 
     quad(&d, pos, NULL, 10, 10, 50, 40, red);
     c = clear_of(0xF0, 0xFF000000u, 0, 0, 64, 48);
@@ -752,6 +802,19 @@ int main(void)
         check("w-buffered depth and its polygon offset", ok);
         check("a draw stays inside the surface clip", px[25 * 64 + 30] == 0xFF0000FFu
               && px[11 * 64 + 15] == 0xFF0000FFu && px[15 * 64 + 21] == 0xFF0000FFu);
+        /* The surface clip whole again, the window clip 30..38 x 20..28. */
+        clip = s1;
+        clip.clip_w = 64; clip.clip_h = 48;
+        clip.win_set = 1;
+        clip.win_x0 = 30; clip.win_y0 = 20; clip.win_x1 = 38; clip.win_y1 = 28;
+        for (i = 0; i < 4; i++)
+            argb[i] = 0xFFFFFF00u;
+        rs.depth_test_enable = 0;
+        b->draw(&clip, &d);
+        nv2a_gl_read_surface(0x1000, 0, 0, 64, 48, px);
+        check("a draw stays inside the window clip", px[24 * 64 + 34] == 0xFFFFFF00u
+              && px[24 * 64 + 29] == 0xFF0000FFu && px[24 * 64 + 38] == 0xFF0000FFu
+              && px[19 * 64 + 34] == 0xFF0000FFu && px[28 * 64 + 34] == 0xFF0000FFu);
         c = clear_of(0xF0, 0xFF000000u, 0, 0, 64, 48);
     }
 

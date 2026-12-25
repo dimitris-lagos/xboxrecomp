@@ -27,3 +27,9 @@ if(MSVC)
     target_compile_options(nv2a-gpu-d3d11-test PRIVATE /W4)
 endif()
 add_test(NAME nv2a-gpu-d3d11 COMMAND nv2a-gpu-d3d11-test)
+# Again with the combiners interpreted instead of compiled per configuration.
+add_test(NAME nv2a-gpu-d3d11-interp COMMAND nv2a-gpu-d3d11-test)
+set_tests_properties(nv2a-gpu-d3d11-interp PROPERTIES ENVIRONMENT "RECOMP_NV2A_D3D11_RC_INTERP=1")
+# And with the title's own level of detail, which is off by default.
+add_test(NAME nv2a-gpu-d3d11-title-lod COMMAND nv2a-gpu-d3d11-test)
+set_tests_properties(nv2a-gpu-d3d11-title-lod PROPERTIES ENVIRONMENT "RECOMP_NV2A_D3D11_TITLE_LOD=1")

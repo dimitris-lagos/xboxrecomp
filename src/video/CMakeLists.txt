@@ -85,7 +85,8 @@ if(WIN32)
     endif()
     if(XBOXRECOMP_NV2A_D3D9 OR XBOXRECOMP_NV2A_GL)
         # The vertex paths both of them draw with.
-        target_sources(xbox_video PRIVATE nv2a_d3d9_verts.c nv2a_d3d9_vs11.c)
+        target_sources(xbox_video PRIVATE nv2a_d3d9_verts.c nv2a_d3d9_vs11.c
+                                           nv2a_ffp_vsh.c)
     endif()
     target_include_directories(xbox_video PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../kernel)
     target_link_libraries(xbox_video PUBLIC mfplat mfreadwrite mfuuid mf ole32

@@ -8,7 +8,7 @@ if(NOT WIN32)
     message(FATAL_ERROR "nv2a_gpu_d3d9 needs Windows (D3D9 / WARP)")
 endif()
 add_executable(nv2a-gpu-d3d9-test nv2a_gpu_d3d9_test.c
-    ../../src/video/frame_times.c ../../src/video/slow_frame.c ../../src/kernel/host_thread_cpu.c ../../src/video/nv2a_d3d9.c ../../src/video/nv2a_d3d9_verts.c ../../src/video/nv2a_d3d9_vs11.c ../../src/video/nv2a_d3d9_ps11.c
+    ../../src/video/frame_times.c ../../src/video/slow_frame.c ../../src/kernel/host_thread_cpu.c ../../src/video/nv2a_d3d9.c ../../src/video/nv2a_d3d9_verts.c ../../src/video/nv2a_d3d9_vs11.c ../../src/video/nv2a_ffp_vsh.c ../../src/video/nv2a_d3d9_ps11.c
     ../../src/kernel/nv2a_vsh_interp.c ../../src/kernel/nv2a_combiner.c
     ../../src/kernel/guest_dirty.c)
 target_include_directories(nv2a-gpu-d3d9-test PRIVATE
@@ -20,3 +20,23 @@ if(MSVC)
     target_compile_options(nv2a-gpu-d3d9-test PRIVATE /W4)
 endif()
 add_test(NAME nv2a-gpu-d3d9 COMMAND nv2a-gpu-d3d9-test)
+# The same checks at twice the guest's resolution.
+add_test(NAME nv2a-gpu-d3d9-960 COMMAND nv2a-gpu-d3d9-test 960)
+
+# The D3D11 test's scenes, through the executor, against its CPU path.
+set(S ../../src)
+add_executable(nv2a-gpu-d3d9-scenes ../nv2a_gpu_gl/nv2a_gpu_legacy_scenes_test.c
+    ${S}/kernel/nv2a_pb_exec.c ${S}/kernel/nv2a_vsh_interp.c ${S}/kernel/nv2a_combiner.c
+    ${S}/kernel/nv2a_flip_hold.c ${S}/kernel/guest_dirty.c ${S}/video/frame_times.c
+    ${S}/video/slow_frame.c ${S}/kernel/host_thread_cpu.c ${S}/platform/recomp_exit_hook.c
+    ${S}/platform/recomp_log.c ${S}/video/nv2a_d3d9_verts.c ${S}/video/nv2a_d3d9_vs11.c
+    ${S}/video/nv2a_ffp_vsh.c
+    ${S}/video/nv2a_d3d9.c ${S}/video/nv2a_d3d9_ps11.c)
+target_include_directories(nv2a-gpu-d3d9-scenes PRIVATE
+    ${S}/kernel ${S} ${S}/video ../nv2a_gpu_d3d11)
+target_compile_definitions(nv2a-gpu-d3d9-scenes PRIVATE _CRT_SECURE_NO_WARNINGS
+                           WIN32_LEAN_AND_MEAN NOMINMAX
+                           SCENES_D3D9)
+target_link_libraries(nv2a-gpu-d3d9-scenes PRIVATE d3d9 user32 gdi32)
+add_test(NAME nv2a-gpu-d3d9-scenes COMMAND nv2a-gpu-d3d9-scenes)
+set_tests_properties(nv2a-gpu-d3d9-scenes PROPERTIES SKIP_RETURN_CODE 77)

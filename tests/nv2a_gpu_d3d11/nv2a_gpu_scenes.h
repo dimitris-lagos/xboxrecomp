@@ -19,6 +19,7 @@
 #define ZETA_VA    0x20000u
 #define TEX_VA     0x40000u
 #define VTX_VA     0x50000u
+#define RTT_VA     0x60000u
 #define W 64
 #define H 64
 #define PITCH (W * 4)
@@ -379,6 +380,261 @@ static void scene_texture(void)
     m(0x1B00, 0);
 }
 
+/* One register combiner stage: diffuse times the texture of `stage`, colour
+ * and alpha, that stage read as `mode` (SET_SHADER_STAGE_PROGRAM). */
+static void combiner_modulate(uint32_t stage, uint32_t mode)
+{
+    m(0x1E60, 1);                                /* COMBINER_CONTROL: one stage */
+    m(0x1E70, mode << (5 * stage));
+    m(0x0AC0, 0x04000000u | (8 + stage) << 16);  /* rgb: diffuse * texture */
+    m(0x0260, 0x14100000u | (8 + stage) << 16);  /* alpha: likewise */
+    m(0x1E40, 0x00000C00u);                      /* sum to r0 */
+    m(0x0AA0, 0x00000C00u);
+    m(0x0288, 0x0000000Cu);                      /* out: r0 */
+    m(0x028C, 0x00001C80u);
+}
+
+/* Coordinates the hardware makes (SET_TEXGEN_S, T, R): a texture as above, but
+ * with no white in it, read where the normal and the view direction point.
+ * s, t: OpenGL's values for the two, 0 for the mesh's own coordinate; with
+ * either the mesh has no array for them. The stage's matrix brings a
+ * direction's -1..1 to the texture's 0..1, and the other stages' matrices, all
+ * off, would send it elsewhere. Stages 1 to 3 need the combiners. A pixel whose
+ * centre lies on the edge between two texels may read either. A fan, not a
+ * quad: the coordinates bend, so a quad's picture depends on the diagonal it is
+ * cut along, and the back ends do not all take the same one. */
+#define TEXGEN_VA (TEX_VA + 0x400)      /* not the last scene's texture */
+#define TEXGEN_AT (32 * W + 32)         /* a pixel of the mesh */
+static void texgen_draw(uint32_t s, uint32_t t, int matrix, uint32_t stage, int combiners)
+{
+    const float I[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    const float T[16] = { 0.4f, 0, 0, 0.503f, 0, 0.4f, 0, 0.503f, 0, 0, 1, 0, 0, 0, 0, 1 };
+    /* Bent outwards, so every corner reads another texel. */
+    static const float N[4][3] = { { -0.6f, 0.5f, 0.6f }, { 0.7f, 0.4f, 0.6f },
+                                   { 0.5f, -0.7f, 0.5f }, { -0.5f, -0.4f, 0.8f } };
+    const uint32_t tex = 0x1B00 + 0x40 * stage, gen = 0x03C0 + 16 * stage;
+    uint32_t lin[64], x, y, i, k;
+
+    surface_setup();
+    clear(0xFF202020u, 0xF3);
+    ffp_setup();
+    for (y = 0; y < 8; y++)
+        for (x = 0; x < 8; x++)
+            lin[y * 8 + x] = 0xFF000000u | ((x * 32u) << 16) | ((y * 32u) << 8) | 0x40u;
+    xbox_swizzle_rect(s_mem + TEXGEN_VA, lin, 8, 8, 4);
+    m(tex, TEXGEN_VA);
+    m(tex + 0x04, (0x06u << 8) | (1u << 16) | (3u << 20) | (3u << 24) | (2u << 4) | 8u);
+    m(tex + 0x08, 3u | (3u << 8) | (3u << 16));
+    m(tex + 0x0C, 0x40000000u);
+    m(tex + 0x14, (1u << 16) | (1u << 24));
+    for (i = 0; i < 16; i++) {
+        mf(0x0480 + 4 * i, I[i]);                            /* model-view */
+        mf(0x0580 + 4 * i, I[i]);                            /* the normals' */
+        for (k = 0; k < 4; k++)
+            mf(0x06C0 + 64 * k + 4 * i, k == stage ? T[i] : 9.0f);
+    }
+    m(0x03A4, 1);                                            /* SET_NORMALIZATION_ENABLE */
+    m(0x0420 + 4 * stage, (uint32_t)matrix);
+    m(gen, s);
+    m(gen + 4, t);
+    m(gen + 8, s);
+    vertex(0, -0.75f,  0.75f, 0.5f, 0xFFFFFFFFu, -1, 1);
+    vertex(1,  0.75f,  0.75f, 0.5f, 0xFFFFFFFFu, 1, 1);
+    vertex(2,  0.75f, -0.75f, 0.5f, 0xFFFFFFFFu, 1, -1);
+    vertex(3, -0.75f, -0.75f, 0.5f, 0xFFFFFFFFu, -1, -1);
+    for (i = 0; i < 4; i++)
+        for (k = 0; k < 3; k++)
+            putf(VTX_VA + 0x2000 + 12 * i + 4 * k, N[i][k]);
+    arrays(1, 0);
+    if (!s && !t) {
+        m(0x1744 + 4 * stage, VTX_VA + 0x3000);              /* v9 to v12 */
+        m(0x1784 + 4 * stage, 2 | (2 << 4) | (8 << 8));
+    }
+    if (combiners)
+        combiner_modulate(stage, 1);                         /* PROJECT2D */
+    draw(7, 0, 4);                                           /* TRIANGLE_FAN */
+    if (combiners) {
+        m(0x1E60, 0);
+        m(0x1E70, 0);
+    }
+    for (i = 0; i < 3; i++)
+        m(gen + 4 * i, 0);
+    m(0x0420 + 4 * stage, 0);
+    m(0x03A4, 0);
+    m(tex + 0x0C, 0);
+    m(tex, 0);
+}
+
+/* Pixels of texgen_draw()'s mesh that do not come from its texture, whose blue
+ * is 40 throughout: both paths once drew such a mesh white, and agreed. */
+static uint32_t texgen_untextured(const uint32_t *px)
+{
+    uint32_t x, y, n = 0;
+
+    for (y = 8; y < 56; y++)
+        for (x = 8; x < 56; x++)
+            n += (px[y * W + x] & 0xFFu) != 0x40u;
+    return n;
+}
+
+/* A cube map, each face one colour, read by the combiners of `stage` along the
+ * normal: four quads, each facing another way. format 0: its faces lie in
+ * memory. Else the title draws them, colour with alpha 0, and then reads them
+ * as 0x07 (X8R8G8B8, no alpha: the quads are opaque) or 0x06 (A8R8G8B8: the
+ * alpha test drops them). */
+#define CUBE_VA 0x70000u
+static const uint32_t s_cube_face[6] = { 0xFFC02020u, 0xFF20C020u, 0xFF2020C0u,
+                                         0xFFC0C020u, 0xFFC020C0u, 0xFF20C0C0u };
+static void cube_draw(uint32_t stage, uint32_t format)
+{
+    static const float N[4][3] = { { 1, 0, 0 }, { -1, 0, 0 }, { 0, 1, 0 }, { 0, 0, -1 } };
+    const float I[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    const uint32_t tex = 0x1B00 + 0x40 * stage, gen = 0x03C0 + 16 * stage;
+    const uint32_t at = format ? CUBE_VA + 0x1000 * (format & 1) : TEXGEN_VA + 0x400;
+    uint32_t f, i, k, q;
+
+    surface_setup();
+    if (format) {
+        memset(s_mem + at, 0x55, 6 * 256);       /* not what the targets hold */
+        m(0x0208, 0x0008u | (2u << 4) | (2u << 8) | (3u << 16) | (3u << 24));   /* swizzled 8x8 */
+        m(0x0200, 8u << 16);
+        m(0x0204, 8u << 16);
+        m(0x020C, 32u | (PITCH << 16));
+        for (f = 0; f < 6; f++) {
+            m(0x0210, at + 256 * f);
+            clear(s_cube_face[f] & 0x00FFFFFFu, 0xF0);
+        }
+        surface_setup();
+    } else {
+        for (f = 0; f < 6; f++)
+            for (i = 0; i < 64; i++)
+                put32(at + 256 * f + 4 * i, s_cube_face[f]);
+    }
+    clear(0xFF202020u, 0xF3);
+    ffp_setup();
+    m(tex, at);
+    m(tex + 0x04, ((format ? format : 0x06u) << 8) | (1u << 16) | (3u << 20) | (3u << 24)
+                | (2u << 4) | 8u | 4u);
+    m(tex + 0x08, 3u | (3u << 8) | (3u << 16));
+    m(tex + 0x0C, 0x40000000u);
+    m(tex + 0x14, (1u << 16) | (1u << 24));
+    combiner_modulate(stage, 3);                 /* CUBEMAP */
+    m(0x0300, format != 0);                      /* ALPHA_TEST_ENABLE */
+    m(0x033C, 0x204);                            /* ALPHA_FUNC: GREATER */
+    m(0x0340, 0);                                /* ALPHA_REF */
+    for (i = 0; i < 16; i++) {
+        mf(0x0480 + 4 * i, I[i]);
+        mf(0x0580 + 4 * i, I[i]);
+    }
+    for (i = 0; i < 3; i++)
+        m(gen + 4 * i, 0x8511);
+    for (q = 0; q < 4; q++) {
+        float x = q & 1 ? 0.1f : -0.9f, y = q & 2 ? -0.1f : 0.9f;
+        vertex(4 * q,     x,        y,        0.5f, 0xFFFFFFFFu, 0, 0);
+        vertex(4 * q + 1, x + 0.8f, y,        0.5f, 0xFFFFFFFFu, 0, 0);
+        vertex(4 * q + 2, x + 0.8f, y - 0.8f, 0.5f, 0xFFFFFFFFu, 0, 0);
+        vertex(4 * q + 3, x,        y - 0.8f, 0.5f, 0xFFFFFFFFu, 0, 0);
+        for (i = 0; i < 4; i++)
+            for (k = 0; k < 3; k++)
+                putf(VTX_VA + 0x2000 + 12 * (4 * q + i) + 4 * k, N[q][k]);
+    }
+    arrays(1, 0);
+    draw(8, 0, 16);
+    for (i = 0; i < 3; i++)
+        m(gen + 4 * i, 0);
+    m(0x0300, 0);
+    m(0x1E60, 0);
+    m(0x1E70, 0);
+    m(tex + 0x0C, 0);
+    m(tex, 0);
+}
+
+/* Quads of cube_draw() that are not the face they look at; `drawn` 0: that are
+ * not left out. */
+static uint32_t cube_wrong(const uint32_t *px, int drawn)
+{
+    static const uint32_t face[4] = { 0, 1, 2, 5 };
+    uint32_t q, n = 0;
+
+    for (q = 0; q < 4; q++) {
+        uint32_t got = px[(q & 2 ? 48 : 16) * W + (q & 1 ? 48 : 16)];
+        n += ((got ^ (drawn ? s_cube_face[face[q]] : 0x202020u)) & 0x00FFFFFFu) != 0;
+    }
+    return n;
+}
+
+static void scene_cube_stage0(void)       { cube_draw(0, 0); }
+static void scene_cube_target_x8(void)    { cube_draw(0, 0x07); }
+static void scene_cube_target_x8_1(void)  { cube_draw(1, 0x07); }
+static void scene_cube_target_a8(void)    { cube_draw(0, 0x06); }
+static void scene_texgen_sphere(void)     { texgen_draw(0x2402, 0x2402, 0, 0, 0); }
+static void scene_texgen_normal(void)     { texgen_draw(0x8511, 0x8511, 1, 0, 0); }
+static void scene_texgen_reflection(void) { texgen_draw(0x8512, 0x8512, 1, 0, 0); }
+static void scene_texgen_mixed(void)      { texgen_draw(0x8511, 0x8512, 1, 0, 0); }
+static void scene_texture_matrix(void)    { texgen_draw(0, 0, 1, 0, 0); }
+/* Through the combiners, stage by stage. */
+static void scene_texgen_rc0(void)        { texgen_draw(0x8512, 0x8512, 1, 0, 1); }
+static void scene_texgen_rc1(void)        { texgen_draw(0x2402, 0x2402, 0, 1, 1); }
+static void scene_texgen_rc2(void)        { texgen_draw(0x8511, 0x8511, 1, 2, 1); }
+static void scene_texgen_rc3(void)        { texgen_draw(0x8512, 0x8511, 1, 3, 1); }
+static void scene_texture_matrix_rc1(void) { texgen_draw(0, 0, 1, 1, 1); }
+
+/* The texgen scenes, for a back end's test: without the combiners (sent before
+ * anything else uses them: once sent, they stay on) and through them. `edge`:
+ * the share of pixels that may read the texel beside theirs. */
+typedef struct { const char *name; void (*scene)(void); double edge; } TexgenScene;
+static const TexgenScene s_texgen_plain[] = {
+    { "texgen-sphere", scene_texgen_sphere, 0.005 },
+    { "texgen-normal", scene_texgen_normal, 0.005 },
+    { "texgen-reflection", scene_texgen_reflection, 0.005 },
+    { "texgen-mixed", scene_texgen_mixed, 0.005 },
+    { "texture-matrix", scene_texture_matrix, 0.0 },
+};
+static const TexgenScene s_texgen_combiners[] = {
+    { "texgen-combiners", scene_texgen_rc0, 0.005 },
+    { "texgen-stage1", scene_texgen_rc1, 0.005 },
+    { "texgen-stage2", scene_texgen_rc2, 0.005 },
+    { "texgen-stage3", scene_texgen_rc3, 0.005 },
+    { "texture-matrix-stage1", scene_texture_matrix_rc1, 0.0 },
+};
+#define COUNT(a) ((int)(sizeof (a) / sizeof (a)[0]))
+
+/* A 64x64 texture whose levels are each one colour, four texels to a pixel
+ * (level 2 by its footprint), with the given SET_TEXTURE_FILTER bias (level
+ * steps of 1/256) and level range (CONTROL0). For the back ends only: the CPU
+ * path samples level 0. alpha_test: GEQUAL 1, which every texel passes. */
+static uint32_t s_lod_colour[7] = {
+    0xFFFF0000u, 0xFF00FF00u, 0xFF0000FFu, 0xFFFFFF00u, 0xFFFF00FFu, 0xFF00FFFFu, 0xFFFFFFFFu
+};
+static void lod_draw(int bias, uint32_t min_lod, uint32_t max_lod, int alpha_test)
+{
+    uint32_t level, at = TEX_VA, i;
+
+    surface_setup();
+    clear(0xFF202020u, 0xF3);
+    ffp_setup();
+    for (level = 0; level < 7; level++)
+        for (i = 0; i < (64u >> level) * (64u >> level); i++, at += 4)
+            put32(at, s_lod_colour[level]);
+    m(0x1B00, TEX_VA);                                       /* OFFSET */
+    m(0x1B04, (0x06u << 8) | (7u << 16) | (6u << 20) | (6u << 24) | (2u << 4) | 8u);
+    m(0x1B08, 1u | (1u << 8) | (1u << 16));                  /* wrap */
+    m(0x1B0C, 0x40000000u | (min_lod << 18) | (max_lod << 6));
+    m(0x1B14, (4u << 16) | (2u << 24) | ((uint32_t)bias & 0x1FFFu));  /* nearest level */
+    m(0x0300, (uint32_t)alpha_test);                         /* ALPHA_TEST_ENABLE */
+    m(0x033C, 0x206);                                        /* ALPHA_FUNC: GEQUAL */
+    m(0x0340, 1);                                            /* ALPHA_REF */
+    vertex(0, -0.75f,  0.75f, 0.5f, 0xFFFFFFFFu, 0, 0);
+    vertex(1,  0.75f,  0.75f, 0.5f, 0xFFFFFFFFu, 3, 0);
+    vertex(2,  0.75f, -0.75f, 0.5f, 0xFFFFFFFFu, 3, 3);
+    vertex(3, -0.75f, -0.75f, 0.5f, 0xFFFFFFFFu, 0, 3);
+    arrays(0, 1);
+    draw(8, 0, 4);
+    m(0x0300, 0);
+    m(0x1B0C, 0);
+    m(0x1B00, 0);
+}
+
 /* A vertex program whose oPos carries a real clip w (1, 2 and 4), as Xbox
  * D3D's epilogue leaves it: screen x, y, z and the clip-space w. Texture
  * coordinates must be interpolated perspective-correctly on both paths,
@@ -439,6 +695,71 @@ static void scene_depth(void)
     m(0x035C, 0);
 }
 
+/* The clear rect and the window clip, x0..x1 with exclusive ends. */
+static void view_rect(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
+{
+    m(0x02B4, 0);                                /* WINDOW_CLIP_TYPE: draw inside */
+    m(0x02C0, x0 | (x1 - 1) << 16);              /* WINDOW_CLIP_HORIZONTAL 0 */
+    m(0x02E0, y0 | (y1 - 1) << 16);              /* WINDOW_CLIP_VERTICAL 0 */
+    m(0x1D98, x0 | (x1 - 1) << 16);              /* CLEAR_RECT_HORIZONTAL */
+    m(0x1D9C, y0 | (y1 - 1) << 16);              /* CLEAR_RECT_VERTICAL */
+}
+
+/* A view inside a finished one (a mirror), as a D3D that puts the viewport in
+ * the window clip sends it: the surface clip stays whole. The whole surface is
+ * drawn green and near; then the view is cleared to red with its depth, and a
+ * farther blue quad that reaches past the view covers its left part. Outside
+ * the view the green has to stay, and its depth: a yellow quad behind all of
+ * it, drawn over the whole surface but for its right part, shows only where
+ * the view was cleared and the blue is not. */
+#define VIEW_X0 16u
+#define VIEW_Y0 8u
+#define VIEW_X1 48u
+#define VIEW_Y1 24u
+#define VIEW_YELLOW_X1 40u
+static void scene_view_inside(void)
+{
+    static const float x[4] = { -1, 1, -1, 1 }, y[4] = { 1, 1, -1, -1 };
+    uint32_t i;
+
+    surface_setup();
+    view_rect(0, 0, W, H);
+    clear(0xFF000000u, 0xF3);
+    ffp_setup();
+    m(0x030C, 1);                                /* DEPTH_TEST_ENABLE */
+    m(0x0354, 0x201);                            /* DEPTH_FUNC: LESS */
+    m(0x035C, 1);                                /* DEPTH_MASK */
+    for (i = 0; i < 4; i++) {
+        vertex(i, x[i], y[i], 0.25f, 0xFF00FF00u, 0, 0);
+        vertex(4 + i, i & 1 ? 0 : -1.0f, y[i], 0.75f, 0xFF0000FFu, 0, 0);
+        vertex(8 + i, i & 1 ? VIEW_YELLOW_X1 / 32.0f - 1.0f : -1.0f, y[i], 0.875f, 0xFFFFFF00u, 0, 0);
+    }
+    arrays(0, 0);
+    draw(6, 0, 4);
+    view_rect(VIEW_X0, VIEW_Y0, VIEW_X1, VIEW_Y1);
+    clear(0xFFFF0000u, 0xF3);
+    draw(6, 4, 4);
+    view_rect(0, 0, W, H);
+    draw(6, 8, 4);
+    m(0x030C, 0);
+    m(0x035C, 0);
+}
+
+/* Pixels of scene_view_inside() that are not what the title asked for. */
+static uint32_t view_inside_wrong(const uint32_t *px)
+{
+    uint32_t px_x, px_y, wrong = 0;
+
+    for (px_y = 0; px_y < H; px_y++)
+        for (px_x = 0; px_x < W; px_x++) {
+            int in = px_x >= VIEW_X0 && px_x < VIEW_X1 && px_y >= VIEW_Y0 && px_y < VIEW_Y1;
+            uint32_t want = !in ? 0x0000FF00u : px_x < W / 2 ? 0x000000FFu
+                          : px_x < VIEW_YELLOW_X1 ? 0x00FFFF00u : 0x00FF0000u;
+            wrong += (px[px_y * W + px_x] & 0x00FFFFFFu) != want;
+        }
+    return wrong;
+}
+
 /* Two triangles whose order by z and by w disagree: red is nearer by z (0.25
  * of the range) but farther by w (1000), blue farther by z (0.75) but nearer
  * by w (100). Drawn red then blue with LESS. A z-buffer keeps red; a w-buffer
@@ -473,6 +794,50 @@ static void wbuffer_draws(uint32_t control0)
     draw(5, 0, 3);
     constant(0, 32, -32, 16777215.0f, 100.0f);
     draw(5, 3, 3);
+    m(0x1E94, 0);
+    m(0x030C, 0);
+    m(0x035C, 0);
+    m(0x0290, 0x00100001u);
+}
+
+/* A decal: a red triangle at depth 100000, and `behind` steps farther a blue one
+ * with SET_POLY_OFFSET_FILL_ENABLE that is pulled `units` steps towards the
+ * camera, LESS. Blue shows where units outweighs behind. In a w-buffer
+ * (control0 Z_PERSPECTIVE) the depth is w, else z. */
+static void decal_draws(uint32_t control0, float behind, float factor, float units)
+{
+    int w = (control0 >> 16) & 1;
+
+    surface_setup();
+    clear(0xFF000000u, 0xF3);
+    m(0x0290, control0);                         /* SET_CONTROL0 */
+    mf(0x0394, 0.0f);                            /* SET_CLIP_MIN */
+    mf(0x0398, 16777215.0f);                     /* SET_CLIP_MAX */
+    m(0x030C, 1);                                /* DEPTH_TEST_ENABLE */
+    m(0x0354, 0x201);                            /* DEPTH_FUNC: LESS */
+    m(0x035C, 1);                                /* DEPTH_MASK */
+    program_ins(0, 2, 0, 0, 2, 0, 3, 0, 0, 0, 0xF, 0, 0, 0, 0);    /* as wbuffer_draws */
+    program_ins(1, 3, 1, 0, 1, 0, 0, 0, 3, 0, 0, 0, 0xF, 0, 0);
+    program_ins(2, 1, 0, 3, 2, 0, 0, 0, 0, 0, 0, 0, 0xF, 3, 1);
+    m(0x1EA0, 0);
+    constant(1, 32, 32, 0, 0);
+    constant(59, 0, 0, 0, 0);
+    m(0x1E94, 2);
+    vertex(0, -0.8f,  0.8f, 1.0f, 0xFFFF0000u, 0, 0);
+    vertex(1,  0.8f,  0.8f, 1.0f, 0xFFFF0000u, 0, 0);
+    vertex(2,  0.0f, -0.8f, 1.0f, 0xFFFF0000u, 0, 0);
+    vertex(3, -0.8f,  0.8f, 1.0f, 0xFF0000FFu, 0, 0);
+    vertex(4,  0.8f,  0.8f, 1.0f, 0xFF0000FFu, 0, 0);
+    vertex(5,  0.0f, -0.8f, 1.0f, 0xFF0000FFu, 0, 0);
+    arrays(0, 0);
+    constant(0, 32, -32, 100000.0f, w ? 100000.0f : 1.0f);
+    draw(5, 0, 3);
+    constant(0, 32, -32, 100000.0f + behind, w ? 100000.0f + behind : 1.0f);
+    m(0x0338, 1);                                /* SET_POLY_OFFSET_FILL_ENABLE */
+    mf(0x0384, factor);                          /* SET_POLYGON_OFFSET_SCALE_FACTOR */
+    mf(0x0388, units);                           /* SET_POLYGON_OFFSET_BIAS */
+    draw(5, 3, 3);
+    m(0x0338, 0);
     m(0x1E94, 0);
     m(0x030C, 0);
     m(0x035C, 0);
@@ -531,6 +896,170 @@ static void scene_blend(void)
     m(0x0304, 0);
 }
 
+/* A scene drawn into a surface of its own, then laid over the frame with
+ * SRC_ALPHA blending and an alpha test: opaque, but for a rectangle whose
+ * alpha the title set to 0 (as a decal's alpha-only pass leaves it). Read as
+ * X8R8G8B8 the surface has no alpha, so the whole of it shows; read as
+ * A8R8G8B8 the rectangle is a hole. `combiners`: through a register combiner
+ * program (texture times diffuse) instead of the fixed modulate. */
+static void rtt_alpha_draws(uint32_t format, int combiners)
+{
+    surface_setup();
+    memset(s_mem + RTT_VA, 0x55, (size_t)PITCH * H);     /* not what a target holds */
+    m(0x0210, RTT_VA);
+    clear(0xFF208040u, 0xF0);
+    m(0x0200, 20u | (24u << 16));
+    m(0x0204, 16u | (30u << 16));
+    clear(0x00C08040u, 0xF0);
+    m(0x0200, (uint32_t)W << 16);
+    m(0x0204, (uint32_t)H << 16);
+    m(0x0210, SURF_VA);
+    clear(0xFF4020C0u, 0xF3);
+    ffp_setup();
+    m(0x0304, 1);                                /* BLEND_ENABLE */
+    m(0x0344, 0x302);                            /* SRC_ALPHA */
+    m(0x0348, 0x303);                            /* ONE_MINUS_SRC_ALPHA */
+    m(0x0350, 0x8006);                           /* FUNC_ADD */
+    m(0x0300, 1);                                /* ALPHA_TEST_ENABLE */
+    m(0x033C, 0x204);                            /* ALPHA_FUNC: GREATER */
+    m(0x0340, 0);                                /* ALPHA_REF */
+    if (combiners) {
+        m(0x1E60, 1);                            /* COMBINER_CONTROL: one stage */
+        m(0x1E70, 1);                            /* stage 0 PROJECT2D */
+        m(0x0AC0, 0x04080000u);                  /* rgb: diffuse * texture 0 */
+        m(0x0260, 0x14180000u);                  /* alpha: likewise */
+        m(0x1E40, 0x00000C00u);                  /* sum to r0 */
+        m(0x0AA0, 0x00000C00u);
+        m(0x0288, 0x0000000Cu);                  /* out: r0 */
+        m(0x028C, 0x00001C80u);
+    }
+    m(0x1B00, RTT_VA);                           /* OFFSET */
+    m(0x1B04, (format << 8) | (1u << 16) | (2u << 4) | 8u);
+    m(0x1B08, 3u | (3u << 8) | (3u << 16));      /* clamp */
+    m(0x1B0C, 0x40000000u);                      /* CONTROL0: enable */
+    m(0x1B10, (uint32_t)PITCH << 16);            /* CONTROL1: pitch */
+    m(0x1B14, (1u << 16) | (1u << 24));          /* point MIN/MAG */
+    m(0x1B1C, ((uint32_t)W << 16) | H);          /* IMAGE_RECT */
+    /* One triangle over the surface; linear textures count in texels. */
+    vertex(0, -1.0f,  1.0f, 0.5f, 0xFFFFFFFFu, 0, 0);
+    vertex(1,  3.0f,  1.0f, 0.5f, 0xFFFFFFFFu, 2.0f * W, 0);
+    vertex(2, -1.0f, -3.0f, 0.5f, 0xFFFFFFFFu, 0, 2.0f * H);
+    arrays(0, 1);
+    draw(5, 0, 3);
+    m(0x1B0C, 0);
+    m(0x1B00, 0);
+    m(0x0300, 0);
+    m(0x0304, 0);
+}
+
+static void scene_rtt_x8(void)    { rtt_alpha_draws(0x1E, 0); }
+static void scene_rtt_x8_rc(void) { rtt_alpha_draws(0x1E, 1); }
+static void scene_rtt_a8(void)    { rtt_alpha_draws(0x12, 0); }
+static void scene_rtt_a8_rc(void) { rtt_alpha_draws(0x12, 1); }
+
+/* A rectangle at (x, y), 16 by 16, textured with the texels from (u, v) on, as
+ * `strips` quads side by side. */
+#define SELF_AT(x, y) ((y) * W + (x))
+static void self_rect(uint32_t first, float x, float y, float u, float v, uint32_t strips)
+{
+    uint32_t i, at = first;
+    float w = 16.0f / (float)strips;
+
+    for (i = 0; i < strips; i++) {
+        float x0 = w * (float)i, x1 = x0 + w;
+        vertex(at++, x + x0, y,         0, 0xFFFFFFFFu, u + x0, v);
+        vertex(at++, x + x1, y,         0, 0xFFFFFFFFu, u + x1, v);
+        vertex(at++, x + x1, y + 16.0f, 0, 0xFFFFFFFFu, u + x1, v + 16.0f);
+        vertex(at++, x + x0, y + 16.0f, 0, 0xFFFFFFFFu, u + x0, v + 16.0f);
+    }
+}
+
+/* Draws that sample the surface they draw into, as a title that lays the picture
+ * over itself (speed blur) does. A block of four colours at (4, 4) is copied to (28, 4),
+ * that copy to (28, 40) and that one to (4, 40): each reads what the draw before it
+ * left, with nothing but the vertices sent between the first two, and the last
+ * has more vertices than a back end may look through. Guest memory, which holds
+ * none of it, has the caller's colour. */
+static const uint32_t s_self_quarter[4] = { 0xFFC02020u, 0xFF20C020u, 0xFF2020C0u, 0xFFC0C020u };
+static void self_read_draws(int combiners)
+{
+    uint32_t i;
+
+    surface_setup();
+    clear(0xFF204060u, 0xF3);
+    program_ins(0, 2, 0, 0, 2, 0, 3, 0, 0, 0, 0xF, 0, 0, 0, 0);    /* mul R0, v0, c0 */
+    program_ins(1, 3, 1, 0, 1, 0, 0, 0, 3, 0, 0, 0, 0xF, 0, 0);    /* add oPos, R0, c1 */
+    program_ins(2, 1, 0, 3, 2, 0, 0, 0, 0, 0, 0, 0, 0xF, 3, 0);    /* mov oD0, v3 */
+    program_ins(3, 1, 0, 9, 2, 0, 0, 0, 0, 0, 0, 0, 0xF, 9, 1);    /* mov oT0, v9; FINAL */
+    m(0x1EA0, 0);
+    constant(0, 1, 1, 1, 1);                     /* positions in surface pixels */
+    constant(1, 0, 0, 0, 0);
+    constant(59, 0, 0, 0, 0);
+    m(0x1E94, 2);                                /* program */
+    arrays(0, 1);
+    if (combiners) {
+        m(0x1E60, 1);                            /* COMBINER_CONTROL: one stage */
+        m(0x1E70, 0);                            /* no texture yet */
+        m(0x0AC0, 0x04200000u);                  /* rgb: diffuse * 1 */
+        m(0x0260, 0x14300000u);
+        m(0x1E40, 0x00000C00u);                  /* sum to r0 */
+        m(0x0AA0, 0x00000C00u);
+        m(0x0288, 0x0000000Cu);                  /* out: r0 */
+        m(0x028C, 0x00001C80u);
+    }
+    for (i = 0; i < 4; i++) {
+        float x = 4.0f + 8.0f * (float)(i & 1), y = 4.0f + 8.0f * (float)(i >> 1);
+        vertex(4 * i,     x,        y,        0, s_self_quarter[i], 0, 0);
+        vertex(4 * i + 1, x + 8.0f, y,        0, s_self_quarter[i], 0, 0);
+        vertex(4 * i + 2, x + 8.0f, y + 8.0f, 0, s_self_quarter[i], 0, 0);
+        vertex(4 * i + 3, x,        y + 8.0f, 0, s_self_quarter[i], 0, 0);
+    }
+    draw(8, 0, 16);
+    if (combiners) {
+        m(0x1E70, 1);                            /* stage 0 PROJECT2D */
+        m(0x0AC0, 0x04080000u);                  /* rgb: diffuse * texture 0 */
+        m(0x0260, 0x14180000u);
+    }
+    m(0x1B00, SURF_VA);                          /* OFFSET: the surface drawn into */
+    m(0x1B04, (0x12u << 8) | (1u << 16) | (2u << 4) | 8u);
+    m(0x1B08, 3u | (3u << 8) | (3u << 16));      /* clamp */
+    m(0x1B0C, 0x40000000u);                      /* CONTROL0: enable */
+    m(0x1B10, (uint32_t)PITCH << 16);            /* CONTROL1: pitch */
+    m(0x1B14, (1u << 16) | (1u << 24));          /* point MIN/MAG */
+    m(0x1B1C, ((uint32_t)W << 16) | H);          /* IMAGE_RECT */
+    self_rect(16, 28, 4, 4, 4, 1);
+    self_rect(20, 28, 40, 28, 4, 1);
+    self_rect(24, 4, 40, 28, 40, 16);
+    draw(8, 16, 4);
+    draw(8, 20, 4);
+    draw(8, 24, 64);
+    m(0x1E94, 0);
+    m(0x1B0C, 0);
+    m(0x1B00, 0);
+    if (combiners) {
+        m(0x1E60, 0);
+        m(0x1E70, 0);
+    }
+}
+static void scene_self_read(void)    { self_read_draws(0); }
+static void scene_self_read_rc(void) { self_read_draws(1); }
+
+/* Pixels inside the block and its three copies that are not their quarter's colour.
+ * The quarters' edges are left out: the CPU rasteriser's include the next pixel. */
+static uint32_t self_read_wrong(const uint32_t *px)
+{
+    static const uint32_t at[4] = { SELF_AT(4, 4), SELF_AT(28, 4), SELF_AT(28, 40), SELF_AT(4, 40) };
+    uint32_t i, x, y, wrong = 0;
+
+    for (i = 0; i < 4; i++)
+        for (y = 0; y < 16; y++)
+            for (x = 0; x < 16; x++)
+                if (x % 8 && x % 8 != 7 && y % 8 && y % 8 != 7)
+                    wrong += ((px[at[i] + y * W + x] ^ s_self_quarter[y / 8 * 2 + x / 8])
+                              & 0x00FFFFFFu) != 0;
+    return wrong;
+}
+
 /* The program scene's triangle, then a second one, both sent as immediate
  * vertices: each carries only the attributes it sets, and the second gets
  * its texture coordinate after its first vertex. */
@@ -558,6 +1087,113 @@ static void scene_immediate(void)
     }
     m(0x1E94, 0);
 }
+
+/* ---- what a pre-transformed path gets wrong ------------------------------
+ *
+ * Fixed-function draws as a race sends them: strips drawn with culling, a
+ * ground that reaches behind the eye, a wall that passes close by it, and the
+ * final combiner's blend with the fog. The OpenGL and Direct3D 9 back ends
+ * hand such draws to the card already transformed when no vertex program of
+ * theirs can take them. */
+
+/* A strip of six triangles, back faces culled. Every second triangle of a
+ * strip is stored wound the other way and is a front face all the same. */
+static void scene_strip_culled(void)
+{
+    uint32_t i;
+
+    surface_setup();
+    clear(0xFF202020u, 0xF3);
+    ffp_setup();
+    m(0x0308, 1);                                /* SET_CULL_FACE_ENABLE */
+    m(0x039C, 0x405);                            /* SET_CULL_FACE: GL_BACK */
+    m(0x03A0, 0x901);                            /* SET_FRONT_FACE: GL_CCW */
+    for (i = 0; i < 8; i++)
+        vertex(i, -0.9f + 0.6f * (float)(i / 2), i & 1 ? -0.8f : 0.8f, 0.5f,
+               i & 2 ? 0xFFFFC040u : 0xFF4080FFu, 0, 0);
+    arrays(0, 0);
+    draw(6, 0, 8);
+    m(0x0308, 0);
+}
+
+/* An eye at the origin that looks along +z, its near plane at `near_z`. */
+static void eye_setup(float near_z)
+{
+    const float M[16] = { 32, 0, 32, 0,
+                          0, -32, 32, 0,
+                          0, 0, 16777215.0f, -16777215.0f * near_z,
+                          0, 0, 1, 0 };
+    uint32_t i;
+
+    ffp_setup();
+    for (i = 0; i < 16; i++)
+        mf(0x0680 + 4 * i, M[i]);
+}
+
+/* A ground that starts behind the eye and ends far in front of it. The
+ * corners' colours are a plane, so either diagonal gives the same picture. */
+static void scene_behind_eye(void)
+{
+    surface_setup();
+    clear(0xFF202020u, 0xF3);
+    eye_setup(0.5f);
+    vertex(0, -3.0f, -1.0f, -2.0f, 0xFFFF4040u, 0, 0);
+    vertex(1, -3.0f, -1.0f, 20.0f, 0xFF404040u, 0, 0);
+    vertex(2,  3.0f, -1.0f, 20.0f, 0xFF40FF40u, 0, 0);
+    vertex(3,  3.0f, -1.0f, -2.0f, 0xFFFFFF40u, 0, 0);
+    arrays(0, 0);
+    draw(8, 0, 4);
+}
+
+/* A wall in front of the eye, one end of it a hair away: 128000 pixels off
+ * the surface. */
+static void scene_close_wall(void)
+{
+    surface_setup();
+    clear(0xFF202020u, 0xF3);
+    eye_setup(0.0005f);
+    vertex(0,  4.0f,  2.0f, 0.001f, 0xFFFF4040u, 0, 0);
+    vertex(1,  4.0f, -2.0f, 0.001f, 0xFF404040u, 0, 0);
+    vertex(2,  4.0f, -2.0f, 20.0f, 0xFF40FF40u, 0, 0);
+    vertex(3,  4.0f,  2.0f, 20.0f, 0xFFFFFF40u, 0, 0);
+    arrays(0, 0);
+    draw(8, 0, 4);
+}
+
+/* The final combiner blends the fog colour in by the fog factor, as a fogged
+ * material does; with fog off the factor is 1. Another title has the factor
+ * the other way round, 0 for no fog (final0 0x13030C00, p0 at 1.0: linear fog
+ * starts at 0). Combiners stay on: run last. */
+static void fog_final_draw(int fog, uint32_t final0, float p0)
+{
+    surface_setup();
+    clear(0xFF202020u, 0xF3);
+    ffp_setup();
+    m(0x1E60, 1);                                /* COMBINER_CONTROL: one stage */
+    m(0x1E70, 0);                                /* no textures */
+    m(0x0AC0, 0x04200000u);                      /* rgb: diffuse */
+    m(0x0260, 0x14200000u);
+    m(0x1E40, 0x00000C00u);
+    m(0x0AA0, 0x00000C00u);
+    m(0x0288, final0);
+    m(0x028C, 0x00001C80u);
+    m(0x02A4, (uint32_t)fog);                    /* SET_FOG_ENABLE */
+    m(0x029C, 0x2601);                           /* SET_FOG_MODE: LINEAR */
+    m(0x02A8, 0xFF2060E0u);                      /* SET_FOG_COLOR: R in bits 0-7 */
+    mf(0x09C0, p0);                              /* SET_FOG_PARAMS: p0 - 1 at distance 0 */
+    mf(0x09C4, -0.01f);
+    vertex(0, -0.9f,  0.9f, 0.5f, 0xFFFFFF00u, 0, 0);
+    vertex(1,  0.7f,  0.6f, 0.5f, 0xFF00FFFFu, 0, 0);
+    vertex(2, -0.3f, -0.8f, 0.5f, 0xFFFF00FFu, 0, 0);
+    arrays(0, 0);
+    draw(5, 0, 3);
+    m(0x02A4, 0);
+}
+/* fog.a * (v1 + r0) + (1 - fog.a) * fog */
+static void scene_fog_final_off(void) { fog_final_draw(0, 0x130E0300u, 1.25f); }
+static void scene_fog_final_on(void)  { fog_final_draw(1, 0x130E0300u, 1.25f); }
+/* fog.a * fog + (1 - fog.a) * r0 */
+static void scene_fog_inverted(void)  { fog_final_draw(1, 0x13030C00u, 1.0f); }
 
 /* ---- comparing ----------------------------------------------------------- */
 

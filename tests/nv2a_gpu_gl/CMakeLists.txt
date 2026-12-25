@@ -9,7 +9,7 @@ if(NOT WIN32)
     message(FATAL_ERROR "nv2a_gpu_gl needs Windows (WGL)")
 endif()
 add_executable(nv2a-gpu-gl-test nv2a_gpu_gl_test.c
-    ../../src/video/frame_times.c ../../src/video/slow_frame.c ../../src/kernel/host_thread_cpu.c ../../src/video/nv2a_gl.c ../../src/video/nv2a_gl_rcfp.c ../../src/video/nv2a_gl_nvemu.c ../../src/video/nv2a_d3d9_verts.c ../../src/video/nv2a_d3d9_vs11.c
+    ../../src/video/frame_times.c ../../src/video/slow_frame.c ../../src/kernel/host_thread_cpu.c ../../src/video/nv2a_gl.c ../../src/video/nv2a_gl_rcfp.c ../../src/video/nv2a_gl_nvemu.c ../../src/video/nv2a_d3d9_verts.c ../../src/video/nv2a_d3d9_vs11.c ../../src/video/nv2a_ffp_vsh.c
     ../../src/kernel/nv2a_vsh_interp.c ../../src/kernel/nv2a_combiner.c
     ../../src/platform/host_time.c)
 target_include_directories(nv2a-gpu-gl-test PRIVATE
@@ -22,3 +22,23 @@ if(MSVC)
 endif()
 add_test(NAME nv2a-gpu-gl COMMAND nv2a-gpu-gl-test)
 set_tests_properties(nv2a-gpu-gl PROPERTIES SKIP_RETURN_CODE 77)
+# The same checks at twice the guest's resolution.
+add_test(NAME nv2a-gpu-gl-960 COMMAND nv2a-gpu-gl-test 960)
+set_tests_properties(nv2a-gpu-gl-960 PROPERTIES SKIP_RETURN_CODE 77)
+
+# The D3D11 test's scenes, through the executor, against its CPU path.
+set(S ../../src)
+add_executable(nv2a-gpu-gl-scenes ../nv2a_gpu_gl/nv2a_gpu_legacy_scenes_test.c
+    ${S}/kernel/nv2a_pb_exec.c ${S}/kernel/nv2a_vsh_interp.c ${S}/kernel/nv2a_combiner.c
+    ${S}/kernel/nv2a_flip_hold.c ${S}/kernel/guest_dirty.c ${S}/video/frame_times.c
+    ${S}/video/slow_frame.c ${S}/kernel/host_thread_cpu.c ${S}/platform/recomp_exit_hook.c
+    ${S}/platform/recomp_log.c ${S}/video/nv2a_d3d9_verts.c ${S}/video/nv2a_d3d9_vs11.c
+    ${S}/video/nv2a_ffp_vsh.c
+    ${S}/video/nv2a_gl.c ${S}/video/nv2a_gl_rcfp.c ${S}/video/nv2a_gl_nvemu.c)
+target_include_directories(nv2a-gpu-gl-scenes PRIVATE
+    ${S}/kernel ${S} ${S}/video ../nv2a_gpu_d3d11)
+target_compile_definitions(nv2a-gpu-gl-scenes PRIVATE _CRT_SECURE_NO_WARNINGS
+                           WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(nv2a-gpu-gl-scenes PRIVATE opengl32 gdi32 user32)
+add_test(NAME nv2a-gpu-gl-scenes COMMAND nv2a-gpu-gl-scenes)
+set_tests_properties(nv2a-gpu-gl-scenes PROPERTIES SKIP_RETURN_CODE 77)

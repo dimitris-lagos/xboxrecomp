@@ -74,6 +74,26 @@ static int compare_once(const float in[NV2A_VSH_INPUTS][4], const char *what)
                rb, b.pos[0], b.pos[1], b.pos[2], b.pos[3]);
         return 1;
     }
+    /* A caller's own copy of the state, while the interpreter's is another. */
+    {
+        static uint32_t program[NV2A_VSH_SLOTS][4];
+        static float constants[NV2A_VSH_CONSTANTS][4];
+        int rc;
+
+        memcpy(program, s_program, sizeof program);
+        memcpy(constants, s_const, sizeof constants);
+        memset(s_program, 0, sizeof s_program);
+        memset(s_const, 0, sizeof s_const);
+        memset(&b, 0xA5, sizeof b);
+        rc = nv2a_vsh_run_state((const uint32_t (*)[4])program, s_start_slot,
+                                (const float (*)[4])constants, in, &b);
+        memcpy(s_program, program, sizeof program);
+        memcpy(s_const, constants, sizeof constants);
+        if (ra != rc || (ra && memcmp(&a, &b, sizeof a) != 0)) {
+            printf("FAIL (%s): the caller's state runs otherwise\n", what);
+            return 1;
+        }
+    }
     return 0;
 }
 

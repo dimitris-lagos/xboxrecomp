@@ -180,10 +180,32 @@ static Nv2aGpuClear make_clear(uint32_t flags, uint32_t argb,
 void host_sampler_mark(uint32_t tag) { (void)tag; }
 void host_sampler_frame(double ms) { (void)ms; }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    /* the argument 960: every check at twice the guest's resolution, and one of that */
+    const int twice = argc > 1 && !strcmp(argv[1], "960");
     const Nv2aGpuBackend *b;
     uint32_t i;
+
+    /* The frame keeps its shape in a window of another one. */
+    {
+        static const struct { uint32_t w, h, cw, ch; int32_t at[4]; } f[] = {
+            { 640, 480,  640,  480, {   0,  0,  640,  480 } },
+            { 640, 480, 1920, 1080, { 240,  0, 1680, 1080 } },   /* bars at the sides */
+            { 640, 480,  600,  800, {   0, 175, 600,  625 } },   /* above and below */
+            {  16,   9, 1920, 1080, {   0,  0, 1920, 1080 } },   /* widescreen title */
+        };
+        for (i = 0; i < sizeof f / sizeof f[0]; i++) {
+            int32_t at[4];
+            nv2a_d3d9_frame_rect(f[i].w, f[i].h, f[i].cw, f[i].ch, at);
+            if (memcmp(at, f[i].at, sizeof at)) {
+                printf("FAIL: %ux%u in %ux%u goes to %d,%d,%d,%d\n", f[i].w, f[i].h, f[i].cw,
+                       f[i].ch, at[0], at[1], at[2], at[3]);
+                return 1;
+            }
+        }
+        printf("PASS: the frame keeps its shape in the window\n");
+    }
 
     /* ---- Part 2: CPU-only build_triangles check (no D3D device needed) ----- */
     {
@@ -243,6 +265,7 @@ int main(void)
         s_fail |= !ok;
     }
 
+    _putenv(twice ? "RECOMP_RESOLUTION=1280x960" : "RECOMP_RESOLUTION=");
     if (nv2a_d3d9_init(NULL) != 0) {
         printf("skip: no D3D9 HAL device\n");
         return 77;
@@ -436,6 +459,43 @@ int main(void)
         }
         printf("%s: GPU SCREEN quad draw and readback\n", ok ? "PASS" : "FAIL");
         s_fail |= !ok;
+
+        /* The same quad through a window clip of 20..28 x 16..24. */
+        s.clip_w = 64; s.clip_h = 48;
+        s.win_set = 1;
+        s.win_x0 = 20; s.win_y0 = 16; s.win_x1 = 28; s.win_y1 = 24;
+        b->clear(&s, NULL, &c5);
+        b->draw(&s, &d);
+        ok = nv2a_d3d9_read_surface(0x3000, 0, 0, 64, 48, px) == 0
+             && px[20 * 64 + 24] == 0xFFFF0000
+             && px[20 * 64 + 19] == 0xFF000000 && px[20 * 64 + 28] == 0xFF000000
+             && px[15 * 64 + 24] == 0xFF000000 && px[24 * 64 + 24] == 0xFF000000;
+        printf("%s: GPU draw stays inside the window clip\n", ok ? "PASS" : "FAIL");
+        s_fail |= !ok;
+
+        /* An edge in the middle of a guest pixel: half of it is drawn, where
+         * the guest's own size gives all of it or nothing. The title's 2x1
+         * anti-aliasing takes the doubling across, until it uses the surface
+         * without. */
+        for (i = 2; i && twice; i--) {
+            const float x0 = 10.5f / (float)i, x1 = 50.0f / (float)i;
+            const float edge[12] = { x0,10.5f,0,  x1,10.5f,0,  x1,40,0,  x0,40,0 };
+            uint32_t r, g;
+            memcpy(verts, edge, sizeof edge);
+            s = make_surface(0x31000, 0, 0, 64, 48);
+            s.aa_sx = i;
+            s.aa_sy = 1;
+            b->clear(&s, NULL, &c5);
+            b->draw(&s, &d);
+            ok = nv2a_d3d9_read_surface(0x31000, 0, 0, 64, 48, px) == 0;
+            r = (px[25 * 64 + 10] >> 16) & 0xFF;
+            g = (px[10 * 64 + 30] >> 16) & 0xFF;
+            printf("  %ux1: the edges' pixels %02X across, %02X down\n", i, r, g);
+            ok = ok && (i == 2 ? r == 0 || r == 0xFF : r > 0x70 && r < 0x90) && g > 0x70 && g < 0x90
+                 && px[25 * 64 + 30] == 0xFFFF0000u;
+            printf("%s: 960 lines with the title's own %ux1 anti-aliasing\n", ok ? "PASS" : "FAIL", i);
+            s_fail |= !ok;
+        }
     }
 
     /* ---- Part 3: depth test ---------------------------------------------- */

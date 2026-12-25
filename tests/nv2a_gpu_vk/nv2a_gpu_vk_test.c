@@ -41,6 +41,18 @@ static void run(const char *name, void (*scene)(void), int tol, double edge_shar
     nv2a_gpu_backend_register(NULL);
 }
 
+/* A row of texgen scenes, and that the mesh has its texture on both paths. */
+static void run_texgen(const TexgenScene *t, int n)
+{
+    int i;
+
+    for (i = 0; i < n; i++) {
+        run(t[i].name, t[i].scene, 4, t[i].edge);
+        CHECK(texgen_untextured(s_cpu) == 0);
+        CHECK(texgen_untextured(s_gpu) == 0);
+    }
+}
+
 /* control0 0: sky_draw() */
 static uint32_t wbuffer_centre(uint32_t control0)
 {
@@ -81,6 +93,20 @@ static void pixels_over_a_clear(void)
     nv2a_gpu_backend_register(NULL);
     printf("RESULT pixels over a clear: right in %d of 6 frames\n", right);
     CHECK(right >= 5);                  /* the second may miss it: nothing told it before */
+}
+
+/* The cube whose drawn faces have alpha 0, read with it: nothing is drawn. */
+static void cube_left_out(void)
+{
+    nv2a_gpu_backend_register(NULL);
+    scene_cube_target_a8();
+    read_guest(s_cpu);
+    nv2a_gpu_backend_register(s_vk_backend);
+    scene_cube_target_a8();
+    memset(s_gpu, 0, sizeof s_gpu);
+    nv2a_vk_peek(SURF_VA, sizeof s_gpu, (uint8_t *)s_gpu);
+    nv2a_gpu_backend_register(NULL);
+    CHECK(cube_wrong(s_cpu, 0) == 0 && cube_wrong(s_gpu, 0) == 0);
 }
 
 /* What a flip hands the renderer. The title draws to an anti-aliased surface
@@ -173,7 +199,19 @@ int main(void)
         CHECK((s_gpu[12 * W + 12] & 0x00FFFFFFu) == 0x00FF0000u);
     }
     run("texture-swz", scene_texture, 4, 0.01);
+    run_texgen(s_texgen_plain, COUNT(s_texgen_plain));
     run("perspective", scene_perspective, 4, 0.01);
+    /* The rectangle whose alpha is 0 in the surface: filled when the surface is
+     * read without alpha, the frame's own colour when read with it. */
+    run("rtt-x8", scene_rtt_x8, 4, 0.0);
+    CHECK((s_gpu[32 * W + 32] & 0x00FFFFFFu) == 0x00C08040u);
+    run("rtt-a8", scene_rtt_a8, 4, 0.0);
+    CHECK((s_gpu[32 * W + 32] & 0x00FFFFFFu) == 0x004020C0u);
+    run("self-read", scene_self_read, 4, 0.02);
+    printf("RESULT self-read: wrong pixels %u CPU, %u Vulkan\n", self_read_wrong(s_cpu),
+           self_read_wrong(s_gpu));
+    CHECK(self_read_wrong(s_cpu) == 0);
+    CHECK(self_read_wrong(s_gpu) == 0);
     run("depth", scene_depth, 4, 0.01);
     CHECK((s_gpu[32 * W + 32] & 0x00FFFFFFu) == 0x00FF0000u);
     zb = wbuffer_centre(0x00100001u);
@@ -183,7 +221,24 @@ int main(void)
     CHECK(wb == 0x000000FFu);
     CHECK(wbuffer_centre(0) == 0x00FF0000u);
     run("blend", scene_blend, 4, 0.01);
+    run("view-inside", scene_view_inside, 0, 0.0);
+    printf("RESULT view-inside: wrong pixels %u CPU, %u Vulkan\n",
+           view_inside_wrong(s_cpu), view_inside_wrong(s_gpu));
+    CHECK(view_inside_wrong(s_cpu) == 0);
+    CHECK(view_inside_wrong(s_gpu) == 0);
     pixels_over_a_clear();
+    /* Through the combiners, the last scenes: once sent, they stay on. */
+    run("self-read-combiners", scene_self_read_rc, 4, 0.02);
+    CHECK(self_read_wrong(s_cpu) == 0);
+    CHECK(self_read_wrong(s_gpu) == 0);
+    run_texgen(s_texgen_combiners, COUNT(s_texgen_combiners));
+    run("cube-stage0", scene_cube_stage0, 4, 0.0);
+    CHECK(cube_wrong(s_cpu, 1) == 0 && cube_wrong(s_gpu, 1) == 0);
+    run("cube-target-x8", scene_cube_target_x8, 4, 0.0);
+    CHECK(cube_wrong(s_cpu, 1) == 0 && cube_wrong(s_gpu, 1) == 0);
+    run("cube-target-x8-stage1", scene_cube_target_x8_1, 4, 0.0);
+    CHECK(cube_wrong(s_cpu, 1) == 0 && cube_wrong(s_gpu, 1) == 0);
+    cube_left_out();
     nv2a_vk_wait();
     flip_shows_the_framebuffer();
 

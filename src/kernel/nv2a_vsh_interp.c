@@ -316,7 +316,7 @@ void nv2a_vsh_constant_component(uint32_t index, uint32_t comp, uint32_t word)
 
 typedef struct { float v[4]; } vec4;
 
-static vec4 read_src(const uint32_t *ins, int which,
+static vec4 read_src(const uint32_t *ins, int which, const float (*consts)[4],
                      const float in[NV2A_VSH_INPUTS][4],
                      const vec4 *temp, const vec4 *opos, int a0)
 {
@@ -346,7 +346,7 @@ static vec4 read_src(const uint32_t *ins, int which,
             ci += a0;
         if (ci < 0 || ci >= NV2A_VSH_CONSTANTS)
             ci = 0;
-        s = s_const[ci];
+        s = consts[ci];
     }
     r.v[0] = s[(swz >> 6) & 3];
     r.v[1] = s[(swz >> 4) & 3];
@@ -739,15 +739,15 @@ int nv2a_vsh_run(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out)
     return vsh_run_fields(in, out);
 }
 
+static int vsh_run_words(const uint32_t (*program)[4], uint32_t start, float (*consts)[4],
+                         uint32_t writes, const float in[NV2A_VSH_INPUTS][4],
+                         Nv2aVshOutput *out);
+
 static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out)
 {
     static int dump = -1;
     static uint32_t dumped[16];
     static int ndumped;
-    vec4 temp[12], opos;
-    float outregs[13][4];
-    int a0 = 0;
-    uint32_t s;
 
     if (dump < 0)
         dump = getenv("RECOMP_VSH_DUMP") != NULL;
@@ -769,17 +769,31 @@ static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out
         }
     }
 
+    return vsh_run_words((const uint32_t (*)[4])s_program, s_start_slot, s_const, s_cxt_write,
+                         in, out);
+}
+
+/* One vertex through the words of a program. `writes`: it may write `consts`. */
+static int vsh_run_words(const uint32_t (*program)[4], uint32_t start, float (*consts)[4],
+                         uint32_t writes, const float in[NV2A_VSH_INPUTS][4],
+                         Nv2aVshOutput *out)
+{
+    vec4 temp[12], opos;
+    float outregs[13][4];
+    int a0 = 0;
+    uint32_t s;
+
     vsh_init_regs(temp, &opos, outregs);
 
-    for (s = s_start_slot; s < NV2A_VSH_SLOTS; s++) {
-        const uint32_t *ins = s_program[s];
+    for (s = start; s < NV2A_VSH_SLOTS; s++) {
+        const uint32_t *ins = program[s];
         uint32_t mac = field(ins, 1, 21, 4), ilu = field(ins, 1, 25, 3);
         uint32_t mac_mask = field(ins, 3, 24, 4), ilu_mask = field(ins, 3, 16, 4);
         uint32_t tdst = field(ins, 3, 20, 4);
         uint32_t omask = field(ins, 3, 12, 4), oaddr = field(ins, 3, 3, 8);
-        vec4 a = read_src(ins, 0, in, temp, &opos, a0);
-        vec4 b = read_src(ins, 1, in, temp, &opos, a0);
-        vec4 c = read_src(ins, 2, in, temp, &opos, a0);
+        vec4 a = read_src(ins, 0, (const float (*)[4])consts, in, temp, &opos, a0);
+        vec4 b = read_src(ins, 1, (const float (*)[4])consts, in, temp, &opos, a0);
+        vec4 c = read_src(ins, 2, (const float (*)[4])consts, in, temp, &opos, a0);
         vec4 mres = {{0, 0, 0, 0}}, ires = {{0, 0, 0, 0}};
 
         if (mac)
@@ -804,8 +818,8 @@ static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out
         if (omask) {
             const vec4 *src = field(ins, 3, 2, 1) ? &ires : &mres;
             if (!field(ins, 3, 11, 1)) {                  /* to c[] */
-                if (s_cxt_write && oaddr < NV2A_VSH_CONSTANTS) {
-                    write_masked(s_const[oaddr], src, omask);
+                if (writes && oaddr < NV2A_VSH_CONSTANTS) {
+                    write_masked(consts[oaddr], src, omask);
                     s_gen++;
                     s_const_gen++;
                 }
@@ -821,4 +835,11 @@ static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out
         }
     }
     return 0;
+}
+
+int nv2a_vsh_run_state(const uint32_t (*program)[4], uint32_t start_slot,
+                       const float (*constants)[4], const float in[NV2A_VSH_INPUTS][4],
+                       Nv2aVshOutput *out)
+{
+    return vsh_run_words(program, start_slot, (float (*)[4])constants, 0, in, out);
 }

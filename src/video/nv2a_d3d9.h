@@ -27,6 +27,10 @@ void nv2a_d3d9_shutdown(void);
 /* Where flip presents; NULL: nowhere. */
 void nv2a_d3d9_set_window(void *hwnd);
 
+/* Where a picture of shape w : h goes in a window of cw x ch: as large as fits,
+ * centred; out is left, top, right, bottom. */
+void nv2a_d3d9_frame_rect(uint32_t w, uint32_t h, uint32_t cw, uint32_t ch, int32_t out[4]);
+
 /* 1 once the back end is registered, a real window has been set, and at
  * least one Present has succeeded into it; 0 otherwise. */
 int nv2a_d3d9_presenting(void);

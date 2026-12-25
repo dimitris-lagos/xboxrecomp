@@ -20,6 +20,7 @@
 #include "nv2a_d3d9.h"
 #include "frame_times.h"
 #include "nv2a_combiner.h"   /* nv2a_rc_eval: stage 0 from the title's combiners */
+#include "nv2a_ffp_vsh.h"      /* the fixed-function unit as one of them */
 #include "nv2a_d3d9_vs11.h"  /* the title's vertex programs as vs_1_1 shaders */
 #include "guest_dirty.h"     /* which guest pages a vertex buffer copy may have missed */
 #include "nv2a_d3d9_ps11.h"  /* the title's register combiners as ps_1_1 shaders */
@@ -143,6 +144,8 @@ static uint32_t s_bad_attr = 0;
 static uint32_t s_unknown_enums = 0;
 static uint32_t s_approx_blend_factors = 0;
 static uint32_t s_wbuffer_draws = 0;
+static uint32_t s_near_clipped = 0;     /* triangles cut on the CPU: nv2a_d3d9_verts.c */
+static uint32_t s_fog_left_out = 0;     /* title programs with fog on, drawn without */
 static uint32_t s_depth_clamp_draws = 0;
 static uint32_t s_culled_whole = 0;
 static uint32_t s_state_sent = 0;
@@ -1051,7 +1054,27 @@ static void d3d9_classify_part(const float a[4], const float b[4], const float c
 
 static uint32_t s_rc_approx;   /* draws whose combiners were approximated */
 
-static void d3d9_stage0_ops(const Nv2aGpuDraw *d, int textured)
+/* The final combiner of nearly every fogged material blends its result with
+ * the fog colour by the fog factor: A = fog.a, C = fog.rgb, D = 0, which is
+ * what Direct3D 9's own fog does behind the pixel shader. The combiners come
+ * back without it (D = the old B alone) and *fog says that the title has fog
+ * on; with fog off the factor is 1 and the blend does nothing. With the
+ * translator's constant factor of 0 all of these came out in black. Other
+ * forms keep that constant: fog.a * fog + (1 - fog.a) * r0 needs it. */
+static const Nv2aCombiner *d3d9_fog_split(const Nv2aGpuDraw *d, int *fog)
+{
+    static Nv2aCombiner rc;
+
+    *fog = 0;
+    if (!d->combiner_active || !d->combiner || (d->combiner->final0 & 0xFF00FFFFu) != 0x13000300u)
+        return d->combiner;
+    rc = *d->combiner;
+    rc.final0 = (rc.final0 >> 16) & 0xFFu;
+    *fog = d->regs && d->regs[0x02A4 / 4];
+    return &rc;
+}
+
+static void d3d9_stage0_ops(const Nv2aGpuDraw *d, const Nv2aCombiner *rc, int textured)
 {
     static Nv2aCombiner last;
     static int have_last, last_textured;
@@ -1059,31 +1082,31 @@ static void d3d9_stage0_ops(const Nv2aGpuDraw *d, int textured)
     static uint32_t tfactor;
     DWORD carg1, carg2, cop, aarg1, aarg2, aop;
 
-    if (!d->combiner_active || !d->combiner) {
+    if (!d->combiner_active || !rc) {
         cop = aop = textured ? D3DTOP_MODULATE : D3DTOP_SELECTARG1;
         carg1 = aarg1 = textured ? D3DTA_TEXTURE : D3DTA_DIFFUSE;
         carg2 = aarg2 = D3DTA_DIFFUSE;
     } else {
         if (!have_last || last_textured != textured
-            || memcmp(&last, d->combiner, sizeof last) != 0) {
+            || memcmp(&last, rc, sizeof last) != 0) {
             static const float one[4] = { 1, 1, 1, 1 }, zero[4] = { 0, 0, 0, 0 };
-            float t1[4][4], t0[4][4], fog[4] = { 0, 0, 0, 0 };
+            float t1[4][4], t0[4][4], fog[4] = { 0, 0, 0, 1 };
             float a[4], b[4], c[4];
             int k;
             for (k = 0; k < 4; k++) {
                 memcpy(t1[k], k == 0 ? one : zero, sizeof one);
                 memcpy(t0[k], zero, sizeof zero);
             }
-            nv2a_rc_eval(d->combiner, one, zero, fog, (const float (*)[4])t1, a);
-            nv2a_rc_eval(d->combiner, zero, zero, fog, (const float (*)[4])t1, b);
-            nv2a_rc_eval(d->combiner, one, zero, fog, (const float (*)[4])t0, c);
+            nv2a_rc_eval(rc, one, zero, fog, (const float (*)[4])t1, a);
+            nv2a_rc_eval(rc, zero, zero, fog, (const float (*)[4])t1, b);
+            nv2a_rc_eval(rc, one, zero, fog, (const float (*)[4])t0, c);
             d3d9_classify_part(a, b, c, 0, 3, textured, &op_rgb, &sc_rgb);
             d3d9_classify_part(a, b, c, 3, 4, textured, &op_a, &sc_a);
             tfactor = ((uint32_t)(a[3] * 255.0f + 0.5f) << 24)
                     | ((uint32_t)(a[0] * 255.0f + 0.5f) << 16)
                     | ((uint32_t)(a[1] * 255.0f + 0.5f) << 8)
                     |  (uint32_t)(a[2] * 255.0f + 0.5f);
-            memcpy(&last, d->combiner, sizeof last);
+            memcpy(&last, rc, sizeof last);
             have_last = 1;
             last_textured = textured;
         }
@@ -1845,7 +1868,7 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
 
     static Nv2aD3d9Vtx *buf = NULL;
     static uint32_t buf_cap = 0;
-    uint32_t needed = 3 * d->index_count + 6;
+    uint32_t needed = NV2A_D3D9_MAX_VERTS(d->index_count);
     if (buf_cap < needed) {
         buf = (Nv2aD3d9Vtx *)realloc(buf, needed * sizeof(Nv2aD3d9Vtx));
         buf_cap = needed;
@@ -1859,11 +1882,19 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     /* The title's vertex program on the GPU when it fits vs_1_1; the CPU
      * interpreter (pre-transformed vertices) otherwise. */
     D3D9VsEntry *vs = NULL;
+    Nv2aGpuDraw ffp;
     uint16_t *idx16 = NULL;
     uint32_t *idx32 = NULL, vstride = 0, n = 0;
+    const Nv2aCombiner *comb;           /* the combiners without their fog */
+    int fog;
     memset(&st, 0, sizeof st);
     if (d->xf.mode == NV2A_GPU_XF_PROGRAM && d->xf.program)
         vs = d3d9_vs_get(d);
+    /* The fixed-function unit as a program of ours, so that lighting, the
+     * coordinates it makes and stages 1-3 reach the card. */
+    if (nv2a_ffp_program(d, nv2a_d3d9_fog_factor(d->regs, 0.0f), &ffp)
+        && (vs = d3d9_vs_get(&ffp)) != NULL)
+        d = &ffp;
     if (vs) {
         n = d3d9_build_indices(d, &idx16, &idx32);
         st.triangles = n / 3;
@@ -1876,6 +1907,7 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     
     s_triangles += st.triangles;
     s_behind_eye += st.behind_eye;
+    s_near_clipped += st.clipped;
     s_skipped_prims += st.skipped_prims;
     s_skipped_lit += st.skipped_lit;
     s_skipped_no_interp += st.skipped_no_interp;
@@ -1889,18 +1921,21 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
 
     IDirect3DDevice9_SetRenderTarget(s_device, 0, t->render_target);
     IDirect3DDevice9_SetDepthStencilSurface(s_device, t->depth_stencil);
-    /* The surface clip: a title draws a small view (a track map) whose
-     * geometry reaches past it. */
+    /* The surface and window clips: a title draws a small view (a track map,
+     * a mirror) whose geometry reaches past it. */
     if (s->clip_w) {
-        RECT rc = { (LONG)nv2a_res_at(s->clip_x, t->tw, t->width),
-                    (LONG)nv2a_res_at(s->clip_y, t->th, t->height),
-                    (LONG)nv2a_res_at(s->clip_x + s->clip_w, t->tw, t->width),
-                    (LONG)nv2a_res_at(s->clip_y + s->clip_h, t->th, t->height) };
+        uint32_t clip[4];
+        RECT rc;
+        if (!nv2a_gpu_surface_scissor(s, clip))
+            return;
+        SetRect(&rc, (int)nv2a_res_at(clip[0], t->tw, t->width), (int)nv2a_res_at(clip[1], t->th, t->height),
+                (int)nv2a_res_at(clip[2], t->tw, t->width), (int)nv2a_res_at(clip[3], t->th, t->height));
         IDirect3DDevice9_SetScissorRect(s_device, &rc);
         IDirect3DDevice9_SetRenderState(s_device, D3DRS_SCISSORTESTENABLE, TRUE);
     }
     if (!vs)
-        IDirect3DDevice9_SetFVF(s_device, D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1);
+        IDirect3DDevice9_SetFVF(s_device, D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR
+                                           | D3DFVF_TEX1);
 
     /* Lighting, FVF, and stage-0 diffuse are set here per phase-A contract;
      * the remaining fixed-function states come from the title's render state. */
@@ -1908,6 +1943,18 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     int proceed = d3d9_apply_state(d->state, t->depth_stencil != NULL, zmax,
                                    max((float)t->tw / (float)t->width, (float)t->th / (float)t->height));
     if (!proceed) return;   /* both-face cull: skip entirely */
+    comb = d3d9_fog_split(d, &fog);
+    if (fog && vs && d != &ffp) {
+        /* oFog of the title's program is still the distance: no fog. */
+        fog = 0;
+        s_fog_left_out++;
+    }
+    nv2a_d3d9_set_render_state(D3DRS_FOGENABLE, fog ? TRUE : FALSE);
+    if (fog) {
+        uint32_t c = d->regs[0x02A8 / 4];       /* SET_FOG_COLOR: R in bits 0-7 */
+        nv2a_d3d9_set_render_state(D3DRS_FOGCOLOR, (c & 0x0000FF00u) | (c & 0xFFu) << 16
+                                                   | ((c >> 16) & 0xFFu));
+    }
 
     /* ----- Texture stage 0: texture * diffuse, or diffuse alone ----- */
     IDirect3DBaseTexture9 *tex0 = NULL;
@@ -1953,7 +2000,7 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
             }
         }
         IDirect3DDevice9_SetTexture(s_device, 0, (IDirect3DBaseTexture9 *)tex0);
-        d3d9_stage0_ops(d, 1);
+        d3d9_stage0_ops(d, comb, 1);
         IDirect3DDevice9_SetTextureStageState(s_device, 0, D3DTSS_TEXCOORDINDEX, 0);
         IDirect3DDevice9_SetSamplerState(s_device, 0, D3DSAMP_ADDRESSU, d3d9_address(tx->addr_u));
         IDirect3DDevice9_SetSamplerState(s_device, 0, D3DSAMP_ADDRESSV, d3d9_address(tx->addr_v));
@@ -1976,7 +2023,7 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
         else if (tx->depth > 1) s_texcache_volume_as_2d++;
     } else {
         IDirect3DDevice9_SetTexture(s_device, 0, NULL);
-        d3d9_stage0_ops(d, 0);
+        d3d9_stage0_ops(d, comb, 0);
     }
 
     /* The combiners as a pixel shader when they translate (stages 1-3 need
@@ -1985,7 +2032,7 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     {
         D3D9PsEntry *pse = NULL;
         if (d->combiner_active && d->combiner)
-            pse = d3d9_ps_get(d->combiner, d->state_gen);
+            pse = d3d9_ps_get(comb, d->state_gen);
         if (pse && !vs && ((pse->info.textures | pse->info.texcoords) & ~1u))
             pse = NULL;
         if (pse) {
@@ -2118,8 +2165,9 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
         cb[vs->info.c_conv][2] = 1.0f / zmax;
         /* 1: the NV2A clamps depth (depth_clip off) rather than clipping */
         cb[vs->info.c_conv][3] = (d->state && d->state->depth_clip == 0) ? 1.0f : 0.0f;
-        cb[vs->info.c_conv + 1][0] = -1.0f;
-        cb[vs->info.c_conv + 1][1] = 1.0f;
+        /* half a pixel up and left: see below */
+        cb[vs->info.c_conv + 1][0] = -1.0f - 1.0f / (float)t->tw;
+        cb[vs->info.c_conv + 1][1] = 1.0f + 1.0f / (float)t->th;
         cb[vs->info.c_conv + 1][2] = 0.0f;
         cb[vs->info.c_conv + 1][3] = 0.0f;
         memcpy(cb[vs->info.c_tex], tex_scale, 16);
@@ -2145,12 +2193,15 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
         }
         return;
     }
-    if (t->tw != t->width || t->th != t->height) {
+    /* Direct3D 9 samples a pixel at its corner, the NV2A at its centre. Drawn
+     * where the title has them, triangles reached half a pixel too far, and a
+     * picture laid pixel on pixel came out blurred. */
+    {
         const float rx = (float)t->tw / (float)t->width, ry = (float)t->th / (float)t->height;
         uint32_t i;
         for (i = 0; i < n; i++) {
-            buf[i].x *= rx;
-            buf[i].y *= ry;
+            buf[i].x = buf[i].x * rx - 0.5f;
+            buf[i].y = buf[i].y * ry - 0.5f;
         }
     }
     IDirect3DDevice9_BeginScene(s_device);
@@ -2210,6 +2261,22 @@ static void d3d9_dump_target(const D3D9TargetEntry *t, uint32_t flip)
         }
     }
     free(px);
+}
+
+void nv2a_d3d9_frame_rect(uint32_t w, uint32_t h, uint32_t cw, uint32_t ch, int32_t out[4])
+{
+    uint32_t fw = cw, fh = ch;
+
+    if (w && h) {
+        if ((uint64_t)cw * h <= (uint64_t)ch * w)
+            fh = (uint32_t)(((uint64_t)cw * h + w / 2) / w);
+        else
+            fw = (uint32_t)(((uint64_t)ch * w + h / 2) / h);
+    }
+    out[0] = (int32_t)((cw - fw) / 2);
+    out[1] = (int32_t)((ch - fh) / 2);
+    out[2] = out[0] + (int32_t)fw;
+    out[3] = out[1] + (int32_t)fh;
 }
 
 static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
@@ -2282,7 +2349,22 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
         IDirect3DSurface9 *back_buf = NULL;
         HRESULT hr = IDirect3DDevice9_GetBackBuffer(s_device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &back_buf);
         if (SUCCEEDED(hr) && back_buf) {
-            IDirect3DDevice9_StretchRect(s_device, t->render_target, NULL, back_buf, NULL,
+            /* the frame's own shape, or 16:9 for a title that draws
+             * widescreen into it, with black bars */
+            static int wide = -1;
+            int32_t at[4];
+            RECT to;
+            if (wide < 0) {
+                const char *e = getenv("RECOMP_WIDESCREEN");
+                wide = e && e[0] == '1';
+            }
+            nv2a_d3d9_frame_rect(wide ? 16 : t->width / (front->aa_sx ? front->aa_sx : 1),
+                                 wide ? 9 : t->height / (front->aa_sy ? front->aa_sy : 1),
+                                 s_bb_w, s_bb_h, at);
+            SetRect(&to, at[0], at[1], at[2], at[3]);
+            if (to.left || to.top)
+                IDirect3DDevice9_ColorFill(s_device, back_buf, NULL, 0xFF000000u);
+            IDirect3DDevice9_StretchRect(s_device, t->render_target, NULL, back_buf, &to,
                                          t->tw != t->width || t->th != t->height ? D3DTEXF_LINEAR
                                                                                  : D3DTEXF_NONE);
             IDirect3DSurface9_Release(back_buf);
@@ -2322,13 +2404,14 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
                 "W-buffer draws %u, clamped-depth draws %u, culled whole %u, sent %u, "
                 "skipped %u; textures: %u textured draws, %u decodes (%llu KB), %u failures, "
                 "%u entries, %u evictions, %u with mips not uploaded, %u cube maps, %u volume maps, %u cube as 2D, %u volume as 2D, %u shadow maps lit; "
-                "%u draws sampled a GPU target (%u their own, untextured); combiners approximated in %u draws\n",
+                "%u draws sampled a GPU target (%u their own, untextured); combiners approximated in %u draws; "
+                "%u triangles cut on the CPU; %u draws without their fog\n",
                 s_unknown_enums, s_approx_blend_factors, s_wbuffer_draws, s_depth_clamp_draws,
                 s_culled_whole, s_state_sent, s_state_skipped, s_texcache_textured_draws,
                 s_texcache_decodes, (unsigned long long)(s_texcache_bytes_decoded >> 10),
                 s_texcache_decode_failures, s_texcache_entries, s_texcache_evictions,
                 s_texcache_mips_not_uploaded, s_texcache_cube_maps, s_texcache_volume_maps, s_texcache_cube_as_2d, s_texcache_volume_as_2d, s_shadow_lit,
-                s_rt_samples, s_rt_self_samples, s_rc_approx);
+                s_rt_samples, s_rt_self_samples, s_rc_approx, s_near_clipped, s_fog_left_out);
         s_last_stats_tick = now;
         s_flip_count = 0; s_clear_count = 0; s_partial_colour_masks = 0;
         s_draw_count = 0; s_triangles = 0; s_behind_eye = 0;
@@ -2350,6 +2433,7 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
         s_rt_samples = 0;
         s_rt_self_samples = 0;
         s_rc_approx = 0;
+        s_near_clipped = s_fog_left_out = 0;
         s_vs_draws = 0;
         s_vs_cpu_draws = 0;
         s_vb_hits = s_vb_uploads = s_vb_ring_draws = 0;

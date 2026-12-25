@@ -62,6 +62,10 @@ typedef struct {
     uint32_t bytes_per_pixel;   /* 2 or 4 */
     uint32_t width, height;     /* extent drawn so far: clip origin + size */
     uint32_t clip_x, clip_y, clip_w, clip_h;
+    /* SET_WINDOW_CLIP_* when the title set one (win_set), real pixels,
+     * exclusive ends. It limits draws like the surface clip but says nothing
+     * about the surface's size: draws take nv2a_gpu_surface_scissor(). */
+    uint32_t win_set, win_x0, win_y0, win_x1, win_y1;
     uint32_t aa_sx, aa_sy;      /* 1 or 2 each */
     /* Swizzled colour surface (format type 2): a render-to-texture target,
      * laid out in Morton order, log2 size in the format word. */
@@ -73,6 +77,23 @@ typedef struct {
      * (guest VA), 0 when no swap named one. */
     uint32_t scanout_va;
 } Nv2aGpuSurface;
+
+/* Where a draw may write: the surface clip and the window clip together, as
+ * r = x0, y0, x1, y1 with exclusive ends. Returns 0 when nothing is left. */
+static inline int nv2a_gpu_surface_scissor(const Nv2aGpuSurface *s, uint32_t r[4])
+{
+    r[0] = s->clip_x;
+    r[1] = s->clip_y;
+    r[2] = s->clip_x + s->clip_w;
+    r[3] = s->clip_y + s->clip_h;
+    if (s->win_set) {
+        if (s->win_x0 > r[0]) r[0] = s->win_x0;
+        if (s->win_y0 > r[1]) r[1] = s->win_y0;
+        if (s->win_x1 < r[2]) r[2] = s->win_x1;
+        if (s->win_y1 < r[3]) r[3] = s->win_y1;
+    }
+    return r[0] < r[2] && r[1] < r[3];
+}
 
 /* One vertex attribute. `data` points at the element of vertex `first`
  * (Nv2aGpuDraw) and `span` bytes are readable from there; element i of the
@@ -186,7 +207,8 @@ typedef struct {
  * colour 0xF0 as R 0x10 G 0x20 B 0x40 A 0x80); argb SET_COLOR_CLEAR_VALUE;
  * zstencil SET_ZSTENCIL_CLEAR_VALUE (Z24S8: depth in bits 8-31, stencil in
  * 0-7; Z16: depth in 0-15). x0..y1 is the rectangle (exclusive ends, real
- * pixels) the CPU path clears: the clip, or CLEAR_RECT on a swizzled surface. */
+ * pixels) the CPU path clears: CLEAR_RECT, within the clip unless the surface
+ * is swizzled; the clip while the title has sent no CLEAR_RECT. */
 typedef struct {
     uint32_t flags, argb, zstencil;
     uint32_t x0, y0, x1, y1;
@@ -311,6 +333,22 @@ static inline int nv2a_gpu_texture_may_be_target(uint32_t color)
         return 0;
     default:
         return 1;
+    }
+}
+
+/* Whether a colour format of the RGB kind has no alpha bits: the texture unit
+ * then hands the combiners alpha 1, whatever the memory (or a render target
+ * sampled in its place) holds in the unused bits. A title can draw a scene
+ * into a surface, alpha included, and read it back as X8R8G8B8. */
+static inline int nv2a_gpu_texture_alpha_is_one(uint32_t color)
+{
+    switch (color) {
+    case 0x03: case 0x1C:                       /* X1R5G5B5 */
+    case 0x05: case 0x11:                       /* R5G6B5 */
+    case 0x07: case 0x1E:                       /* X8R8G8B8 */
+        return 1;
+    default:
+        return 0;
     }
 }
 

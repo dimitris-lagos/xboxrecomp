@@ -271,7 +271,9 @@ static void add_output(Ctx *c, Dst *d, int *nd, uint32_t oaddr, uint32_t mask)
     else if (oaddr == 3 || oaddr == 4)
         add_dst(d, nd, RT_ATTROUT, oaddr - 3, mask);
     else if (oaddr == 5 && (mask & 1))
-        add_dst(d, nd, RT_RASTOUT, 1, 1);                   /* oFog.x */
+        /* oFog.x; Direct3D 9 refuses a vs_1_1 shader that writes less than
+         * the whole of oFog, of which it reads x */
+        add_dst(d, nd, RT_RASTOUT, 1, c->flags & NV2A_VS11_GL_DEPTH ? 1 : 0xF);
     else if (oaddr == 9 && c->s_tex >= 0)
         add_dst(d, nd, RT_TEMP, (uint32_t)c->wmap[13], mask);
     else if (oaddr >= 9 && oaddr <= 12)

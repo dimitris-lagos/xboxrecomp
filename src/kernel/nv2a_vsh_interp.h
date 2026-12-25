@@ -52,6 +52,14 @@ void nv2a_vsh_set_cxt_write(uint32_t enable);         /* _CXT_WRITE_EN      */
  * transform this batch" rather than drawing garbage. */
 int  nv2a_vsh_run(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out);
 
+/* The same for a program and constants the caller holds (Nv2aGpuTransform's),
+ * whatever the methods have set since: it touches no state of its own, so a back
+ * end's thread may call it while the executor goes on. What the program writes
+ * to c[] is dropped. */
+int  nv2a_vsh_run_state(const uint32_t (*program)[4], uint32_t start_slot,
+                        const float (*constants)[4], const float in[NV2A_VSH_INPUTS][4],
+                        Nv2aVshOutput *out);
+
 /* The RCC instruction's result for x: 1/x, its size clamped to the range
  * the NV2A gives. The fixed-function transform divides by w with it. */
 float nv2a_vsh_rcc(float x);

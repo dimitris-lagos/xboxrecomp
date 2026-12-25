@@ -8,7 +8,9 @@
  *   - the stored depth is the moved one: the plane 94 steps back still
  *     passes LESS everywhere, 96 steps back nowhere;
  *   - with the enable off, the receiver fails LESS everywhere;
- *   - a negative bias stops at depth 0 (EQUAL against 0 passes).
+ *   - a negative bias stops at depth 0 (EQUAL against 0 passes);
+ *   - decals in layers, n steps of scale -0.4 and bias -100: each layer moves
+ *     n * (0.4 * 37.5 + 100) = n * 115 steps towards the camera.
  *
  * Before the offset was applied, the receiver met its own depths: a strict
  * compare failed everywhere, and in a shadow map a lit floor shadowed itself
@@ -84,7 +86,7 @@ static void plane(float z0, float slope)
 }
 
 /* Depth only, written whatever is there, with the offset on or off. */
-static void caster(float z0, float slope, int offset, float bias)
+static void caster_scaled(float z0, float slope, int offset, float scale, float bias)
 {
     m(0x0210, 0);                                  /* no colour surface */
     m(0x1D8C, 0xFFFFFF00u);                        /* ZSTENCIL_CLEAR_VALUE */
@@ -94,10 +96,14 @@ static void caster(float z0, float slope, int offset, float bias)
     m(0x0354, 0x207);                              /* DEPTH_FUNC: ALWAYS */
     m(0x035C, 1);                                  /* DEPTH_MASK */
     m(0x0338, offset ? 1u : 0u);                   /* SET_POLY_OFFSET_FILL_ENABLE */
-    mf(0x0384, 2.0f);                              /* SET_POLYGON_OFFSET_SCALE_FACTOR */
+    mf(0x0384, scale);                             /* SET_POLYGON_OFFSET_SCALE_FACTOR */
     mf(0x0388, bias);                              /* SET_POLYGON_OFFSET_BIAS */
     plane(z0, slope);
     m(0x0338, 0);
+}
+static void caster(float z0, float slope, int offset, float bias)
+{
+    caster_scaled(z0, slope, offset, 2.0f, bias);
 }
 
 /* A plane in white against what the caster left, depth kept; returns how
@@ -185,6 +191,16 @@ int main(void)
     n = receiver(0.0f, 0.0f, EQUAL);
     printf("clamped: %d of %d pixels at 0\n", n, W * H);
     CHECK(n == W * H, "negative bias: %d of %d pixels at depth 0", n, W * H);
+
+    /* Decal layers: 114 steps nearer per layer still loses to it, 116 wins. */
+    for (x = 1; x <= 7; x += 2) {
+        caster_scaled(z0, SLOPE, 1, -0.4f * (float)x, -100.0f * (float)x);
+        n = receiver(z0 - 114.0f * (float)x, SLOPE, LESS);
+        CHECK(n == 0, "layer %d: %d pixels in front of it from 114 steps, want 0", x, n);
+        n = receiver(z0 - 116.0f * (float)x, SLOPE, LESS);
+        printf("decal layer %d: %d of %d pixels in front of it from 116 steps\n", x, n, W * H);
+        CHECK(n == W * H, "layer %d: %d of %d pixels pass LESS", x, n, W * H);
+    }
 
     if (!s_fail)
         printf("nv2a poly offset: ok\n");
