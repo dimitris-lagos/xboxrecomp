@@ -43,6 +43,7 @@
 #include "nv2a_d3d9_verts.h"     /* the CPU vertex path (API independent) */
 #include "nv2a_combiner.h"       /* nv2a_rc_eval: stage 0 from the combiners */
 #include "nv2a_d3d9_vs11.h"      /* the vertex programs, translated once for both APIs */
+#include "nv2a_res_scale.h"
 #include "nv2a_gl_rcfp.h"        /* the combiners as ARB fragment programs */
 #include "nv2a_gl_nvemu.h"       /* NV_register_combiners on a PC without them */
 #include "pvideo_scanout.h"      /* the video overlay, composed on the CPU */
@@ -223,7 +224,9 @@ static void alt_update(void)
 typedef struct {
     uint32_t    color_va, zeta_va, zeta_format;
     uint32_t    width, height;          /* the guest surface */
-    uint32_t    pw, ph;                 /* the drawable (powers of two) */
+    uint32_t    pw, ph;                 /* the drawable (powers of two), in guest pixels */
+    uint32_t    tw, th;                 /* its real size: pw, ph at the internal resolution */
+    uint32_t    aax, aay;               /* the title's anti-aliasing that size allows for */
     GLuint      fbo, rb;                /* framebuffer object, its depth and stencil */
     HPBUFFERARB pb;                     /* or the pbuffer */
     HDC         dc;
@@ -339,8 +342,19 @@ static void scissor_off(void)
     s_ctx.scissor = 0;
 }
 
+/* In guest pixels of the current drawable. */
 static void scissor_on(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
 {
+    if (s_current && (s_current->tw != s_current->pw || s_current->th != s_current->ph)) {
+        const float rx = (float)s_current->tw / (float)s_current->pw;
+        const float ry = (float)s_current->th / (float)s_current->ph;
+        const uint32_t x1 = (uint32_t)((float)(x + w) * rx + 0.5f);
+        const uint32_t y1 = (uint32_t)((float)(y + h) * ry + 0.5f);
+        x = (uint32_t)((float)x * rx + 0.5f);
+        y = (uint32_t)((float)y * ry + 0.5f);
+        w = x1 - x;
+        h = y1 - y;
+    }
     if (s_ctx.scissor == 1 && s_ctx.sx == x && s_ctx.sy == y && s_ctx.sw == w && s_ctx.sh == h)
         return;
     if (s_ctx.scissor != 1)
@@ -481,6 +495,37 @@ static int has_ext(const char *list, const char *name)
     return 0;
 }
 
+/* The internal resolution (nv2a_res_scale.h). Coordinates stay in guest pixels
+ * everywhere (the projection, the vertex programs' conversion, the texture
+ * scales use pw, ph); only the viewport, scissors, copies and reads know the
+ * real size. Needs framebuffer objects and their blit: cards with pbuffers
+ * draw at the guest's size. */
+static Nv2aResScale s_res = { 1.0f, 1.0f, 2048 };
+typedef void (APIENTRY *PFNBLITFB)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
+static PFNBLITFB p_glBlitFramebuffer;
+#define FBO_READ 0x8CA8
+#define FBO_DRAW 0x8CA9
+
+static void res_init(const char *ext)
+{
+    GLint max_tex = 2048;
+
+    if (s_fbo && has_ext(ext, "GL_EXT_framebuffer_blit"))
+        p_glBlitFramebuffer = (PFNBLITFB)wglGetProcAddress("glBlitFramebufferEXT");
+    if (!nv2a_res_scale_env(&s_res))
+        return;
+    if (!p_glBlitFramebuffer) {
+        s_res.x = s_res.y = 1.0f;
+        fprintf(stderr, "  [NV2A-GL] no internal resolution without framebuffer objects and their blit:"
+                " the title's own sizes\n");
+        return;
+    }
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_tex);
+    s_res.max = (uint32_t)max_tex;
+    fprintf(stderr, "  [NV2A-GL] internal resolution: guest sizes x %.3f wide, x %.3f high, less on an axis"
+            " the title anti-aliases itself\n", s_res.x, s_res.y);
+}
+
 /* The window context (on a hidden window until the real one arrives), the
  * WGL entry points and the pbuffers' pixel format. */
 static void fbo_load(const char *ext)
@@ -566,6 +611,7 @@ static int gl_init(void)
     if (!p_glBlendColor)
         p_glBlendColor = (PFNBLENDCOLOR)wglGetProcAddress("glBlendColorEXT");
     fbo_load(ext);
+    res_init(ext);
     if (s_fbo) {
         /* no pbuffers needed */
     } else if (!p_wglChoosePixelFormatARB || !p_wglCreatePbufferARB || !p_wglBindTexImageARB
@@ -689,7 +735,7 @@ static void fbo_release(GlTarget *t)
     memset(t, 0, sizeof *t);
 }
 
-static int fbo_create(GlTarget *t, uint32_t w, uint32_t h)
+static int fbo_create(GlTarget *t, uint32_t w, uint32_t h, uint32_t aax, uint32_t aay)
 {
     GLenum st;
     if (!fbo_context())
@@ -698,15 +744,19 @@ static int fbo_create(GlTarget *t, uint32_t w, uint32_t h)
     ctx_forget();
     t->pw = pow2(w);
     t->ph = pow2(h);
+    t->aax = aax;
+    t->aay = aay;
+    t->tw = nv2a_res_len(&s_res, t->pw, s_res.x, aax);
+    t->th = nv2a_res_len(&s_res, t->ph, s_res.y, aay);
     glGenTextures(1, &t->tex);
     glBindTexture(GL_TEXTURE_2D, t->tex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)t->pw, (GLsizei)t->ph, 0, GL_BGRA,
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)t->tw, (GLsizei)t->th, 0, GL_BGRA,
                  GL_UNSIGNED_BYTE, NULL);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     p_glGenRenderbuffers(1, &t->rb);
     p_glBindRenderbuffer(FBO_RENDERBUFFER, t->rb);
-    p_glRenderbufferStorage(FBO_RENDERBUFFER, FBO_DEPTH24_STENCIL8, (GLsizei)t->pw, (GLsizei)t->ph);
+    p_glRenderbufferStorage(FBO_RENDERBUFFER, FBO_DEPTH24_STENCIL8, (GLsizei)t->tw, (GLsizei)t->th);
     p_glGenFramebuffers(1, &t->fbo);
     p_glBindFramebuffer(FBO_FRAMEBUFFER, t->fbo);
     p_glFramebufferTexture2D(FBO_FRAMEBUFFER, FBO_COLOR0, GL_TEXTURE_2D, t->tex, 0);
@@ -715,7 +765,7 @@ static int fbo_create(GlTarget *t, uint32_t w, uint32_t h)
     st = p_glCheckFramebufferStatus(FBO_FRAMEBUFFER);
     if (st != FBO_COMPLETE) {
         fprintf(stderr, "  [NV2A-GL] framebuffer object %ux%u incomplete (%04X); "
-                "RECOMP_NV2A_GL_FBO=0 uses pbuffers\n", t->pw, t->ph, st);
+                "RECOMP_NV2A_GL_FBO=0 uses pbuffers\n", t->tw, t->th, st);
         fbo_release(t);
         return 0;
     }
@@ -730,6 +780,42 @@ static int fbo_create(GlTarget *t, uint32_t w, uint32_t h)
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
     t->width = w;
     t->height = h;
+    return 1;
+}
+
+/* The blits below ignore the draw's scissor, which stays as it was. */
+static void blit(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx1, GLint dy1, GLbitfield bits, GLenum filter)
+{
+    if (s_ctx.scissor != 0)
+        glDisable(GL_SCISSOR_TEST);
+    p_glBlitFramebuffer(sx0, sy0, sx1, sy1, 0, 0, dx1, dy1, bits, filter);
+    if (s_ctx.scissor == 1)
+        glEnable(GL_SCISSOR_TEST);
+}
+
+/* `t` again, at least w x h and with the resolution aax x aay asks for,
+ * keeping what it holds. */
+static int fbo_remake(GlTarget *t, uint32_t w, uint32_t h, uint32_t aax, uint32_t aay)
+{
+    GlTarget n = *t;
+    GLint dx, dy;
+
+    if (t->width > w) w = t->width;
+    if (t->height > h) h = t->height;
+    if (t->aax < aax) aax = t->aax;
+    if (t->aay < aay) aay = t->aay;
+    n.fbo = n.rb = n.tex = 0;
+    n.tparm = n.tborder = 0;
+    if (!fbo_create(&n, w, h, aax, aay))
+        return 0;
+    dx = (GLint)((float)t->pw * (float)n.tw / (float)n.pw + 0.5f);
+    dy = (GLint)((float)t->ph * (float)n.th / (float)n.ph + 0.5f);
+    p_glBindFramebuffer(FBO_READ, t->fbo);
+    p_glBindFramebuffer(FBO_DRAW, n.fbo);
+    blit(0, 0, (GLint)t->tw, (GLint)t->th, dx, dy, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    blit(0, 0, (GLint)t->tw, (GLint)t->th, dx, dy, GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT, GL_NEAREST);
+    fbo_release(t);
+    *t = n;
     return 1;
 }
 
@@ -768,13 +854,15 @@ static void target_release(GlTarget *t)
     memset(t, 0, sizeof *t);
 }
 
-static int target_create(GlTarget *t, uint32_t w, uint32_t h)
+static int target_create(GlTarget *t, uint32_t w, uint32_t h, uint32_t aax, uint32_t aay)
 {
     int attr[8], n = 0;
     if (s_fbo)
-        return fbo_create(t, w, h);
-    t->pw = pow2(w);
-    t->ph = pow2(h);
+        return fbo_create(t, w, h, aax, aay);
+    t->pw = t->tw = pow2(w);
+    t->ph = t->th = pow2(h);
+    t->aax = aax;
+    t->aay = aay;
     attr[n++] = WGL_TEXTURE_FORMAT_ARB; attr[n++] = WGL_TEXTURE_RGBA_ARB;
     attr[n++] = WGL_TEXTURE_TARGET_ARB; attr[n++] = WGL_TEXTURE_2D_ARB;
     attr[n] = 0;
@@ -971,7 +1059,7 @@ static int target_draw_on(GlTarget *t)
             GLC_END(GLC_FBO);
         }
         s_current = t;
-        glViewport(0, 0, (GLsizei)t->pw, (GLsizei)t->ph);
+        glViewport(0, 0, (GLsizei)t->tw, (GLsizei)t->th);
         glMatrixMode(GL_PROJECTION);
         glLoadIdentity();
         glOrtho(0.0, (double)t->pw, 0.0, (double)t->ph, 0.0, -1.0);
@@ -986,7 +1074,7 @@ static int target_draw_on(GlTarget *t)
 
 static GlTarget *target_get(const Nv2aGpuSurface *s)
 {
-    uint32_t i, w, h, victim = 0;
+    uint32_t i, w, h, aax, aay, victim = 0;
     uint64_t oldest = ~0ull;
     GlTarget *t;
 
@@ -994,10 +1082,21 @@ static GlTarget *target_get(const Nv2aGpuSurface *s)
         return NULL;
     w = s->width ? s->width : 64;
     h = s->height ? s->height : 64;
+    aax = s->aa_sx ? s->aa_sx : 1;
+    aay = s->aa_sy ? s->aa_sy : 1;
     for (i = 0; i < s_num_targets; i++) {
         t = &s_targets[i];
         if (t->color_va != s->color_va)
             continue;
+        /* Used with less anti-aliasing than it was made for, it needs more of
+         * the internal resolution: made again once, for the least seen (a
+         * title that switches modes on one surface would remake it all the
+         * time otherwise). */
+        if (p_glBlitFramebuffer
+            && (t->pw < w || t->ph < h || nv2a_res_len(&s_res, t->pw, s_res.x, aax) > t->tw
+                || nv2a_res_len(&s_res, t->ph, s_res.y, aay) > t->th)
+            && !fbo_remake(t, w, h, aax, aay) && t->pw >= w && t->ph >= h)
+            return t;                           /* no memory for it: as it was */
         if (t->pw >= w && t->ph >= h) {
             /* Every pbuffer has depth and stencil: a title that points the
              * same colour surface at another (or no) zeta buffer, or draws a
@@ -1017,7 +1116,7 @@ static GlTarget *target_get(const Nv2aGpuSurface *s)
                         t->zeta_format, w, h, s->zeta_va, s->zeta_format);
         }
         target_release(t);                      /* grown: pixels are lost */
-        if (!target_create(t, w, h))
+        if (!target_create(t, w, h, aax, aay))
             return NULL;
         t->color_va = s->color_va;
         t->zeta_va = s->zeta_va;
@@ -1035,7 +1134,7 @@ static GlTarget *target_get(const Nv2aGpuSurface *s)
         target_release(&s_targets[victim]);
     }
     t = &s_targets[victim];
-    if (!target_create(t, w, h))
+    if (!target_create(t, w, h, aax, aay))
         return NULL;
     t->color_va = s->color_va;
     t->zeta_va = s->zeta_va;
@@ -1175,6 +1274,19 @@ static GlTarget *cube_face_target(const Nv2aGpuTexture *tx, uint32_t f, const Gl
     return NULL;
 }
 
+/* A target at the internal resolution into face `f` of a cube map, which has
+ * the guest's size: its other faces may come from guest memory. */
+static void blit_face(const GlTarget *t, GLuint cube, uint32_t f)
+{
+    static GLuint fbo;
+    if (!fbo)
+        p_glGenFramebuffers(1, &fbo);
+    p_glBindFramebuffer(FBO_DRAW, fbo);
+    p_glFramebufferTexture2D(FBO_DRAW, FBO_COLOR0, GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, cube, 0);
+    blit(0, 0, (GLint)((uint64_t)t->width * t->tw / t->pw), (GLint)((uint64_t)t->height * t->th / t->ph),
+         (GLint)t->width, (GLint)t->height, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+}
+
 /* Copy the faces drawn since the last time into the bound cube map. The
  * targets share one context, so only the drawable changes, and back. */
 static void cube_faces_from_targets(const Nv2aGpuTexture *tx, GlTex *e, const GlTarget *cur)
@@ -1197,8 +1309,11 @@ static void cube_faces_from_targets(const Nv2aGpuTexture *tx, GlTex *e, const Gl
             else if (!wglMakeCurrent(t->dc, s_prc))
                 continue;
             moved = 1;
-            glCopyTexSubImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, 0, 0, 0, 0, 0, (GLsizei)tx->width,
-                                (GLsizei)tx->height);
+            if (t->tw != t->pw || t->th != t->ph)
+                blit_face(t, e->tex, f);
+            else
+                glCopyTexSubImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, 0, 0, 0, 0, 0, (GLsizei)tx->width,
+                                    (GLsizei)tx->height);
             GLC_END(GLC_CUBE);
         }
         e->face_drawn[f] = t->drawn;
@@ -1358,7 +1473,8 @@ static void cube_make_pending(void)
         t->color_va = was.color_va;
         t->zeta_va = was.zeta_va;
         t->zeta_format = was.zeta_format;
-        t->width = t->height = t->pw = t->ph = size;
+        t->width = t->height = t->pw = t->ph = t->tw = t->th = size;
+        t->aax = t->aay = 1;
         t->last_used = was.last_used;
         t->drawn = was.drawn;
         t->drawn_frame = was.drawn_frame;
@@ -1862,10 +1978,10 @@ static int apply_state_now(const Nv2aRenderState *rs, const GlTarget *t)
 {
     static Nv2aRenderState was;                 /* what the context holds, while state_ok */
     static int was_depth, was_stencil, was_clamp, was_offset;
-    static float was_units;
+    static float was_units, was_factor;
     static int delta = -1;
     int has_depth = t->zeta_va != 0, stencil, clamp, offset, all;
-    float units;
+    float units, factor;
 
     if (delta < 0) {
         const char *e = getenv("RECOMP_NV2A_GL_STATE_DELTA");
@@ -1968,10 +2084,12 @@ static int apply_state_now(const Nv2aRenderState *rs, const GlTarget *t)
     offset = rs->poly_offset_fill && (rs->poly_offset_units != 0.0f || rs->poly_offset_factor != 0.0f);
     /* the vertex program adds a w-buffered draw's units, which are w's */
     units = wdepth_near(rs, t->zeta_va, t->zeta_format) > 0.0f ? 0.0f : rs->poly_offset_units;
-    if (all || offset != was_offset || (offset && (DIFF(poly_offset_factor) || units != was_units))) {
+    /* depth changes less from one pixel to the next at the internal resolution */
+    factor = rs->poly_offset_factor * max((float)t->tw / (float)t->pw, (float)t->th / (float)t->ph);
+    if (all || offset != was_offset || (offset && (factor != was_factor || units != was_units))) {
         if (offset) {
             glEnable(GL_POLYGON_OFFSET_FILL);
-            glPolygonOffset(rs->poly_offset_factor, units);
+            glPolygonOffset(factor, units);
         } else {
             glDisable(GL_POLYGON_OFFSET_FILL);
         }
@@ -1985,6 +2103,7 @@ static int apply_state_now(const Nv2aRenderState *rs, const GlTarget *t)
     was_clamp = clamp;
     was_offset = offset;
     was_units = units;
+    was_factor = factor;
     s_ctx.state_known = 1;
     return 1;
 }
@@ -4367,7 +4486,7 @@ static int trace_on(uint32_t va)
 static uint32_t centre_pixel(const GlTarget *t)
 {
     uint32_t c = 0;
-    glReadPixels((GLint)(t->width / 2), (GLint)(t->height / 2), 1, 1, GL_BGRA, GL_UNSIGNED_BYTE, &c);
+    glReadPixels((GLint)((uint64_t)t->width * t->tw / t->pw / 2), (GLint)((uint64_t)t->height * t->th / t->ph / 2), 1, 1, GL_BGRA, GL_UNSIGNED_BYTE, &c);
     return c;
 }
 
@@ -4699,7 +4818,8 @@ static void check_after(const GlTarget *t, const Nv2aGpuDraw *d, const char *how
     }
     if (t->width < 640 || t->height < 480)
         return;
-    glReadPixels((GLint)(s_chk.x * (float)t->width), (GLint)(s_chk.y * (float)t->height), 1, 1, GL_BGRA,
+    glReadPixels((GLint)(s_chk.x * (float)t->width * (float)t->tw / (float)t->pw),
+                 (GLint)(s_chk.y * (float)t->height * (float)t->th / (float)t->ph), 1, 1, GL_BGRA,
                  GL_UNSIGNED_BYTE, &c);
     c &= 0xFFFFFF;
     if (c == s_chk.last[k])
@@ -5257,8 +5377,10 @@ static void gl_flip(const Nv2aGpuSurface *front)
                         s_targets[k].zeta_va ? " +depth" : "", c);
     }
     if (s_frame_no % 600 == 1)
-        fprintf(stderr, "  [NV2A-GL] flip %u shows 0x%08X %ux%u (%s), window %s\n", s_frame_no,
-                t ? t->color_va : 0u, t ? t->width : 0u, t ? t->height : 0u, why,
+        fprintf(stderr, "  [NV2A-GL] flip %u shows 0x%08X %ux%u drawn at %ux%u (%s), window %s\n", s_frame_no,
+                t ? t->color_va : 0u, t ? t->width : 0u, t ? t->height : 0u,
+                t ? (uint32_t)((uint64_t)t->width * t->tw / t->pw) : 0u,
+                t ? (uint32_t)((uint64_t)t->height * t->th / t->ph) : 0u, why,
                 s_window ? "set" : "none");
     /* Composed (read back from the pbuffer) before the window is current. */
     ov = t && s_window && overlay_compose(t);
@@ -5348,6 +5470,33 @@ static void gl_flip(const Nv2aGpuSurface *front)
     stats();
 }
 
+/* Guest pixels of a target at the internal resolution, filtered down on the
+ * card. `t` is current, and stays it. */
+static void read_scaled(const GlTarget *t, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t *argb)
+{
+    static GLuint fbo, rb;
+    static uint32_t rw, rh;
+    const float rx = (float)t->tw / (float)t->pw, ry = (float)t->th / (float)t->ph;
+
+    if (!fbo) {
+        p_glGenFramebuffers(1, &fbo);
+        p_glGenRenderbuffers(1, &rb);
+    }
+    p_glBindFramebuffer(FBO_DRAW, fbo);
+    if (w > rw || h > rh) {
+        if (w > rw) rw = w;
+        if (h > rh) rh = h;
+        p_glBindRenderbuffer(FBO_RENDERBUFFER, rb);
+        p_glRenderbufferStorage(FBO_RENDERBUFFER, GL_RGBA8, (GLsizei)rw, (GLsizei)rh);
+        p_glFramebufferRenderbuffer(FBO_DRAW, FBO_COLOR0, FBO_RENDERBUFFER, rb);
+    }
+    blit((GLint)((float)x * rx + 0.5f), (GLint)((float)y * ry + 0.5f), (GLint)((float)(x + w) * rx + 0.5f),
+         (GLint)((float)(y + h) * ry + 0.5f), (GLint)w, (GLint)h, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    p_glBindFramebuffer(FBO_FRAMEBUFFER, fbo);
+    glReadPixels(0, 0, (GLsizei)w, (GLsizei)h, GL_BGRA, GL_UNSIGNED_BYTE, argb);
+    p_glBindFramebuffer(FBO_FRAMEBUFFER, t->fbo);
+}
+
 int nv2a_gl_read_surface(uint32_t color_va, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                          uint32_t *argb)
 {
@@ -5368,7 +5517,11 @@ int nv2a_gl_read_surface(uint32_t color_va, uint32_t x, uint32_t y, uint32_t w, 
         if (finish)
             glFinish();
         glPixelStorei(GL_PACK_ALIGNMENT, 4);
-        glReadPixels((GLint)x, (GLint)y, (GLsizei)w, (GLsizei)h, GL_BGRA, GL_UNSIGNED_BYTE, argb);
+        if (t->tw != t->pw || t->th != t->ph) {
+            read_scaled(t, x, y, w, h, argb);
+        } else {
+            glReadPixels((GLint)x, (GLint)y, (GLsizei)w, (GLsizei)h, GL_BGRA, GL_UNSIGNED_BYTE, argb);
+        }
         elapsed = glc_now() - glc_t0_;
         s_glc_ticks[GLC_READBACK] += elapsed;
         s_glc_cpu[GLC_READBACK] += glc_cpu() - glc_c0_;

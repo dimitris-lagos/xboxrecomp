@@ -29,12 +29,20 @@ static void d3d9_vb_release_all(void);
 static void d3d9_rings_release(void);
 static void d3d9_ps_release_all(void);
 
+#include "nv2a_res_scale.h"
+
+/* The internal resolution. Targets keep their guest size for everything the
+ * title addresses in them; their textures are larger by it. */
+static Nv2aResScale s_res = { 1.0f, 1.0f, 2048 };
+
 #define MAX_TARGETS 32
 
 typedef struct {
     uint32_t color_va;
     uint32_t width;
     uint32_t height;
+    uint32_t tw, th;                    /* the texture: width, height at the internal resolution */
+    uint32_t aax, aay;                  /* the title's anti-aliasing that allows for */
     uint32_t zeta_va;
     uint32_t zeta_format;
     uint64_t last_used;
@@ -89,9 +97,14 @@ static void target_release(D3D9TargetEntry *e)
  * copy it to the framebuffer with a textured draw, and on the GPU the guest
  * copy of that surface is never written. */
 static HRESULT target_create_color(IDirect3DDevice9 *dev, D3D9TargetEntry *e,
-                                   uint32_t w, uint32_t h)
+                                   uint32_t w, uint32_t h, uint32_t aax, uint32_t aay)
 {
-    HRESULT hr = IDirect3DDevice9_CreateTexture(dev, w, h, 1, D3DUSAGE_RENDERTARGET,
+    HRESULT hr;
+    e->aax = aax;
+    e->aay = aay;
+    e->tw = nv2a_res_len(&s_res, w, s_res.x, aax);
+    e->th = nv2a_res_len(&s_res, h, s_res.y, aay);
+    hr = IDirect3DDevice9_CreateTexture(dev, e->tw, e->th, 1, D3DUSAGE_RENDERTARGET,
                                                 D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT,
                                                 &e->rt_texture, NULL);
     if (FAILED(hr)) {
@@ -307,6 +320,13 @@ int nv2a_d3d9_init(void *hwnd)
         }
     }
 
+    if (nv2a_res_scale_env(&s_res)) {
+        if (SUCCEEDED(IDirect3DDevice9_GetDeviceCaps(s_device, &caps)))
+            s_res.max = min(caps.MaxTextureWidth, caps.MaxTextureHeight);
+        fprintf(stderr, "  [NV2A-D3D9] internal resolution: guest sizes x %.3f wide, x %.3f high, less on"
+                " an axis the title anti-aliases itself\n", s_res.x, s_res.y);
+    }
+
     s_bb_w = 64;
     s_bb_h = 64;
     /* A new device starts from D3D9's defaults, not from what the cache
@@ -377,6 +397,7 @@ static D3D9TargetEntry *nv2a_d3d9_get_or_create_target(const Nv2aGpuSurface *s)
     uint32_t i;
     uint32_t lru_idx = 0;
     uint64_t oldest_use = (uint64_t)-1;
+    uint32_t aax = s->aa_sx ? s->aa_sx : 1, aay = s->aa_sy ? s->aa_sy : 1;
 
     if (s_need_reset) {
         return NULL;
@@ -389,7 +410,13 @@ static D3D9TargetEntry *nv2a_d3d9_get_or_create_target(const Nv2aGpuSurface *s)
 
     for (i = 0; i < s_num_targets; i++) {
         if (s_targets[i].color_va == s->color_va) {
+            /* Used with less anti-aliasing than it was made for, it needs more
+             * of the internal resolution: made again once, for the least seen. */
+            if (aax > s_targets[i].aax) aax = s_targets[i].aax;
+            if (aay > s_targets[i].aay) aay = s_targets[i].aay;
             if (s_targets[i].width < s->width || s_targets[i].height < s->height ||
+                nv2a_res_len(&s_res, s_targets[i].width, s_res.x, aax) > s_targets[i].tw ||
+                nv2a_res_len(&s_res, s_targets[i].height, s_res.y, aay) > s_targets[i].th ||
                 s_targets[i].zeta_va != s->zeta_va || s_targets[i].zeta_format != s->zeta_format) {
                 /* Recreated larger: old pixels are lost (acceptable in part 1). */
                 target_release(&s_targets[i]);
@@ -399,12 +426,13 @@ static D3D9TargetEntry *nv2a_d3d9_get_or_create_target(const Nv2aGpuSurface *s)
                 if (w == 0) w = 1;
                 if (h == 0) h = 1;
 
-                HRESULT hr = target_create_color(s_device, &s_targets[i], w, h);
+                HRESULT hr = target_create_color(s_device, &s_targets[i], w, h, aax, aay);
                 if (FAILED(hr)) return NULL;
 
                 if (s->zeta_va != 0) {
                     D3DFORMAT zfmt = (s->zeta_format == 1) ? D3DFMT_D16 : D3DFMT_D24S8;
-                    HRESULT zhr = IDirect3DDevice9_CreateDepthStencilSurface(s_device, w, h,
+                    HRESULT zhr = IDirect3DDevice9_CreateDepthStencilSurface(s_device, s_targets[i].tw,
+                                                                 s_targets[i].th,
                                                                  zfmt,
                                                                  D3DMULTISAMPLE_NONE, 0,
                                                                  TRUE,
@@ -446,13 +474,14 @@ static D3D9TargetEntry *nv2a_d3d9_get_or_create_target(const Nv2aGpuSurface *s)
     uint32_t w = s->width ? s->width : 64;
     uint32_t h = s->height ? s->height : 64;
 
-    HRESULT hr = target_create_color(s_device, &s_targets[i], w, h);
+    HRESULT hr = target_create_color(s_device, &s_targets[i], w, h, aax, aay);
     if (FAILED(hr)) return NULL;
 
     s_targets[i].depth_stencil = NULL;
     if (s->zeta_va != 0) {
         D3DFORMAT zfmt = (s->zeta_format == 1) ? D3DFMT_D16 : D3DFMT_D24S8;
-        HRESULT zhr = IDirect3DDevice9_CreateDepthStencilSurface(s_device, w, h,
+        HRESULT zhr = IDirect3DDevice9_CreateDepthStencilSurface(s_device, s_targets[i].tw,
+                                                                 s_targets[i].th,
                                                                  zfmt,
                                                                  D3DMULTISAMPLE_NONE, 0,
                                                                  TRUE,
@@ -764,6 +793,10 @@ static void nv2a_d3d9_clear_internal(const Nv2aGpuSurface *s, const Nv2aRenderSt
         if (rect.x2 <= rect.x1 || rect.y2 <= rect.y1) {
             /* Still count the clear */
         } else {
+            rect.x1 = (LONG)nv2a_res_at((uint32_t)rect.x1, t->tw, t->width);
+            rect.y1 = (LONG)nv2a_res_at((uint32_t)rect.y1, t->th, t->height);
+            rect.x2 = (LONG)nv2a_res_at((uint32_t)rect.x2, t->tw, t->width);
+            rect.y2 = (LONG)nv2a_res_at((uint32_t)rect.y2, t->th, t->height);
             uint32_t argb = c->argb;
             DWORD d3d_color = argb;
 
@@ -883,7 +916,9 @@ static DWORD nv2a_stencil_op_to_d3d9(uint32_t op)
  * zmax is the depth-buffer max in integer depth units (16777215 for D24S8,
  * 65535 for D16, 1 otherwise) used only for polygon-offset bias.
  * Returns 0 when the draw must be skipped (both-face culling enabled). */
-static int d3d9_apply_state(const Nv2aRenderState *rs, int has_depth, float zmax)
+/* `slope`: how much less depth changes from one pixel to the next at the
+ * internal resolution than at the guest's. */
+static int d3d9_apply_state(const Nv2aRenderState *rs, int has_depth, float zmax, float slope)
 {
     /* ---- Cull mode -------------------------------------------------------- */
     static int s_cull_on = -1;
@@ -973,7 +1008,7 @@ static int d3d9_apply_state(const Nv2aRenderState *rs, int has_depth, float zmax
      * D3D9 stores float bias/slope as DWORD bit patterns. */
     if (rs->poly_offset_fill && (rs->poly_offset_units != 0.0f || rs->poly_offset_factor != 0.0f)) {
         float bias_f  = rs->poly_offset_units / zmax;
-        float slope_f = rs->poly_offset_factor;
+        float slope_f = rs->poly_offset_factor * slope;
         DWORD bias_dw  = *(DWORD *)&bias_f;
         DWORD slope_dw = *(DWORD *)&slope_f;
         nv2a_d3d9_set_render_state(D3DRS_DEPTHBIAS,          bias_dw);
@@ -1857,8 +1892,10 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     /* The surface clip: a title draws a small view (a track map) whose
      * geometry reaches past it. */
     if (s->clip_w) {
-        RECT rc = { (LONG)s->clip_x, (LONG)s->clip_y, (LONG)(s->clip_x + s->clip_w),
-                    (LONG)(s->clip_y + s->clip_h) };
+        RECT rc = { (LONG)nv2a_res_at(s->clip_x, t->tw, t->width),
+                    (LONG)nv2a_res_at(s->clip_y, t->th, t->height),
+                    (LONG)nv2a_res_at(s->clip_x + s->clip_w, t->tw, t->width),
+                    (LONG)nv2a_res_at(s->clip_y + s->clip_h, t->th, t->height) };
         IDirect3DDevice9_SetScissorRect(s_device, &rc);
         IDirect3DDevice9_SetRenderState(s_device, D3DRS_SCISSORTESTENABLE, TRUE);
     }
@@ -1868,7 +1905,8 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     /* Lighting, FVF, and stage-0 diffuse are set here per phase-A contract;
      * the remaining fixed-function states come from the title's render state. */
     IDirect3DDevice9_SetRenderState(s_device, D3DRS_LIGHTING, FALSE);
-    int proceed = d3d9_apply_state(d->state, t->depth_stencil != NULL, zmax);
+    int proceed = d3d9_apply_state(d->state, t->depth_stencil != NULL, zmax,
+                                   max((float)t->tw / (float)t->width, (float)t->th / (float)t->height));
     if (!proceed) return;   /* both-face cull: skip entirely */
 
     /* ----- Texture stage 0: texture * diffuse, or diffuse alone ----- */
@@ -2107,6 +2145,14 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
         }
         return;
     }
+    if (t->tw != t->width || t->th != t->height) {
+        const float rx = (float)t->tw / (float)t->width, ry = (float)t->th / (float)t->height;
+        uint32_t i;
+        for (i = 0; i < n; i++) {
+            buf[i].x *= rx;
+            buf[i].y *= ry;
+        }
+    }
     IDirect3DDevice9_BeginScene(s_device);
     IDirect3DDevice9_DrawPrimitiveUP(s_device, D3DPT_TRIANGLELIST, n / 3, buf, sizeof(Nv2aD3d9Vtx));
     IDirect3DDevice9_EndScene(s_device);
@@ -2221,9 +2267,10 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
             why = "the frame's largest surface";
         }
     if (s_frame_no % 600 == 1)
-        fprintf(stderr, "  [NV2A-D3D9] flip %u shows 0x%08X %ux%u (%s); scanout 0x%08X, "
+        fprintf(stderr, "  [NV2A-D3D9] flip %u shows 0x%08X %ux%u drawn at %ux%u (%s); scanout 0x%08X, "
                 "last draw 0x%08X, largest 0x%08X, window %s\n", s_frame_no,
-                t ? t->color_va : 0u, t ? t->width : 0u, t ? t->height : 0u, why,
+                t ? t->color_va : 0u, t ? t->width : 0u, t ? t->height : 0u,
+                t ? t->tw : 0u, t ? t->th : 0u, why,
                 front->scanout_va, s_last_draw_va, front->color_va,
                 (s_window && s_window != s_hidden_window) ? "set" : "none");
     if (s_frame_no % 600 == 1)
@@ -2235,7 +2282,9 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
         IDirect3DSurface9 *back_buf = NULL;
         HRESULT hr = IDirect3DDevice9_GetBackBuffer(s_device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &back_buf);
         if (SUCCEEDED(hr) && back_buf) {
-            IDirect3DDevice9_StretchRect(s_device, t->render_target, NULL, back_buf, NULL, D3DTEXF_NONE);
+            IDirect3DDevice9_StretchRect(s_device, t->render_target, NULL, back_buf, NULL,
+                                         t->tw != t->width || t->th != t->height ? D3DTEXF_LINEAR
+                                                                                 : D3DTEXF_NONE);
             IDirect3DSurface9_Release(back_buf);
         }
     }
@@ -2338,7 +2387,21 @@ int nv2a_d3d9_read_surface(uint32_t color_va, uint32_t x, uint32_t y,
         return -1;
     }
 
-    hr = IDirect3DDevice9_GetRenderTargetData(s_device, t->render_target, sys_surf);
+    if (t->tw != t->width || t->th != t->height) {
+        /* filtered down to the guest's size on the card */
+        IDirect3DSurface9 *guest = NULL;
+        hr = IDirect3DDevice9_CreateRenderTarget(s_device, t->width, t->height, D3DFMT_A8R8G8B8,
+                                                 D3DMULTISAMPLE_NONE, 0, FALSE, &guest, NULL);
+        if (SUCCEEDED(hr))
+            hr = IDirect3DDevice9_StretchRect(s_device, t->render_target, NULL, guest, NULL,
+                                              D3DTEXF_LINEAR);
+        if (SUCCEEDED(hr))
+            hr = IDirect3DDevice9_GetRenderTargetData(s_device, guest, sys_surf);
+        if (guest)
+            IDirect3DSurface9_Release(guest);
+    } else {
+        hr = IDirect3DDevice9_GetRenderTargetData(s_device, t->render_target, sys_surf);
+    }
     if (FAILED(hr)) {
         IDirect3DSurface9_Release(sys_surf);
         return -1;

@@ -117,6 +117,7 @@ The executor is itself opt-in: set `RECOMP_PB_EXEC=1` to execute the pushbuffer.
 | `RECOMP_FRAME_TRACE` | off | Traces one frame in detail. | `nv2a_pb_exec.c` |
 | `RECOMP_FRAME_TRACE_METHODS` | off | With the above: every method of the traced frame, less the bulk uploads. | `nv2a_pb_exec.c` |
 | `RECOMP_FRAME_TIMES=<path>` | off | Writes every flip interval in ms, one per line, from any GPU back end (for percentiles in benchmarks). | `frame_times.c` |
+| `RECOMP_RESOLUTION=<width>x<height>` | the title's own sizes | Internal resolution of the GPU back ends: render targets are the title's sizes times height / 480 (with `RECOMP_WIDESCREEN=1`, times width / 640 across). The OpenGL back end needs framebuffer objects with `GL_EXT_framebuffer_blit` for it. The settings window sets it. | `nv2a_d3d11.c`, `nv2a_vk_host.c`, `nv2a_res_scale.h` |
 | `RECOMP_NV2A_GL_FBO=0` | on where the card has it | OpenGL back end: one pbuffer per render target, as cards without framebuffer objects get, instead of one framebuffer object each in a single context. | `nv2a_gl.c` |
 | `RECOMP_NV2A_GL_CUBE=copy` | drawn in place | OpenGL back end with pbuffers: a cube map whose faces the title draws is copied from them, instead of being drawn into directly. | `nv2a_gl.c` |
 | `RECOMP_NV2A_GL_VBO=0` | on where the card has it | OpenGL back end: every draw sends its vertices from memory instead of from buffers on the card. | `nv2a_gl.c` |
