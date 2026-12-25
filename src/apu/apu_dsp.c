@@ -220,10 +220,40 @@ static uint32_t *dsp_ack_auto_slot(MCPXAPUState *d)
  * audio, and a title calling it from its own audio thread played mostly
  * silence.
  *
- * The reset registers sit in those untrapped windows, so the release is not
- * seen; the load happens instead the first time the scratch holds a program
- * while P memory is still empty, once per DSP until P is cleared again. */
+ * The reset registers sit in those untrapped windows, so nothing traps the
+ * release: the frame thread reads them once a pass and loads when one went
+ * from held to running, whatever P holds by then, because a title that resets
+ * a DSP may have put another program in scratch. A reset that starts and ends
+ * between two passes is missed, and the earlier program stays.
+ *
+ * P is also loaded while it is still empty and the scratch holds a program,
+ * whether or not the DSP is out of reset: mcpx_apu_gp_released takes a program
+ * in P as the sign that the modelled GP owns its doorbell, and a title may
+ * have released the GP with a command waiting before the first pass here. */
 #define DSP_BOOT_WORDS 0x800u
+#define DSP_RUN_BITS   (NV_PAPU_GPRST_GPRST | NV_PAPU_GPRST_GPDSPRST)
+#define DSP_BOOT_LINES 8u       /* loads reported per DSP */
+
+typedef struct {
+    const char *name;
+    uint32_t saddr_reg;         /* the scratch table's register */
+    uint32_t window;            /* guest address of the DSP's memories */
+    int running;                /* its reset register, as the last pass read it */
+    unsigned loads;
+} DspBoot;
+
+static DspBoot s_gp_boot = { "GP", NV_PAPU_GPSADDR, 0xFE830000u, 0, 0 };
+static DspBoot s_ep_boot = { "EP", NV_PAPU_EPSADDR, 0xFE850000u, 0, 0 };
+
+/* What the last pass read of GPRST: its low four bits, and above them how
+ * often the GP left reset. One word, because the modelled GP reads it on its
+ * own thread. */
+static volatile LONG s_gp_reset_state;
+
+uint32_t mcpx_apu_dsp_gp_reset_state(void)
+{
+    return (uint32_t)s_gp_reset_state;
+}
 
 static int dsp_scratch_word(MCPXAPUState *d, uint32_t sge, uint32_t i,
                             uint32_t *out)
@@ -238,33 +268,89 @@ static int dsp_scratch_word(MCPXAPUState *d, uint32_t sge, uint32_t i,
     return 1;
 }
 
-static void dsp_bootstrap_one(MCPXAPUState *d, const char *name,
-                              uint32_t saddr_reg, uint32_t window)
+static uint32_t *dsp_boot_window(const DspBoot *b, uint32_t at)
 {
-    uint32_t *pmem, sge = qatomic_read(&d->regs[saddr_reg]);
-    uint32_t i, w, any = 0;
-    uint8_t *base = (uint8_t *)xbox_GetMemoryOffset();
+    return (uint32_t *)XBOX_HOST_ADDR(b->window + at);
+}
 
-    if (!sge || !base)
+static void dsp_boot_load(MCPXAPUState *d, DspBoot *b)
+{
+    uint32_t *pmem = dsp_boot_window(b, NV_PAPU_GPPMEM);
+    uint32_t i, w, first, any, sge = qatomic_read(&d->regs[b->saddr_reg]);
+
+    if (!sge || !dsp_scratch_word(d, sge, 0, &first))
         return;
-    pmem = (uint32_t *)XBOX_HOST_ADDR(window + NV_PAPU_GPPMEM);
-    for (i = 0; i < 8; i++)
-        if (pmem[i])
-            return;                          /* loaded */
-    for (i = 0; i < 8; i++) {
-        if (!dsp_scratch_word(d, sge, i, &w))
-            return;                          /* table not filled in yet */
+    any = first;
+    for (i = 1; i < DSP_BOOT_WORDS && dsp_scratch_word(d, sge, i, &w); i++) {
+        pmem[i] = w & 0xFFFFFFu;
         any |= w;
     }
-    if (!any)
-        return;                              /* no program in scratch yet */
-    for (i = 0; i < DSP_BOOT_WORDS; i++) {
+    /* P:0 last: a modelled GP out of reset starts, on its own thread, as soon
+     * as that word is not 0 (mcpx_apu_gp_frame). */
+    InterlockedExchange((volatile LONG *)pmem, (LONG)(first & 0xFFFFFFu));
+    if (!any || b->loads > DSP_BOOT_LINES)
+        return;
+    if (b->loads++ == DSP_BOOT_LINES)
+        fprintf(stderr, "[APU] %s boot: further loads are not reported\n", b->name);
+    else
+        fprintf(stderr, "[APU] %s boot: %u words of P memory loaded from scratch"
+                        " (SGE table 0x%08X)\n", b->name, i, sge);
+}
+
+/* P is empty and the scratch holds a program for it. */
+static int dsp_boot_first_program(MCPXAPUState *d, const DspBoot *b)
+{
+    const uint32_t *pmem = dsp_boot_window(b, NV_PAPU_GPPMEM);
+    uint32_t i, w, any = 0, sge = qatomic_read(&d->regs[b->saddr_reg]);
+
+    if (!sge)
+        return 0;
+    for (i = 0; i < 8; i++)
+        if (pmem[i])
+            return 0;
+    for (i = 0; i < 8; i++) {
         if (!dsp_scratch_word(d, sge, i, &w))
-            break;
-        pmem[i] = w & 0xFFFFFFu;
+            return 0;                        /* table not filled in yet */
+        any |= w;
     }
-    fprintf(stderr, "[APU] %s boot: %u words of P memory loaded from scratch"
-                    " (SGE table 0x%08X)\n", name, i, sge);
+    return any != 0;
+}
+
+/* 1 when the DSP left reset since the last pass. */
+static int dsp_boot_left_reset(DspBoot *b, uint32_t rst)
+{
+    int was = b->running;
+
+    b->running = (rst & DSP_RUN_BITS) == DSP_RUN_BITS;
+    return b->running && !was;
+}
+
+static void dsp_boot_pass(MCPXAPUState *d)
+{
+    uint32_t rst;
+    int left;
+
+    if (!xbox_GetMemoryOffset())
+        return;
+    rst = mcpx_apu_dsp_gprst() >= 0 ? (uint32_t)mcpx_apu_dsp_gprst()
+          : *(volatile uint32_t *)dsp_boot_window(&s_gp_boot, NV_PAPU_GPRST);
+    left = dsp_boot_left_reset(&s_gp_boot, rst);
+    /* The modelled GP loads P itself when it restarts (mcpx_apu_gp_frame): it
+     * may still be in the old program on its own thread. */
+    if ((left && !mcpx_apu_gp_modelled()) || dsp_boot_first_program(d, &s_gp_boot))
+        dsp_boot_load(d, &s_gp_boot);
+    /* After the load, so that the GP never starts on this release under it. */
+    InterlockedExchange(&s_gp_reset_state,
+        (LONG)((((mcpx_apu_dsp_gp_reset_state() >> 4) + (uint32_t)left) << 4) | (rst & 0xFu)));
+
+    rst = *(volatile uint32_t *)dsp_boot_window(&s_ep_boot, NV_PAPU_EPRST);
+    if (dsp_boot_left_reset(&s_ep_boot, rst) || dsp_boot_first_program(d, &s_ep_boot))
+        dsp_boot_load(d, &s_ep_boot);
+}
+
+void mcpx_apu_dsp_gp_boot(MCPXAPUState *d)
+{
+    dsp_boot_load(d, &s_gp_boot);
 }
 
 /* RECOMP_APU_GP_DUMP=<dir> (diagnosis): the GP's scratch words, as its
@@ -304,8 +390,7 @@ void mcpx_apu_dsp_ack_poll(MCPXAPUState *d)
     }
     if (!d->ram_ptr)
         return;
-    dsp_bootstrap_one(d, "GP", NV_PAPU_GPSADDR, 0xFE830000u);
-    dsp_bootstrap_one(d, "EP", NV_PAPU_EPSADDR, 0xFE850000u);
+    dsp_boot_pass(d);
     if (s_dsp_ack_auto && !mcpx_apu_gp_released()) {
         uint32_t *slot = dsp_ack_auto_slot(d);
         if (slot && *slot) {
@@ -343,6 +428,11 @@ void mcpx_apu_dsp_init(MCPXAPUState *d)
     s_dsp_ack_auto = 0;
     s_dsp_ack_auto_page = 0;
     s_gp_in_reset = 0;
+    s_gprst_seen = 0;
+    /* A DSP the title releases before the first pass has to count as leaving
+     * reset, so one the last instance left running does too, and restarts. */
+    s_gp_boot.running = s_ep_boot.running = 0;
+    s_gp_boot.loads = s_ep_boot.loads = 0;
 
     /* Allocate minimal DSP state for GP and EP.
      * We need these to exist so reset doesn't crash,

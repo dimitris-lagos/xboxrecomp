@@ -80,6 +80,9 @@ typedef struct {
     uint32_t periph[128];
     uint32_t ists, dma_next, dma_start, dma_status, dma_config;
     int halted, running;
+    uint32_t resets_left;       /* mcpx_apu_dsp_gp_reset_state's count at the last start */
+    int was_held;               /* a frame found GPRST held since then */
+    unsigned starts;
     unsigned frames, dma_blocks, dma_bad;
     uint64_t instructions;      /* 32 bits wrap after ~190 000 frames */
     unsigned fail[6];          /* bad blocks by cause: desc, interleave, dsp, fifo, scratch, link */
@@ -636,31 +639,41 @@ static void gp_memdump_poll(void)
 int mcpx_apu_gp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME],
                       float out[2][NUM_SAMPLES_PER_FRAME])
 {
-    uint32_t rst, b, i;
+    int64_t trapped = mcpx_apu_dsp_gprst();
+    uint32_t state, rst, b, i;
     int budget;
 
     if (!gp_enabled())
         return 0;
     if (!s_gp.core && !gp_create(d))
         return 0;
+    /* The register shows a hold written since the frame thread's last pass;
+     * the frame thread's count, a reset that was over before this frame. */
+    state = mcpx_apu_dsp_gp_reset_state();
+    rst = trapped >= 0 ? (uint32_t)trapped
+                       : *(volatile uint32_t *)(s_gp.window + NV_PAPU_GPRST);
     {
-        int64_t trapped = mcpx_apu_dsp_gprst();
         static uint32_t shown = 0xFFFFFFFFu;
-        rst = trapped >= 0 ? (uint32_t)trapped
-                           : *(volatile uint32_t *)(s_gp.window + NV_PAPU_GPRST);
         if (rst != shown) {
             shown = rst;
             fprintf(stderr, "[APU-GP] GPRST 0x%X (%s)\n", rst,
                     trapped >= 0 ? "trapped write" : "window word");
         }
     }
-    if ((rst & 3) != 3) {
+    if ((rst & state & 3) != 3) {
         s_gp.running = 0;
+        s_gp.was_held = 1;
         return 0;
     }
+    if (s_gp.was_held || state >> 4 != s_gp.resets_left) {
+        s_gp.resets_left = state >> 4;
+        s_gp.was_held = 0;
+        s_gp.running = 0;
+        mcpx_apu_dsp_gp_boot(d);
+    }
     if (!s_gp.running) {
-        /* Leaving reset: the boot ROM's load (apu_dsp.c) has put the first
-         * 0x800 scratch words into P; the core starts at P:0. */
+        /* Leaving reset: the first 0x800 scratch words are in P; the core
+         * starts at P:0. */
         uint32_t *pm = dsp56k_mem(s_gp.core, 2);
         if (!(pm[0] & 0xFFFFFF))
             return 0;                     /* nothing loaded yet */
@@ -668,10 +681,14 @@ int mcpx_apu_gp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PE
         s_gp.ists = 0;
         s_gp.dma_status = 0;
         s_gp.running = 1;
-        fprintf(stderr, "[APU-GP] GP running (DSP56300 core)\n");
-        fprintf(stderr, "[APU-GP] scratch table 0x%08X (max SGE %u), FIFO table 0x%08X (max %u)%c",
-                d->regs[NV_PAPU_GPSADDR], d->regs[NV_PAPU_GPSMAXSGE],
-                d->regs[NV_PAPU_GPFADDR], d->regs[NV_PAPU_GPFMAXSGE], 10);
+        /* A title may reset its DSPs all the time. */
+        if (s_gp.starts < 8) {
+            s_gp.starts++;
+            fprintf(stderr, "[APU-GP] GP running (DSP56300 core)\n");
+            fprintf(stderr, "[APU-GP] scratch table 0x%08X (max SGE %u), FIFO table 0x%08X (max %u)%c",
+                    d->regs[NV_PAPU_GPSADDR], d->regs[NV_PAPU_GPSMAXSGE],
+                    d->regs[NV_PAPU_GPFADDR], d->regs[NV_PAPU_GPFMAXSGE], 10);
+        }
     }
     for (b = 0; b < NUM_MIXBINS; b++)
         for (i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
@@ -801,6 +818,11 @@ int mcpx_apu_gp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PE
     if ((s_gp.frames & 0x3FFF) == 0)
         dsp56k_profile_report(s_gp.core, stderr, 0x4000, 30);
     return 1;
+}
+
+int mcpx_apu_gp_modelled(void)
+{
+    return gp_enabled();
 }
 
 int mcpx_apu_gp_running(void)

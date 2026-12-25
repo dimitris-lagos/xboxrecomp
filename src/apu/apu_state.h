@@ -609,6 +609,11 @@ unsigned mcpx_apu_dsp_slots_take(void);
 void mcpx_apu_dsp_ack_poll(MCPXAPUState *d);
 void mcpx_apu_dsp_gprst_write(uint32_t val);
 int64_t mcpx_apu_dsp_gprst(void);
+/* GPRST as the frame thread last read it (bits 0-3) and, from bit 4 up, how
+ * often the GP left reset. */
+uint32_t mcpx_apu_dsp_gp_reset_state(void);
+/* The boot ROM's load of the GP's program from scratch into P memory. */
+void mcpx_apu_dsp_gp_boot(MCPXAPUState *d);
 
 /* Monitor (host output): call after each 32-sample frame; on the last frame
  * of an EP period it adds the software mixer and test tone to frame_buf and

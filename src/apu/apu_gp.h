@@ -12,6 +12,8 @@
 int mcpx_apu_gp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME],
                       float out[2][NUM_SAMPLES_PER_FRAME]);
 
+/* 1 when the GP is modelled here (RECOMP_APU_GP=1 and not bypassed). */
+int mcpx_apu_gp_modelled(void);
 /* The GP program runs: it answers the loader's commands itself. */
 int mcpx_apu_gp_running(void);
 /* 1 when the modelled GP owns its doorbell: its program is loaded, whether or
@@ -34,7 +36,9 @@ void mcpx_apu_gp_set_bypass(int on);
 #define mcpx_apu_gp_set_bypass(on) ((void)(on))
 static inline int mcpx_apu_gp_frame_stub(void) { return 0; }
 #define mcpx_apu_gp_frame(d, bins, out) ((void)(d), (void)(bins), (void)(out), mcpx_apu_gp_frame_stub())
+#define mcpx_apu_gp_modelled() 0
 #define mcpx_apu_gp_running() 0
+#define mcpx_apu_gp_released() 0
 #define mcpx_apu_gp_submit(d, bins) ((void)(d), (void)(bins), mcpx_apu_gp_frame_stub())
 #define mcpx_apu_gp_collect(out) ((void)(out), mcpx_apu_gp_frame_stub())
 #endif
