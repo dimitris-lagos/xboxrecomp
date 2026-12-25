@@ -2400,17 +2400,20 @@ static float    s_zdiag_min, s_zdiag_max;
 static uint32_t s_last_va, s_last_w, s_last_h;
 
 /* `src` stretched (filtered) over the rectangle of `dst`; leaves the
- * pipeline for the next draw to set again, as every draw does. */
+ * pipeline for the next draw to set again, as every draw does. Returns 0
+ * when there is nothing to draw with. */
 static int s_blit_depth;            /* blit(): the source is a depth buffer (ps_blitz) */
+static uint32_t s_blits;
 
-static void blit(ID3D11ShaderResourceView *src, ID3D11RenderTargetView *dst,
+static int blit(ID3D11ShaderResourceView *src, ID3D11RenderTargetView *dst,
                  float x, float y, float w, float h)
 {
     D3D11_VIEWPORT vp;
     ID3D11ShaderResourceView *none = NULL;
 
     if (!s_vs_blit || !s_ps_blit || !src || !dst)
-        return;
+        return 0;
+    s_blits++;
     s_same_ok = 0;
     vp.TopLeftX = x; vp.TopLeftY = y; vp.Width = w; vp.Height = h;
     vp.MinDepth = 0.0f; vp.MaxDepth = 1.0f;
@@ -2427,6 +2430,7 @@ static void blit(ID3D11ShaderResourceView *src, ID3D11RenderTargetView *dst,
     ID3D11DeviceContext_PSSetSamplers(s_ctx, 0, 1, &s_smp_linear);
     ID3D11DeviceContext_Draw(s_ctx, 3, 0);
     ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 1, &none);
+    return 1;
 }
 
 /* The last PAST_FRAMES presented frames, kept on the GPU at PAST_W x PAST_H
@@ -2549,8 +2553,8 @@ static void mid_take(void)
 
 /* Guest pixels (w x h, 0xAARRGGBB, `pitch` bytes a row) into `dst`, which
  * is dw x dh: directly when the sizes agree, else through a scratch texture
- * of the guest's size and a blit. */
-static void upload_scaled(const void *px, uint32_t pitch, uint32_t w, uint32_t h,
+ * of the guest's size and a blit. Returns 0 when that failed. */
+static int upload_scaled(const void *px, uint32_t pitch, uint32_t w, uint32_t h,
                           ID3D11Resource *dst_res, UINT dst_sub, ID3D11RenderTargetView *dst,
                           uint32_t dw, uint32_t dh)
 {
@@ -2563,7 +2567,7 @@ static void upload_scaled(const void *px, uint32_t pitch, uint32_t w, uint32_t h
         box.left = 0; box.top = 0; box.front = 0;
         box.right = w; box.bottom = h; box.back = 1;
         ID3D11DeviceContext_UpdateSubresource(s_ctx, dst_res, dst_sub, &box, px, pitch, 0);
-        return;
+        return 1;
     }
     if (!up || uw != w || uh != h) {
         D3D11_TEXTURE2D_DESC td;
@@ -2576,11 +2580,11 @@ static void upload_scaled(const void *px, uint32_t pitch, uint32_t w, uint32_t h
         td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
         if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &up))
             || FAILED(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)up, NULL, &up_srv)))
-            return;
+            return 0;
         uw = w; uh = h;
     }
     ID3D11DeviceContext_UpdateSubresource(s_ctx, (ID3D11Resource *)up, 0, NULL, px, pitch, 0);
-    blit(up_srv, dst, 0.0f, 0.0f, (float)dw, (float)dh);
+    return blit(up_srv, dst, 0.0f, 0.0f, (float)dw, (float)dh);
 }
 
 static void target_release(Target *t)
@@ -4019,15 +4023,50 @@ typedef struct {
     uint64_t sig;
     ID3D11Texture2D *tex;
     ID3D11ShaderResourceView *srv;
+    ID3D11RenderTargetView *rtv[6]; /* a face to draw into, made when needed */
+    uint32_t pin;                   /* the draw that reads it: s_cube_pin */
 } CubeEntry;
 
 static CubeEntry s_cube[MAX_CUBES];
+static uint32_t s_cube_pin;         /* the draw cubes_ready() works for */
+#define CUBE_UNREAD 0x9E3779B9u     /* CubeEntry.hash, never a real one: decode */
 
+static void cube_release(CubeEntry *e)
+{
+    int f;
+
+    for (f = 0; f < 6; f++)
+        if (e->rtv[f]) ID3D11RenderTargetView_Release(e->rtv[f]);
+    if (e->srv) ID3D11ShaderResourceView_Release(e->srv);
+    if (e->tex) ID3D11Texture2D_Release(e->tex);
+    memset(e, 0, sizeof *e);
+}
+
+/* Face `f` as a render target; NULL when it cannot be one (a cube of the
+ * guest's size has no such use: cube_get). */
+static ID3D11RenderTargetView *cube_face_rtv(CubeEntry *e, uint32_t f)
+{
+    if (!e->rtv[f]) {
+        D3D11_RENDER_TARGET_VIEW_DESC rd;
+        ZeroMemory(&rd, sizeof rd);
+        rd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
+        rd.Texture2DArray.FirstArraySlice = f;
+        rd.Texture2DArray.ArraySize = 1;
+        if (FAILED(ID3D11Device_CreateRenderTargetView(s_dev, (ID3D11Resource *)e->tex,
+                                                       &rd, &e->rtv[f])))
+            e->rtv[f] = NULL;
+    }
+    return e->rtv[f];
+}
+
+/* May draw (blit): only cubes_ready() calls it. */
 static ID3D11ShaderResourceView *cube_get(const Nv2aGpuTexture *t)
 {
     CubeEntry *e = NULL;
     uint32_t stride, f, h;
-    int i, j;
+    const uint32_t n = px_len(t->width);
+    int i, j, filled = 1;
 
     if (!t->valid || !t->cube || !t->width || t->width != t->height || t->width > 2048)
         return NULL;
@@ -4039,23 +4078,23 @@ static ID3D11ShaderResourceView *cube_get(const Nv2aGpuTexture *t)
         }
     if (e && e->checked == s_frame) {
         e->last_used = s_frame;
+        e->pin = s_cube_pin;
         return e->srv;
     }
     if (!e) {
         D3D11_TEXTURE2D_DESC td;
         D3D11_SHADER_RESOURCE_VIEW_DESC vd;
-        e = &s_cube[0];
+        /* The one unused for longest, but none of the draw's other stages. */
         for (i = 0; i < MAX_CUBES; i++) {
             if (!s_cube[i].srv) { e = &s_cube[i]; break; }
-            if (s_cube[i].last_used < e->last_used) e = &s_cube[i];
+            if (s_cube[i].pin != s_cube_pin && (!e || s_cube[i].last_used < e->last_used))
+                e = &s_cube[i];
         }
-        if (e->srv) ID3D11ShaderResourceView_Release(e->srv);
-        if (e->tex) ID3D11Texture2D_Release(e->tex);
-        memset(e, 0, sizeof *e);
+        cube_release(e);
         ZeroMemory(&td, sizeof td);
         /* Faces the title renders come from targets at the internal
-         * resolution: the cube is that size too. */
-        td.Width = td.Height = px_len(t->width); td.MipLevels = 1; td.ArraySize = 6;
+         * resolution: the cube is that size too, on the finer axis. */
+        td.Width = td.Height = n; td.MipLevels = 1; td.ArraySize = 6;
         td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1;
         td.Usage = D3D11_USAGE_DEFAULT;
         td.BindFlags = D3D11_BIND_SHADER_RESOURCE | (s_scale != 1.0f ? D3D11_BIND_RENDER_TARGET : 0);
@@ -4073,8 +4112,9 @@ static ID3D11ShaderResourceView *cube_get(const Nv2aGpuTexture *t)
         }
         e->offset = t->offset; e->color = t->color; e->width = t->width;
         e->pitch = t->pitch; e->palette = t->palette;
-        e->hash = 0x9E3779B9u;                      /* never a real hash: decode */
+        e->hash = CUBE_UNREAD;
     }
+    e->pin = s_cube_pin;
     stride = nv2a_gpu_texture_face_stride(t);
     {
         const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
@@ -4110,34 +4150,35 @@ static ID3D11ShaderResourceView *cube_get(const Nv2aGpuTexture *t)
             }
         if (g) {
             ((Target *)g)->unread = 0;       /* STATS: the face is read here */
+            /* A target's axes have a scale each (scale_init), a cube's faces
+             * are square: at 16:9 a copy left their last quarter unwritten. */
+            if (g->pw != n || g->ph != n) {
+                if (!g->srv && FAILED(ID3D11Device_CreateShaderResourceView(s_dev,
+                                          (ID3D11Resource *)g->tex, NULL, &((Target *)g)->srv)))
+                    ((Target *)g)->srv = NULL;
+                filled &= blit(g->srv, cube_face_rtv(e, f), 0.0f, 0.0f, (float)n, (float)n);
+                continue;
+            }
             ID3D11DeviceContext_CopySubresourceRegion(s_ctx, (ID3D11Resource *)e->tex, f, 0, 0, 0,
                                                       (ID3D11Resource *)g->tex, 0, NULL);
         } else if (h != e->hash) {
             double q0 = qpc_ms();
             int ok = nv2a_gpu_decode_texture_face(t, f, s_texels);
             s_st.t_decode += qpc_ms() - q0;
-            if (ok) {
-                ID3D11RenderTargetView *rtv = NULL;
-                uint32_t n = px_len(t->width);
-                if (n != t->width) {
-                    D3D11_RENDER_TARGET_VIEW_DESC rd;
-                    ZeroMemory(&rd, sizeof rd);
-                    rd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-                    rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
-                    rd.Texture2DArray.FirstArraySlice = f;
-                    rd.Texture2DArray.ArraySize = 1;
-                    if (FAILED(ID3D11Device_CreateRenderTargetView(s_dev, (ID3D11Resource *)e->tex,
-                                                                   &rd, &rtv)))
-                        continue;
-                }
-                upload_scaled(s_texels, t->width * 4, t->width, t->width,
-                              (ID3D11Resource *)e->tex, f, rtv, n, n);
-                if (rtv) ID3D11RenderTargetView_Release(rtv);
-            }
+            if (ok)
+                filled &= upload_scaled(s_texels, t->width * 4, t->width, t->width,
+                                        (ID3D11Resource *)e->tex, f,
+                                        n != t->width ? cube_face_rtv(e, f) : NULL, n, n);
         }
     }
+    e->last_used = s_frame;
+    if (!filled) {                  /* a face is missing: all of it again for the next draw */
+        e->hash = CUBE_UNREAD;
+        e->watched = 0;
+        return NULL;
+    }
     e->hash = h;
-    e->checked = e->last_used = s_frame;
+    e->checked = s_frame;
     return e->srv;
 }
 
@@ -5124,6 +5165,39 @@ static int rc_cube_stage(const Nv2aGpuDraw *d, int st)
     return d->tex[st].cube && ((d->combiner->stage_program >> (st * 5)) & 0x1F) == 3;
 }
 
+/* The cube maps the draw's combiners read, by stage, filled for this frame.
+ * Filling one may draw into its faces, which takes the targets, shaders and
+ * viewport: rc_setup() comes after the draw has set its own and only binds
+ * what is here. Returns 1 when that happened and the draw has to set its
+ * targets and state again. */
+static ID3D11ShaderResourceView *s_cube_srv[4];
+
+static int cubes_ready(const Nv2aGpuDraw *d)
+{
+    const uint32_t blits = s_blits;
+    int st;
+
+    memset(s_cube_srv, 0, sizeof s_cube_srv);
+    if (!rc_runs(d))
+        return 0;
+    s_cube_pin++;
+    for (st = 0; st < 4; st++)
+        if (d->tex[st].valid && rc_cube_stage(d, st))
+            s_cube_srv[st] = cube_get(&d->tex[st]);
+    return s_blits != blits;
+}
+
+/* The draw is left out after all: its cube maps are filled again for the next
+ * one, which may come after the title has drawn more of their faces. */
+static void cubes_unread(void)
+{
+    int i;
+
+    for (i = 0; i < MAX_CUBES; i++)
+        if (s_cube[i].pin == s_cube_pin)
+            s_cube[i].checked = 0;
+}
+
 /* Register combiners (phase B): when the title has programmed them, the
  * pixel shader ps_rc runs them from the raw registers, with texture stages
  * 0-3 bound as the stage program selects them. Stage 0 comes in already
@@ -5197,7 +5271,7 @@ static int rc_setup(const Nv2aGpuDraw *d, const Target *c, ID3D11ShaderResourceV
             continue;
         if (rc_cube_stage(d, st)) {
             /* A cube lookup: the TextureCube in slot 4 + st, flagged in ts.z. */
-            if ((s = cube_get(t)) != NULL) {
+            if ((s = s_cube_srv[st]) != NULL) {      /* cubes_ready */
                 srvs[4 + st] = s; smps[st] = sampler_for(t, 0);
                 r.ts[st][0] = r.ts[st][1] = r.ts[st][2] = 1.0f;
                 /* A face copied from a target has the alpha the title drew.
@@ -6148,6 +6222,10 @@ static void be_draw_body(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     }
 
     PROF(PROF_DIAG);
+    /* Not before here: a cube map is filled once a frame, and a draw that is
+     * left out must not do it before the title has drawn all its faces. */
+    if (cubes_ready(d) && (!bind_targets(s, &c, &dt) || !draw_state(d->state, s)))
+        return;
     memset(&pc, 0, sizeof pc);
     /* Only screen-sized linear surfaces can be the back buffer: a title also
      * renders reflections and shadow maps (swizzled or small) after its HUD,
@@ -6226,8 +6304,10 @@ static void be_draw_body(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
             drec_box(s_drec_cur, d, 0, 0);
         s_drec_cur = NULL;
     }
-    if (s_rc_pending)
+    if (s_rc_pending) {
+        cubes_unread();
         return;                 /* its combiner program is being compiled */
+    }
     PROF(PROF_RC);
     if (s_draw_indexed)
         ID3D11DeviceContext_DrawIndexed(s_ctx, nidx, s_ib_at / 4u, 0);  /* see be_draw_same */
@@ -8205,11 +8285,8 @@ void nv2a_d3d11_shutdown(void)
     }
     memset(s_tex, 0, sizeof s_tex);
     s_tex_index_stale = 1;
-    for (i = 0; i < MAX_CUBES; i++) {
-        if (s_cube[i].srv) ID3D11ShaderResourceView_Release(s_cube[i].srv);
-        if (s_cube[i].tex) ID3D11Texture2D_Release(s_cube[i].tex);
-    }
-    memset(s_cube, 0, sizeof s_cube);
+    for (i = 0; i < MAX_CUBES; i++)
+        cube_release(&s_cube[i]);
     vs_worker_stop();
     for (i = 0; i < s_nprog; i++)
         if (s_prog[i].vs) ID3D11VertexShader_Release(s_prog[i].vs);

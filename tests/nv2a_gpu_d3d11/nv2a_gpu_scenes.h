@@ -485,6 +485,10 @@ static uint32_t texgen_untextured(const uint32_t *px)
 #define CUBE_VA 0x70000u
 static const uint32_t s_cube_face[6] = { 0xFFC02020u, 0xFF20C020u, 0xFF2020C0u,
                                          0xFFC0C020u, 0xFFC020C0u, 0xFF20C0C0u };
+#define CUBE_CROWD 32u                  /* the cube maps a back end may keep */
+#define CUBE_CROWD_VA 0x80000u
+static int s_cube_out;                  /* its faces one on, the draw clipped away */
+static int s_cube_crowd;                /* after 32 others, and with a white one in the next stage */
 static void cube_draw(uint32_t stage, uint32_t format)
 {
     static const float N[4][3] = { { 1, 0, 0 }, { -1, 0, 0 }, { 0, 1, 0 }, { 0, 0, -1 } };
@@ -502,7 +506,7 @@ static void cube_draw(uint32_t stage, uint32_t format)
         m(0x020C, 32u | (PITCH << 16));
         for (f = 0; f < 6; f++) {
             m(0x0210, at + 256 * f);
-            clear(s_cube_face[f] & 0x00FFFFFFu, 0xF0);
+            clear(s_cube_face[(f + (uint32_t)s_cube_out) % 6] & 0x00FFFFFFu, 0xF0);
         }
         surface_setup();
     } else {
@@ -539,7 +543,38 @@ static void cube_draw(uint32_t stage, uint32_t format)
                 putf(VTX_VA + 0x2000 + 12 * (4 * q + i) + 4 * k, N[q][k]);
     }
     arrays(1, 0);
+    if (s_cube_out) {
+        m(0x02B4, 0);                            /* WINDOW_CLIP: all of it off the surface */
+        m(0x02C0, W | W << 16);
+        m(0x02E0, 0 | (H - 1) << 16);
+    }
+    if (s_cube_crowd) {
+        memset(s_mem + CUBE_CROWD_VA, 0xFF, (CUBE_CROWD + 1) * 0x600);
+        for (k = 0; k < CUBE_CROWD; k++) {
+            m(tex, CUBE_CROWD_VA + 0x600 * k);
+            draw(8, 0, 16);
+        }
+        m(tex, at);
+        m(tex + 0x40, CUBE_CROWD_VA + 0x600 * k);
+        m(tex + 0x44, (0x06u << 8) | (1u << 16) | (3u << 20) | (3u << 24) | (2u << 4) | 8u | 4u);
+        m(tex + 0x48, 3u | (3u << 8) | (3u << 16));
+        m(tex + 0x4C, 0x40000000u);
+        m(tex + 0x54, (1u << 16) | (1u << 24));
+        for (i = 0; i < 3; i++)
+            m(gen + 16 + 4 * i, 0x8511);
+        m(0x1E70, (3u | 3u << 5) << (5 * stage));
+        m(0x0AC0, (8 + stage) << 24 | (9 + stage) << 16);    /* rgb: the two multiplied */
+    }
     draw(8, 0, 16);
+    if (s_cube_out) {
+        m(0x02C0, (W - 1) << 16);
+    }
+    if (s_cube_crowd) {
+        for (i = 0; i < 3; i++)
+            m(gen + 16 + 4 * i, 0);
+        m(tex + 0x4C, 0);
+        m(tex + 0x40, 0);
+    }
     for (i = 0; i < 3; i++)
         m(gen + 4 * i, 0);
     m(0x0300, 0);
@@ -567,6 +602,26 @@ static void scene_cube_stage0(void)       { cube_draw(0, 0); }
 static void scene_cube_target_x8(void)    { cube_draw(0, 0x07); }
 static void scene_cube_target_x8_1(void)  { cube_draw(1, 0x07); }
 static void scene_cube_target_a8(void)    { cube_draw(0, 0x06); }
+
+/* A draw that is left out reads the cube map before the title has drawn its
+ * faces to the end; the next one, in the same frame, has to see them. */
+static void scene_cube_after_dropped(void)
+{
+    m(0x0130, 0);                                /* FLIP_STALL: a new frame */
+    s_cube_out = 1;
+    cube_draw(0, 0x07);
+    s_cube_out = 0;
+    cube_draw(0, 0x07);
+}
+
+/* Two cube maps not seen this frame, when as many as a back end keeps were. */
+static void scene_cube_crowd(void)
+{
+    m(0x0130, 0);
+    s_cube_crowd = 1;
+    cube_draw(0, 0x07);
+    s_cube_crowd = 0;
+}
 static void scene_texgen_sphere(void)     { texgen_draw(0x2402, 0x2402, 0, 0, 0); }
 static void scene_texgen_normal(void)     { texgen_draw(0x8511, 0x8511, 1, 0, 0); }
 static void scene_texgen_reflection(void) { texgen_draw(0x8512, 0x8512, 1, 0, 0); }

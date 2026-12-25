@@ -216,7 +216,39 @@ static void pack_levels(void)
     }
 }
 
-int main(void)
+/* At 16:9 a target is scaled more in width than in height, a cube's faces are
+ * square: the drawn faces fill theirs whole. The quads read the middle of a
+ * face, half of it from the lines a copy left unwritten. */
+static int cube_wide(void)
+{
+    _putenv("RECOMP_RESOLUTION=1280x480");
+    _putenv("RECOMP_WIDESCREEN=1");
+    if (!nv2a_d3d11_init(1)) {
+        printf("FAIL: no WARP device\n");
+        return 1;
+    }
+    combiner_program_wait(scene_cube_target_x8, 16 * W + 16, 0xFFC02020u);
+    printf("RESULT cube-target-x8 at 16:9: %u quads wrong\n", cube_wrong(s_gpu, 1));
+    CHECK(cube_wrong(s_gpu, 1) == 0);
+    combiner_program_wait(scene_cube_stage0, 16 * W + 16, 0xFFC02020u);
+    printf("RESULT cube-stage0 at 16:9: %u quads wrong\n", cube_wrong(s_gpu, 1));
+    CHECK(cube_wrong(s_gpu, 1) == 0);
+    /* The frame before drew this cube already; what is looked at is the one draw. */
+    scene_cube_after_dropped();
+    CHECK(nv2a_d3d11_read_surface(SURF_VA, 0, 0, W, H, s_gpu));
+    printf("RESULT cube-after-dropped at 16:9: %u quads wrong\n", cube_wrong(s_gpu, 1));
+    CHECK(cube_wrong(s_gpu, 1) == 0);
+    combiner_program_wait(scene_cube_crowd, 16 * W + 16, 0xFFC02020u);
+    scene_cube_crowd();
+    CHECK(nv2a_d3d11_read_surface(SURF_VA, 0, 0, W, H, s_gpu));
+    printf("RESULT cube-crowd at 16:9: %u quads wrong\n", cube_wrong(s_gpu, 1));
+    CHECK(cube_wrong(s_gpu, 1) == 0);
+    nv2a_gpu_backend_register(NULL);
+    nv2a_d3d11_shutdown();
+    return s_fail;
+}
+
+int main(int argc, char **argv)
 {
     g_xbox_mem_offset = xbox_GetMemoryOffset();
     uint32_t draws, dropped, programs;
@@ -224,6 +256,8 @@ int main(void)
     const char *lod = getenv("RECOMP_NV2A_D3D11_TITLE_LOD");
     const int title_lod = lod && atoi(lod) > 0;
 
+    if (argc > 1 && !strcmp(argv[1], "wide"))
+        return cube_wide();
     if (title_lod)
         pack_write();
     if (!nv2a_d3d11_init(1)) {
@@ -496,6 +530,11 @@ int main(void)
     CHECK(cube_wrong(s_cpu, 1) == 0 && cube_wrong(s_gpu, 1) == 0);
     combiner_program_wait(scene_cube_target_x8_1, 16 * W + 16, 0xFFC02020u);
     run("cube-target-x8-stage1", scene_cube_target_x8_1, 4, 0.0);
+    CHECK(cube_wrong(s_cpu, 1) == 0 && cube_wrong(s_gpu, 1) == 0);
+    run("cube-after-dropped", scene_cube_after_dropped, 4, 0.0);
+    CHECK(cube_wrong(s_cpu, 1) == 0 && cube_wrong(s_gpu, 1) == 0);
+    combiner_program_wait(scene_cube_crowd, 16 * W + 16, 0xFFC02020u);
+    run("cube-crowd", scene_cube_crowd, 4, 0.0);
     CHECK(cube_wrong(s_cpu, 1) == 0 && cube_wrong(s_gpu, 1) == 0);
     cube_left_out();
 
