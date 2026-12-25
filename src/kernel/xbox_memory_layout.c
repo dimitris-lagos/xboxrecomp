@@ -2205,6 +2205,7 @@ static void nv2a_exec_kicked(void);
 
 static uint32_t s_pfb_copy[1024];
 static void *s_pfb_veh;
+static uintptr_t s_pfb_base;        /* the page, trapped or not */
 static SRWLOCK s_pfb_lock = SRWLOCK_INIT;
 static HANDLE s_pfb_released;       /* manual reset: set while no flush is held */
 static int s_pfb_flip_held;         /* under s_pfb_lock */
@@ -2254,19 +2255,22 @@ static void pfb_trap_disarm_locked(void)
 
 static LONG CALLBACK pfb_veh(PEXCEPTION_POINTERS ep)
 {
-    char *page = (char *)s_pfb_page;
+    ULONG_PTR access;               /* 0 a read, 1 a write, 8 a jump there */
     uintptr_t fault;
     uint32_t off;
     int ok;
 
-    if (!page || ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION)
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION)
         return EXCEPTION_CONTINUE_SEARCH;
+    /* Not whether the trap is on: another thread may have disarmed it since
+     * this access faulted, and the fault is still the trap's. */
+    access = ep->ExceptionRecord->ExceptionInformation[0];
     fault = (uintptr_t)ep->ExceptionRecord->ExceptionInformation[1];
-    if (fault < (uintptr_t)page || fault >= (uintptr_t)page + 0x1000)
+    if (access > 1 || fault < s_pfb_base || fault >= s_pfb_base + 0x1000)
         return EXCEPTION_CONTINUE_SEARCH;
-    off = (uint32_t)(fault - (uintptr_t)page);
+    off = (uint32_t)(fault - s_pfb_base);
     InterlockedIncrement(&s_pfb_faults);
-    if (ep->ExceptionRecord->ExceptionInformation[0] == 0
+    if (access == 0
             && off / 4u == PFB_FLUSH_WORD
             && (((volatile uint32_t *)s_pfb_copy)[PFB_FLUSH_WORD] & PFB_FLUSH_BIT))
         WaitForSingleObject(s_pfb_released, PFB_HELD_READ_WAIT_MS);
@@ -2290,8 +2294,8 @@ static LONG CALLBACK pfb_veh(PEXCEPTION_POINTERS ep)
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 
-/* The executor's hold state, every pass: the end of a hold completes the
- * flush it kept. */
+/* The flip hold's state, when it may have changed: the end of a hold completes
+ * the flush it kept. */
 static void pfb_trap_hold(int held)
 {
     if (!s_pfb_page || held == s_pfb_flip_held)
@@ -2320,6 +2324,7 @@ static int pfb_trap_arm(void)
     memcpy(s_pfb_copy, page, sizeof s_pfb_copy);
     s_pfb_copy[PFB_FLUSH_WORD] &= ~PFB_FLUSH_BIT;
     s_pfb_flip_held = 0;
+    s_pfb_base = (uintptr_t)page;
     if (!s_pfb_veh && !(s_pfb_veh = AddVectoredExceptionHandler(1, pfb_veh)))
         return 0;
     s_pfb_page = page;
@@ -2501,6 +2506,18 @@ static void nv2a_exec_idle(volatile uint32_t *regs, int worked, int held)
         s_ei_spin_max_ns = (LONG64)dt;
 }
 
+/* The flip hold as it is now, told to whichever answers the title's flush: the
+ * trap or the kick-ack thread. */
+static int nv2a_flip_hold_tell(void)
+{
+    extern int nv2a_pb_exec_flip_poll(void);
+    int held = nv2a_pb_exec_flip_poll();
+
+    InterlockedExchange(&g_nv2a_flip_held, held);
+    pfb_trap_hold(held);
+    return held;
+}
+
 static DWORD WINAPI nv2a_ack_thread(LPVOID param)
 {
     host_thread_name(GetCurrentThread(), L"nv2a-exec");
@@ -2518,10 +2535,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
          * D3D present kicks off right after its stall, so the stall ends
          * its segment and the two are the same; a segment carrying two
          * flips paces only the last. */
-        extern int nv2a_pb_exec_flip_poll(void);
-        int flip_held = nv2a_pb_exec_flip_poll();
-        InterlockedExchange(&g_nv2a_flip_held, flip_held);
-        pfb_trap_hold(flip_held);
+        int flip_held = nv2a_flip_hold_tell();
         nv2a_ack_busy_bits(flip_held);
         for (size_t i = 0; i < sizeof(NV2A_IDLE) / sizeof(NV2A_IDLE[0]); i++) {
             volatile uint32_t *r =
@@ -2658,6 +2672,9 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                 QueryPerformanceFrequency(&busyf);
                 g_nv2a_pb_busy_ms += (double)(busy1.QuadPart - busy0.QuadPart) * 1000.0
                                      / (double)busyf.QuadPart;
+                /* A flip this walk held has to be known before the title sees
+                 * GET move and kicks off again. */
+                nv2a_flip_hold_tell();
                 /* Consumed, now that it has actually been executed. */
                 {
                     volatile uint32_t *get =
