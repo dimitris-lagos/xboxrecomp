@@ -270,10 +270,13 @@ static void add_output(Ctx *c, Dst *d, int *nd, uint32_t oaddr, uint32_t mask)
         add_dst(d, nd, RT_TEMP, (uint32_t)c->wmap[12], mask);
     else if (oaddr == 3 || oaddr == 4)
         add_dst(d, nd, RT_ATTROUT, oaddr - 3, mask);
-    else if (oaddr == 5 && (mask & 1))
+    else if (oaddr == 5 && (mask & 1)) {
         /* oFog.x; Direct3D 9 refuses a vs_1_1 shader that writes less than
          * the whole of oFog, of which it reads x */
         add_dst(d, nd, RT_RASTOUT, 1, c->flags & NV2A_VS11_GL_DEPTH ? 1 : 0xF);
+        if (c->flags & NV2A_VS11_PS2X)
+            add_dst(d, nd, RT_TEXCRDOUT, 4, 1);
+    }
     else if (oaddr == 9 && c->s_tex >= 0)
         add_dst(d, nd, RT_TEMP, (uint32_t)c->wmap[13], mask);
     else if (oaddr >= 9 && oaddr <= 12)
@@ -512,7 +515,7 @@ uint32_t nv2a_vs11_translate_ex(const uint32_t (*program)[4], uint32_t slots,
 {
     Ctx c;
     uint32_t s, end = 0, h = 2166136261u, used_temps = 0, writes_t0 = 0;
-    uint32_t rel_lo = 192, rel_hi = 0, nused = 0;
+    uint32_t rel_lo = 192, rel_hi = 0, nused = 0, owr[13] = { 0 };
     uint8_t used_order[192];
     int i, found = 0;
 
@@ -566,6 +569,8 @@ uint32_t nv2a_vs11_translate_ex(const uint32_t (*program)[4], uint32_t slots,
                 }
                 if (field(ins, 3, 3, 8) == 9)
                     writes_t0 = 1;
+                if (field(ins, 3, 3, 8) < 13 && (field(ins, 3, 2, 1) ? ilu : mac))
+                    owr[field(ins, 3, 3, 8)] |= d3d_mask(field(ins, 3, 12, 4));
             }
         }
         if (field(ins, 3, 0, 1)) {
@@ -784,6 +789,26 @@ uint32_t nv2a_vs11_translate_ex(const uint32_t (*program)[4], uint32_t slots,
             Src one;
             one.type = RT_CONST; one.num = info->c_tex; one.swz = swz_rep(3); one.neg = 0;
             instr(&c, OP_MOV, &d, &one, 1);
+        }
+        if (flags & NV2A_VS11_PS2X) {
+            /* the outputs' initial (0, 0, 0, 1), where the program leaves any
+             * of it: oD0, oD1, oT1-oT3 (oT0 when it writes none of it) and
+             * the fog distance in oT4 */
+            static const uint8_t from[] = { 3, 4, 9, 10, 11, 12, 5 };
+            uint32_t k;
+            for (k = 0; k < sizeof from; k++) {
+                Dst d;
+                Src one;
+                if (owr[from[k]] == 0xF || (from[k] == 9 && writes_t0))
+                    continue;
+                d.type = from[k] < 5 ? RT_ATTROUT : RT_TEXCRDOUT;
+                d.num = from[k] < 5 ? from[k] - 3u : from[k] == 5 ? 4u : from[k] - 9u;
+                d.mask = 7;
+                instr(&c, OP_MOV, &d, &zero, 1);
+                d.mask = 8;
+                one.type = RT_CONST; one.num = info->c_tex; one.swz = swz_rep(3); one.neg = 0;
+                instr(&c, OP_MOV, &d, &one, 1);
+            }
         }
     }
     for (s = start; s <= end && !info->fail; s++) {

@@ -38,12 +38,12 @@ if(WIN32)
                                        nv2a_backend_absent.c tex_pack.c launcher_win32.c
                                        launcher_pad_win32.c perf_overlay.cpp)
     if(XBOXRECOMP_NV2A_D3D9)
-        target_sources(xbox_video PRIVATE nv2a_d3d9.c nv2a_d3d9_ps11.c)
+        target_sources(xbox_video PRIVATE nv2a_d3d9.c nv2a_d3d9_ps11.c nv2a_d3d9_ps2x.c)
         target_compile_definitions(xbox_video PRIVATE XBOXRECOMP_NV2A_D3D9=1)
         target_link_libraries(xbox_video PUBLIC d3d9)
     endif()
     if(XBOXRECOMP_NV2A_GL)
-        target_sources(xbox_video PRIVATE nv2a_gl.c nv2a_gl_rcfp.c nv2a_gl_nvemu.c)
+        target_sources(xbox_video PRIVATE nv2a_gl.c nv2a_gl_nvemu.c)
         target_compile_definitions(xbox_video PRIVATE XBOXRECOMP_NV2A_GL=1)
         target_link_libraries(xbox_video PUBLIC opengl32)
     endif()
@@ -84,9 +84,10 @@ if(WIN32)
         target_compile_definitions(xbox_video PRIVATE XBOXRECOMP_NV2A_VK=1)
     endif()
     if(XBOXRECOMP_NV2A_D3D9 OR XBOXRECOMP_NV2A_GL)
-        # The vertex paths both of them draw with.
+        # The vertex paths both of them draw with, and the constants their
+        # combiner shaders share (nv2a_gl_rcfp.c).
         target_sources(xbox_video PRIVATE nv2a_d3d9_verts.c nv2a_d3d9_vs11.c
-                                           nv2a_ffp_vsh.c)
+                                           nv2a_ffp_vsh.c nv2a_gl_rcfp.c)
     endif()
     target_include_directories(xbox_video PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../kernel)
     target_link_libraries(xbox_video PUBLIC mfplat mfreadwrite mfuuid mf ole32

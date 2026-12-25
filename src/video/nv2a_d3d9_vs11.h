@@ -71,6 +71,11 @@ uint32_t nv2a_vs11_translate(const uint32_t (*program)[4], uint32_t slots,
  *   oPos.z = w - 2 n + 2 n b / max(w, n)
  * from c[c_conv].z = -2 n, c[c_conv].w = 2 n b, c[c_conv + 1].z = n. */
 #define NV2A_VS11_GL_WDEPTH 2u
+/* NV2A_VS11_PS2X: for a pixel shader of nv2a_d3d9_ps2x.h. oT4.x carries what
+ * the program writes to oFog (0 when it does not), and the colours and
+ * texture coordinates it leaves out, whole or in part, start as the NV2A's
+ * (0, 0, 0, 1). Needs c[c_conv + 1].zw = (0, 0) and c[c_tex].w = 1. */
+#define NV2A_VS11_PS2X 4u
 uint32_t nv2a_vs11_translate_ex(const uint32_t (*program)[4], uint32_t slots,
                                 uint32_t start, uint32_t *tok, uint32_t cap,
                                 Nv2aVs11Info *info, uint32_t flags);

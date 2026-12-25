@@ -44,6 +44,7 @@
 void nv2a_d3d9_set_vs_enabled(int on);   /* nv2a_d3d9.c test hook */
 int nv2a_d3d9_ps_selftest(int n, uint32_t seed, int verbose, int tol, int *untranslated,
                           int *refused);
+int nv2a_d3d9_ps2x_selftest(int n, uint32_t seed, int verbose, int tol, int *refused);
 
 /* Store `v` in bits lo .. lo+width-1 of dword dw of an NV2A instruction. */
 static void set_field(uint32_t *ins, int dw, int lo, int width, uint32_t v)
@@ -110,14 +111,28 @@ int nv2a_gpu_decode_texture(const Nv2aGpuTexture *tex, uint32_t *argb_out)
 
 int nv2a_gpu_decode_texture_face(const Nv2aGpuTexture *tex, uint32_t face, uint32_t *argb_out)
 {
-    (void)tex; (void)face; (void)argb_out;
-    return 0;
+    /* One colour per face, for the cube map checks. */
+    uint32_t i;
+    for (i = 0; i < tex->width * tex->height; i++)
+        argb_out[i] = 0xFF000000u | (face + 1) * 0x201010u;
+    return 1;
+}
+
+/* A8R8G8B8 faces, one behind the other. */
+uint32_t nv2a_gpu_texture_face_stride(const Nv2aGpuTexture *tex)
+{
+    return tex->width * tex->height * 4;
 }
 
 int nv2a_gpu_decode_texture_level(const Nv2aGpuTexture *tex, uint32_t level, uint32_t *argb_out)
 {
-    (void)tex; (void)level; (void)argb_out;
-    return 0;
+    /* One colour per slice, for the volume check. */
+    uint32_t i, n = tex->width * tex->height;
+    if (level || tex->depth < 2)
+        return 0;
+    for (i = 0; i < n * tex->depth; i++)
+        argb_out[i] = i < n ? 0xFF2040C0u : 0xFFFFFFFFu;
+    return 1;
 }
 
 /* ---- Checkerboard fake decoder for the texture test.
@@ -1030,6 +1045,116 @@ int main(int argc, char **argv)
         s_fail |= !ok;
     }
 
+    /* ---- cube maps: a car's reflections --------------------------------- */
+    {
+        /* Each direction reads its own face: what the card drew where a
+         * surface stands for the face, the latest drawing each time, and the
+         * bytes in memory for the rest. Pass 0 has no face drawn, 1 and 2
+         * faces 0 and 3, 3 and 4 all six. Pre-transformed vertices carry two
+         * coordinates, so the Z faces are drawn but not looked at. */
+        static const float dir[4][2] = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } };
+        uint32_t px[64 * 48], pass, f, got;
+        int ok = 1;
+        nv2a_d3d9_set_texture_decoder(NULL);
+        for (pass = 0; pass < 5; pass++) {
+            for (f = 0; f < 6; f++) {
+                if (pass > 2 || (pass && f % 3 == 0)) {
+                    Nv2aGpuSurface a = make_surface(0x00300000 + f * 64, 0, 0, 4, 4);
+                    Nv2aGpuClear c = make_clear(0xF0, 0xFF000000u | pass << 16 | (f + 1) * 0x20u, 0, 0, 4, 4);
+                    b->clear(&a, NULL, &c);
+                }
+            }
+            for (f = 0; f < 4; f++) {
+                static const uint32_t idx[4] = { 0, 1, 2, 3 };
+                static const float verts[12] = { 10,10,0, 50,10,0, 50,40,0, 10,40,0 };
+                uint32_t want = pass > 2 || (pass && f % 3 == 0)
+                                    ? 0xFF000000u | pass << 16 | (f + 1) * 0x20u
+                                    : 0xFF000000u | (f + 1) * 0x201010u;
+                float tc[4][2];
+                Nv2aGpuDraw d;
+                Nv2aGpuSurface s = make_surface(0xA000, 0, 0, 64, 48);
+                Nv2aGpuClear c = make_clear(0xF0, 0xFF000000u, 0, 0, 64, 48);
+                for (i = 0; i < 4; i++)
+                    memcpy(tc[i], dir[f], sizeof tc[i]);
+                memset(&d, 0, sizeof d);
+                d.primitive = 8;
+                d.indices = idx; d.index_count = 4; d.vertex_count = 4;
+                d.attr[0].type = 2; d.attr[0].size = 3; d.attr[0].stride = 12;
+                d.attr[0].data = (const uint8_t *)verts; d.attr[0].span = sizeof verts;
+                d.attr[3].current[0] = d.attr[3].current[1] = 1.0f;
+                d.attr[3].current[2] = d.attr[3].current[3] = 1.0f;
+                d.attr[9].type = 2; d.attr[9].size = 2; d.attr[9].stride = 8;
+                d.attr[9].data = (const uint8_t *)tc; d.attr[9].span = sizeof tc;
+                d.attr[9].current[3] = 1.0f;
+                d.xf.mode = NV2A_GPU_XF_SCREEN;
+                d.xf.color_attr = 3;
+                d.xf.texcoord_attr = 9;
+                d.textured = 1;
+                d.tex[0].valid = 1; d.tex[0].enabled = 1; d.tex[0].normalized = 1;
+                d.tex[0].width = 4; d.tex[0].height = 4; d.tex[0].depth = 1; d.tex[0].color = 0x06;
+                d.tex[0].offset = 0x00300000; d.tex[0].addr_u = 3; d.tex[0].addr_v = 3;
+                d.tex[0].levels = 1; d.tex[0].cube = 1; d.tex[0].format_raw = 4;
+                b->clear(&s, NULL, &c);
+                b->draw(&s, &d);
+                got = nv2a_d3d9_read_surface(0xA000, 0, 0, 64, 48, px) ? 0 : px[25 * 64 + 30];
+                if (got != want) {
+                    printf("cube: pass %u face %u: 0x%08X, expected 0x%08X\n", pass, f, got, want);
+                    ok = 0;
+                }
+            }
+        }
+        printf("%s: cube map: faces from memory and faces the title draws\n", ok ? "PASS" : "FAIL");
+        s_fail |= !ok;
+    }
+
+    /* ---- volumes: the third coordinate's address mode ------------------- */
+    {
+        /* Two slices, filtered, looked up at r = 0 (pre-transformed vertices
+         * carry two coordinates): clamped it is the first slice alone, wrapped
+         * half of it is the last. A title keeps a clean and a damaged picture
+         * of a car this way. */
+        static const uint32_t idx[4] = { 0, 1, 2, 3 };
+        static const float verts[12] = { 10,10,0, 50,10,0, 50,40,0, 10,40,0 };
+        static const float tc[8] = { 0.5f,0.5f, 0.5f,0.5f, 0.5f,0.5f, 0.5f,0.5f };
+        uint32_t px[64 * 48], got[2] = { 0, 0 }, k;
+        nv2a_d3d9_set_texture_decoder(NULL);
+        for (k = 0; k < 2; k++) {
+            Nv2aGpuDraw d;
+            Nv2aGpuSurface s = make_surface(0xA000, 0, 0, 64, 48);
+            Nv2aGpuClear c = make_clear(0xF0, 0xFF000000u, 0, 0, 64, 48);
+            memset(&d, 0, sizeof d);
+            d.primitive = 8;
+            d.indices = idx; d.index_count = 4; d.vertex_count = 4;
+            d.attr[0].type = 2; d.attr[0].size = 3; d.attr[0].stride = 12;
+            d.attr[0].data = (const uint8_t *)verts; d.attr[0].span = sizeof verts;
+            d.attr[3].current[0] = d.attr[3].current[1] = 1.0f;
+            d.attr[3].current[2] = d.attr[3].current[3] = 1.0f;
+            d.attr[9].type = 2; d.attr[9].size = 2; d.attr[9].stride = 8;
+            d.attr[9].data = (const uint8_t *)tc; d.attr[9].span = sizeof tc;
+            d.attr[9].current[3] = 1.0f;
+            d.xf.mode = NV2A_GPU_XF_SCREEN;
+            d.xf.color_attr = 3;
+            d.xf.texcoord_attr = 9;
+            d.textured = 1;
+            d.tex[0].valid = 1; d.tex[0].enabled = 1; d.tex[0].normalized = 1;
+            d.tex[0].width = 4; d.tex[0].height = 4; d.tex[0].depth = 2; d.tex[0].color = 0x06;
+            d.tex[0].offset = 0x00310000; d.tex[0].addr_u = 3; d.tex[0].addr_v = 3;
+            d.tex[0].addr_p = k ? 1 : 3;
+            d.tex[0].filter = 0x02020000;
+            d.tex[0].levels = 1; d.tex[0].format_raw = 8;
+            b->clear(&s, NULL, &c);
+            b->draw(&s, &d);
+            if (!nv2a_d3d9_read_surface(0xA000, 0, 0, 64, 48, px))
+                got[k] = px[25 * 64 + 30];
+        }
+        {
+            int ok = got[0] == 0xFF2040C0u && got[1] != got[0];
+            printf("%s: volume at r = 0: 0x%08X clamped, 0x%08X wrapped\n",
+                   ok ? "PASS" : "FAIL", got[0], got[1]);
+            s_fail |= !ok;
+        }
+    }
+
     /* ---- combiners as ps_1_1 against the CPU evaluator ------------------ */
     {
         int untr = 0, refused = 0, n = 400;
@@ -1039,6 +1164,19 @@ int main(int argc, char **argv)
          * do (MaxPixelShaderValue 1) differs on saturating configurations. */
         printf("INFO: combiners as ps_1_1: %d of %d differ, %d untranslated, %d refused by D3D9\n",
                bad, n, untr, refused);
+    }
+
+    /* ---- combiners as ps_2_x against the CPU evaluator ------------------ */
+    {
+        int refused = 0, n = 600;
+        int bad = nv2a_d3d9_ps2x_selftest(n, 54321u, 12, 3, &refused);
+        if (bad == -2) {
+            printf("SKIP: combiners as ps_2_x: the device has none\n");
+        } else {
+            printf("%s: combiners as ps_2_x: %d of %d differ, %d refused\n",
+                   bad || refused ? "FAIL" : "PASS", bad, n, refused);
+            s_fail |= bad != 0 || refused != 0;
+        }
     }
 
     nv2a_d3d9_shutdown();

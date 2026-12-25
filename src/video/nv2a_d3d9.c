@@ -24,11 +24,15 @@
 #include "nv2a_d3d9_vs11.h"  /* the title's vertex programs as vs_1_1 shaders */
 #include "guest_dirty.h"     /* which guest pages a vertex buffer copy may have missed */
 #include "nv2a_d3d9_ps11.h"  /* the title's register combiners as ps_1_1 shaders */
+#include "nv2a_d3d9_ps2x.h"  /* ... as ps_2_x shaders, on a GPU that has them */
+#include "nv2a_gl_rcfp.h"    /* their constants, shared with the OpenGL back end */
 
 static void d3d9_vs_release_all(void);
 static void d3d9_vb_release_all(void);
 static void d3d9_rings_release(void);
 static void d3d9_ps_release_all(void);
+static void d3d9_cubes_release(void);
+static int d3d9_ps2x_on(void);
 
 #include "nv2a_res_scale.h"
 
@@ -46,7 +50,8 @@ typedef struct {
     uint32_t aax, aay;                  /* the title's anti-aliasing that allows for */
     uint32_t zeta_va;
     uint32_t zeta_format;
-    uint64_t last_used;
+    uint64_t last_used;                 /* moves with every draw and clear into it */
+    uint32_t drawn_frame;               /* s_frame_no of the last one */
     IDirect3DSurface9 *render_target;   /* level 0 of rt_texture */
     IDirect3DTexture9 *rt_texture;      /* the target as a texture: draws that
                                          * sample this surface read it here */
@@ -189,6 +194,7 @@ static uint32_t s_texcache_decode_failures = 0;
 static uint32_t s_texcache_mips_not_uploaded = 0;
 static uint32_t s_texcache_cube_maps = 0;   /* cube maps with real IDirect3DBaseTexture9 cube */
 static uint32_t s_texcache_volume_maps = 0;
+static uint32_t s_cube_faces_copied = 0;    /* cube map faces taken from GPU targets */
 static uint32_t s_shadow_lit = 0;              /* shadow-map lookups drawn lit */
 static IDirect3DTexture9 *s_lit_tex;
 static uint32_t s_texcache_cube_as_2d = 0;  /* cube flag but fell back to 2D-of-face-0 */
@@ -227,6 +233,7 @@ static int d3d9_reset(uint32_t w, uint32_t h)
     }
     s_num_targets = 0;
 
+    d3d9_cubes_release();
     d3d9_rings_release();
     if (!s_device) return -1;
 
@@ -354,6 +361,7 @@ void nv2a_d3d9_shutdown(void)
         target_release(&s_targets[i]);
     }
     s_num_targets = 0;
+    d3d9_cubes_release();
 
     if (s_lit_tex) {
         IDirect3DTexture9_Release(s_lit_tex);
@@ -457,6 +465,7 @@ static D3D9TargetEntry *nv2a_d3d9_get_or_create_target(const Nv2aGpuSurface *s)
             }
             s_access_counter++;
             s_targets[i].last_used = s_access_counter;
+            s_targets[i].drawn_frame = s_frame_no;
             return &s_targets[i];
         }
     }
@@ -506,6 +515,7 @@ static D3D9TargetEntry *nv2a_d3d9_get_or_create_target(const Nv2aGpuSurface *s)
     s_targets[i].zeta_format = s->zeta_format;
     s_access_counter++;
     s_targets[i].last_used = s_access_counter;
+    s_targets[i].drawn_frame = s_frame_no;
 
     return &s_targets[i];
 }
@@ -753,6 +763,149 @@ static IDirect3DBaseTexture9 *nv2a_d3d9_texcache_get(const Nv2aGpuTexture *tex)
         e->last_decoded_flip = s_frame_no;
     }
     return e->ok ? e->texture : NULL;
+}
+
+/* ---- cube maps the title draws ------------------------------------------
+ * A title draws the faces of a cube map (a car's reflections: six small views
+ * around it) into surfaces at the faces' addresses. The GPU holds those
+ * pixels and guest memory never sees them, so the faces drawn since the last
+ * time are copied into a cube map of the guest's size; a face nobody draws
+ * comes from memory, once a frame. */
+#define MAX_CUBES 8
+#define CUBE_FACE_FRAMES 120            /* a target not drawn for longer is left
+                                         * over from another scene */
+typedef struct {
+    uint32_t va, size;
+    IDirect3DCubeTexture9 *tex;         /* a render target: StretchRect's destination */
+    uint64_t face_drawn[6];             /* the target's last_used then; 0: from memory */
+    uint32_t mem_frame[6];              /* s_frame_no + 1 of the last decode from memory */
+    uint64_t last_use;
+} D3D9Cube;
+static D3D9Cube s_cubes[MAX_CUBES];
+static IDirect3DSurface9 *s_cube_up;    /* a face on its way from memory */
+static uint32_t s_cube_up_size;
+
+static void d3d9_cubes_release(void)
+{
+    uint32_t i;
+    for (i = 0; i < MAX_CUBES; i++)
+        if (s_cubes[i].tex)
+            IDirect3DCubeTexture9_Release(s_cubes[i].tex);
+    memset(s_cubes, 0, sizeof s_cubes);
+    if (s_cube_up)
+        IDirect3DSurface9_Release(s_cube_up);
+    s_cube_up = NULL;
+    s_cube_up_size = 0;
+}
+
+/* Face `f` of `tx` from guest memory into `to`. */
+static int d3d9_cube_face_upload(const Nv2aGpuTexture *tx, uint32_t f, IDirect3DSurface9 *to)
+{
+    static uint32_t *px;
+    static uint32_t px_size;
+    D3DLOCKED_RECT lr;
+    uint32_t row, n = tx->width;
+
+    if (n > px_size) {
+        uint32_t *p = (uint32_t *)realloc(px, (size_t)n * n * 4);
+        if (!p)
+            return 0;
+        px = p;
+        px_size = n;
+    }
+    if (n != s_cube_up_size) {
+        if (s_cube_up)
+            IDirect3DSurface9_Release(s_cube_up);
+        s_cube_up = NULL;
+        s_cube_up_size = 0;
+        if (FAILED(IDirect3DDevice9_CreateOffscreenPlainSurface(s_device, n, n, D3DFMT_A8R8G8B8,
+                                                                D3DPOOL_SYSTEMMEM, &s_cube_up, NULL))) {
+            s_cube_up = NULL;
+            return 0;
+        }
+        s_cube_up_size = n;
+    }
+    if (!(s_tex_decoder ? s_tex_decoder(tx, px) : nv2a_gpu_decode_texture_face(tx, f, px))
+        || FAILED(IDirect3DSurface9_LockRect(s_cube_up, &lr, NULL, 0)))
+        return 0;
+    for (row = 0; row < n; row++)
+        memcpy((uint8_t *)lr.pBits + (size_t)row * (size_t)lr.Pitch, px + (size_t)row * n, (size_t)n * 4);
+    IDirect3DSurface9_UnlockRect(s_cube_up);
+    s_texcache_decodes++;
+    s_texcache_bytes_decoded += (uint64_t)n * n * 4;
+    return SUCCEEDED(IDirect3DDevice9_UpdateSurface(s_device, s_cube_up, NULL, to, NULL));
+}
+
+/* The cube map `tx` with the faces the title drew, or NULL when it drew none
+ * (or D3D9 refuses): then its bytes are in guest memory. `cur`: the target
+ * being drawn, whose face keeps what it had. */
+static IDirect3DBaseTexture9 *d3d9_cube_from_targets(const Nv2aGpuTexture *tx,
+                                                     const D3D9TargetEntry *cur)
+{
+    const D3D9TargetEntry *face[6];
+    D3D9Cube *c = NULL;
+    uint32_t f, k, stride, any = 0;
+
+    if (!tx->cube || !tx->width || tx->width != tx->height
+        || !nv2a_gpu_texture_may_be_target(tx->color))
+        return NULL;
+    stride = nv2a_gpu_texture_face_stride(tx);
+    for (f = 0; f < 6; f++) {
+        face[f] = NULL;
+        for (k = 0; k < s_num_targets && !face[f]; k++)
+            if (s_targets[k].color_va == tx->offset + f * stride && s_targets[k].render_target
+                && s_targets[k].width == tx->width && s_targets[k].height == tx->height
+                && s_frame_no - s_targets[k].drawn_frame <= CUBE_FACE_FRAMES) {
+                face[f] = &s_targets[k];
+                any = 1;
+            }
+    }
+    if (!any)
+        return NULL;
+    for (k = 0; k < MAX_CUBES; k++) {
+        if (s_cubes[k].tex && s_cubes[k].va == tx->offset && s_cubes[k].size == tx->width) {
+            c = &s_cubes[k];
+            break;
+        }
+        if (!c || s_cubes[k].last_use < c->last_use)
+            c = &s_cubes[k];
+    }
+    if (k == MAX_CUBES) {
+        if (c->tex)
+            IDirect3DCubeTexture9_Release(c->tex);
+        memset(c, 0, sizeof *c);
+        if (FAILED(IDirect3DDevice9_CreateCubeTexture(s_device, tx->width, 1, D3DUSAGE_RENDERTARGET,
+                                                      D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &c->tex,
+                                                      NULL))) {
+            c->tex = NULL;
+            return NULL;
+        }
+        c->va = tx->offset;
+        c->size = tx->width;
+    }
+    c->last_use = ++s_tex_access_counter;
+    for (f = 0; f < 6; f++) {
+        const D3D9TargetEntry *t = face[f];
+        IDirect3DSurface9 *to;
+        int ok;
+        if (t ? t == cur || t->last_used == c->face_drawn[f] : c->mem_frame[f] == s_frame_no + 1)
+            continue;
+        if (FAILED(IDirect3DCubeTexture9_GetCubeMapSurface(c->tex, (D3DCUBEMAP_FACES)f, 0, &to)))
+            return NULL;
+        if (t)
+            ok = SUCCEEDED(IDirect3DDevice9_StretchRect(s_device, t->render_target, NULL, to, NULL,
+                                                        t->tw == t->width && t->th == t->height
+                                                            ? D3DTEXF_NONE : D3DTEXF_LINEAR));
+        else
+            ok = d3d9_cube_face_upload(tx, f, to);
+        IDirect3DSurface9_Release(to);
+        if (!ok && t)
+            return NULL;
+        c->face_drawn[f] = t ? t->last_used : 0;
+        c->mem_frame[f] = t ? 0 : s_frame_no + 1;
+        s_cube_faces_copied += t != NULL;
+    }
+    return (IDirect3DBaseTexture9 *)c->tex;
 }
 
 static void nv2a_d3d9_clear_internal(const Nv2aGpuSurface *s, const Nv2aRenderState *rs,
@@ -1226,8 +1379,9 @@ static D3D9VsEntry *d3d9_vs_lookup(const Nv2aGpuDraw *d)
             return NULL;
         }
     }
-    if (!nv2a_vs11_translate(d->xf.program, NV2A_GPU_PROGRAM_SLOTS, d->xf.program_start,
-                             tok, NV2A_VS11_MAX_TOKENS, &e->info)) {
+    if (!nv2a_vs11_translate_ex(d->xf.program, NV2A_GPU_PROGRAM_SLOTS, d->xf.program_start,
+                                tok, NV2A_VS11_MAX_TOKENS, &e->info,
+                                d3d9_ps2x_on() ? NV2A_VS11_PS2X : 0u)) {
         e->failed = 1;
         if (s_vs_refused++ < 16)
             fprintf(stderr, "  [NV2A-D3D9] vertex program %08X (slot %u, %u slots) stays on "
@@ -1683,6 +1837,185 @@ static uint32_t d3d9_build_indices(const Nv2aGpuDraw *d, uint16_t **out16, uint3
     return m;
 }
 
+/* ---- the title's register combiners on the GPU (ps_2_x) ----------------
+ *
+ * Every combiner program on a GPU with ps_2_x (nv2a_d3d9_ps2x.c), one shader
+ * per program, way its stages are sampled and fog mode: the colours are
+ * constants. RECOMP_NV2A_D3D9_PS=11 keeps to ps_1_1, as a GeForce3/4 does. */
+typedef struct {
+    Nv2aCombiner rc;                    /* factors and final constants zeroed */
+    Nv2aPs2xKey key;
+    uint32_t hash;
+    IDirect3DPixelShader9 *ps;
+    int failed;
+    uint64_t last_use;
+} D3D9Ps2Entry;
+
+#define PS2_CACHE 512
+static D3D9Ps2Entry s_ps2[PS2_CACHE];
+static uint32_t s_ps2_last_gen;         /* d3d9_ps2x_get's last draw (0: none) */
+static D3D9Ps2Entry *s_ps2_last;
+static int s_ps2_on = -1;
+static uint32_t s_ps2_temps, s_ps2_slots;   /* what the device's ps_2_x holds */
+static uint32_t s_ps2_made, s_ps2_refused, s_ps2_draws;
+
+static void d3d9_ps2x_release_all(void)
+{
+    uint32_t i;
+    s_ps2_last_gen = 0;
+    s_ps2_last = NULL;
+    for (i = 0; i < PS2_CACHE; i++) {
+        if (s_ps2[i].ps)
+            IDirect3DPixelShader9_Release(s_ps2[i].ps);
+        memset(&s_ps2[i], 0, sizeof s_ps2[i]);
+    }
+}
+
+static int d3d9_ps2x_on(void)
+{
+    if (s_ps2_on < 0) {
+        const char *v = getenv("RECOMP_NV2A_D3D9_PS");
+        D3DCAPS9 caps;
+        s_ps2_on = 0;
+        if (!(v && (v[0] == '0' || !strcmp(v, "11")))
+            && SUCCEEDED(IDirect3DDevice9_GetDeviceCaps(s_device, &caps))
+            && caps.PixelShaderVersion >= D3DPS_VERSION(2, 0)
+            && caps.PS20Caps.NumInstructionSlots >= 256 && caps.PS20Caps.NumTemps >= 20
+            && caps.MaxSimultaneousTextures >= 5) {
+            s_ps2_on = 1;
+            s_ps2_temps = (uint32_t)caps.PS20Caps.NumTemps;
+            s_ps2_slots = (uint32_t)caps.PS20Caps.NumInstructionSlots;
+            fprintf(stderr, "  [NV2A-D3D9] combiners as ps_2_x (%u instructions, %u temporaries)\n",
+                    s_ps2_slots, s_ps2_temps);
+        }
+    }
+    return s_ps2_on;
+}
+
+static D3D9Ps2Entry *d3d9_ps2x_lookup(const Nv2aCombiner *rc, const Nv2aPs2xKey *key)
+{
+    static uint32_t tok[NV2A_PS2X_MAX_TOKENS];
+    static uint64_t clock;
+    Nv2aCombiner k = *rc;
+    Nv2aPs2xInfo info;
+    const uint32_t *w = (const uint32_t *)&k, *kw = (const uint32_t *)key;
+    uint32_t h = 2166136261u, i, victim = 0;
+    uint64_t oldest = ~0ull;
+    D3D9Ps2Entry *e;
+
+    memset(k.factor0, 0, sizeof k.factor0);
+    memset(k.factor1, 0, sizeof k.factor1);
+    k.final_c0 = k.final_c1 = 0;
+    for (i = 0; i < sizeof k / 4; i++)
+        h = (h ^ w[i]) * 16777619u;
+    for (i = 0; i < sizeof *key / 4; i++)
+        h = (h ^ kw[i]) * 16777619u;
+    for (i = 0; i < PS2_CACHE; i++) {
+        e = &s_ps2[i];
+        if ((e->ps || e->failed) && e->hash == h && !memcmp(&e->key, key, sizeof *key)
+            && !memcmp(&e->rc, &k, sizeof k)) {
+            e->last_use = ++clock;
+            return e->failed ? NULL : e;
+        }
+        if (!e->ps && !e->failed) {
+            victim = i;
+            break;                              /* filled in order: none beyond */
+        }
+        if (e->last_use < oldest) {
+            oldest = e->last_use;
+            victim = i;
+        }
+    }
+    e = &s_ps2[victim];
+    if (e->ps)
+        IDirect3DPixelShader9_Release(e->ps);
+    memset(e, 0, sizeof *e);
+    e->rc = k;
+    e->key = *key;
+    e->hash = h;
+    e->last_use = ++clock;
+    if (!nv2a_ps2x_translate(rc, key, s_ps2_temps, s_ps2_slots, tok, NV2A_PS2X_MAX_TOKENS, &info)
+        || FAILED(IDirect3DDevice9_CreatePixelShader(s_device, (const DWORD *)tok, &e->ps))) {
+        e->ps = NULL;
+        e->failed = 1;
+        if (s_ps2_refused++ < 16)
+            fprintf(stderr, "  [NV2A-D3D9] combiners %08X (%u stages) not as ps_2_x: %s "
+                    "(%u instructions, %u temporaries)\n", h, rc->control & 0xFF,
+                    info.fail ? info.fail : "CreatePixelShader refused them", info.instructions,
+                    info.temps);
+        return NULL;
+    }
+    s_ps2_made++;
+    return e;
+}
+
+static const D3D9TargetEntry *d3d9_bind_stage(const Nv2aGpuDraw *d, uint32_t i,
+                                              const D3D9TargetEntry *t, uint8_t *kind);
+
+/* The draw's combiners `rc` as a ps_2_x shader, set with its constants and
+ * every stage it samples; 0 when they cannot be. tex_scale: what the vertex
+ * shader multiplies oT0 by (stages 1-3 scale in the pixel shader). fog: see
+ * Nv2aPs2xKey. vs: a vertex shader feeds it, else pre-transformed vertices,
+ * whose one set of coordinates is scaled already. */
+static int d3d9_ps2x_begin(const Nv2aGpuDraw *d, const Nv2aCombiner *rc, const D3D9TargetEntry *t,
+                           int vs, uint32_t fog, float tex_scale[4])
+{
+    static float loc[NV2A_RCFP_LOCALS][4];
+    float scale[4][2], p0 = 0.0f, p1 = 0.0f;
+    Nv2aPs2xKey key;
+    D3D9Ps2Entry *e;
+    uint32_t i;
+
+    memset(&key, 0, sizeof key);
+    key.has_v1 = vs || d->xf.mode == NV2A_GPU_XF_PROGRAM;
+    key.fog = fog;
+    for (i = 0; i < 4; i++) {
+        uint32_t mode = (rc->stage_program >> (5 * i)) & 0x1F;
+        const Nv2aGpuTexture *tx = &d->tex[i];
+        const D3D9TargetEntry *src;
+
+        scale[i][0] = scale[i][1] = 1.0f;
+        if (mode == 0 || mode == 5)
+            continue;
+        if (i && !vs)
+            return 0;
+        if (mode == 4) {
+            key.kind[i] = NV2A_RCFP_TEXCOORD;
+            continue;
+        }
+        src = d3d9_bind_stage(d, i, t, &key.kind[i]);
+        if (key.kind[i] != NV2A_RCFP_NONE && !tx->normalized && tx->width && tx->height) {
+            scale[i][0] = 1.0f / (float)(src ? src->width : tx->width);
+            scale[i][1] = 1.0f / (float)(src ? src->height : tx->height);
+            if (i)
+                key.scaled |= (uint8_t)(1u << i);
+        }
+    }
+    if (d->state_gen && d->state_gen == s_ps2_last_gen && s_ps2_last
+        && !memcmp(&s_ps2_last->key, &key, sizeof key)) {
+        e = s_ps2_last;
+    } else {
+        e = s_ps2_last = d3d9_ps2x_lookup(rc, &key);
+        s_ps2_last_gen = d->state_gen;
+    }
+    if (!e)
+        return 0;
+    if (vs) {
+        tex_scale[0] = scale[0][0];
+        tex_scale[1] = scale[0][1];
+    }
+    if (d->regs) {
+        memcpy(&p0, &d->regs[0x09C0 / 4], 4);           /* SET_FOG_PARAMS */
+        memcpy(&p1, &d->regs[0x09C4 / 4], 4);
+    }
+    nv2a_rcfp_locals(rc, (const float (*)[2])scale, key.has_v1,
+                     d->regs ? d->regs[0x02A8 / 4] : 0u, p0, p1, loc);
+    IDirect3DDevice9_SetPixelShader(s_device, e->ps);
+    IDirect3DDevice9_SetPixelShaderConstantF(s_device, 0, &loc[0][0], NV2A_RCFP_LOCALS);
+    s_ps2_draws++;
+    return 1;
+}
+
 /* ---- the title's register combiners on the GPU (ps_1_1) ----------------
  *
  * A combiner program that nv2a_d3d9_ps11.c can translate runs as a pixel
@@ -1717,6 +2050,7 @@ static void d3d9_ps_release_all(void)
             IDirect3DPixelShader9_Release(s_ps[i].ps);
         memset(&s_ps[i], 0, sizeof s_ps[i]);
     }
+    d3d9_ps2x_release_all();
 }
 
 static D3D9PsEntry *d3d9_ps_lookup(const Nv2aCombiner *rc)
@@ -1810,8 +2144,9 @@ static IDirect3DBaseTexture9 *d3d9_lit_texture(void)
     return (IDirect3DBaseTexture9 *)s_lit_tex;
 }
 
+/* *kind: how the pixel shader samples it (NV2A_RCFP_*). */
 static const D3D9TargetEntry *d3d9_bind_stage(const Nv2aGpuDraw *d, uint32_t i,
-                                              const D3D9TargetEntry *t)
+                                              const D3D9TargetEntry *t, uint8_t *kind)
 {
     const D3D9TargetEntry *src = NULL;
     const Nv2aGpuTexture *tx = &d->tex[i];
@@ -1822,6 +2157,10 @@ static const D3D9TargetEntry *d3d9_bind_stage(const Nv2aGpuDraw *d, uint32_t i,
          * depth buffer's address */
         tex = d3d9_lit_texture();
         s_shadow_lit++;
+    } else if (tx->valid && tx->enabled && tx->cube) {
+        tex = d3d9_cube_from_targets(tx, t);
+        if (!tex)
+            tex = nv2a_d3d9_texcache_get(tx);
     } else if (tx->valid && tx->enabled) {
         for (k = nv2a_gpu_texture_may_be_target(tx->color) ? 0 : s_num_targets; k < s_num_targets; k++)
             if (s_targets[k].color_va == tx->offset && s_targets[k].rt_texture) {
@@ -1835,18 +2174,25 @@ static const D3D9TargetEntry *d3d9_bind_stage(const Nv2aGpuDraw *d, uint32_t i,
             tex = nv2a_d3d9_texcache_get(tx);
     }
     IDirect3DDevice9_SetTexture(s_device, i, (IDirect3DBaseTexture9 *)tex);
+    *kind = NV2A_RCFP_NONE;
     if (!tex)
         return NULL;
-    if (IDirect3DBaseTexture9_GetType(tex) == D3DRTYPE_CUBETEXTURE) s_texcache_cube_maps++;
-    else if (IDirect3DBaseTexture9_GetType(tex) == D3DRTYPE_VOLUMETEXTURE) s_texcache_volume_maps++;
-    else if (tx->cube) s_texcache_cube_as_2d++;
+    *kind = NV2A_RCFP_2D;
+    if (IDirect3DBaseTexture9_GetType(tex) == D3DRTYPE_CUBETEXTURE) {
+        s_texcache_cube_maps++;
+        *kind = NV2A_RCFP_CUBE;
+    } else if (IDirect3DBaseTexture9_GetType(tex) == D3DRTYPE_VOLUMETEXTURE) {
+        s_texcache_volume_maps++;
+        *kind = NV2A_RCFP_3D;
+    } else if (tx->cube) s_texcache_cube_as_2d++;
     else if (tx->depth > 1) s_texcache_volume_as_2d++;
     mag = (tx->filter >> 24) & 0xF;
     min = (tx->filter >> 16) & 0xFF;
     IDirect3DDevice9_SetTextureStageState(s_device, i, D3DTSS_TEXCOORDINDEX, i);
     IDirect3DDevice9_SetSamplerState(s_device, i, D3DSAMP_ADDRESSU, d3d9_address(tx->addr_u));
     IDirect3DDevice9_SetSamplerState(s_device, i, D3DSAMP_ADDRESSV, d3d9_address(tx->addr_v));
-    if (tx->addr_u == 4 || tx->addr_v == 4)
+    IDirect3DDevice9_SetSamplerState(s_device, i, D3DSAMP_ADDRESSW, d3d9_address(tx->addr_p));
+    if (tx->addr_u == 4 || tx->addr_v == 4 || tx->addr_p == 4)
         IDirect3DDevice9_SetSamplerState(s_device, i, D3DSAMP_BORDERCOLOR, tx->border_color);
     IDirect3DDevice9_SetSamplerState(s_device, i, D3DSAMP_MAGFILTER,
                                      (mag == 2 || mag == 4) ? D3DTEXF_LINEAR : D3DTEXF_POINT);
@@ -1886,7 +2232,10 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     uint16_t *idx16 = NULL;
     uint32_t *idx32 = NULL, vstride = 0, n = 0;
     const Nv2aCombiner *comb;           /* the combiners without their fog */
-    int fog;
+    int fog, combiners = d->combiner_active && d->combiner != NULL;
+    IDirect3DBaseTexture9 *tex0 = NULL;
+    const D3D9TargetEntry *src_rt = NULL;
+    float tex_scale[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
     memset(&st, 0, sizeof st);
     if (d->xf.mode == NV2A_GPU_XF_PROGRAM && d->xf.program)
         vs = d3d9_vs_get(d);
@@ -1943,6 +2292,19 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     int proceed = d3d9_apply_state(d->state, t->depth_stencil != NULL, zmax,
                                    max((float)t->tw / (float)t->width, (float)t->th / (float)t->height));
     if (!proceed) return;   /* both-face cull: skip entirely */
+    if (vs && combiners && d3d9_ps2x_on()) {
+        /* everything in the pixel shader, the fog too: our program for the
+         * fixed-function unit leaves the factor in oFog, the title's the
+         * distance */
+        uint32_t mode = 0;
+        if (d->regs && d->regs[0x02A4 / 4])         /* SET_FOG_ENABLE, _MODE */
+            mode = d == &ffp ? NV2A_PS2X_FOG_FACTOR
+                             : (d->regs[0x029C / 4] & 0xFFFF) | NV2A_RCFP_FOG_ON;
+        if (d3d9_ps2x_begin(d, d->combiner, t, 1, mode, tex_scale)) {
+            nv2a_d3d9_set_render_state(D3DRS_FOGENABLE, FALSE);
+            goto shaded;
+        }
+    }
     comb = d3d9_fog_split(d, &fog);
     if (fog && vs && d != &ffp) {
         /* oFog of the title's program is still the distance: no fog. */
@@ -1957,21 +2319,22 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     }
 
     /* ----- Texture stage 0: texture * diffuse, or diffuse alone ----- */
-    IDirect3DBaseTexture9 *tex0 = NULL;
-    const D3D9TargetEntry *src_rt = NULL;
-    float tex_scale[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
     if (d->textured && d->tex[0].valid && d->tex[0].enabled) {
         uint32_t k;
         s_texcache_textured_draws++;
         /* A surface drawn on the GPU: sample the target, not the guest copy.
          * Not the target being drawn into (D3D9 cannot read and write one
          * surface in a draw): that draw goes untextured and is counted. */
-        for (k = 0; k < s_num_targets; k++)
+        if (d->tex[0].cube)
+            tex0 = d3d9_cube_from_targets(&d->tex[0], t);
+        for (k = d->tex[0].cube ? s_num_targets : 0; k < s_num_targets; k++)
             if (s_targets[k].color_va == d->tex[0].offset && s_targets[k].rt_texture) {
                 src_rt = &s_targets[k];
                 break;
             }
-        if (src_rt && src_rt != t) {
+        if (tex0) {
+            s_rt_samples++;
+        } else if (src_rt && src_rt != t) {
             tex0 = (IDirect3DBaseTexture9 *)src_rt->rt_texture;
             s_rt_samples++;
         } else if (src_rt) {
@@ -2004,7 +2367,8 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
         IDirect3DDevice9_SetTextureStageState(s_device, 0, D3DTSS_TEXCOORDINDEX, 0);
         IDirect3DDevice9_SetSamplerState(s_device, 0, D3DSAMP_ADDRESSU, d3d9_address(tx->addr_u));
         IDirect3DDevice9_SetSamplerState(s_device, 0, D3DSAMP_ADDRESSV, d3d9_address(tx->addr_v));
-        if (tx->addr_u == 4 || tx->addr_v == 4)
+        IDirect3DDevice9_SetSamplerState(s_device, 0, D3DSAMP_ADDRESSW, d3d9_address(tx->addr_p));
+        if (tx->addr_u == 4 || tx->addr_v == 4 || tx->addr_p == 4)
             IDirect3DDevice9_SetSamplerState(s_device, 0, D3DSAMP_BORDERCOLOR, tx->border_color);
         /* MIN 1/2 sample level 0 only, 3/4 the nearest level, 5/6 blend two;
          * odd is a nearest texel, even a tent. One level is uploaded. */
@@ -2029,7 +2393,7 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     /* The combiners as a pixel shader when they translate (stages 1-3 need
      * the vertex shader path: pre-transformed vertices carry one set of
      * texture coordinates). */
-    {
+    if (!(!vs && combiners && d3d9_ps2x_on() && d3d9_ps2x_begin(d, comb, t, 0, 0, tex_scale))) {
         D3D9PsEntry *pse = NULL;
         if (d->combiner_active && d->combiner)
             pse = d3d9_ps_get(comb, d->state_gen);
@@ -2042,7 +2406,8 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
              * stage-0 stand-in) need not be set. */
             for (i = 0; i < 4; i++)
                 if ((pse->info.textures | pse->info.texcoords) & (1u << i)) {
-                    const D3D9TargetEntry *src = d3d9_bind_stage(d, i, t);
+                    uint8_t kind;
+                    const D3D9TargetEntry *src = d3d9_bind_stage(d, i, t, &kind);
                     if (i == 0 && !d->tex[0].normalized && d->tex[0].width && d->tex[0].height) {
                         tex_scale[0] = 1.0f / (float)(src ? src->width : d->tex[0].width);
                         tex_scale[1] = 1.0f / (float)(src ? src->height : d->tex[0].height);
@@ -2122,6 +2487,7 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
         }
     }
 
+shaded:
     /* RECOMP_NV2A_D3D9_TRACE=<n>: the first n draws into the swap's
      * framebuffer surfaces after the first flip that names one, with their
      * first vertex and state (a diagnostic, off by default). */
@@ -2392,25 +2758,26 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
                 "no interpreter %u, bad attributes %u), %u targets; vertex programs: %u draws "
                 "on the GPU, %u on the CPU, %u shaders made, %u refused; vertex buffers: %u "
                 "reused, %u packed (%llu KB), %u through the ring; ring %llu KB; combiners: %u "
-                "draws as pixel shaders, %u on stage 0, %u shaders made, %u refused\n",
+                "draws as ps_2_x (%u shaders made, %u refused), %u as ps_1_1, %u on stage 0, "
+                "%u shaders made, %u refused\n",
                 s_flip_count, s_clear_count, s_partial_colour_masks,
                 s_draw_count, s_triangles, s_behind_eye, s_skipped_prims, s_skipped_lit,
                 s_skipped_no_interp, s_bad_attr, s_num_targets, s_vs_draws, s_vs_cpu_draws,
                 s_vs_made, s_vs_refused, s_vb_hits, s_vb_uploads,
                 (unsigned long long)(s_vb_upload_bytes >> 10), s_vb_ring_draws,
-                (unsigned long long)(s_ring_bytes >> 10), s_ps_draws, s_ps_ffp_draws, s_ps_made,
-                s_ps_refused);
+                (unsigned long long)(s_ring_bytes >> 10), s_ps2_draws, s_ps2_made, s_ps2_refused,
+                s_ps_draws, s_ps_ffp_draws, s_ps_made, s_ps_refused);
         fprintf(stderr, "  [NV2A-D3D9]   states: unknown enums %u, approximated blend factors %u, "
                 "W-buffer draws %u, clamped-depth draws %u, culled whole %u, sent %u, "
                 "skipped %u; textures: %u textured draws, %u decodes (%llu KB), %u failures, "
-                "%u entries, %u evictions, %u with mips not uploaded, %u cube maps, %u volume maps, %u cube as 2D, %u volume as 2D, %u shadow maps lit; "
+                "%u entries, %u evictions, %u with mips not uploaded, %u cube maps (%u faces from targets), %u volume maps, %u cube as 2D, %u volume as 2D, %u shadow maps lit; "
                 "%u draws sampled a GPU target (%u their own, untextured); combiners approximated in %u draws; "
                 "%u triangles cut on the CPU; %u draws without their fog\n",
                 s_unknown_enums, s_approx_blend_factors, s_wbuffer_draws, s_depth_clamp_draws,
                 s_culled_whole, s_state_sent, s_state_skipped, s_texcache_textured_draws,
                 s_texcache_decodes, (unsigned long long)(s_texcache_bytes_decoded >> 10),
                 s_texcache_decode_failures, s_texcache_entries, s_texcache_evictions,
-                s_texcache_mips_not_uploaded, s_texcache_cube_maps, s_texcache_volume_maps, s_texcache_cube_as_2d, s_texcache_volume_as_2d, s_shadow_lit,
+                s_texcache_mips_not_uploaded, s_texcache_cube_maps, s_cube_faces_copied, s_texcache_volume_maps, s_texcache_cube_as_2d, s_texcache_volume_as_2d, s_shadow_lit,
                 s_rt_samples, s_rt_self_samples, s_rc_approx, s_near_clipped, s_fog_left_out);
         s_last_stats_tick = now;
         s_flip_count = 0; s_clear_count = 0; s_partial_colour_masks = 0;
@@ -2425,7 +2792,7 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
         s_texcache_decode_failures = 0;
         s_texcache_evictions = 0;
         s_texcache_mips_not_uploaded = 0;
-        s_texcache_cube_maps = 0;
+        s_texcache_cube_maps = s_cube_faces_copied = 0;
         s_texcache_volume_maps = 0;
         s_shadow_lit = 0;
         s_texcache_cube_as_2d = 0;
@@ -2438,7 +2805,7 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
         s_vs_cpu_draws = 0;
         s_vb_hits = s_vb_uploads = s_vb_ring_draws = 0;
         s_vb_upload_bytes = s_ring_bytes = 0;
-        s_ps_draws = s_ps_ffp_draws = 0;
+        s_ps_draws = s_ps_ffp_draws = s_ps2_draws = 0;
     }
 }
 
@@ -2555,7 +2922,9 @@ int nv2a_d3d9_install_from_env(void)
  * four 1x1 textures), against nv2a_rc_eval on the same inputs. Returns how
  * many drawn configurations differ by more than `tol` (of 255) in a channel;
  * *untranslated and *refused count those the translator or D3D9 declined.
- * Prints the first `verbose` mismatches and refusals. -1: no device. */
+ * Prints the first `verbose` mismatches and refusals. -1: no device.
+ * nv2a_d3d9_ps2x_selftest does the same with ps_2_x shaders, up to eight
+ * stages, every output mapping and both muxes; -2 when the device has none. */
 static uint32_t pst_rand(uint32_t *s)
 {
     *s = *s * 1664525u + 1013904223u;
@@ -2582,8 +2951,8 @@ static uint32_t pst_argb(uint32_t *s)
     return pst_rand(s) ^ (pst_rand(s) << 16);
 }
 
-int nv2a_d3d9_ps_selftest(int n, uint32_t seed, int verbose, int tol, int *untranslated,
-                          int *refused)
+static int pst_run(int ps2, int n, uint32_t seed, int verbose, int tol, int *untranslated,
+                   int *refused)
 {
     static uint32_t tok[NV2A_PS11_MAX_TOKENS];
     IDirect3DTexture9 *tex[4] = { NULL, NULL, NULL, NULL };
@@ -2596,6 +2965,8 @@ int nv2a_d3d9_ps_selftest(int n, uint32_t seed, int verbose, int tol, int *untra
     *untranslated = *refused = 0;
     if (!s_initialized && nv2a_d3d9_init(NULL) != 0)
         return -1;
+    if (ps2 && !d3d9_ps2x_on())
+        return -2;
     memset(&surf, 0, sizeof surf);
     surf.color_va = 0xFFF00000u;
     surf.width = 4; surf.height = 4;
@@ -2611,12 +2982,14 @@ int nv2a_d3d9_ps_selftest(int n, uint32_t seed, int verbose, int tol, int *untra
         Nv2aPs11Info info;
         IDirect3DPixelShader9 *ps = NULL;
         float v0[4], v1[4], fog[4] = { 0, 0, 0, 0 }, tc[4][4], want[4];
-        uint32_t c0, c1, tcol[4], stages = 1 + pst_rand(&rs) % 2u, s, px = 0;
+        uint32_t c0, c1, tcol[4], stages = 1 + pst_rand(&rs) % (ps2 ? 8u : 2u), s, px = 0;
 
+        memset(&info, 0, sizeof info);
         memset(&rc, 0, sizeof rc);
         rc.control = stages | ((pst_rand(&rs) & 1u) << 8)
                    | ((pst_rand(&rs) & 1u) << 12) | ((pst_rand(&rs) & 1u) << 16);
-        rc.control |= 0x100;                    /* MSB mux */
+        if (!ps2)
+            rc.control |= 0x100;                /* MSB mux */
         rc.stage_program = 1u | (1u << 5);
         for (s = 0; s < stages; s++) {
             uint32_t fl = (pst_rand(&rs) % 4u) & 3u, map = (pst_rand(&rs) % 4u) * 0x10u;
@@ -2635,6 +3008,10 @@ int nv2a_d3d9_ps_selftest(int n, uint32_t seed, int verbose, int tol, int *untra
                             | pst_out(&rs);
             rc.factor0[s] = pst_argb(&rs);
             rc.factor1[s] = pst_argb(&rs);
+            if (ps2) {                          /* the output biases too */
+                if (pst_rand(&rs) % 4u == 0) rc.color_ocw[s] = (rc.color_ocw[s] & ~0x38000u) | 0x08000u;
+                if (pst_rand(&rs) % 4u == 0) rc.alpha_ocw[s] = (rc.alpha_ocw[s] & ~0x38000u) | 0x18000u;
+            }
         }
         if (pst_rand(&rs) & 1u) {
             rc.final0 = pst_input(&rs, 1) << 24 | pst_input(&rs, 1) << 16
@@ -2644,7 +3021,20 @@ int nv2a_d3d9_ps_selftest(int n, uint32_t seed, int verbose, int tol, int *untra
             rc.final_c0 = pst_argb(&rs);
             rc.final_c1 = pst_argb(&rs);
         }
-        if (!nv2a_ps11_translate(&rc, tok, NV2A_PS11_MAX_TOKENS, &info)) {
+        if (ps2) {
+            Nv2aPs2xKey key;
+            D3D9Ps2Entry *e;
+            memset(&key, 0, sizeof key);
+            key.kind[0] = key.kind[1] = NV2A_RCFP_2D;
+            key.has_v1 = 1;
+            e = d3d9_ps2x_lookup(&rc, &key);
+            if (!e) {
+                (*refused)++;
+                continue;
+            }
+            ps = e->ps;
+            IDirect3DPixelShader9_AddRef(ps);
+        } else if (!nv2a_ps11_translate(&rc, tok, NV2A_PS11_MAX_TOKENS, &info)) {
             static const char *reason[24];
             static int count[24];
             int r;
@@ -2660,7 +3050,7 @@ int nv2a_d3d9_ps_selftest(int n, uint32_t seed, int verbose, int tol, int *untra
                     fprintf(stderr, "  [PS-TEST] untranslated: %4d %s\n", count[r], reason[r]);
             continue;
         }
-        if (FAILED(IDirect3DDevice9_CreatePixelShader(s_device, (const DWORD *)tok, &ps))) {
+        if (!ps2 && FAILED(IDirect3DDevice9_CreatePixelShader(s_device, (const DWORD *)tok, &ps))) {
             /* Which token property D3D9 objects to: strip one kind at a time
              * (source modifiers, .b selects, co-issue, result shifts, writes
              * to t#) and see whether the shader is accepted then. */
@@ -2756,7 +3146,14 @@ int nv2a_d3d9_ps_selftest(int n, uint32_t seed, int verbose, int tol, int *untra
             IDirect3DDevice9_SetSamplerState(s_device, (DWORD)i, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
         }
         IDirect3DDevice9_SetPixelShader(s_device, ps);
-        IDirect3DDevice9_SetPixelShaderConstantF(s_device, 0, &info.c[0][0], info.nconst);
+        if (ps2) {
+            static const float one[4][2] = { { 1, 1 }, { 1, 1 }, { 1, 1 }, { 1, 1 } };
+            float loc[NV2A_RCFP_LOCALS][4];
+            nv2a_rcfp_locals(&rc, one, 1, 0u, 0.0f, 0.0f, loc);
+            IDirect3DDevice9_SetPixelShaderConstantF(s_device, 0, &loc[0][0], NV2A_RCFP_LOCALS);
+        } else {
+            IDirect3DDevice9_SetPixelShaderConstantF(s_device, 0, &info.c[0][0], info.nconst);
+        }
         IDirect3DDevice9_BeginScene(s_device);
         IDirect3DDevice9_DrawPrimitiveUP(s_device, D3DPT_TRIANGLELIST, 2, q, sizeof q[0]);
         IDirect3DDevice9_EndScene(s_device);
@@ -2797,6 +3194,18 @@ int nv2a_d3d9_ps_selftest(int n, uint32_t seed, int verbose, int tol, int *untra
             IDirect3DTexture9_Release(tex[i]);
     }
     return bad;
+}
+
+int nv2a_d3d9_ps_selftest(int n, uint32_t seed, int verbose, int tol, int *untranslated,
+                          int *refused)
+{
+    return pst_run(0, n, seed, verbose, tol, untranslated, refused);
+}
+
+int nv2a_d3d9_ps2x_selftest(int n, uint32_t seed, int verbose, int tol, int *refused)
+{
+    int untranslated;
+    return pst_run(1, n, seed, verbose, tol, &untranslated, refused);
 }
 
 #endif /* _WIN32 */
