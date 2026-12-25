@@ -1,5 +1,5 @@
 /*
- * NV_register_combiners(2) and NV_texture_shader (plain lookups and
+ * NV_register_combiners(2) and NV_texture_shader(2) (plain lookups and
  * pass-through) as an ARB fragment program. See nv2a_gl_nvemu.h. Written from
  * the extensions' specifications; combinations they refuse raise an error
  * here too, so the caller's fallback is exercised as on the card.
@@ -37,6 +37,7 @@
 #define TEXTURE0                0x84C0
 #define TEXTURE_RECT            0x84F5
 #define TEXTURE_CUBE            0x8513
+#define TEXTURE_3D              0x806F  /* NV_texture_shader2 */
 #define FRAGMENT_PROGRAM        0x8804
 #define PROGRAM_ASCII           0x8875
 #define PROGRAM_ERROR_STRING    0x8874
@@ -296,6 +297,7 @@ static void write_program(void)
         switch (s_st.shader ? s_st.op[i] : 0) {
         case GL_TEXTURE_2D: put("TXP T%d, fragment.texcoord[%d], texture[%d], 2D;\n", i, i, i); break;
         case TEXTURE_RECT:  put("TXP T%d, fragment.texcoord[%d], texture[%d], RECT;\n", i, i, i); break;
+        case TEXTURE_3D:    put("TXP T%d, fragment.texcoord[%d], texture[%d], 3D;\n", i, i, i); break;
         case TEXTURE_CUBE:  put("TEX T%d, fragment.texcoord[%d], texture[%d], CUBE;\n", i, i, i); break;
         case PASS_THROUGH:  put("MOV_SAT T%d, fragment.texcoord[%d];\n", i, i); break;
         default:            put("MOV T%d, K.x;\n", i); break;

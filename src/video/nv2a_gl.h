@@ -38,5 +38,15 @@ int nv2a_gl_read_surface(uint32_t color_va, uint32_t x, uint32_t y,
 typedef int (*Nv2aGlTexDecoder)(const Nv2aGpuTexture *tex, uint32_t *argb_out);
 void nv2a_gl_set_texture_decoder(Nv2aGlTexDecoder fn);
 
+/* Tests: what the card is used for, and the draws by the path they took since
+ * the last 10 s report (made by a flip). */
+typedef struct {
+    int      volumes;                   /* volume textures with all their slices */
+    int      buffers;                   /* vertices kept in the card's buffers */
+    uint32_t fragment_draws, combiner_draws;    /* ARB program; NV_register_combiners */
+    uint32_t program_draws, memory_draws;       /* vertex program; of those, not from a buffer */
+} Nv2aGlPaths;
+void nv2a_gl_paths(Nv2aGlPaths *out);
+
 #endif
 #endif

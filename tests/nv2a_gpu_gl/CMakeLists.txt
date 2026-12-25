@@ -25,6 +25,17 @@ set_tests_properties(nv2a-gpu-gl PROPERTIES SKIP_RETURN_CODE 77)
 # The same checks at twice the guest's resolution.
 add_test(NAME nv2a-gpu-gl-960 COMMAND nv2a-gpu-gl-test 960)
 set_tests_properties(nv2a-gpu-gl-960 PROPERTIES SKIP_RETURN_CODE 77)
+# The path of a GeForce3/4, its register combiners and texture shader emulated.
+add_test(NAME nv2a-gpu-gl-nv COMMAND nv2a-gpu-gl-test)
+set_tests_properties(nv2a-gpu-gl-nv PROPERTIES SKIP_RETURN_CODE 77
+                     ENVIRONMENT "RECOMP_NV2A_GL_NVRC=emu")
+# A card without 3D textures: a volume is its first slice, on both paths.
+add_test(NAME nv2a-gpu-gl-first-slice COMMAND nv2a-gpu-gl-test)
+set_tests_properties(nv2a-gpu-gl-first-slice PROPERTIES SKIP_RETURN_CODE 77
+                     ENVIRONMENT "RECOMP_NV2A_GL_VOLUME=0")
+add_test(NAME nv2a-gpu-gl-first-slice-nv COMMAND nv2a-gpu-gl-test)
+set_tests_properties(nv2a-gpu-gl-first-slice-nv PROPERTIES SKIP_RETURN_CODE 77
+                     ENVIRONMENT "RECOMP_NV2A_GL_VOLUME=0;RECOMP_NV2A_GL_NVRC=emu")
 
 # The D3D11 test's scenes, through the executor, against its CPU path.
 set(S ../../src)
@@ -42,3 +53,12 @@ target_compile_definitions(nv2a-gpu-gl-scenes PRIVATE _CRT_SECURE_NO_WARNINGS
 target_link_libraries(nv2a-gpu-gl-scenes PRIVATE opengl32 gdi32 user32)
 add_test(NAME nv2a-gpu-gl-scenes COMMAND nv2a-gpu-gl-scenes)
 set_tests_properties(nv2a-gpu-gl-scenes PROPERTIES SKIP_RETURN_CODE 77)
+add_test(NAME nv2a-gpu-gl-scenes-nv COMMAND nv2a-gpu-gl-scenes)
+set_tests_properties(nv2a-gpu-gl-scenes-nv PROPERTIES SKIP_RETURN_CODE 77
+                     ENVIRONMENT "RECOMP_NV2A_GL_NVRC=emu")
+add_test(NAME nv2a-gpu-gl-scenes-first-slice COMMAND nv2a-gpu-gl-scenes)
+set_tests_properties(nv2a-gpu-gl-scenes-first-slice PROPERTIES SKIP_RETURN_CODE 77
+                     ENVIRONMENT "RECOMP_NV2A_GL_VOLUME=0")
+add_test(NAME nv2a-gpu-gl-scenes-first-slice-nv COMMAND nv2a-gpu-gl-scenes)
+set_tests_properties(nv2a-gpu-gl-scenes-first-slice-nv PROPERTIES SKIP_RETURN_CODE 77
+                     ENVIRONMENT "RECOMP_NV2A_GL_VOLUME=0;RECOMP_NV2A_GL_NVRC=emu")

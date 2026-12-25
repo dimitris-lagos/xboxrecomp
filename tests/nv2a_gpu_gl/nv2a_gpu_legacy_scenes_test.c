@@ -50,6 +50,92 @@ static void run_texgen(const TexgenScene *t, int n)
     }
 }
 
+#if !defined(SCENES_D3D9)
+/* A 32x32x2 A8R8G8B8 volume, two pages of memory with the slices interleaved,
+ * drawn whole with r from the stage's texture matrix. The CPU executor reads
+ * the first slice only, so the colours are checked, not compared. A back end
+ * that cannot take a volume whole shows the first slice throughout. */
+static void volume_slice(uint32_t z, uint32_t y0, uint32_t argb)
+{
+    uint32_t x, y;
+    for (y = y0; y < 32; y++)
+        for (x = 0; x < 32; x++)
+            put32(TEX_VA + 4 * xbox_swizzle_offset_3d(x, y, z, 32, 32, 2), argb);
+}
+
+static void volume_draw(float r, uint32_t address_r)
+{
+    const float T[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, r, 0, 0, 0, 1 };
+    uint32_t i;
+
+    surface_setup();
+    clear(0xFF202020u, 0xF3);
+    ffp_setup();
+    m(0x1B00, TEX_VA);
+    m(0x1B04, (1u << 28) | (5u << 24) | (5u << 20) | (1u << 16) | (0x06u << 8) | (3u << 4) | 8u);
+    m(0x1B08, 3u | (3u << 8) | (address_r << 16));
+    m(0x1B0C, 0x40000000u);
+    m(0x1B14, (2u << 16) | (2u << 24));                     /* linear MIN/MAG */
+    for (i = 0; i < 16; i++)
+        mf(0x06C0 + 4 * i, T[i]);
+    m(0x0420, 1);
+    vertex(0, -0.75f,  0.75f, 0.5f, 0xFFFFFFFFu, 0, 0);
+    vertex(1,  0.75f,  0.75f, 0.5f, 0xFFFFFFFFu, 1, 0);
+    vertex(2,  0.75f, -0.75f, 0.5f, 0xFFFFFFFFu, 1, 1);
+    vertex(3, -0.75f, -0.75f, 0.5f, 0xFFFFFFFFu, 0, 1);
+    arrays(0, 1);
+    combiner_modulate(0, 2);                                /* PROJECT3D */
+    draw(8, 0, 4);
+    m(0x1E60, 0);
+    m(0x1E70, 0);
+    m(0x0420, 0);
+    m(0x1B0C, 0);
+    m(0x1B00, 0);
+}
+
+static void run_volume(void)
+{
+    static const struct { const char *what; float r; uint32_t address_r, top, bottom; } k[] = {
+        { "first slice", 0.25f, 3, 0xFF2040C0u, 0xFF2040C0u },
+        { "second slice", 0.75f, 3, 0xFFE0A020u, 0xFFE0A020u },
+        { "r = 0, clamped", 0.0f, 3, 0xFF2040C0u, 0xFF2040C0u },
+        { "r = 0, wrapped", 0.0f, 1, 0xFF807070u, 0xFF807070u },
+        { "second slice, its second half rewritten", 0.75f, 3, 0xFFE0A020u, 0xFF10E010u },
+        { "first slice after that", 0.25f, 3, 0xFF2040C0u, 0xFF2040C0u },
+    };
+    Nv2aGlPaths card;
+    uint32_t i, j, sh;
+
+    nv2a_gl_paths(&card);
+    nv2a_gpu_backend_register(BACKEND());
+    volume_slice(0, 0, 0xFF2040C0u);
+    volume_slice(1, 0, 0xFFE0A020u);
+    for (i = 0; i < COUNT(k); i++) {
+        if (i == 4)                             /* in the second page alone */
+            volume_slice(1, 16, 0xFF10E010u);
+        volume_draw(k[i].r, k[i].address_r);
+        memset(s_gpu, 0, sizeof s_gpu);
+        CHECK(READ(s_gpu) == 0);
+        for (j = 0; j < 2; j++) {
+            const uint32_t got = s_gpu[(j ? 48 : 16) * W + 32];
+            const uint32_t want = !card.volumes ? 0xFF2040C0u : j ? k[i].bottom : k[i].top;
+            int off = 0;
+            for (sh = 0; sh < 24; sh += 8) {
+                const int a = (int)(got >> sh & 0xFF), b = (int)(want >> sh & 0xFF);
+                off |= a - b > 2 || b - a > 2;
+            }
+            if (off) {
+                printf("FAIL volume, %s: 0x%08X, expected 0x%08X\n", k[i].what, got, want);
+                s_fail = 1;
+            }
+        }
+        m(0x0130, 0);
+    }
+    printf("RESULT volume: %d looks, %s\n", COUNT(k), card.volumes ? "two slices" : "the first slice only");
+    nv2a_gpu_backend_register(NULL);
+}
+#endif
+
 /* A driver without what the back end needs draws nothing at all. */
 static int runs(void)
 {
@@ -94,6 +180,9 @@ int main(void)
     run("fog-inverted", scene_fog_inverted, 4, 0.01);
     run_texgen(s_texgen_combiners, COUNT(s_texgen_combiners));
     run("cube-stage0", scene_cube_stage0, 4, 0.01);
+#if !defined(SCENES_D3D9)
+    run_volume();
+#endif
 
     if (!s_fail)
         printf("the back end matches the CPU executor: ok\n");

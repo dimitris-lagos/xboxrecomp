@@ -14,6 +14,8 @@
  *   - runs a vertex program with relative constant reads (c[a0.x + n]);
  *   - runs a 2-slot MOV program with a D3DCOLOR attribute and swaps x/z when
  *     the BGRA extension is unavailable;
+ *   - looks a volume up along its third axis, on every path a
+ *     coordinate takes to the card (volume_checks);
  *   - at RECOMP_RESOLUTION=960 (run with the argument 960): draws at twice the
  *     guest's size, and keeps a surface's pixels when its size changes;
  *   - flips without a window.
@@ -34,6 +36,8 @@
 #include "nv2a_combiner.h"
 #include "nv2a_gl_rcfp.h"
 #include "nv2a_d3d9_vs11.h"
+#include "nv2a_d3d9_verts.h"
+#include "nv2a_vsh_interp.h"
 
 void nv2a_gpu_backend_register(const Nv2aGpuBackend *b) { (void)b; }
 
@@ -369,10 +373,18 @@ ptrdiff_t xbox_GetMemoryOffset(void) { return 0; }
 uintptr_t xbox_GuestHostAddress(uint32_t va) { return (uintptr_t)va; }
 static int s_tracked;                   /* write tracking as a check sets it */
 static uint32_t s_writes;
+static uintptr_t s_wrote_at;            /* the last write's address; 0: everywhere */
+/* the signature: the bytes watched above the writes so far */
 int guest_dirty_watch(const void *p, size_t n, uint64_t *sig)
-{ (void)p; (void)n; *sig = s_writes; return s_tracked; }
+{ (void)p; *sig = (uint64_t)n << 32 | s_writes; return s_tracked; }
 int guest_dirty_changed(const void *p, size_t n, uint64_t sig)
-{ (void)p; (void)n; return !s_tracked || sig != s_writes; }
+{
+    if (!s_tracked)
+        return 1;
+    if (n > sig >> 32)                  /* a write outside what was watched is not seen */
+        n = (size_t)(sig >> 32);
+    return (uint32_t)sig != s_writes && (!s_wrote_at || s_wrote_at - (uintptr_t)p < n);
+}
 uint32_t guest_dirty_epoch(void) { return s_writes; }
 bool nv2a_hook_pvideo_snapshot(uint32_t regs[0x1000 / 4]) { (void)regs; return false; }
 void nv2a_hook_pvideo_consume(unsigned bank) { (void)bank; }
@@ -394,6 +406,501 @@ int nv2a_gpu_decode_texture_face(const Nv2aGpuTexture *tex, uint32_t face, uint3
     for (k = 0; k < tex->width * tex->height; k++)
         argb_out[k] = face_colour(face);
     return 1;
+}
+
+/* ---- volumes -------------------------------------------------------------- */
+
+static uint32_t s_slice[4] = { 0xFF2040C0u, 0xFFE0A020u, 0xFF30C0F0u, 0xFF9000FFu };
+static int s_quarters;                  /* each quarter of a slice another colour */
+
+static uint32_t quarter_colour(uint32_t slice, uint32_t right, uint32_t low)
+{
+    return s_slice[slice] ^ (right ? 0x00C00000u : 0) ^ (low ? 0x00008000u : 0);
+}
+
+/* A volume's slices, one colour each or four; a 2D image all green. */
+static int slices(const Nv2aGpuTexture *tex, uint32_t *out)
+{
+    uint32_t i, n = tex->width * tex->height, k = tex->depth > 1 ? tex->depth : 1;
+    for (i = 0; i < n * k; i++)
+        out[i] = tex->depth <= 1 ? 0xFF00FF00u : !s_quarters ? s_slice[i / n]
+                 : quarter_colour(i / n, i % tex->width >= tex->width / 2, i % n >= n / 2);
+    return 1;
+}
+
+/* a and b mixed, `t` of b, each channel within 3 of `got` */
+static int near_mix(uint32_t got, uint32_t a, uint32_t b, float t)
+{
+    int sh;
+    for (sh = 0; sh < 32; sh += 8) {
+        float want = (float)((a >> sh) & 0xFF) * (1.0f - t) + (float)((b >> sh) & 0xFF) * t;
+        float d = (float)((got >> sh) & 0xFF) - want;
+        if (d > 3.0f || d < -3.0f)
+            return 0;
+    }
+    return 1;
+}
+
+/* The ways a coordinate takes to the card. */
+enum { VOL_CPU, VOL_CPU_COMBINERS, VOL_PROGRAM, VOL_STAGE1, VOL_BUFFERS, VOL_PATHS };
+static const char *const s_vol_path[VOL_PATHS] = {
+    "CPU vertices", "CPU vertices, combiners", "vertex program", "vertex program, stage 1",
+    "vertex program, buffers"
+};
+
+typedef struct {
+    const Nv2aGpuBackend *b;
+    int path, ok;
+    Nv2aGpuSurface s;
+    Nv2aGpuDraw d;
+    uint32_t size;                      /* components of the coordinates' array */
+    uint32_t px[64 * 48];
+} VolLook;
+
+typedef struct { float s, t, r, q; } VolCoord;
+
+/* The quad from x0 to x1, its coordinates `left` and `right` at those ends,
+ * drawn and read back, and that it went the way it was meant to. Vertices of
+ * its own each time: an array written again and again leaves the buffers. */
+static void vol_look(VolLook *v, float x0, float x1, VolCoord left, VolCoord right)
+{
+    static float vtx[1024][4][7];
+    static uint32_t used;
+    const char *nv = getenv("RECOMP_NV2A_GL_NVRC"), *fp = getenv("RECOMP_NV2A_GL_FP");
+    const int emulated = nv && !strcmp(nv, "emu"), stand_in = fp && fp[0] == '0' && !emulated;
+    const Nv2aGpuClear c = clear_of(0xF0, 0xFF000000u, 0, 0, 64, 48);
+    const uint32_t at = used++ & 1023;
+    Nv2aGlPaths was = { 0 }, now = { 0 };
+    uint32_t j, n, fragment, combiner;
+
+    for (j = 0; j < 4; j++) {
+        const int r = j == 1 || j == 2;
+        vtx[at][j][0] = r ? x1 : x0;
+        vtx[at][j][1] = j >= 2 ? 40.0f : 10.0f;
+        vtx[at][j][2] = 0.0f;
+        memcpy(&vtx[at][j][3], r ? &right : &left, sizeof left);
+    }
+    v->d.attr[0].data = (const uint8_t *)vtx[at];
+    v->d.attr[9].data = (const uint8_t *)&vtx[at][0][3];
+    v->d.attr[9].size = v->size;
+    if (v->path == VOL_BUFFERS) {
+        v->d.attr[0].guest_va = 0x1000 + at * (uint32_t)sizeof vtx[0];
+        v->d.attr[9].guest_va = v->d.attr[0].guest_va + 12;
+    }
+    /* an array goes into a buffer when it is drawn again */
+    for (n = v->path == VOL_BUFFERS ? 3 : 1; n; n--) {
+        v->b->clear(&v->s, NULL, &c);
+        nv2a_gl_paths(&was);
+        v->b->draw(&v->s, &v->d);
+        nv2a_gl_paths(&now);
+    }
+    memset(v->px, 0x5A, sizeof v->px);          /* not the last look's */
+    if (nv2a_gl_read_surface(v->s.color_va, 0, 0, 64, 48, v->px))
+        v->ok = 0;
+    fragment = now.fragment_draws - was.fragment_draws;
+    combiner = now.combiner_draws - was.combiner_draws;
+    if ((v->path == VOL_CPU ? fragment + combiner != 0
+         : !stand_in && (fragment + combiner != 1 || (emulated && !combiner)))
+        || now.program_draws - was.program_draws != (v->path >= VOL_PROGRAM ? 1u : 0u)
+        || now.memory_draws - was.memory_draws
+           != (v->path < VOL_PROGRAM || (v->path == VOL_BUFFERS && now.buffers) ? 0u : 1u)) {
+        printf("  %s: drawn another way: %u fragment programs, %u combiners, %u vertex programs, "
+               "%u from memory\n", s_vol_path[v->path], fragment, combiner,
+               now.program_draws - was.program_draws, now.memory_draws - was.memory_draws);
+        v->ok = 0;
+    }
+}
+
+/* Columns 17, 30 and 43 of the quad from 10 to 50: `part` of `other` in
+ * `base`, or with `ends` the two slices at the r / q there. */
+static void vol_expect(VolLook *v, const char *what, uint32_t base, uint32_t other, float part,
+                       const VolCoord *ends, int whole)
+{
+    uint32_t x;
+    for (x = 17; x < 50; x += 13) {
+        const uint32_t got = v->px[25 * 64 + x];
+        if (ends) {
+            const float f = ((float)x + 0.5f - 10.0f) / 40.0f;
+            part = (ends[0].r + f * (ends[1].r - ends[0].r)) / (ends[0].q + f * (ends[1].q - ends[0].q));
+            part = part * 2.0f - 0.5f;                  /* between the slices' centres */
+            part = part < 0.0f ? 0.0f : part > 1.0f ? 1.0f : part;
+            part = whole ? part : 0.0f;
+        }
+        if (!near_mix(got, base, other, part)) {
+            printf("  %s, %s: column %u is 0x%08X, expected %.2f of 0x%08X in 0x%08X\n",
+                   s_vol_path[v->path], what, x, got, part, other, base);
+            v->ok = 0;
+        }
+    }
+}
+
+/* r and q where the CPU makes the vertices, and the vertices themselves as
+ * without them. */
+static int vol_cpu_vertices(uint32_t mode, uint32_t (*prog)[4])
+{
+    static const float at[4][7] = {     /* a position, then a coordinate with all four its own */
+        { 10, 10, 0, 0.1f, 0.2f, 0.3f, 0.4f }, { 50, 10, 0, 0.5f, 0.6f, 0.7f, 0.8f },
+        { 50, 40, 0, 0.9f, 1.0f, 1.1f, 1.2f }, { 10, 40, 0, 1.3f, 1.4f, 1.5f, 1.6f },
+    };
+    static const uint32_t corner[6] = { 0, 1, 2, 0, 2, 3 };
+    static const float white[4] = { 1, 1, 1, 1 };
+    static const float identity[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    Nv2aD3d9Vtx plain[32], with[32];
+    Nv2aD3d9VtxStats st;
+    Nv2aGpuDraw d;
+    float pos[12], rq[32][2];
+    uint32_t i, n, ok;
+
+    quad(&d, pos, NULL, 0, 0, 1, 1, white);
+    d.attr[0].data = (const uint8_t *)at;
+    d.attr[0].span = 96;
+    d.attr[0].current[3] = 1.0f;
+    d.attr[9].type = 2;
+    d.attr[9].span = 100;
+    d.attr[9].data = (const uint8_t *)&at[0][3];
+    d.attr[9].size = 4;
+    d.attr[0].stride = d.attr[9].stride = 28;
+    d.xf.mode = mode;
+    d.xf.composite = identity;
+    if (mode == NV2A_GPU_XF_PROGRAM) {          /* the interpreter runs its own memory */
+        nv2a_vsh_set_load_slot(0);
+        nv2a_vsh_program_words(prog[0], 8);
+        nv2a_vsh_set_start_slot(0);
+        d.xf.program = nv2a_vsh_program_memory();
+        d.xf.constants = nv2a_vsh_constants();
+    }
+    memset(&st, 0, sizeof st);
+    memset(plain, 0, sizeof plain);
+    memset(with, 0, sizeof with);
+    n = nv2a_d3d9_build_triangles(&d, 1.0f, 1.0f, 1.0f, plain, 32, &st);
+    ok = n == 6 && nv2a_d3d9_build_triangles_rq(&d, 1.0f, 1.0f, 1.0f, with, rq, 32, &st) == n
+         && !memcmp(plain, with, sizeof plain);
+    for (i = 0; i < n && ok; i++) {
+        const float *c = at[corner[i]];
+        ok = with[i].x == c[0] && with[i].y == c[1] && with[i].u == c[3] && with[i].v == c[4]
+             && rq[i][0] == c[5] && rq[i][1] == c[6];
+    }
+    return (int)ok;
+}
+
+/* A title keeps a car's clean and damaged paint as a volume of two slices and
+ * picks with r. */
+static void volume_checks(const Nv2aGpuBackend *b)
+{
+    static const uint32_t idx[4] = { 0, 1, 2, 3 };
+    static const float white[4] = { 1, 1, 1, 1 };
+    enum { CLAMP = 3, WRAP = 1, BORDER = 4, POINT = 0, LINEAR = 0x02020000 };
+    /* r and q at the quad's two ends; what the first slice is mixed with (1
+     * the second slice, 2 the border) and how much of that, or -1: as r / q
+     * goes across the quad */
+    static const struct {
+        const char *what;
+        float r0, q0, r1, q1;
+        uint32_t addr, filter;
+        int other;
+        float part;
+    } k[] = {
+        { "the first slice's centre", 0.25f, 1, 0.25f, 1, CLAMP, LINEAR, 1, 0.0f },
+        { "the second slice's centre", 0.75f, 1, 0.75f, 1, CLAMP, LINEAR, 1, 1.0f },
+        { "r = 0, clamped", 0.0f, 1, 0.0f, 1, CLAMP, LINEAR, 1, 0.0f },
+        { "r = 1, clamped", 1.0f, 1, 1.0f, 1, CLAMP, LINEAR, 1, 1.0f },
+        { "halfway", 0.5f, 1, 0.5f, 1, CLAMP, LINEAR, 1, 0.5f },
+        { "r = 0, wrapped", 0.0f, 1, 0.0f, 1, WRAP, LINEAR, 1, 0.5f },
+        { "r = 1.75, wrapped", 1.75f, 1, 1.75f, 1, WRAP, LINEAR, 1, 1.0f },
+        { "r = 0, clamped again", 0.0f, 1, 0.0f, 1, CLAMP, LINEAR, 1, 0.0f },
+        { "r = 0, the border", 0.0f, 1, 0.0f, 1, BORDER, LINEAR, 2, 0.5f },
+        { "0.4, not filtered", 0.4f, 1, 0.4f, 1, CLAMP, POINT, 1, 0.0f },
+        { "0.6, not filtered", 0.6f, 1, 0.6f, 1, CLAMP, POINT, 1, 1.0f },
+        { "divided by q: 0.25", 0.5f, 2, 0.5f, 2, CLAMP, LINEAR, 1, 0.0f },
+        { "divided by q: 0.75", 1.5f, 2, 1.5f, 2, CLAMP, LINEAR, 1, 1.0f },
+        { "r across the quad", 0.0f, 1, 1.0f, 1, CLAMP, LINEAR, 1, -1 },
+        { "r and q across the quad", 0.25f, 1, 1.5f, 2, CLAMP, LINEAR, 1, -1 },
+        { "r down, q up", 0.9f, 1, 0.5f, 2, CLAMP, LINEAR, 1, -1 },
+        { "q from 0", 0.5f, 0, 1.0f, 2, CLAMP, LINEAR, 1, -1 },
+    };
+    /* One after another on the same unit. `slice`: the volume's own, seen at
+     * r; else what else is bound there. */
+    enum { VOLUME, REWRITTEN, IMAGE, SURFACE, CUBE, RECTANGLE, OVER_SURFACE, FOUR };
+    static const struct { const char *what; int kind; float r; int slice; } step[] = {
+        { "the second slice alone rewritten", REWRITTEN, 0.75f, 1 },
+        { "the first slice after that", VOLUME, 0.25f, 0 },
+        { "a 2D image", IMAGE, 0.75f, 0 },
+        { "the volume after an image", VOLUME, 0.75f, 1 },
+        { "a surface", SURFACE, 0.75f, 0 },
+        { "rewritten while a surface was bound", REWRITTEN, 0.75f, 1 },
+        { "a cube map", CUBE, 0.0f, 0 },
+        { "the volume after a cube map", VOLUME, 0.75f, 1 },
+        { "a rectangle", RECTANGLE, 0.75f, 0 },
+        { "the volume after a rectangle", VOLUME, 0.75f, 1 },
+        { "where a surface was, the first slice", OVER_SURFACE, 0.25f, 0 },
+        { "where a surface was, the second slice", OVER_SURFACE, 0.75f, 1 },
+        { "four slices, the last", FOUR, 0.875f, 3 },
+        { "four slices, the last at r = 1", FOUR, 1.0f, 3 },
+        { "four slices, the third", FOUR, 0.625f, 2 },
+        { "four slices, the first", FOUR, 0.125f, 0 },
+    };
+    static uint32_t prog[2][NV2A_GPU_PROGRAM_SLOTS][4];
+    static float consts[NV2A_GPU_CONSTANTS][4];
+    static VolLook v;
+    const uint32_t clean = s_slice[0], damaged = s_slice[1], border = 0xFFFF0000u;
+    Nv2aRenderState rs;
+    Nv2aGlPaths card;
+    uint32_t i;
+    char what[96];
+
+    nv2a_gl_paths(&card);
+    {
+        const char *e = getenv("RECOMP_NV2A_GL_VOLUME"), *ver = (const char *)glGetString(GL_VERSION);
+        const char *ext = (const char *)glGetString(GL_EXTENSIONS);
+        const char *nv = getenv("RECOMP_NV2A_GL_NVRC");
+        /* (the texture shader matters where the combiners are the card's own) */
+        const int off = e && e[0] == '0', own = !nv || strcmp(nv, "emu");
+        printf("  volumes: %s; vertex buffers: %s\n", card.volumes ? "all slices" : "the first slice",
+               card.buffers ? "yes" : "none, their path is not tested");
+        check("volumes go to the card whole where it can, unless told not to",
+              card.volumes ? !off
+              : off || !ver || atof(ver) < 1.2 || (own && ext && strstr(ext, "GL_NV_texture_shader")
+                                                   && !strstr(ext, "GL_NV_texture_shader2")));
+    }
+    memset(prog, 0, sizeof prog);
+    for (i = 0; i < 2; i++) {
+        set_field(prog[i][0], 1, 21, 4, 1);             /* MOV oPos, v0 */
+        set_field(prog[i][0], 2, 26, 2, 2);
+        set_field(prog[i][0], 1, 0, 8, 0x1B);
+        set_field(prog[i][0], 3, 12, 4, 0xF);
+        set_field(prog[i][0], 3, 11, 1, 1);
+        set_field(prog[i][1], 1, 21, 4, 1);             /* MOV oT0 or oT1, v9 (final) */
+        set_field(prog[i][1], 2, 26, 2, 2);
+        set_field(prog[i][1], 1, 9, 4, 9);
+        set_field(prog[i][1], 1, 0, 8, 0x1B);
+        set_field(prog[i][1], 3, 12, 4, 0xF);
+        set_field(prog[i][1], 3, 11, 1, 1);
+        set_field(prog[i][1], 3, 3, 8, 9 + i);
+        set_field(prog[i][1], 3, 0, 1, 1);
+    }
+    check("r and q of vertices the CPU makes: pre-transformed", vol_cpu_vertices(NV2A_GPU_XF_SCREEN, NULL));
+    check("r and q of vertices the CPU makes: fixed function", vol_cpu_vertices(NV2A_GPU_XF_FIXED, NULL));
+    check("r and q of vertices the CPU makes: vertex program", vol_cpu_vertices(NV2A_GPU_XF_PROGRAM, prog[0]));
+    memset(&rs, 0, sizeof rs);
+    rs.color_mask = 0x01010101u;
+    nv2a_gl_set_texture_decoder(slices);
+    s_tracked = 1;
+    s_wrote_at = 1;                                     /* nothing anybody watches */
+    for (v.path = 0; v.path < VOL_PATHS; v.path++) {
+        const uint32_t st = v.path == VOL_STAGE1, base = 0x00500000u + (uint32_t)v.path * 0x4000u;
+        const char *name = s_vol_path[v.path];
+        Nv2aGpuDraw *d = &v.d;
+        Nv2aGpuTexture *t = &d->tex[st], volume;
+        Nv2aCombiner rc;
+        float pos[12];
+
+        if (v.path == VOL_BUFFERS && !card.buffers)
+            continue;
+        s_slice[1] = damaged;
+        v.b = b;
+        v.s = surface(0x41000, 0, 64, 48);
+        v.size = 4;
+        quad(d, pos, NULL, 10, 10, 50, 40, white);
+        d->state = &rs;
+        d->indices = idx;
+        d->textured = 1;
+        d->attr[0].stride = d->attr[9].stride = 28;
+        d->attr[0].span = 96;
+        d->attr[0].current[3] = 1.0f;
+        d->attr[9].type = 2; d->attr[9].span = 100;
+        memset(&rc, 0, sizeof rc);
+        rc.control = 1;
+        rc.stage_program = 2u << (5 * st);              /* PROJECT3D */
+        rc.color_icw[0] = 0x00200000u | (8 + st) << 24; /* r0 = the stage */
+        rc.alpha_icw[0] = 0x10300000u | (8 + st) << 24;
+        rc.color_ocw[0] = rc.alpha_ocw[0] = 0x00000C00u;
+        rc.final0 = 0x0000000Cu;
+        rc.final1 = 0x00001C80u;
+        if (v.path != VOL_CPU) {
+            d->combiner = &rc;
+            d->combiner_active = 1;
+        }
+        if (v.path >= VOL_PROGRAM) {
+            d->xf.mode = NV2A_GPU_XF_PROGRAM;
+            d->xf.program = (const uint32_t (*)[4])prog[st];
+            d->xf.constants = (const float (*)[4])consts;
+        }
+        t->valid = t->enabled = t->normalized = t->levels = 1;
+        t->width = t->height = 4; t->depth = 2; t->color = 0x06;
+        t->offset = base; t->bytes = 4 * 4 * 2 * 4;
+        t->format_raw = 0x12210638u;
+        t->addr_u = t->addr_v = t->addr_p = CLAMP;
+        t->border_color = border;
+
+        for (v.ok = 1, i = 0; i < sizeof k / sizeof k[0]; i++) {
+            const VolCoord e[2] = { { 0.5f * k[i].q0, 0.5f * k[i].q0, k[i].r0, k[i].q0 },
+                                    { 0.5f * k[i].q1, 0.5f * k[i].q1, k[i].r1, k[i].q1 } };
+            t->addr_p = k[i].addr;
+            t->filter = k[i].filter;
+            vol_look(&v, 10, 50, e[0], e[1]);
+            vol_expect(&v, k[i].what, clean, k[i].other == 2 ? border : damaged,
+                       card.volumes ? k[i].part : 0.0f, k[i].part < 0 ? e : NULL, card.volumes);
+        }
+        t->addr_p = CLAMP;
+        t->filter = LINEAR;
+        {
+            /* Arrays without q, then without r: 1 and 0. */
+            const VolCoord e = { 0.5f, 0.5f, 0.75f, 9.0f };
+            v.size = 3;
+            vol_look(&v, 10, 50, e, e);
+            vol_expect(&v, "an array without q", clean, damaged, card.volumes ? 1.0f : 0.0f, NULL, 0);
+            v.size = 2;
+            vol_look(&v, 10, 50, e, e);
+            vol_expect(&v, "an array without r", clean, damaged, 0.0f, NULL, 0);
+            v.size = 4;
+        }
+        {
+            /* Reaching so far off the surface that the CPU cuts it: r and q
+             * stay linear, 0.25 and 1 at column 10, 0.75 and 1.5 at 50. */
+            const VolCoord at[2] = { { 0.5f, 0.5f, 0.25f, 1.0f }, { 0.75f, 0.75f, 0.75f, 1.5f } };
+            VolCoord e[2];
+            for (i = 0; i < 2; i++) {
+                const float f = i ? 150.0f : -150.0f;
+                e[i].q = 1.0f + 0.5f * f;
+                e[i].s = e[i].t = 0.5f * e[i].q;
+                e[i].r = 0.25f + 0.5f * f;
+            }
+            vol_look(&v, 10.0f - 150.0f * 40.0f, 10.0f + 150.0f * 40.0f, e[0], e[1]);
+            vol_expect(&v, "a quad that is cut", clean, damaged, 0.0f, at, card.volumes);
+        }
+        snprintf(what, sizeof what, "volume, %s: %s", name,
+                 card.volumes ? "r chooses the slice" : "the first slice");
+        check(what, v.ok);
+
+        volume = *t;
+        /* Four colours in each slice, and q = 4: s, t and r not divided by it
+         * would all look elsewhere. (The first slice alone is a 2D image, and
+         * those get no q from vertices the CPU makes.) */
+        s_quarters = 1;
+        t->offset = base + 0x3400;
+        for (v.ok = 1, i = 0; i < 4 && (card.volumes || v.path >= VOL_PROGRAM); i++) {
+            const uint32_t low = i & 1, z = i >> 1;
+            const float down = low ? 3.0f : 1.0f, r = z ? 3.0f : 1.0f;
+            const VolCoord e[2] = { { 0.0f, down, r, 4.0f }, { 4.0f, down, r, 4.0f } };
+            uint32_t x;
+            vol_look(&v, 10, 50, e[0], e[1]);
+            for (x = 17; x < 50; x += 26) {
+                const uint32_t got = v.px[25 * 64 + x], want = quarter_colour(card.volumes ? z : 0, x > 30, low);
+                if (!near_mix(got, want, want, 0.0f)) {
+                    printf("  %s, slice %u, %s, column %u: 0x%08X, expected 0x%08X\n", name, z,
+                           low ? "low" : "high", x, got, want);
+                    v.ok = 0;
+                }
+            }
+        }
+        s_quarters = 0;
+        *t = volume;
+        snprintf(what, sizeof what, "volume, %s: s and t within a slice, divided by q", name);
+        check(what, v.ok);
+
+        if (v.path != VOL_CPU) {
+            /* The same volume on two stages that look it up in different
+             * ways: each its own, whichever was bound last. */
+            static const struct { uint32_t own, other, other_border; int with; float part; } two[] = {
+                { CLAMP, WRAP, 0, 1, 0.0f },
+                { WRAP, CLAMP, 0, 1, 0.5f },
+                { BORDER, CLAMP, 0, 2, 0.5f },
+                { BORDER, BORDER, 0xFF00FF00u, 2, 0.5f },
+                { CLAMP, WRAP, 0, 1, 0.0f },
+            };
+            const VolCoord e = { 0.5f, 0.5f, 0.0f, 1.0f };
+            const uint32_t stages = rc.stage_program;
+            Nv2aGpuTexture *o = &d->tex[!st];
+            rc.stage_program |= 2u << (st ? 0 : 5);     /* PROJECT3D there too */
+            for (v.ok = 1, i = 0; i < sizeof two / sizeof two[0]; i++) {
+                *o = volume;
+                t->addr_p = two[i].own;
+                o->addr_p = two[i].other;
+                if (two[i].other_border)
+                    o->border_color = two[i].other_border;
+                vol_look(&v, 10, 50, e, e);
+                vol_expect(&v, "one volume on two stages", clean, two[i].with == 2 ? border : damaged,
+                           card.volumes ? two[i].part : 0.0f, NULL, 0);
+            }
+            rc.stage_program = stages;
+            memset(o, 0, sizeof *o);
+            *t = volume;
+            snprintf(what, sizeof what, "volume, %s: on two stages, each with its own address mode", name);
+            check(what, v.ok);
+        }
+
+        for (v.ok = 1, i = 0; i < sizeof step / sizeof step[0]; i++) {
+            const float at = step[i].r;
+            VolCoord e = { 0.5f, 0.5f, 0.0f, 1.0f };
+            uint32_t want;
+            e.r = at;
+            *t = volume;
+            if (step[i].kind == REWRITTEN) {
+                s_slice[1] = i ? 0xFFFFFFFFu : 0xFF10E010u;
+                s_wrote_at = volume.offset + 4 * 4 * 4 + 32;
+                s_writes++;
+            }
+            want = s_slice[card.volumes ? step[i].slice : 0];
+            if (step[i].kind == IMAGE || step[i].kind == RECTANGLE) {
+                want = 0xFF00FF00u;
+                t->depth = 1; t->bytes = 64;
+                t->offset = base + (step[i].kind == IMAGE ? 0x800 : 0xC00);
+                t->format_raw = step[i].kind == IMAGE ? 0x02210628u : 0x00011228u;
+                if (step[i].kind == RECTANGLE) {
+                    t->normalized = 0; t->color = 0x12; t->pitch = 16;
+                    e.s = e.t = 2.0f;
+                }
+            } else if (step[i].kind == SURFACE) {
+                const Nv2aGpuSurface a = surface(0x45000, 0, 4, 4);
+                const Nv2aGpuClear ac = clear_of(0xF0, want = 0xFF405060u, 0, 0, 4, 4);
+                b->clear(&a, NULL, &ac);
+                t->offset = 0x45000; t->depth = 1; t->bytes = 64; t->format_raw = 0x02210628u;
+            } else if (step[i].kind == CUBE) {
+                want = face_colour(0);
+                e.s = 0.9f; e.t = 0.2f;
+                t->offset = base + 0x1000; t->depth = 1; t->cube = 1; t->bytes = 6 * 64;
+                t->format_raw = 0x0221062Cu;
+            } else if (step[i].kind == OVER_SURFACE) {
+                const Nv2aGpuSurface a = surface(base + 0x2000, 0, 4, 4);
+                const Nv2aGpuClear ac = clear_of(0xF0, 0xFF405060u, 0, 0, 4, 4);
+                b->clear(&a, NULL, &ac);
+                t->offset = base + 0x2000;
+            } else if (step[i].kind == FOUR) {
+                t->offset = base + 0x3000; t->depth = 4; t->bytes = 256; t->format_raw = 0x22210638u;
+            }
+            vol_look(&v, 10, 50, e, e);
+            vol_expect(&v, step[i].what, want, want, 0.0f, NULL, 0);
+            s_wrote_at = 1;
+        }
+        *t = volume;
+        snprintf(what, sizeof what, "volume, %s: a slice rewritten, other images on the unit", name);
+        check(what, v.ok);
+
+        if (v.path != VOL_CPU) {
+            /* Another stage's texture, never seen before, is made after the
+             * volume is bound; then both again, the state's number the same. */
+            const VolCoord e = { 0.5f, 0.5f, 0.75f, 1.0f };
+            Nv2aGpuTexture *o = &d->tex[!st];
+            rc.stage_program |= 1u << (st ? 0 : 5);
+            *o = volume;
+            o->offset = base + 0x3800; o->depth = 1; o->bytes = 64; o->format_raw = 0x02210628u;
+            for (v.ok = 1, i = 0; i < 3; i++) {
+                if (i == 1)
+                    o->offset += 0x100;
+                d->regs_gen = 0x40000000u + (uint32_t)v.path * 4 + (i ? 1 : 0);
+                vol_look(&v, 10, 50, e, e);
+                vol_expect(&v, i == 2 ? "both textures again" : "a new texture on another stage", clean,
+                           s_slice[1], card.volumes ? 1.0f : 0.0f, NULL, 0);
+            }
+            d->regs_gen = 0;
+            snprintf(what, sizeof what, "volume, %s: beside a new texture on another stage", name);
+            check(what, v.ok);
+        }
+    }
+    s_slice[1] = damaged;
+    s_tracked = 0;
+    s_wrote_at = 0;
+    nv2a_gl_set_texture_decoder(NULL);
 }
 
 int main(int argc, char **argv)
@@ -652,6 +1159,8 @@ int main(int argc, char **argv)
         d.tex[0].cube = 0; d.tex[0].format_raw = 0;
         check("cube map: all six faces drawn, drawn again and read back", ok);
     }
+
+    volume_checks(b);
 
     {
         /* surface 1 green with a red block at guest rows 0-11, cols 0-15;

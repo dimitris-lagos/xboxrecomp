@@ -26,6 +26,11 @@ typedef struct {
 uint32_t nv2a_d3d9_build_triangles(const Nv2aGpuDraw *d, float scale_x, float scale_y,
                                    float zmax, Nv2aD3d9Vtx *out, uint32_t cap,
                                    Nv2aD3d9VtxStats *st);
+/* The same, and each vertex's r and q (stage 0) in rq[], which holds `cap`
+ * pairs: a volume texture is looked up at r / q. NULL leaves them out. */
+uint32_t nv2a_d3d9_build_triangles_rq(const Nv2aGpuDraw *d, float scale_x, float scale_y,
+                                      float zmax, Nv2aD3d9Vtx *out, float (*rq)[2],
+                                      uint32_t cap, Nv2aD3d9VtxStats *st);
 
 /* The fog factor (1: none) of a fog distance, from the register mirror. */
 float nv2a_d3d9_fog_factor(const uint32_t *regs, float dist);

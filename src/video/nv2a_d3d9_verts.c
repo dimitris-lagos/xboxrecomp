@@ -81,9 +81,9 @@ float nv2a_d3d9_fog_factor(const uint32_t *regs, float dist)
 #define CLIP_W 1e-3f
 #define GUARD  4096.0f
 
-typedef struct { float p[4], c[8], uv[2]; } ClipVtx;       /* 14 floats */
+typedef struct { float p[4], c[8], uv[2], rq[2]; } ClipVtx;    /* 16 floats */
 
-static void clip_load(const Nv2aD3d9Vtx *v, ClipVtx *o)
+static void clip_load(const Nv2aD3d9Vtx *v, const float *rq, ClipVtx *o)
 {
     float w = 1.0f / v->rhw;
     int i;
@@ -94,6 +94,7 @@ static void clip_load(const Nv2aD3d9Vtx *v, ClipVtx *o)
         o->c[4 + i] = (float)((v->specular >> (8 * i)) & 0xFF) / 255.0f;
     }
     o->uv[0] = v->u; o->uv[1] = v->v;
+    o->rq[0] = rq[0]; o->rq[1] = rq[1];
 }
 
 static void clip_store(const ClipVtx *v, Nv2aD3d9Vtx *o)
@@ -150,11 +151,28 @@ typedef struct {
     uint32_t n, cap;
     float near_z;
     Nv2aD3d9VtxStats *st;
+    const Nv2aD3d9Vtx *in;
+    const float (*rq_in)[2];                    /* by the vertices' places in `in` */
+    float (*rq)[2];                             /* r and q beside `out`, or NULL */
 } TriOut;
 
 static int in_guard(const Nv2aD3d9Vtx *v)
 {
     return v->x >= -GUARD && v->x <= GUARD && v->y >= -GUARD && v->y <= GUARD;
+}
+
+/* r and q of input vertex v, (0, 1) when nobody asked for them. */
+static const float *tri_rq(const TriOut *t, const Nv2aD3d9Vtx *v)
+{
+    static const float none[2] = { 0.0f, 1.0f };
+    return t->rq ? t->rq_in[v - t->in] : none;
+}
+
+static void rq_store(TriOut *t, const float *a, const float *b, const float *c)
+{
+    memcpy(t->rq[t->n], a, sizeof t->rq[0]);
+    memcpy(t->rq[t->n + 1], b, sizeof t->rq[0]);
+    memcpy(t->rq[t->n + 2], c, sizeof t->rq[0]);
 }
 
 static void tri(TriOut *t, const Nv2aD3d9Vtx *a, const Nv2aD3d9Vtx *b, const Nv2aD3d9Vtx *c)
@@ -165,6 +183,8 @@ static void tri(TriOut *t, const Nv2aD3d9Vtx *a, const Nv2aD3d9Vtx *b, const Nv2
     if (front && in_guard(a) && in_guard(b) && in_guard(c)) {
         if (t->n + 3 > t->cap)
             return;
+        if (t->rq)
+            rq_store(t, tri_rq(t, a), tri_rq(t, b), tri_rq(t, c));
         t->out[t->n++] = *a;
         t->out[t->n++] = *b;
         t->out[t->n++] = *c;
@@ -176,9 +196,9 @@ static void tri(TriOut *t, const Nv2aD3d9Vtx *a, const Nv2aD3d9Vtx *b, const Nv2
         t->st->behind_eye++;
         return;
     }
-    clip_load(a, &p[0]);
-    clip_load(b, &p[1]);
-    clip_load(c, &p[2]);
+    clip_load(a, tri_rq(t, a), &p[0]);
+    clip_load(b, tri_rq(t, b), &p[1]);
+    clip_load(c, tri_rq(t, c), &p[2]);
     for (i = front ? 2 : 0; i < 6 && n; i += 2) {
         n = clip_plane(p, n, i, t->near_z, q);
         n = clip_plane(q, n, i + 1, t->near_z, p);
@@ -189,6 +209,8 @@ static void tri(TriOut *t, const Nv2aD3d9Vtx *a, const Nv2aD3d9Vtx *b, const Nv2
     }
     t->st->clipped++;
     for (i = 1; i + 1 < n && t->n + 3 <= t->cap; i++) {
+        if (t->rq)
+            rq_store(t, p[0].rq, p[i].rq, p[i + 1].rq);
         clip_store(&p[0], &t->out[t->n++]);
         clip_store(&p[i], &t->out[t->n++]);
         clip_store(&p[i + 1], &t->out[t->n++]);
@@ -200,6 +222,8 @@ static void tri(TriOut *t, const Nv2aD3d9Vtx *a, const Nv2aD3d9Vtx *b, const Nv2
  * Grown with realloc; never freed (the function is short-lived per draw). */
 static Nv2aD3d9Vtx *scratch_vtx = NULL;
 static uint32_t     scratch_cap = 0;
+static float      (*scratch_rq)[2] = NULL;
+static uint32_t     scratch_rq_cap = 0;
 
 /* --------------------------------------------------------------------------
  * Public API
@@ -208,6 +232,13 @@ static uint32_t     scratch_cap = 0;
 uint32_t nv2a_d3d9_build_triangles(const Nv2aGpuDraw *d, float scale_x, float scale_y,
                                    float zmax, Nv2aD3d9Vtx *out, uint32_t cap,
                                    Nv2aD3d9VtxStats *st)
+{
+    return nv2a_d3d9_build_triangles_rq(d, scale_x, scale_y, zmax, out, NULL, cap, st);
+}
+
+uint32_t nv2a_d3d9_build_triangles_rq(const Nv2aGpuDraw *d, float scale_x, float scale_y,
+                                      float zmax, Nv2aD3d9Vtx *out, float (*rq)[2],
+                                      uint32_t cap, Nv2aD3d9VtxStats *st)
 {
     memset(st, 0, sizeof(Nv2aD3d9VtxStats));
 
@@ -233,6 +264,12 @@ uint32_t nv2a_d3d9_build_triangles(const Nv2aGpuDraw *d, float scale_x, float sc
         if (!ns) return 0;
         scratch_vtx = ns;
         scratch_cap = v_count;
+    }
+    if (rq && scratch_rq_cap < v_count) {
+        float (*ns)[2] = (float (*)[2])realloc(scratch_rq, v_count * sizeof(*ns));
+        if (!ns) return 0;
+        scratch_rq = ns;
+        scratch_rq_cap = v_count;
     }
 
     /* No fog coordinate comes with these, as in the executor's ffp_vertex(). */
@@ -301,6 +338,7 @@ uint32_t nv2a_d3d9_build_triangles(const Nv2aGpuDraw *d, float scale_x, float sc
                                                         : vout.d1[3]);
             scratch_vtx[i].u = vout.tex[0][0];
             scratch_vtx[i].v = vout.tex[0][1];
+            if (rq) memcpy(scratch_rq[i], &vout.tex[0][2], sizeof scratch_rq[i]);
 
         } else if (d->xf.mode == NV2A_GPU_XF_FIXED) {
             /* c = composite * position, where composite is 16 floats stored
@@ -334,6 +372,7 @@ uint32_t nv2a_d3d9_build_triangles(const Nv2aGpuDraw *d, float scale_x, float sc
             const float *tc = in[d->xf.texcoord_attr];
             scratch_vtx[i].u = tc[0];
             scratch_vtx[i].v = tc[1];
+            if (rq) memcpy(scratch_rq[i], &tc[2], sizeof scratch_rq[i]);
             if (d->xf.lighting) st->skipped_lit = 1;
 
         } else { /* NV2A_GPU_XF_SCREEN */
@@ -349,6 +388,7 @@ uint32_t nv2a_d3d9_build_triangles(const Nv2aGpuDraw *d, float scale_x, float sc
             const float *tc = in[d->xf.texcoord_attr];
             scratch_vtx[i].u = tc[0];
             scratch_vtx[i].v = tc[1];
+            if (rq) memcpy(scratch_rq[i], &tc[2], sizeof scratch_rq[i]);
             if (d->xf.lighting) st->skipped_lit = 1;
         }
     }
@@ -365,6 +405,9 @@ uint32_t nv2a_d3d9_build_triangles(const Nv2aGpuDraw *d, float scale_x, float sc
         t.cap = cap;
         t.near_z = d->xf.viewport_offset[2] / zmax;
         t.st = st;
+        t.in = v;
+        t.rq_in = (const float (*)[2])scratch_rq;
+        t.rq = rq;
 #define TRI(a, b, e) do { uint32_t i0 = I[a] - f, i1 = I[b] - f, i2 = I[e] - f; \
         if (i0 < v_count && i1 < v_count && i2 < v_count) tri(&t, &v[i0], &v[i1], &v[i2]); \
     } while (0)

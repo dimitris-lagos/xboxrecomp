@@ -66,6 +66,13 @@ extern ptrdiff_t xbox_GetMemoryOffset(void);
 #define GL_TEXTURE_CUBE_MAP         0x8513
 #define GL_TEXTURE_CUBE_MAP_POSITIVE_X 0x8515
 #endif
+#ifndef GL_TEXTURE_3D
+#define GL_TEXTURE_3D               0x806F
+#define GL_TEXTURE_WRAP_R           0x8072
+#endif
+#define GL_TEXTURE_BINDING_3D       0x806A
+#define GL_TEXTURE_DEPTH            0x8071
+#define GL_MAX_3D_TEXTURE_SIZE      0x8073
 #define GL_DEPTH_CLAMP              0x864F
 #define GL_BGRA                     0x80E1
 #define GL_FUNC_ADD                 0x8006
@@ -195,6 +202,9 @@ static int s_fp;                        /* ARB_fragment_program usable */
 static int s_nvrc;                      /* NV_register_combiners + 2 usable */
 static int s_nvemu;                     /* those emulated (RECOMP_NV2A_GL_NVRC=emu) */
 static void nvrc_load(const char *ext);
+/* NV_texture_shader: the stages' lookups as the NV2A's texture shader
+ * (pass-through of the coordinates; later the dot-product modes) */
+static int s_nvts;
 /* RECOMP_NV2A_GL_ALT=<seconds>[:<vertex program hash>] (diagnosis on a PC
  * that cannot be tested here): in turn for that long each, 0 as usual, 1 that
  * vertex program on the CPU, 2 that program with oPos.z = 0 and oPos.w = 1
@@ -385,13 +395,20 @@ typedef void (APIENTRY *PFNCTEXIMAGE)(GLenum, GLint, GLenum, GLsizei, GLsizei, G
 typedef void (APIENTRY *PFNCTEXSUBIMAGE)(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLsizei, const void *);
 static PFNCTEXIMAGE p_glCompressedTexImage2D;
 static PFNCTEXSUBIMAGE p_glCompressedTexSubImage2D;
+typedef void (APIENTRY *PFNTEXIMAGE3D)(GLenum, GLint, GLint, GLsizei, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *);
+typedef void (APIENTRY *PFNTEXSUBIMAGE3D)(GLenum, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei, GLenum, GLenum, const void *);
+static PFNTEXIMAGE3D p_glTexImage3D;
+static PFNTEXSUBIMAGE3D p_glTexSubImage3D;
+static int   s_vol_tex;                 /* volumes; without them, the first slice as a 2D image */
+static int   s_vol_npot;                /* of any size, not only powers of two */
+static GLint s_vol_max;                 /* the longest side */
 static GLuint s_lit_tex;
 static Nv2aGlTexDecoder s_tex_decoder;
 static uint32_t s_last_draw_va;
 
 /* statistics, every 10 s */
 static DWORD    s_stats_tick;
-static uint32_t s_dxt_uploads, s_cube_uploads;
+static uint32_t s_dxt_uploads, s_cube_uploads, s_vol_uploads;
 static uint32_t s_draws, s_tris, s_clears, s_flips, s_decodes, s_tex_draws, s_rt_samples;
 static uint32_t s_shadow_lit, s_frame_no;
 
@@ -494,6 +511,37 @@ static int has_ext(const char *list, const char *name)
         p += n;
     }
     return 0;
+}
+
+/* Volume textures: OpenGL 1.2 or GL_EXT_texture3D. The register combiners'
+ * path chooses each unit's lookup through the texture shader, which has 3D
+ * ones only with NV_texture_shader2: without it a volume there stays its
+ * first slice. RECOMP_NV2A_GL_VOLUME=0: the first slice (comparison). */
+static void volume_load(const char *ext, int shader, int shader2)
+{
+    const char *e = getenv("RECOMP_NV2A_GL_VOLUME"), *v = (const char *)glGetString(GL_VERSION);
+    const double version = v ? atof(v) : 0.0;
+
+    p_glTexImage3D = (PFNTEXIMAGE3D)wglGetProcAddress("glTexImage3D");
+    if (!p_glTexImage3D)
+        p_glTexImage3D = (PFNTEXIMAGE3D)wglGetProcAddress("glTexImage3DEXT");
+    p_glTexSubImage3D = (PFNTEXSUBIMAGE3D)wglGetProcAddress("glTexSubImage3D");
+    if (!p_glTexSubImage3D)
+        p_glTexSubImage3D = (PFNTEXSUBIMAGE3D)wglGetProcAddress("glTexSubImage3DEXT");
+    s_vol_tex = !(e && e[0] == '0') && p_glTexImage3D && p_glTexSubImage3D
+                && (version >= 1.2 || has_ext(ext, "GL_EXT_texture3D")) && (!shader || shader2);
+    s_vol_npot = version >= 2.0 || has_ext(ext, "GL_ARB_texture_non_power_of_two");
+    if (s_vol_tex)
+        glGetIntegerv(GL_MAX_3D_TEXTURE_SIZE, &s_vol_max);
+}
+
+/* The stage's image goes to the card with all its slices. */
+static int volume_whole(const Nv2aGpuTexture *tx)
+{
+    const uint32_t w = tx->width, h = tx->height, d = tx->depth, max = (uint32_t)s_vol_max;
+
+    return s_vol_tex && d > 1 && !tx->cube && tx->normalized && w <= max && h <= max && d <= max
+           && (s_vol_npot || !((w & (w - 1)) | (h & (h - 1)) | (d & (d - 1))));
 }
 
 /* The internal resolution (nv2a_res_scale.h). Coordinates stay in guest pixels
@@ -661,6 +709,7 @@ static int gl_init(void)
     }
     s_depth_clamp = has_ext(ext, "GL_NV_depth_clamp") || has_ext(ext, "GL_ARB_depth_clamp");
     s_cube_tex = has_ext(ext, "GL_ARB_texture_cube_map") || has_ext(ext, "GL_EXT_texture_cube_map");
+    volume_load(ext, s_nvts && !s_nvemu, has_ext(ext, "GL_NV_texture_shader2"));
     s_rect_tex = has_ext(ext, "GL_NV_texture_rectangle") || has_ext(ext, "GL_ARB_texture_rectangle")
                  || has_ext(ext, "GL_EXT_texture_rectangle");
 
@@ -682,8 +731,8 @@ static int gl_init(void)
         return 0;
     }
     fprintf(stderr, "  [NV2A-GL] %s targets (format %d), depth clamp %s, rectangle "
-            "textures %s, DXT images %s, vertex programs %s, combiners %s\n", s_fbo ? "framebuffer object" : "pbuffer", s_pbuf_pf,
-            s_depth_clamp ? "yes" : "no", s_rect_tex ? "yes" : "no", s_s3tc ? "as stored" : "decoded", s_vp ? "ARB" : "CPU",
+            "textures %s, volume textures %s, DXT images %s, vertex programs %s, combiners %s\n", s_fbo ? "framebuffer object" : "pbuffer", s_pbuf_pf,
+            s_depth_clamp ? "yes" : "no", s_rect_tex ? "yes" : "no", s_vol_tex ? "yes" : "no", s_s3tc ? "as stored" : "decoded", s_vp ? "ARB" : "CPU",
             s_nvemu ? "NV register combiners, emulated" : s_fp ? "ARB fragment programs"
                  : s_nvrc ? "NV register combiners" : "stage-0 stand-in");
     vidmem_init();
@@ -1177,7 +1226,7 @@ static int gl_refused(const char *what, uint32_t va, uint32_t w, uint32_t h, uin
  * guest may rewrite one in place) unless RECOMP_NV2A_GL_TEXCACHE=static. */
 
 typedef struct {
-    uint32_t key[6];
+    uint32_t key[8];
     GLuint   tex;
     GLenum   target;
     int      filled;
@@ -1189,6 +1238,7 @@ typedef struct {
     uint32_t epoch;                     /* guest_dirty_epoch when last found unchanged */
     uint32_t tparm, tborder;            /* its parameters as set last (tex_params) */
     uint32_t used_frame, bytes;         /* bound last in; on the card */
+    uint32_t span;                      /* the guest's bytes sig stands for */
     uint32_t checked;                   /* frame of its last comparison (RECOMP_NV2A_GL_CHECK) */
 } GlTex;
 
@@ -1222,14 +1272,29 @@ static uint32_t textures_free(uint32_t frames)
  * memory for the next image, then show the old one). */
 static int s_tc_static = -1;            /* 0 dirty, 1 static, 2 frame */
 
+static uint32_t s_vol_units;            /* units whose fixed function has 3D textures on, a bit each */
+
 /* No fixed-function texture on the active unit. */
 static void unit_off(void)
 {
     glDisable(GL_TEXTURE_2D);
     if (s_rect_tex)
         glDisable(GL_TEXTURE_RECTANGLE);
+    if (s_ctx.unit < 0 ? s_vol_units != 0 : (s_vol_units >> s_ctx.unit & 1) != 0) {
+        glDisable(GL_TEXTURE_3D);
+        if (s_ctx.unit >= 0)
+            s_vol_units &= ~(1u << s_ctx.unit);
+    }
     if (s_cube_tex)
         glDisable(GL_TEXTURE_CUBE_MAP);
+}
+
+/* `target` on the active unit, after unit_off(). */
+static void unit_on(GLenum target)
+{
+    glEnable(target);
+    if (target == GL_TEXTURE_3D)
+        s_vol_units |= 1u << s_ctx.unit;
 }
 
 /* A cube map's six faces (+X -X +Y -Y +Z -Z, GL's order too), each decoded as
@@ -1505,21 +1570,24 @@ static GLuint lit_texture(void)
     return s_lit_tex;
 }
 
-/* Bind the texture for stage `tx`; returns its GL target (GL_TEXTURE_2D, or
+/* Bind the texture for stage `tx`; returns its GL target (GL_TEXTURE_2D,
  * GL_TEXTURE_RECTANGLE for a linear texture, which addresses texels and may
- * be any size), 0 when it cannot be decoded. */
+ * be any size, GL_TEXTURE_3D for a volume, GL_TEXTURE_CUBE_MAP), 0 when it
+ * cannot be decoded. */
 static GLenum texcache_bind(const Nv2aGpuTexture *tx, const GlTarget *cur)
 {
     static uint32_t *scratch;
     static size_t scratch_n;
-    uint32_t key[6], h = 2166136261u, i;
+    uint32_t key[8] = { 0 }, h = 2166136261u, i;
     GlTex *e = NULL, *victim = NULL;
     GLenum dxt = 0;
     int cube = tx->cube && s_cube_tex && tx->width == tx->height;
+    int vol = volume_whole(tx);
     size_t texels = (size_t)tx->width * tx->height;
-    /* level 0 of a volume texture decodes every slice (phase G1 uploads the
-     * first) */
+    /* level 0 of a volume texture decodes every slice, also where only the
+     * first can go to the card */
     size_t decoded = texels * (tx->depth > 1 && !tx->cube ? tx->depth : 1u);
+    size_t sent = vol ? decoded : texels;
 
     if (s_tc_static < 0) {
         const char *v = getenv("RECOMP_NV2A_GL_TEXCACHE");
@@ -1539,7 +1607,14 @@ static GLenum texcache_bind(const Nv2aGpuTexture *tx, const GlTarget *cur)
             : tx->color == 0x0F ? GL_COMPRESSED_RGBA_S3TC_DXT5_EXT : 0;
     key[0] = tx->offset; key[1] = tx->format_raw; key[2] = tx->width | (tx->height << 16);
     key[3] = tx->pitch; key[4] = tx->palette; key[5] = tx->control1;
-    for (i = 0; i < 6; i++)
+    if (vol) {
+        /* The address mode belongs to the texture object, and the third axis's
+         * decides which slice is seen: two stages that look one volume up in
+         * different ways need an object each. */
+        key[6] = tx->addr_p & 0xF;
+        key[7] = key[6] == 4 ? tx->border_color : 0;
+    }
+    for (i = 0; i < sizeof key / sizeof key[0]; i++)
         h = (h ^ key[i]) * 16777619u;
     h ^= h >> 15;
     h *= 2246822519u;
@@ -1562,7 +1637,7 @@ static GLenum texcache_bind(const Nv2aGpuTexture *tx, const GlTarget *cur)
         memset(e, 0, sizeof *e);
         memcpy(e->key, key, sizeof key);
         glGenTextures(1, &e->tex);
-        e->target = cube ? GL_TEXTURE_CUBE_MAP : (!tx->normalized && s_rect_tex) ? GL_TEXTURE_RECTANGLE : GL_TEXTURE_2D;
+        e->target = cube ? GL_TEXTURE_CUBE_MAP : vol ? GL_TEXTURE_3D : (!tx->normalized && s_rect_tex) ? GL_TEXTURE_RECTANGLE : GL_TEXTURE_2D;
     }
     e->last_used = ++s_clock;
     e->used_frame = s_frame_no;
@@ -1588,6 +1663,7 @@ static GLenum texcache_bind(const Nv2aGpuTexture *tx, const GlTarget *cur)
         if (stale && s_tc_static == 0 && tx->bytes) {
             /* Watched before the read, so a write while it decodes shows up
              * next time. */
+            e->span = tx->bytes;
             e->watched = guest_dirty_watch(mem + tx->offset, tx->bytes, &e->sig)
                          && (!tx->palette
                              || guest_dirty_watch(mem + tx->palette, 256 * 4, &e->psig));
@@ -1694,9 +1770,10 @@ static GLenum texcache_bind(const Nv2aGpuTexture *tx, const GlTarget *cur)
                 f = CreateFileA(dpath, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS,
                                 FILE_ATTRIBUTE_NORMAL, NULL);
                 if (f != INVALID_HANDLE_VALUE) {
-                    uint32_t bytes = tx->width * tx->height * 4;
+                    /* a volume's slices one below the other */
+                    uint32_t rows = (uint32_t)(decoded / tx->width), bytes = tx->width * rows * 4;
                     uint8_t hd[54] = { 'B', 'M' };
-                    uint32_t v[] = { 54 + bytes, 0, 54, 40, tx->width, 0u - tx->height,
+                    uint32_t v[] = { 54 + bytes, 0, 54, 40, tx->width, 0u - rows,
                                      1 | (32u << 16), 0, bytes };
                     DWORD wr;
                     memcpy(hd + 2, v, sizeof v);
@@ -1712,20 +1789,27 @@ static GLenum texcache_bind(const Nv2aGpuTexture *tx, const GlTarget *cur)
             GLC_BEGIN();
             gl_error_clear("a texture");
             for (tries = 0;; tries++) {
-                if (e->filled)
+                if (vol && e->filled)
+                    p_glTexSubImage3D(e->target, 0, 0, 0, 0, (GLsizei)tx->width, (GLsizei)tx->height,
+                                      (GLsizei)tx->depth, GL_BGRA, GL_UNSIGNED_BYTE, scratch);
+                else if (vol)
+                    p_glTexImage3D(e->target, 0, GL_RGBA8, (GLsizei)tx->width, (GLsizei)tx->height,
+                                   (GLsizei)tx->depth, 0, GL_BGRA, GL_UNSIGNED_BYTE, scratch);
+                else if (e->filled)
                     glTexSubImage2D(e->target, 0, 0, 0, (GLsizei)tx->width, (GLsizei)tx->height,
                                     GL_BGRA, GL_UNSIGNED_BYTE, scratch);
                 else
                     glTexImage2D(e->target, 0, GL_RGBA8, (GLsizei)tx->width, (GLsizei)tx->height, 0,
                                  GL_BGRA, GL_UNSIGNED_BYTE, scratch);
-                if (!gl_refused("image", tx->offset, tx->width, tx->height, (uint32_t)(texels * 4)) || tries)
+                if (!gl_refused("image", tx->offset, tx->width, tx->height, (uint32_t)(sent * 4)) || tries)
                     break;
                 textures_free(2);
                 tex_bind(e->target, e->tex);
             }
             GLC_END(GLC_UPLOAD);
-            s_tc_bytes += (uint32_t)(texels * 4) - e->bytes;
-            e->bytes = (uint32_t)(texels * 4);
+            s_tc_bytes += (uint32_t)(sent * 4) - e->bytes;
+            e->bytes = (uint32_t)(sent * 4);
+            s_vol_uploads += (uint32_t)vol;
         }
         e->filled = 1;
         e->frame = s_frame_no;
@@ -1782,7 +1866,9 @@ static GLenum bind_stage_tex(const Nv2aGpuTexture *tx, const GlTarget *cur, floa
     }
     for (k = nv2a_gpu_texture_may_be_target(tx->color) ? 0 : s_num_targets; k < s_num_targets; k++) {
         GlTarget *src = &s_targets[k];
-        if (src->color_va != tx->offset || src == cur || !src->tex || src->cube || tx->cube)
+        /* (a surface has no slices: a volume there comes from memory, also
+         * where only its first slice is used) */
+        if (src->color_va != tx->offset || src == cur || !src->tex || src->cube || tx->cube || tx->depth > 1)
             continue;
         {
             /* RECOMP_NV2A_GL_RT_LIT=<hex address>: that target reads white
@@ -1828,8 +1914,13 @@ static GLenum bind_stage_tex(const Nv2aGpuTexture *tx, const GlTarget *cur, floa
     }
     {
         uint32_t mag = (tx->filter >> 24) & 0xF, min = (tx->filter >> 16) & 0xFF;
-        uint32_t parm = 1u | tx->addr_u << 4 | tx->addr_v << 8 | mag << 12 | min << 16;
-        uint32_t border = tx->addr_u == 4 || tx->addr_v == 4 ? tx->border_color : 0;
+        /* the third axis: GL's own default repeats, and at r = 0 a filtered
+         * lookup then mixes the first slice with the last */
+        const uint32_t addr_r = target == GL_TEXTURE_3D ? tx->addr_p & 0xF : 0;
+        uint32_t parm = 1u | tx->addr_u << 4 | tx->addr_v << 8 | mag << 12 | min << 16
+                        | addr_r << 24;
+        const int bordered = tx->addr_u == 4 || tx->addr_v == 4 || addr_r == 4;
+        uint32_t border = bordered ? tx->border_color : 0;
         uint32_t *was = s_parm_of ? s_parm_of : &parm;
         if (!s_parm_of || was[0] != parm || was[1] != border) {
             /* only those that differ: the driver checks the texture again
@@ -1841,11 +1932,14 @@ static GLenum bind_stage_tex(const Nv2aGpuTexture *tx, const GlTarget *cur, floa
                 glTexParameteri(target, GL_TEXTURE_WRAP_S, gl_address(tx->addr_u, target)), s_tex_parms++;
             if (!w || gl_address(w >> 8 & 0xF, target) != gl_address(tx->addr_v, target))
                 glTexParameteri(target, GL_TEXTURE_WRAP_T, gl_address(tx->addr_v, target)), s_tex_parms++;
+            if (target == GL_TEXTURE_3D
+                && (!w || gl_address(w >> 24 & 0xF, target) != gl_address(addr_r, target)))
+                glTexParameteri(target, GL_TEXTURE_WRAP_R, gl_address(addr_r, target)), s_tex_parms++;
             if (!w || (wmag == 2 || wmag == 4) != lin_mag)
                 glTexParameteri(target, GL_TEXTURE_MAG_FILTER, lin_mag ? GL_LINEAR : GL_NEAREST), s_tex_parms++;
             if (!w || (wmin == 2 || wmin == 4 || wmin == 6) != lin_min)
                 glTexParameteri(target, GL_TEXTURE_MIN_FILTER, lin_min ? GL_LINEAR : GL_NEAREST), s_tex_parms++;
-            if (tx->addr_u == 4 || tx->addr_v == 4) {
+            if (bordered) {
                 GLfloat bc[4];
                 bc[0] = (float)((tx->border_color >> 16) & 0xFF) / 255.0f;
                 bc[1] = (float)((tx->border_color >> 8) & 0xFF) / 255.0f;
@@ -3489,6 +3583,7 @@ static int fp_begin(const Nv2aGpuDraw *d, const GlTarget *cur)
         target = bind_stage_tex(&d->tex[i], cur, &scale[i][0], &scale[i][1]);
         kind[i] = target == GL_TEXTURE_RECTANGLE ? NV2A_RCFP_RECT
                 : target == GL_TEXTURE_CUBE_MAP ? NV2A_RCFP_CUBE
+                : target == GL_TEXTURE_3D ? NV2A_RCFP_3D
                 : target ? NV2A_RCFP_2D : NV2A_RCFP_NONE;
     }
     unit_set(0);
@@ -3633,9 +3728,6 @@ static PFNCOMBINERSTAGEPARAMFV p_glCombinerStageParameterfvNV;
 static int s_nvrc_on = -1;
 static GLint s_nvrc_max = 2;            /* general stages the GPU has */
 static uint32_t s_nvrc_draws, s_nvrc_approx, s_nvrc_errors;
-/* NV_texture_shader: the stages' lookups as the NV2A's texture shader
- * (pass-through of the coordinates; later the dot-product modes) */
-static int s_nvts;
 /* RECOMP_NV2A_GL_NVRC_DIAG=<seconds> (diagnosis): draws with a pass-through
  * stage show, in turn for that long each, 0 their own result, 1 texture 0,
  * 2 texture 1, 3 spare0 after the general stages (opaque); the phase is in
@@ -4231,7 +4323,7 @@ again:
                     unit_set((int)i);
                     unit_off();
                     if (target)
-                        glEnable(target);
+                        unit_on(target);
                 }
             }
             s_stage_scale[i][0] = u;
@@ -4716,22 +4808,24 @@ static void check_texture(int i)
     static uint8_t *tmp;
     static uint32_t cap;
     const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
-    GLint w = 0, h = 0, bound = 0, fine = 1;
+    GLint w = 0, h = 0, z = 1, bound = 0, fine = 1;
     uint32_t k, n, zero = 1, differ = 0;
     GlTex *e = check_bound(i);
 
-    if (!e || e->target != GL_TEXTURE_2D || e->checked == s_frame_no)
+    if (!e || (e->target != GL_TEXTURE_2D && e->target != GL_TEXTURE_3D) || e->checked == s_frame_no)
         return;
     e->checked = s_frame_no;
     s_chk.textures++;
     unit_set(i);
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
-    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &w);
-    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &h);
+    glGetIntegerv(e->target == GL_TEXTURE_3D ? GL_TEXTURE_BINDING_3D : GL_TEXTURE_BINDING_2D, &bound);
+    glGetTexLevelParameteriv(e->target, 0, GL_TEXTURE_WIDTH, &w);
+    glGetTexLevelParameteriv(e->target, 0, GL_TEXTURE_HEIGHT, &h);
+    if (e->target == GL_TEXTURE_3D)
+        glGetTexLevelParameteriv(e->target, 0, GL_TEXTURE_DEPTH, &z);
     if (s_nvts && !s_nvemu)
         glGetTexEnviv(GL_TEXTURE_SHADER_NV, GL_SHADER_CONSISTENT_NV, &fine);
     n = e->bytes;
-    if (p_glGetCompressedTexImage && n && n == (uint32_t)w * (uint32_t)h / (((e->key[1] >> 8) & 0x7F) == 0x0C ? 2 : 1)) {
+    if (e->target == GL_TEXTURE_2D && p_glGetCompressedTexImage && n && n == (uint32_t)w * (uint32_t)h / (((e->key[1] >> 8) & 0x7F) == 0x0C ? 2 : 1)) {
         const uint8_t *g = mem + e->key[0];
         if (n > cap) {
             uint8_t *t = (uint8_t *)realloc(tmp, n);
@@ -4749,14 +4843,17 @@ static void check_texture(int i)
     } else {
         zero = 0;
     }
-    if (differ || zero || !fine || (GLuint)bound != e->tex || (uint32_t)w != (e->key[2] & 0xFFFF)) {
+    /* a volume by its size alone; its depth is the format's top four bits */
+    if (differ || zero || !fine || (GLuint)bound != e->tex || (uint32_t)w != (e->key[2] & 0xFFFF)
+        || (e->target == GL_TEXTURE_3D && ((uint32_t)h != e->key[2] >> 16 || (uint32_t)z != 1u << (e->key[1] >> 28)))) {
         s_chk.wrong++;
         fprintf(stderr, "  [GL-CHECK] texture %08X format %08X %ux%u on unit %d: %u of %u bytes are not the "
-                "guest's%s, the card has %dx%d, bound %d for %u, shader %s; filled in frame %u, %s, now %s\n",
+                "guest's%s%s, the card has %dx%dx%d, bound %d for %u, shader %s; filled in frame %u, %s, now %s\n",
                 e->key[0], e->key[1], e->key[2] & 0xFFFF, e->key[2] >> 16, i, differ, n,
-                zero ? " (the guest's are all zero)" : "", w, h, bound, e->tex,
+                zero ? " (the guest's are all zero)" : "",
+                e->target == GL_TEXTURE_3D ? " (a volume's are not compared)" : "", w, h, z, bound, e->tex,
                 fine ? "consistent" : "NOT CONSISTENT", e->frame, e->watched ? "watched" : "not watched",
-                guest_dirty_changed(mem + e->key[0], n ? n : 1, e->sig) ? "written since" : "not written since");
+                guest_dirty_changed(mem + e->key[0], e->span ? e->span : 1, e->sig) ? "written since" : "not written since");
     }
 }
 
@@ -4868,14 +4965,15 @@ static void check_end(void)
 static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
 {
     static Nv2aD3d9Vtx *buf;
-    static uint32_t cap;
+    static float (*rq)[2];                      /* r and q of each, for a volume */
+    static uint32_t cap, rq_cap;
     GlTarget *t;
     Nv2aD3d9VtxStats st;
     uint32_t n, need, i, clip[4];
     float sx, sy, zmax, su, sv;
     GLenum target;
     Nv2aGpuDraw ffp;
-    int textured, use_fp, magenta = 0;
+    int textured, use_fp, magenta = 0, vol;
 
     if (!s || !d)
         return;
@@ -4941,7 +5039,7 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
             target = GL_TEXTURE_2D;
         }
         unit_off();
-        glEnable(target);
+        unit_on(target);
         stage0_env(d, textured);
     }
     part_done(PART_STAGES);
@@ -4978,8 +5076,20 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
             glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
         }
     }
+    /* from the draw: what the context remembers of unit 0 is forgotten when a
+     * later stage's texture takes a new place in the cache */
+    vol = d->tex[0].valid && d->tex[0].enabled && volume_whole(&d->tex[0]);
+    if (vol && rq_cap < need) {                 /* (not `cap`: an earlier draw's may be far more) */
+        float (*nr)[2] = (float (*)[2])realloc(rq, need * sizeof *rq);
+        if (!nr) {
+            fp_end(use_fp);
+            return;
+        }
+        rq = nr;
+        rq_cap = need;
+    }
     memset(&st, 0, sizeof st);
-    n = nv2a_d3d9_build_triangles(d, sx, sy, zmax, buf, cap, &st);
+    n = nv2a_d3d9_build_triangles_rq(d, sx, sy, zmax, buf, vol ? rq : NULL, vol ? rq_cap : cap, &st);
     s_tris += n / 3;
     if (!n) {
         fp_end(use_fp);
@@ -5001,7 +5111,10 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
         else
             glColor4ub((GLubyte)(v->diffuse >> 16), (GLubyte)(v->diffuse >> 8), (GLubyte)v->diffuse,
                        (GLubyte)(v->diffuse >> 24));
-        glTexCoord2f(v->u * su, v->v * sv);
+        if (vol)                                /* the unit divides by q */
+            glTexCoord4f(v->u, v->v, rq[i][0], rq[i][1]);
+        else
+            glTexCoord2f(v->u * su, v->v * sv);
         glVertex4f(v->x * w, v->y * w, z * w, w);
     }
     glEnd();
@@ -5032,12 +5145,12 @@ static void stats(void)
         return;
     vidmem_report();
     fprintf(stderr, "  [NV2A-GL] 10 s: %u flips, %u clears, %u draws, %u triangles, %u targets; "
-            "textures: %u textured draws, %u decodes, %u DXT uploads, %u cube maps, %u sampled a GPU target, %u shadow maps "
+            "textures: %u textured draws, %u decodes, %u DXT uploads, %u cube maps, %u volumes, %u sampled a GPU target, %u shadow maps "
             "lit, combiners approximated in %u draws; vertex programs: %u draws on the GPU, %u on the "
             "CPU, %u made, %u refused; combiner programs: %u draws, %u made, %u refused, %u "
             "stage modes approximated; register combiners: %u draws, %u parts approximated, %u "
             "refused\n", s_flips, s_clears, s_draws, s_tris,
-            s_num_targets, s_tex_draws, s_decodes, s_dxt_uploads, s_cube_uploads, s_rt_samples, s_shadow_lit, s_rc_approx,
+            s_num_targets, s_tex_draws, s_decodes, s_dxt_uploads, s_cube_uploads, s_vol_uploads, s_rt_samples, s_shadow_lit, s_rc_approx,
             s_vp_draws, s_vp_cpu_draws, s_vp_made, s_vp_refused, s_fp_draws, s_fp_made,
             s_fp_refused, s_fp_approx_modes, s_nvrc_draws, s_nvrc_approx, s_nvrc_errors);
     fprintf(stderr, "  [NV2A-GL] 10 s geometry: %u draws from the card's buffers (%u filled, %u KB; "
@@ -5098,7 +5211,7 @@ static void stats(void)
         memset(s_glc_n, 0, sizeof s_glc_n);
     }
     s_stats_tick = now;
-    s_dxt_uploads = s_cube_uploads = 0;
+    s_dxt_uploads = s_cube_uploads = s_vol_uploads = 0;
     s_flips = s_clears = s_draws = s_tris = s_tex_draws = s_decodes = s_rt_samples = 0;
     s_shadow_lit = s_rc_approx = s_vp_draws = s_vp_cpu_draws = 0;
     s_fp_draws = s_fp_approx_modes = 0;
@@ -5543,6 +5656,16 @@ int nv2a_gl_read_surface(uint32_t color_va, uint32_t x, uint32_t y, uint32_t w, 
 void nv2a_gl_set_texture_decoder(Nv2aGlTexDecoder fn)
 {
     s_tex_decoder = fn;
+}
+
+void nv2a_gl_paths(Nv2aGlPaths *out)
+{
+    out->volumes = s_vol_tex;
+    out->buffers = s_vbo;
+    out->fragment_draws = s_fp_draws;
+    out->combiner_draws = s_nvrc_draws;
+    out->program_draws = s_vp_draws;
+    out->memory_draws = s_vb_clients;
 }
 
 void nv2a_gl_set_window(void *hwnd)
