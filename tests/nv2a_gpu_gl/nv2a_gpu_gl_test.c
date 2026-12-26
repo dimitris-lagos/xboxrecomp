@@ -774,11 +774,11 @@ static void volume_checks(const Nv2aGpuBackend *b)
 
         volume = *t;
         /* Four colours in each slice, and q = 4: s, t and r not divided by it
-         * would all look elsewhere. (The first slice alone is a 2D image, and
-         * those get no q from vertices the CPU makes.) */
+         * would all look elsewhere. The first slice alone is a 2D image, which
+         * is divided by q as well. */
         s_quarters = 1;
         t->offset = base + 0x3400;
-        for (v.ok = 1, i = 0; i < 4 && (card.volumes || v.path >= VOL_PROGRAM); i++) {
+        for (v.ok = 1, i = 0; i < 4; i++) {
             const uint32_t low = i & 1, z = i >> 1;
             const float down = low ? 3.0f : 1.0f, r = z ? 3.0f : 1.0f;
             const VolCoord e[2] = { { 0.0f, down, r, 4.0f }, { 4.0f, down, r, 4.0f } };
@@ -1157,14 +1157,16 @@ int main(int argc, char **argv)
     {
         /* A cube map, one colour per face: each direction reads its own face
          * (face 0 for all of them when a cube is taken for a 2D image). */
-        static const float dir[4][2] = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } };
+        static const float dir[6][3] = { { 1, 0, 0 }, { -1, 0, 0 }, { 0, 1, 0 }, { 0, -1, 0 },
+                                         { 0, 0, 1 }, { 0, 0, -1 } };
         int f;
         nv2a_gl_set_texture_decoder(NULL);
-        for (ok = 1, f = 0; f < 4; f++) {
-            float tc[8];
-            for (i = 0; i < 8; i++)
-                tc[i] = dir[f][i & 1];
+        for (ok = 1, f = 0; f < 6; f++) {
+            float tc[12];
+            for (i = 0; i < 12; i++)
+                tc[i] = dir[f][i % 3];
             quad(&d, pos, tc, 10, 10, 50, 40, white);
+            d.attr[9].size = 3; d.attr[9].stride = 12; d.attr[9].span = 48;
             d.textured = 1;
             d.tex[0].valid = 1; d.tex[0].enabled = 1; d.tex[0].normalized = 1;
             d.tex[0].width = 4; d.tex[0].height = 4; d.tex[0].color = 0x06;
@@ -1198,6 +1200,7 @@ int main(int argc, char **argv)
             }
             for (i = 0; i < 8; i++)
                 tc[i] = dir[face][i & 1];
+            d.attr[9].size = 2; d.attr[9].stride = 8; d.attr[9].span = 32;
             d.attr[9].data = (const uint8_t *)tc;
             c = clear_of(0xF0, 0xFF000000u, 0, 0, 64, 48);
             b->clear(&s2, NULL, &c);

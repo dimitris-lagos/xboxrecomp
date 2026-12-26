@@ -4997,7 +4997,7 @@ static void check_end(void)
 static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
 {
     static Nv2aD3d9Vtx *buf;
-    static float (*rq)[2];                      /* r and q of each, for a volume */
+    static float (*rq)[2];                      /* stage 0's r and q of each */
     static uint32_t cap, rq_cap;
     GlTarget *t;
     Nv2aD3d9VtxStats st;
@@ -5005,7 +5005,7 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     float sx, sy, zmax, su, sv;
     GLenum target;
     Nv2aGpuDraw ffp;
-    int textured, use_fp, magenta = 0, vol;
+    int textured, use_fp, magenta = 0, with_rq;
 
     if (!s || !d)
         return;
@@ -5108,10 +5108,11 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
             glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
         }
     }
-    /* from the draw: what the context remembers of unit 0 is forgotten when a
-     * later stage's texture takes a new place in the cache */
-    vol = d->tex[0].valid && d->tex[0].enabled && volume_whole(&d->tex[0]);
-    if (vol && rq_cap < need) {                 /* (not `cap`: an earlier draw's may be far more) */
+    /* From the draw: what the context remembers of unit 0 is forgotten when a
+     * later stage's texture takes a new place in the cache. The unit divides a
+     * 2D image's coordinates by q, and looks cubes and volumes up with r. */
+    with_rq = d->tex[0].valid && d->tex[0].enabled;
+    if (with_rq && rq_cap < need) {             /* (not `cap`: an earlier draw's may be far more) */
         float (*nr)[2] = (float (*)[2])realloc(rq, need * sizeof *rq);
         if (!nr) {
             fp_end(use_fp);
@@ -5121,7 +5122,8 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
         rq_cap = need;
     }
     memset(&st, 0, sizeof st);
-    n = nv2a_d3d9_build_triangles_rq(d, sx, sy, zmax, buf, vol ? rq : NULL, vol ? rq_cap : cap, &st);
+    n = nv2a_d3d9_build_triangles_rq(d, sx, sy, zmax, buf, with_rq ? rq : NULL,
+                                     with_rq && rq_cap < cap ? rq_cap : cap, &st);
     s_tris += n / 3;
     if (!n) {
         fp_end(use_fp);
@@ -5143,8 +5145,8 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
         else
             glColor4ub((GLubyte)(v->diffuse >> 16), (GLubyte)(v->diffuse >> 8), (GLubyte)v->diffuse,
                        (GLubyte)(v->diffuse >> 24));
-        if (vol)                                /* the unit divides by q */
-            glTexCoord4f(v->u, v->v, rq[i][0], rq[i][1]);
+        if (with_rq)
+            glTexCoord4f(v->u * su, v->v * sv, rq[i][0], rq[i][1]);
         else
             glTexCoord2f(v->u * su, v->v * sv);
         glVertex4f(v->x * w, v->y * w, z * w, w);
