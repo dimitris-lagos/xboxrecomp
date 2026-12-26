@@ -380,7 +380,7 @@ static int hook(const Nv2aGpuTexture *t, uint32_t *out)
 /* A texture, or a cube with one face drawn, whose first read fails. */
 static void failures(const char *mode)
 {
-    static const float left[2] = { -1, 0 };
+    static const float left[2] = { -1, 0 }, right[2] = { 1, 0 };
     const float mid[2] = { 0.5f, 0.5f };
     Nv2aGpuTexture c = texture(TEX + 0x28000, 0x06, 32, 32, 1, 1);
     Nv2aGpuTexture t = texture(TEX + 0x18000, 0x06, 16, 16, 1, 0);
@@ -401,12 +401,15 @@ static void failures(const char *mode)
     check(n0 == 1 && n1 == 1 && c0 == 0xFF336699u, what);
     s_refuse = 1;
     fill(c.offset, 32, 32, 0xFF00FF00u);
-    show(&c, left);
+    c0 = show(&c, right);
+    c1 = show(&c, left);
     s_refuse = 0;
+    snprintf(what, sizeof what, "%s: a cube is not drawn while a face of it cannot be read", mode);
+    check(c0 == 0xFFFFFFFFu && c1 == c0, what);
     next_frame();
     fill(c.offset, 32, 32, 0xFF00FF00u);
     snprintf(what, sizeof what, "%s: so is one of a cube face", mode);
-    check(show(&c, left) == 0xFF224466u, what);
+    check(show(&c, left) == 0xFF224466u && show(&c, right) == 0xFF00FF00u, what);
     if (*mode != 'd') {
         nv2a_d3d9_set_texture_decoder(NULL);
         return;

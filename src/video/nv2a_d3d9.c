@@ -980,7 +980,8 @@ static int d3d9_cube_face_upload(const Nv2aGpuTexture *tx, uint32_t f, IDirect3D
 }
 
 /* The cube map `tx` with the faces the title drew, or NULL when it drew none
- * (or D3D9 refuses): then its bytes are in guest memory. `cur`: the target
+ * (or D3D9 refuses, or a face from memory could not be read, whose texels are
+ * then anything): then its bytes are in guest memory. `cur`: the target
  * being drawn, whose face keeps what it had. */
 static IDirect3DBaseTexture9 *d3d9_cube_from_targets(const Nv2aGpuTexture *tx,
                                                      const D3D9TargetEntry *cur)
@@ -1039,8 +1040,11 @@ static IDirect3DBaseTexture9 *d3d9_cube_from_targets(const Nv2aGpuTexture *tx,
         IDirect3DSurface9 *to;
         int ok;
         if (t ? t == cur || t->last_used == c->face_drawn[f]
-              : !tex_source_stale(&c->src[f], from, bytes, NULL))
+              : !tex_source_stale(&c->src[f], from, bytes, NULL)) {
+            if (!t && c->src[f].failed)         /* earlier in this frame */
+                return NULL;
             continue;
+        }
         if (FAILED(IDirect3DCubeTexture9_GetCubeMapSurface(c->tex, (D3DCUBEMAP_FACES)f, 0, &to)))
             return NULL;
         if (t)
@@ -1053,11 +1057,11 @@ static IDirect3DBaseTexture9 *d3d9_cube_from_targets(const Nv2aGpuTexture *tx,
             tex_source_read(&c->src[f], ok);
         }
         IDirect3DSurface9_Release(to);
-        if (!ok && t)
-            return NULL;
-        c->face_drawn[f] = t ? t->last_used : 0;
+        c->face_drawn[f] = t && ok ? t->last_used : 0;
         if (t)
             c->src[f].filled = 0;
+        if (!ok)
+            return NULL;
         s_cube_faces_copied += t != NULL;
     }
     return (IDirect3DBaseTexture9 *)c->tex;
