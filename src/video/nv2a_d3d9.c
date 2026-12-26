@@ -222,6 +222,7 @@ static uint64_t s_texcache_bytes_stored = 0;
 enum { TEX_DECODED, TEX_STORED, TEX_AGAIN, TEX_READS };
 static uint32_t s_tex_reads[TEX_READS], s_tex_told[TEX_READS];
 static int s_dxt_formats;                   /* bit 0 DXT1, 1 DXT3, 2 DXT5: textures of the device */
+static int s_cube_maps, s_volume_maps;      /* the device has such textures */
 static int s_volumes_off;                   /* tests: as on a device without volume textures */
 
 /* The DXT formats the device samples from a texture as they are stored.
@@ -419,6 +420,11 @@ int nv2a_d3d9_init(void *hwnd)
         fprintf(stderr, "  [NV2A-D3D9] internal resolution: guest sizes x %.3f wide, x %.3f high, less on"
                 " an axis the title anti-aliases itself\n", s_res.x, s_res.y);
     }
+
+    if (FAILED(IDirect3DDevice9_GetDeviceCaps(s_device, &caps)))
+        memset(&caps, 0, sizeof caps);
+    s_cube_maps = (caps.TextureCaps & D3DPTEXTURECAPS_CUBEMAP) != 0;
+    s_volume_maps = (caps.TextureCaps & D3DPTEXTURECAPS_VOLUMEMAP) != 0;
 
     s_bb_w = 64;
     s_bb_h = 64;
@@ -686,13 +692,7 @@ static int texcache_fill(D3D9TexCacheEntry *e, const Nv2aGpuTexture *tex)
          * the executor's sampler and uploaded into its face. The test's
          * decoder hook gives 2D images only: its image goes to every face.
          * Without cube support in the device, face 0 as a 2D texture. */
-        static int cube_caps = -1;
-        if (cube_caps < 0) {
-            D3DCAPS9 caps;
-            cube_caps = SUCCEEDED(IDirect3DDevice9_GetDeviceCaps(s_device, &caps))
-                        && (caps.TextureCaps & D3DPTEXTURECAPS_CUBEMAP);
-        }
-        if (cube_caps) {
+        if (s_cube_maps) {
             IDirect3DCubeTexture9 *cube = NULL;
             uint32_t f;
             if (e->texture && e->kind != 1) {
@@ -736,13 +736,7 @@ static int texcache_fill(D3D9TexCacheEntry *e, const Nv2aGpuTexture *tex)
              * IDirect3DVolumeTexture9. Skip when the decoder hook is set because
              * it produces only 2D images. Without the VOLUMEMAP cap, fall through
              * to the 2D-of-first-slice path below. */
-            static int vol_caps = -1;
-            if (vol_caps < 0) {
-                D3DCAPS9 caps;
-                vol_caps = SUCCEEDED(IDirect3DDevice9_GetDeviceCaps(s_device, &caps))
-                           && (caps.TextureCaps & D3DPTEXTURECAPS_VOLUMEMAP);
-            }
-            if (vol_caps && !s_volumes_off && !s_tex_decoder) {
+            if (s_volume_maps && !s_volumes_off && !s_tex_decoder) {
                 ok = nv2a_gpu_decode_texture_level(tex, 0, scratch);
                 if (!ok)
                     return 0;
@@ -2028,6 +2022,7 @@ static void d3d9_ps2x_release_all(void)
             IDirect3DPixelShader9_Release(s_ps2[i].ps);
         memset(&s_ps2[i], 0, sizeof s_ps2[i]);
     }
+    s_ps2_on = -1;                      /* the next device is asked again */
 }
 
 static int d3d9_ps2x_on(void)
@@ -2209,6 +2204,7 @@ static void d3d9_ps_release_all(void)
             IDirect3DPixelShader9_Release(s_ps[i].ps);
         memset(&s_ps[i], 0, sizeof s_ps[i]);
     }
+    s_ps_on = -1;
     d3d9_ps2x_release_all();
 }
 
