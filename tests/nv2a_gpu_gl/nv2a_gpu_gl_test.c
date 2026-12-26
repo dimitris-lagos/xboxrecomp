@@ -428,6 +428,18 @@ static int slices(const Nv2aGpuTexture *tex, uint32_t *out)
     return 1;
 }
 
+/* A 2D image, its left half red and its right half blue. */
+static uint32_t s_halves;               /* times it was decoded */
+
+static int halves(const Nv2aGpuTexture *tex, uint32_t *out)
+{
+    uint32_t i;
+    s_halves++;
+    for (i = 0; i < tex->width * tex->height; i++)
+        out[i] = i % tex->width < tex->width / 2 ? 0xFFFF0000u : 0xFF0000FFu;
+    return 1;
+}
+
 /* a and b mixed, `t` of b, each channel within 3 of `got` */
 static int near_mix(uint32_t got, uint32_t a, uint32_t b, float t)
 {
@@ -827,6 +839,96 @@ static void volume_checks(const Nv2aGpuBackend *b)
             *t = volume;
             snprintf(what, sizeof what, "volume, %s: on two stages, each with its own address mode", name);
             check(what, v.ok);
+        }
+
+        if (v.path != VOL_CPU) {
+            /* So with a 2D image. Filtered at s = 0.45 it is 0.3 blue. */
+            const uint32_t RED = 0xFFFF0000u, BLUE = 0xFF0000FFu, GREEN = 0xFF10E010u, GREY = 0xFF808080u;
+            const struct {
+                const char *what;
+                float s, t;
+                uint32_t u, v, filter, border, other_u, other_v, other_filter, other_border;
+                uint32_t want, with;
+                float part;
+                uint32_t decodes;
+            } two[] = {
+                { "wrapped, the other clamped", 1.125f, 0.5f, WRAP, CLAMP, POINT, 0, CLAMP, CLAMP, POINT, 0,
+                  RED, RED, 0.0f, 2 },
+                { "clamped, the other wrapped", 1.125f, 0.5f, CLAMP, CLAMP, POINT, 0, WRAP, CLAMP, POINT, 0,
+                  BLUE, BLUE, 0.0f, 0 },
+                { "clamped in t, the other's border", 0.125f, 1.25f, WRAP, CLAMP, POINT, GREEN,
+                  WRAP, BORDER, POINT, GREEN, RED, RED, 0.0f, 0 },
+                { "two border colours", 1.25f, 0.5f, BORDER, CLAMP, POINT, GREEN, BORDER, CLAMP, POINT, GREY,
+                  GREEN, GREEN, 0.0f, 0 },
+                { "filtered, the other not", 0.45f, 0.5f, CLAMP, CLAMP, LINEAR, 0, CLAMP, CLAMP, POINT, 0,
+                  RED, BLUE, 0.3f, 0 },
+                { "not filtered, the other is", 0.45f, 0.5f, CLAMP, CLAMP, POINT, 0, CLAMP, CLAMP, LINEAR, 0,
+                  RED, BLUE, 0.0f, 0 },
+            };
+            const uint32_t stages = rc.stage_program;
+            Nv2aGpuTexture *o = &d->tex[!st], image = volume;
+            image.offset = base + 0x3A00; image.depth = 1; image.bytes = 64; image.format_raw = 0x02210628u;
+            nv2a_gl_set_texture_decoder(halves);
+            rc.stage_program = 1u | 1u << 5;            /* PROJECT2D on both */
+            s_halves = 0;
+            for (v.ok = 1, i = 0; i < sizeof two / sizeof two[0]; i++) {
+                const VolCoord e = { two[i].s, two[i].t, 0.0f, 1.0f };
+                const uint32_t decoded = s_halves;
+                *t = *o = image;
+                t->addr_u = two[i].u; t->addr_v = two[i].v;
+                t->filter = two[i].filter; t->border_color = two[i].border;
+                o->addr_u = two[i].other_u; o->addr_v = two[i].other_v;
+                o->filter = two[i].other_filter; o->border_color = two[i].other_border;
+                vol_look(&v, 10, 50, e, e);
+                vol_expect(&v, two[i].what, two[i].want, two[i].with, two[i].part, NULL, 0);
+                if (s_halves - decoded != two[i].decodes) {
+                    printf("  %s, %s: decoded %u times, expected %u\n", name, two[i].what,
+                           s_halves - decoded, two[i].decodes);
+                    v.ok = 0;
+                }
+            }
+            snprintf(what, sizeof what, "one image on two stages, %s: each looks it up its own way", name);
+            check(what, v.ok);
+
+            /* Alike on both: one texture. */
+            image.offset += 0x100;
+            *t = *o = image;
+            s_halves = 0;
+            for (v.ok = 1, i = 0; i < 2; i++) {
+                const VolCoord e = { 0.125f, 0.5f, 0.0f, 1.0f };
+                o->border_color = i ? GREY : image.border_color;        /* of no use to it */
+                vol_look(&v, 10, 50, e, e);
+                vol_expect(&v, "the same on both", RED, RED, 0.0f, NULL, 0);
+            }
+            snprintf(what, sizeof what, "one image on two stages, %s: one texture when they agree", name);
+            check(what, v.ok && s_halves == 1);
+
+            {
+                /* Two draws in a row, no clear between: this stage stays as it
+                 * is while the other takes the same image up, wrapped. */
+                const Nv2aGpuClear c = clear_of(0xF0, 0xFF000000u, 0, 0, 64, 48);
+                const VolCoord e = { 1.125f, 0.5f, 0.0f, 1.0f };
+                *t = *o = image;
+                o->offset += 0x80;
+                vol_look(&v, 10, 50, e, e);             /* its vertices stay */
+                b->clear(&v.s, NULL, &c);
+                d->regs_gen = 0x50000000u + (uint32_t)v.path * 2;
+                b->draw(&v.s, d);
+                o->offset = image.offset;
+                o->addr_u = WRAP;
+                d->regs_gen++;
+                b->draw(&v.s, d);
+                d->regs_gen = 0;
+                nv2a_gl_read_surface(v.s.color_va, 0, 0, 64, 48, v.px);
+                v.ok = 1;
+                vol_expect(&v, "clamped, the other changed", BLUE, BLUE, 0.0f, NULL, 0);
+                snprintf(what, sizeof what, "one image on two stages, %s: the other stage takes it up", name);
+                check(what, v.ok);
+            }
+            rc.stage_program = stages;
+            memset(o, 0, sizeof *o);
+            *t = volume;
+            nv2a_gl_set_texture_decoder(slices);
         }
 
         for (v.ok = 1, i = 0; i < sizeof step / sizeof step[0]; i++) {

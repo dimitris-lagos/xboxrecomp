@@ -1226,7 +1226,7 @@ static int gl_refused(const char *what, uint32_t va, uint32_t w, uint32_t h, uin
  * guest may rewrite one in place) unless RECOMP_NV2A_GL_TEXCACHE=static. */
 
 typedef struct {
-    uint32_t key[8];
+    uint32_t key[7];
     GLuint   tex;
     GLenum   target;
     int      filled;
@@ -1576,12 +1576,12 @@ static GLuint lit_texture(void)
 /* Bind the texture for stage `tx`; returns its GL target (GL_TEXTURE_2D,
  * GL_TEXTURE_RECTANGLE for a linear texture, which addresses texels and may
  * be any size, GL_TEXTURE_3D for a volume, GL_TEXTURE_CUBE_MAP), 0 when it
- * cannot be decoded. */
-static GLenum texcache_bind(const Nv2aGpuTexture *tx, const GlTarget *cur)
+ * cannot be decoded. `slot`: see stage_slots. */
+static GLenum texcache_bind(const Nv2aGpuTexture *tx, uint32_t slot, const GlTarget *cur)
 {
     static uint32_t *scratch;
     static size_t scratch_n;
-    uint32_t key[8] = { 0 }, h = 2166136261u, i;
+    uint32_t key[7], h = 2166136261u, i;
     GlTex *e = NULL, *victim = NULL;
     GLenum dxt = 0;
     int cube = tx->cube && s_cube_tex && tx->width == tx->height;
@@ -1610,13 +1610,7 @@ static GLenum texcache_bind(const Nv2aGpuTexture *tx, const GlTarget *cur)
             : tx->color == 0x0F ? GL_COMPRESSED_RGBA_S3TC_DXT5_EXT : 0;
     key[0] = tx->offset; key[1] = tx->format_raw; key[2] = tx->width | (tx->height << 16);
     key[3] = tx->pitch; key[4] = tx->palette; key[5] = tx->control1;
-    if (vol) {
-        /* The address mode belongs to the texture object, and the third axis's
-         * decides which slice is seen: two stages that look one volume up in
-         * different ways need an object each. */
-        key[6] = tx->addr_p & 0xF;
-        key[7] = key[6] == 4 ? tx->border_color : 0;
-    }
+    key[6] = slot;
     for (i = 0; i < sizeof key / sizeof key[0]; i++)
         h = (h ^ key[i]) * 16777619u;
     h ^= h >> 15;
@@ -1867,9 +1861,62 @@ static GLint gl_address(uint32_t mode, GLenum target)
     }
 }
 
+static int gl_linear(uint32_t filter)
+{
+    return filter == 2 || filter == 4 || filter == 6;
+}
+
+/* Do two stages look the image they share up in the same way, as GL sees it? */
+static int same_sampling(const Nv2aGpuTexture *a, const Nv2aGpuTexture *b)
+{
+    const GLenum target = a->cube && s_cube_tex && a->width == a->height ? GL_TEXTURE_CUBE_MAP
+                          : !a->normalized && s_rect_tex ? GL_TEXTURE_RECTANGLE : GL_TEXTURE_2D;
+    const int vol = volume_whole(a);
+
+    if (gl_linear(a->filter >> 24 & 0xF) != gl_linear(b->filter >> 24 & 0xF)
+        || gl_linear(a->filter >> 16 & 0xFF) != gl_linear(b->filter >> 16 & 0xFF))
+        return 0;
+    if (target == GL_TEXTURE_CUBE_MAP)
+        return 1;
+    if (gl_address(a->addr_u, target) != gl_address(b->addr_u, target)
+        || gl_address(a->addr_v, target) != gl_address(b->addr_v, target)
+        || (vol && gl_address(a->addr_p & 0xF, target) != gl_address(b->addr_p & 0xF, target)))
+        return 0;
+    return a->border_color == b->border_color
+           || !(a->addr_u == 4 || a->addr_v == 4 || (vol && (a->addr_p & 0xF) == 4));
+}
+
+/* The address modes, the filters and the border colour belong to the texture
+ * object: stages that look one image up in different ways need an object each.
+ * slot[i] says which of the image's objects stage i takes. It follows from the
+ * draw alone, never from what was drawn before. */
+static void stage_slots(const Nv2aGpuDraw *d, uint32_t program, uint32_t slot[4])
+{
+    uint32_t i, j;
+
+    for (i = 0; i < 4; i++) {
+        const Nv2aGpuTexture *a = &d->tex[i];
+        slot[i] = 0;
+        for (j = 0; j < i; j++) {
+            const Nv2aGpuTexture *b = &d->tex[j];
+            const uint32_t mode = (program >> (5 * j)) & 0x1F;
+            if (a->offset != b->offset || !b->valid || !b->enabled || mode == 0 || mode == 4 || mode == 5
+                || a->format_raw != b->format_raw || a->width != b->width || a->height != b->height
+                || a->pitch != b->pitch || a->palette != b->palette || a->control1 != b->control1)
+                continue;
+            if (same_sampling(a, b)) {
+                slot[i] = slot[j];
+                break;
+            }
+            if (slot[i] <= slot[j])
+                slot[i] = slot[j] + 1;
+        }
+    }
+}
+
 /* Stage i's texture bound to the active unit; *su, *sv scale the stage's
  * coordinates to the bound texture's. Returns the GL target, 0 for none. */
-static GLenum bind_stage_tex(const Nv2aGpuTexture *tx, const GlTarget *cur, float *su, float *sv);
+static GLenum bind_stage_tex(const Nv2aGpuTexture *tx, uint32_t slot, const GlTarget *cur, float *su, float *sv);
 
 /* Stage 0 bound for the draw; *su, *sv scale the vertices' coordinates to
  * the bound texture's. Returns the enabled GL target, 0 for none. */
@@ -1878,10 +1925,10 @@ static GLenum bind_stage0(const Nv2aGpuDraw *d, const GlTarget *cur, float *su, 
     *su = *sv = 1.0f;
     if (!d->textured)
         return 0;
-    return bind_stage_tex(&d->tex[0], cur, su, sv);
+    return bind_stage_tex(&d->tex[0], 0, cur, su, sv);
 }
 
-static GLenum bind_stage_tex(const Nv2aGpuTexture *tx, const GlTarget *cur, float *su, float *sv)
+static GLenum bind_stage_tex(const Nv2aGpuTexture *tx, uint32_t slot, const GlTarget *cur, float *su, float *sv)
 {
     GLenum target = 0;
     uint32_t k;
@@ -1940,7 +1987,7 @@ static GLenum bind_stage_tex(const Nv2aGpuTexture *tx, const GlTarget *cur, floa
         break;
     }
     if (!target) {
-        target = texcache_bind(tx, cur);
+        target = texcache_bind(tx, slot, cur);
         if (!target)
             return 0;
     }
@@ -1958,7 +2005,7 @@ static GLenum bind_stage_tex(const Nv2aGpuTexture *tx, const GlTarget *cur, floa
             /* only those that differ: the driver checks the texture again
              * after each, also when nothing changes */
             const uint32_t w = s_parm_of && s_rc_diff ? was[0] : 0;
-            const int lin_mag = mag == 2 || mag == 4, lin_min = min == 2 || min == 4 || min == 6;
+            const int lin_mag = gl_linear(mag), lin_min = gl_linear(min);
             const uint32_t wmag = w >> 12 & 0xF, wmin = w >> 16 & 0xFF;
             if (!w || gl_address(w >> 4 & 0xF, target) != gl_address(tx->addr_u, target))
                 glTexParameteri(target, GL_TEXTURE_WRAP_S, gl_address(tx->addr_u, target)), s_tex_parms++;
@@ -1967,9 +2014,9 @@ static GLenum bind_stage_tex(const Nv2aGpuTexture *tx, const GlTarget *cur, floa
             if (target == GL_TEXTURE_3D
                 && (!w || gl_address(w >> 24 & 0xF, target) != gl_address(addr_r, target)))
                 glTexParameteri(target, GL_TEXTURE_WRAP_R, gl_address(addr_r, target)), s_tex_parms++;
-            if (!w || (wmag == 2 || wmag == 4) != lin_mag)
+            if (!w || gl_linear(wmag) != lin_mag)
                 glTexParameteri(target, GL_TEXTURE_MAG_FILTER, lin_mag ? GL_LINEAR : GL_NEAREST), s_tex_parms++;
-            if (!w || (wmin == 2 || wmin == 4 || wmin == 6) != lin_min)
+            if (!w || gl_linear(wmin) != lin_min)
                 glTexParameteri(target, GL_TEXTURE_MIN_FILTER, lin_min ? GL_LINEAR : GL_NEAREST), s_tex_parms++;
             if (bordered) {
                 GLfloat bc[4];
@@ -3588,7 +3635,7 @@ static int fp_begin(const Nv2aGpuDraw *d, const GlTarget *cur)
     uint8_t kind[4];
     float scale[4][2];
     static float loc[NV2A_RCFP_LOCALS][4];
-    uint32_t i, fog;
+    uint32_t i, fog, slot[4];
     int has_vp;
     GlFp *fp;
 
@@ -3598,6 +3645,7 @@ static int fp_begin(const Nv2aGpuDraw *d, const GlTarget *cur)
     }
     if (!s_fp_on || !d->combiner_active || !d->combiner)
         return 0;
+    stage_slots(d, d->combiner->stage_program, slot);
     for (i = 0; i < 4; i++) {
         uint32_t mode = (d->combiner->stage_program >> (5 * i)) & 0x1F;
         GLenum target = 0;
@@ -3612,7 +3660,7 @@ static int fp_begin(const Nv2aGpuDraw *d, const GlTarget *cur)
         if (mode > 3)
             s_fp_approx_modes++;                /* dot-product / bump modes: a plain lookup */
         unit_set((int)i);
-        target = bind_stage_tex(&d->tex[i], cur, &scale[i][0], &scale[i][1]);
+        target = bind_stage_tex(&d->tex[i], slot[i], cur, &scale[i][0], &scale[i][1]);
         kind[i] = target == GL_TEXTURE_RECTANGLE ? NV2A_RCFP_RECT
                 : target == GL_TEXTURE_CUBE_MAP ? NV2A_RCFP_CUBE
                 : target == GL_TEXTURE_3D ? NV2A_RCFP_3D
@@ -4298,7 +4346,7 @@ static void rc_remember(RcKnown *entry, const Nv2aCombiner *rc, uint32_t n)
 /* Bind the stages and program the combiners for the draw; returns 1 when in
  * use, with stage 0's coordinate scale in *su, *sv. */
 static Nv2aGpuTexture s_stage_tex[4];   /* the stages as bound, while s_ctx.stages_gen */
-static uint32_t s_stage_prog;
+static uint32_t s_stage_prog, s_stage_slot[4];
 
 static int nvrc_begin(const Nv2aGpuDraw *d, const GlTarget *cur, float *su, float *sv)
 {
@@ -4327,14 +4375,15 @@ static int nvrc_begin(const Nv2aGpuDraw *d, const GlTarget *cur, float *su, floa
         /* a stage whose texture and mode did not change stays as it is */
         int keep = s_rc_diff && s_ctx.stages_gen && s_ctx.stages_epoch == epoch
                    && s_ctx.stages_frame == s_frame_no && s_ctx.stages_t == cur;
-        uint32_t had = s_scaled;
+        uint32_t had = s_scaled, slot[4];
+        stage_slots(d, rc->stage_program, slot);
 again:
         s_scaled = 0;
         for (i = 0; i < 4; i++) {
             uint32_t mode = (rc->stage_program >> (5 * i)) & 0x1F;
             GLenum target = 0;
             float u = 1.0f, v = 1.0f;
-            if (keep && mode == ((s_stage_prog >> (5 * i)) & 0x1F)
+            if (keep && slot[i] == s_stage_slot[i] && mode == ((s_stage_prog >> (5 * i)) & 0x1F)
                 && !memcmp(&s_stage_tex[i], &d->tex[i], sizeof s_stage_tex[i])) {
                 s_scaled |= had & (1u << i);
                 continue;
@@ -4347,7 +4396,7 @@ again:
                     if (mode > 3)
                         s_fp_approx_modes++;    /* dot product, bump: a lookup */
                     unit_set((int)i);
-                    target = bind_stage_tex(&d->tex[i], cur, &u, &v);
+                    target = bind_stage_tex(&d->tex[i], slot[i], cur, &u, &v);
                 }
                 if (s_nvts) {
                     nv_shader_op((int)i, target ? (GLint)target : GL_NONE);
@@ -4370,6 +4419,7 @@ again:
         unit_set(0);
         memcpy(s_stage_tex, d->tex, sizeof s_stage_tex);
         s_stage_prog = rc->stage_program;
+        memcpy(s_stage_slot, slot, sizeof s_stage_slot);
         s_ctx.stages_gen = gen;
         s_ctx.stages_epoch = epoch;
         s_ctx.stages_frame = s_frame_no;
