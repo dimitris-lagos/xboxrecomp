@@ -1230,6 +1230,7 @@ typedef struct {
     GLuint   tex;
     GLenum   target;
     int      filled;
+    int      failed;                    /* not decoded or refused, in `frame`: nothing to show */
     uint32_t frame;                     /* last decoded in */
     uint64_t last_used;
     uint64_t sig, psig;                 /* guest_dirty signatures at the decode */
@@ -1299,11 +1300,13 @@ static void unit_on(GLenum target)
 
 /* A cube map's six faces (+X -X +Y -Y +Z -Z, GL's order too), each decoded as
  * the image it is. One face looked up as a 2D image gave a reflection that
- * jumped between sky and ground as the surface turned. */
+ * jumped between sky and ground as the surface turned. Returns 1, 0 when a
+ * face cannot be decoded, -1 when the driver refused one. */
 static int upload_cube(const Nv2aGpuTexture *tx, uint32_t *scratch, int filled)
 {
     uint32_t f;
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    gl_error_clear("a cube map");
     for (f = 0; f < 6; f++) {
         GLenum face = GL_TEXTURE_CUBE_MAP_POSITIVE_X + f;
         if (!nv2a_gpu_decode_texture_face(tx, f, scratch))
@@ -1319,7 +1322,7 @@ static int upload_cube(const Nv2aGpuTexture *tx, uint32_t *scratch, int filled)
             GLC_END(GLC_UPLOAD);
         }
     }
-    return 1;
+    return gl_refused("cube map", tx->offset, tx->width, tx->height, tx->width * tx->height * 4 * 6) ? -1 : 1;
 }
 
 /* The target a title draws face `f` of the cube into (a car's reflections are
@@ -1641,13 +1644,15 @@ static GLenum texcache_bind(const Nv2aGpuTexture *tx, const GlTarget *cur)
     }
     e->last_used = ++s_clock;
     e->used_frame = s_frame_no;
+    if (e->failed && e->frame == s_frame_no)
+        return 0;
     s_parm_of = &e->tparm;
     tex_bind(e->target, e->tex);
     {
         int stale;
         const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
 
-        if (!e->filled)
+        if (!e->filled || e->failed)
             stale = 1;
         else if (s_tc_static == 1)
             stale = 0;
@@ -1670,6 +1675,7 @@ static GLenum texcache_bind(const Nv2aGpuTexture *tx, const GlTarget *cur)
         }
         if (!stale)
             goto bound;
+        e->failed = 0;
         if (dxt) {
             GLsizei bytes = (GLsizei)(texels / (tx->color == 0x0C ? 2 : 1));
             /* From a copy, and as a whole image each time: the guest's pages
@@ -1678,7 +1684,7 @@ static GLenum texcache_bind(const Nv2aGpuTexture *tx, const GlTarget *cur)
              * old one's, is not known. RECOMP_NV2A_GL_DXT_DIRECT=1: as it was. */
             static int direct = -1;
             const void *from = mem + tx->offset;
-            int tries;
+            int tries, refused;
             GLC_BEGIN();
             if (direct < 0) {
                 const char *v = getenv("RECOMP_NV2A_GL_DXT_DIRECT");
@@ -1688,7 +1694,7 @@ static GLenum texcache_bind(const Nv2aGpuTexture *tx, const GlTarget *cur)
                 if (texels > scratch_n) {
                     uint32_t *ns = (uint32_t *)realloc(scratch, texels * 4);
                     if (!ns)
-                        return 0;
+                        goto failed;
                     scratch = ns;
                     scratch_n = texels;
                 }
@@ -1703,12 +1709,15 @@ static GLenum texcache_bind(const Nv2aGpuTexture *tx, const GlTarget *cur)
                 else
                     p_glCompressedTexImage2D(e->target, 0, dxt, (GLsizei)tx->width, (GLsizei)tx->height, 0,
                                              bytes, from);
-                if (!gl_refused("texture", tx->offset, tx->width, tx->height, (uint32_t)bytes) || tries)
+                refused = gl_refused("texture", tx->offset, tx->width, tx->height, (uint32_t)bytes);
+                if (!refused || tries)
                     break;
                 textures_free(2);
                 tex_bind(e->target, e->tex);
             }
             GLC_END(GLC_UPLOAD);
+            if (refused)
+                goto refused;
             s_tc_bytes += (uint32_t)bytes - e->bytes;
             e->bytes = (uint32_t)bytes;
             e->filled = 1;
@@ -1721,13 +1730,21 @@ static GLenum texcache_bind(const Nv2aGpuTexture *tx, const GlTarget *cur)
         if (decoded > scratch_n) {
             uint32_t *ns = (uint32_t *)realloc(scratch, decoded * 4);
             if (!ns)
-                return 0;
+                goto failed;
             scratch = ns;
             scratch_n = decoded;
         }
         if (cube) {
-            if (!upload_cube(tx, scratch, e->filled))
-                return 0;
+            int up = upload_cube(tx, scratch, e->filled);
+            if (up < 0) {
+                textures_free(2);
+                tex_bind(e->target, e->tex);
+                up = upload_cube(tx, scratch, 0);
+            }
+            if (up < 0)
+                goto refused;
+            if (!up)
+                goto failed;
             e->filled = 1;
             e->frame = s_frame_no;
             s_decodes++;
@@ -1736,7 +1753,7 @@ static GLenum texcache_bind(const Nv2aGpuTexture *tx, const GlTarget *cur)
             goto bound;
         }
         if (!(s_tex_decoder ? s_tex_decoder(tx, scratch) : nv2a_gpu_decode_texture(tx, scratch)))
-            return 0;
+            goto failed;
         {
             /* RECOMP_NV2A_GL_TEX_DUMP=<hex address>:<file.bmp>: the first
              * decode of the texture at that address, as decoded (alpha in
@@ -1785,7 +1802,7 @@ static GLenum texcache_bind(const Nv2aGpuTexture *tx, const GlTarget *cur)
         }
         glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
         {
-            int tries;
+            int tries, refused;
             GLC_BEGIN();
             gl_error_clear("a texture");
             for (tries = 0;; tries++) {
@@ -1801,12 +1818,15 @@ static GLenum texcache_bind(const Nv2aGpuTexture *tx, const GlTarget *cur)
                 else
                     glTexImage2D(e->target, 0, GL_RGBA8, (GLsizei)tx->width, (GLsizei)tx->height, 0,
                                  GL_BGRA, GL_UNSIGNED_BYTE, scratch);
-                if (!gl_refused("image", tx->offset, tx->width, tx->height, (uint32_t)(sent * 4)) || tries)
+                refused = gl_refused("image", tx->offset, tx->width, tx->height, (uint32_t)(sent * 4));
+                if (!refused || tries)
                     break;
                 textures_free(2);
                 tex_bind(e->target, e->tex);
             }
             GLC_END(GLC_UPLOAD);
+            if (refused)
+                goto refused;
             s_tc_bytes += (uint32_t)(sent * 4) - e->bytes;
             e->bytes = (uint32_t)(sent * 4);
             s_vol_uploads += (uint32_t)vol;
@@ -1819,6 +1839,18 @@ bound:
     if (cube && cur)
         cube_faces_from_targets(tx, e, cur);
     return e->target;
+
+    /* No texture for this frame, and tried again in the next, written or not:
+     * the card may have room by then. What it holds of a refused image is
+     * undefined, so the next one goes up whole. */
+refused:
+    e->filled = 0;
+    s_tc_bytes -= e->bytes;
+    e->bytes = 0;
+failed:
+    e->failed = 1;
+    e->frame = s_frame_no;
+    return 0;
 }
 
 static GLint gl_address(uint32_t mode, GLenum target)

@@ -903,6 +903,98 @@ static void volume_checks(const Nv2aGpuBackend *b)
     nv2a_gl_set_texture_decoder(NULL);
 }
 
+/* ---- a texture that cannot be had ------------------------------------------ */
+
+static int s_cannot;                    /* the decoder gives nothing */
+static uint32_t s_asked;                /* times it was asked */
+
+static int moody(const Nv2aGpuTexture *tex, uint32_t *out)
+{
+    uint32_t i;
+    s_asked++;
+    for (i = 0; i < tex->width * tex->height && !s_cannot; i++)
+        out[i] = s_writes & 1 ? 0xFF00C000u : 0xFFC00000u;
+    return !s_cannot;
+}
+
+/* `t` over a white quad: its middle pixel, white without a texture. */
+static uint32_t shown(const Nv2aGpuBackend *b, const Nv2aGpuTexture *t)
+{
+    static const float white[4] = { 1, 1, 1, 1 };
+    static uint32_t px[64 * 48];
+    const Nv2aGpuSurface s = surface(0x49000, 0, 64, 48);
+    const Nv2aGpuClear c = clear_of(0xF0, 0xFF000000u, 0, 0, 64, 48);
+    float pos[12], tc[8] = { 0, 0, 1, 0, 1, 1, 0, 1 };
+    Nv2aGpuDraw d;
+
+    quad(&d, pos, tc, 10, 10, 50, 40, white);
+    d.textured = 1;
+    d.tex[0] = *t;
+    b->clear(&s, NULL, &c);
+    b->draw(&s, &d);
+    memset(px, 0x5A, sizeof px);
+    nv2a_gl_read_surface(s.color_va, 0, 0, 64, 48, px);
+    return px[25 * 64 + 30];
+}
+
+static void refused_textures(const Nv2aGpuBackend *b)
+{
+    const Nv2aGpuSurface s = surface(0x49000, 0, 64, 48);
+    Nv2aGpuTexture t;
+    uint32_t c[4], n[3];
+    int ok;
+
+    memset(&t, 0, sizeof t);
+    t.valid = t.enabled = t.normalized = t.levels = 1;
+    t.width = t.height = 4; t.color = 0x06;
+    t.offset = 0x00600000; t.bytes = 64;
+    t.addr_u = t.addr_v = 3;
+    nv2a_gl_set_texture_decoder(moody);
+    s_tracked = 1;
+    s_wrote_at = 0;
+    s_writes &= ~1u;
+
+    c[0] = shown(b, &t);
+    s_writes++;                                         /* green, and it cannot be read */
+    s_cannot = 1;
+    s_asked = 0;
+    c[1] = shown(b, &t);
+    c[2] = shown(b, &t);
+    n[0] = s_asked;
+    s_cannot = 0;
+    b->flip(&s);
+    s_asked = 0;
+    c[3] = shown(b, &t);                                /* nothing was written since */
+    n[1] = s_asked;
+    shown(b, &t);
+    b->flip(&s);
+    shown(b, &t);
+    n[2] = s_asked;
+    ok = c[0] == 0xFFC00000u && c[1] == 0xFFFFFFFFu && c[2] == c[1] && c[3] == 0xFF00C000u
+         && n[0] == 1 && n[1] == 1 && n[2] == 1;
+    if (!ok)
+        printf("  before %08X, failed %08X %08X, after %08X; asked %u, %u, %u times\n", c[0], c[1], c[2],
+               c[3], n[0], n[1], n[2]);
+    check("a written texture that cannot be read: none, once a frame, until it can", ok);
+
+    /* Wider than any card's textures. */
+    t.offset = 0x00610000;
+    t.width = 65532; t.height = 1; t.bytes = 65532 * 4;
+    s_asked = 0;
+    c[0] = shown(b, &t);
+    c[1] = shown(b, &t);
+    n[0] = s_asked;
+    b->flip(&s);
+    c[2] = shown(b, &t);
+    n[1] = s_asked;
+    ok = c[0] == 0xFFFFFFFFu && c[1] == c[0] && c[2] == c[0] && n[0] == 1 && n[1] == 2;
+    if (!ok)
+        printf("  %08X %08X %08X; asked %u, then %u times\n", c[0], c[1], c[2], n[0], n[1]);
+    check("an image the driver refuses: no texture, and tried again in the next frame", ok);
+    s_tracked = 0;
+    nv2a_gl_set_texture_decoder(NULL);
+}
+
 int main(int argc, char **argv)
 {
     const int twice = argc > 1 && !strcmp(argv[1], "960");
@@ -1160,6 +1252,7 @@ int main(int argc, char **argv)
         check("cube map: all six faces drawn, drawn again and read back", ok);
     }
 
+    refused_textures(b);
     volume_checks(b);
 
     {
