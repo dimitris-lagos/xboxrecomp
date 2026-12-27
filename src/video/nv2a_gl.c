@@ -5788,7 +5788,13 @@ static void gl_flip_timed(const Nv2aGpuSurface *front)
     GLC_END_WALL(GLC_ALL_FLIP);
 }
 
-static const Nv2aGpuBackend s_vtbl = { gl_clear, gl_draw_timed, gl_flip_timed };
+static int gl_read(uint32_t color_va, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                   uint32_t *argb)
+{
+    return nv2a_gl_read_surface(color_va, x, y, w, h, argb) == 0;
+}
+
+static const Nv2aGpuBackend s_vtbl = { gl_clear, gl_draw_timed, gl_flip_timed, gl_read, NULL };
 
 const Nv2aGpuBackend *nv2a_gl_backend(void)
 {

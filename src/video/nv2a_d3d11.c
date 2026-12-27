@@ -7827,7 +7827,7 @@ static void be_flip_body(const Nv2aGpuSurface *front)
     xbox_FramebufferWindowPresentPixels(frame, lw, lh);
 }
 
-static const Nv2aGpuBackend s_vtbl = { be_clear, be_draw, be_flip };
+static const Nv2aGpuBackend s_vtbl = { be_clear, be_draw, be_flip, nv2a_d3d11_read_surface, NULL };
 
 const Nv2aGpuBackend *nv2a_d3d11_backend(void)
 {

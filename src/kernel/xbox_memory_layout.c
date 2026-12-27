@@ -21,6 +21,7 @@
 #include "guest_dirty.h"
 #include "kernel_missing.h"
 #include "nv2a_flip_hold.h"
+#include "nv2a_cpu_read.h"
 #include "../platform/host_thread_name.h"
 #include "platform/host_time.h"   /* xbox_HostNowNs */
 #include <stdio.h>
@@ -2584,6 +2585,9 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
             static uint32_t last_put;
             static uint32_t get_written = 0xFFFFFFFFu;  /* GET as we last left it */
             DWORD now_ms = GetTickCount();
+            /* Before PUT is read: what the title submitted before it asked is
+             * executed when these are answered, below. */
+            uint32_t reads = nv2a_cpu_read_pending();
             uint32_t put = *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT);
             if (!flip_held
                     && (put != last_put || (now_ms - last_put_ms) > 2000)) {
@@ -2591,6 +2595,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                 LARGE_INTEGER busy0, busy1, busyf;
                 QueryPerformanceCounter(&busy0);
                 worked = 1;
+                nv2a_cpu_read_pass();
                 /* Survey the segment the title just submitted, once. */
                 {
                     extern void nv2a_pb_scan(uint32_t);
@@ -2703,6 +2708,10 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                     fflush(stderr);
                 }
             }
+            if (reads && !flip_held) {
+                nv2a_cpu_read_serve(reads);
+                worked = 1;
+            }
         }
         if (s_nv2a_trace) {
             static uint32_t last_start = 0xFFFFFFFFu;
@@ -2785,6 +2794,7 @@ static void xbox_Nv2aAckStart(void)
 {
     dsp_ack_init();
     poke_init();
+    nv2a_cpu_read_init();
     g_nv2a_ack_stop = 0;
     if (pfb_trap_arm())
         fprintf(stderr, "  NV2A kickoff flush answered at once (PFB page trapped)\n");

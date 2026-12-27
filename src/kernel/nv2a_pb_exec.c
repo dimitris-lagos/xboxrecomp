@@ -30,6 +30,7 @@
  * <prefix>NNN.bmp, so the result can be looked at without a display.
  */
 #include <math.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -1069,7 +1070,7 @@ static const Nv2aGpuBackend *s_gpu_backend;
  * Default off until verified; RECOMP_PB_PIPELINE=1 turns it on. */
 #if defined(_WIN32)
 #define PL_RING_BYTES (64u << 20)
-enum { PL_DRAW = 1, PL_CLEAR, PL_FLIP, PL_SEM, PL_LATCH, PL_SWM, PL_WRAP, PL_DRAWD };
+enum { PL_DRAW = 1, PL_CLEAR, PL_FLIP, PL_SEM, PL_LATCH, PL_SWM, PL_WRAP, PL_DRAWD, PL_READ };
 
 typedef struct PlSnap {
     volatile LONG refs;
@@ -1151,6 +1152,16 @@ typedef struct {
     uint32_t a, b, c;
     volatile uint32_t *reg;
 } PlOp;
+
+/* The title's CPU wants pixels: the back end's read (argb set) or store. The
+ * decoder waits for it, so the pointers are the caller's own. */
+typedef struct {
+    PlHead h;
+    uint32_t va, x, y, w, height;
+    uint32_t bytes;
+    uint32_t *argb;
+    int *ok;
+} PlRead;
 
 static const Nv2aGpuBackend *s_pl_real;  /* the back end the records are played to */
 static Nv2aGpuBackend s_pl_proxy;
@@ -1605,6 +1616,37 @@ static void pl_op(uint32_t type, uint32_t a, uint32_t b, uint32_t c, volatile ui
     pl_publish(bytes);
 }
 
+/* On the back end's thread after every record before it, and waited for. */
+static void pl_drain(void);
+static int pl_read(uint32_t va, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t *argb)
+{
+    uint32_t bytes = pl_round(sizeof(PlRead));
+    PlRead *r = (PlRead *)pl_alloc(bytes);
+    int ok = 0;
+    memset(r, 0, sizeof *r);
+    r->h.type = PL_READ;
+    r->h.bytes = bytes;
+    r->va = va; r->x = x; r->y = y; r->w = w; r->height = h;
+    r->argb = argb;
+    r->ok = &ok;
+    pl_publish(bytes);
+    pl_drain();
+    return ok;
+}
+
+static void pl_store(uint32_t va, uint32_t n)
+{
+    uint32_t bytes = pl_round(sizeof(PlRead));
+    PlRead *r = (PlRead *)pl_alloc(bytes);
+    memset(r, 0, sizeof *r);
+    r->h.type = PL_READ;
+    r->h.bytes = bytes;
+    r->va = va;
+    r->bytes = n;
+    pl_publish(bytes);
+    pl_drain();
+}
+
 /* The submit thread's register file after a record's (index, value) pairs;
  * with RECOMP_PB_REG_DELTA=verify compared with the full copy. */
 static const uint32_t *pl_sub_regs_apply(const uint32_t *q, uint32_t n, PlSnap *vregs)
@@ -1745,6 +1787,14 @@ static DWORD WINAPI pl_submit_thread(LPVOID unused)
                 xbox_Nv2aSwMethodRaise(r->a, r->b, r->c, 1000);
                 break;
             }
+            case PL_READ: {
+                PlRead *r = (PlRead *)h;
+                if (r->argb)
+                    *r->ok = s_pl_real->read(r->va, r->x, r->y, r->w, r->height, r->argb);
+                else
+                    s_pl_real->store(r->va, r->bytes);
+                break;
+            }
             default:
                 break;                  /* PL_WRAP */
             }
@@ -1777,7 +1827,7 @@ static DWORD s_pl_sub_tid;
 static const char *pl_type_name(uint32_t t)
 {
     static const char *const n[] = { "?", "draw", "clear", "flip", "semaphore", "latch",
-                                     "software method", "wrap", "draw" };
+                                     "software method", "wrap", "draw", "read" };
     return t < sizeof n / sizeof n[0] ? n[t] : "?";
 }
 
@@ -1899,6 +1949,8 @@ static const Nv2aGpuBackend *pl_wrap(const Nv2aGpuBackend *real)
     s_pl_proxy.draw = pl_draw;
     s_pl_proxy.clear = real->clear ? pl_clear : NULL;
     s_pl_proxy.flip = real->flip ? pl_flip : NULL;
+    s_pl_proxy.read = real->read ? pl_read : NULL;
+    s_pl_proxy.store = real->store ? pl_store : NULL;
     return &s_pl_proxy;
 }
 
@@ -1984,6 +2036,35 @@ static void gpu_surface_from(Nv2aGpuSurface *o, uint32_t color_offset,
                              uint32_t pitch, uint32_t bpp, uint32_t cx,
                              uint32_t cy, uint32_t cw, uint32_t ch);
 static void gpu_current_surface(Nv2aGpuSurface *o);
+
+/* The observer of what the back end drew (nv2a_gpu_drawn_observer). */
+static void (*s_drawn_fn)(const Nv2aGpuSurface *s, const uint32_t r[4]);
+static Nv2aGpuSurface s_drawn_told;     /* the surface and clips last told */
+static int s_drawn_same;                /* and nothing since that needs telling again */
+
+void nv2a_gpu_drawn_observer(void (*fn)(const Nv2aGpuSurface *s, const uint32_t r[4]))
+{
+    s_drawn_fn = fn;
+    s_drawn_same = 0;
+}
+
+void nv2a_gpu_drawn_again(void)
+{
+    s_drawn_same = 0;
+}
+
+static void gpu_drawn(const Nv2aGpuSurface *s, const Nv2aRenderState *rs)
+{
+    uint32_t r[4];
+
+    if (!s_drawn_fn
+        || (s_drawn_same && !memcmp(s, &s_drawn_told, offsetof(Nv2aGpuSurface, aa_sx)))
+        || !(rs->color_mask & 0x01010101u) || !nv2a_gpu_surface_scissor(s, r))
+        return;
+    s_drawn_told = *s;
+    s_drawn_same = 1;
+    s_drawn_fn(s, r);
+}
 
 static int backend_draws(void)
 {
@@ -2523,6 +2604,10 @@ static void clear_surface(uint32_t param)
         c.zstencil = s_gpu.zstencil_clear;
         c.x0 = area[0]; c.y0 = area[1]; c.x1 = area[2]; c.y1 = area[3];
         s_gpu_backend->clear(&surf, &rs, &c);
+        if (s_drawn_fn && (param & NV097_CLEAR_COLOR_MASK)) {
+            s_drawn_same = 0;
+            s_drawn_fn(&surf, area);
+        }
         s_gpu.clears++;
         /* The window shows what the back end presents; it still has to be
          * opened, and this is where the CPU path opens it (see the end). */
@@ -5688,6 +5773,7 @@ static void gpu_draw_batch(void)
         note_texture_use();
     gpu_current_surface(&surf);
     s_gpu_backend->draw(&surf, d);
+    gpu_drawn(&surf, &rs);
     note_drawn();
 }
 

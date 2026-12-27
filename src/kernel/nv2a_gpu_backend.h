@@ -222,12 +222,31 @@ typedef struct {
      * largest one drawn since the last flip); front->scanout_va, when set, is
      * the framebuffer the title swapped to, which a back end presents. */
     void (*flip)(const Nv2aGpuSurface *front);
+    /* The title's CPU is about to read what was drawn (nv2a_cpu_read.h). A
+     * back end has one of the two, or neither (NULL) and guest memory stays
+     * as it is. Everything drawn before the call counts.
+     *
+     * read: pixels [x, x + w) x [y, y + h) of the colour surface at color_va
+     * as 0xAARRGGBB rows, in the surface's real pixels whatever the internal
+     * resolution; 1 when they are in `argb`. The caller packs them.
+     * store: for a back end that keeps guest memory in step itself, write what
+     * it drew in [va, va + bytes) there, in the surfaces' own layout. */
+    int (*read)(uint32_t color_va, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                uint32_t *argb);
+    void (*store)(uint32_t va, uint32_t bytes);
 } Nv2aGpuBackend;
 
 /* Register (or, with NULL, remove) the GPU-level back end. Call before the
  * title starts submitting work; the executor must be enabled (RECOMP_PB_EXEC). */
 void nv2a_gpu_backend_register(const Nv2aGpuBackend *backend);
 const Nv2aGpuBackend *nv2a_gpu_backend_current(void);
+
+/* Told, on the executor's thread, that the back end has drawn colour into `s`
+ * within r (x0, y0, x1, y1, real pixels, exclusive ends): at a clear, and at
+ * the first draw after the surface or its clip changed, not at every draw.
+ * nv2a_gpu_drawn_again: the next draw counts as such a first one. */
+void nv2a_gpu_drawn_observer(void (*fn)(const Nv2aGpuSurface *s, const uint32_t r[4]));
+void nv2a_gpu_drawn_again(void);
 
 /* Decode level 0 (face 0) of a texture stage to 0xAARRGGBB, row-major,
  * width*height entries, through the executor's own sampler -- every format

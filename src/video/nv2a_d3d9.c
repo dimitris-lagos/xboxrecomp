@@ -3068,10 +3068,18 @@ void nv2a_d3d9_texture_reads(uint32_t reads[3])
     memcpy(reads, s_tex_reads, sizeof s_tex_reads);
 }
 
+static int nv2a_d3d9_read_internal(uint32_t color_va, uint32_t x, uint32_t y,
+                                   uint32_t w, uint32_t h, uint32_t *argb)
+{
+    return nv2a_d3d9_read_surface(color_va, x, y, w, h, argb) == 0;
+}
+
 static const Nv2aGpuBackend s_vtbl = {
     nv2a_d3d9_clear_internal,
     nv2a_d3d9_draw_internal,
-    nv2a_d3d9_flip_internal
+    nv2a_d3d9_flip_internal,
+    nv2a_d3d9_read_internal,
+    NULL
 };
 
 int nv2a_d3d9_presenting(void)

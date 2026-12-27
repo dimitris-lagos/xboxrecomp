@@ -296,7 +296,10 @@ static void host_flip(const Nv2aGpuSurface *front)
     frame_times_flip();
 }
 
-static const Nv2aGpuBackend s_backend = { host_clear, host_draw, host_flip };
+/* The renderer writes a surface back itself, and knows the title's pixels. */
+static void host_store(uint32_t va, uint32_t bytes) { s_vk->sync(va, bytes); }
+
+static const Nv2aGpuBackend s_backend = { host_clear, host_draw, host_flip, NULL, host_store };
 
 const Nv2aGpuBackend *nv2a_vk_backend(void) { return s_vk ? &s_backend : NULL; }
 
