@@ -1405,10 +1405,10 @@ void xbox_OhciInit(void)
      * a controller whose registers read as zero out of RAM is exactly the
      * situation this exists to end, and it would look identical. */
     {
-        ptrdiff_t off = xbox_GetMemoryOffset();
         int i;
 
-        if (!off) {
+        /* Not a zero offset: that is the identity layout's. */
+        if (!xbox_MemoryLayoutReady()) {
             s_enabled = 0;
             fprintf(stderr, "  OHCI: guest memory not mapped yet; disabled\n");
             return;

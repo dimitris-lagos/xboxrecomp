@@ -59,9 +59,35 @@ if(XBOXRECOMP_ADDR_MASK)
     # stops with a message if the range is taken.
     set(XBOXRECOMP_FIXED_BASE "" CACHE STRING
         "With XBOXRECOMP_ADDR_MASK, 32-bit: host address of guest address 0 (e.g. 0x10010000)")
-    if(XBOXRECOMP_FIXED_BASE AND CMAKE_SIZEOF_VOID_P EQUAL 4)
+    # Not if(XBOXRECOMP_FIXED_BASE): CMake reads a literal 0 as false and
+    # would silently drop the define.
+    if(NOT XBOXRECOMP_FIXED_BASE STREQUAL "" AND CMAKE_SIZEOF_VOID_P EQUAL 4)
+        if(XBOXRECOMP_IDENTITY_LAYOUT)
+            message(FATAL_ERROR "XBOXRECOMP_IDENTITY_LAYOUT sets the base itself (0);"
+                " leave XBOXRECOMP_FIXED_BASE empty")
+        endif()
         list(APPEND _xbr_addr_mask_defs RECOMP_FIXED_BASE=${XBOXRECOMP_FIXED_BASE}u)
     endif()
+endif()
+
+# Identity layout (32-bit Windows, folded addresses): guest address = host
+# address. The executable is based at 0x10000 and its first section is a
+# zero-fill window up to 0x10000000 (src/kernel/identity_window.c, which the
+# game links first), so guest RAM and the guest's pool live inside the image,
+# at their own addresses, and the title's own x86 code can run there
+# unchanged. The contiguous window is mapped at 0x80000000 itself; the device
+# apertures go anywhere, as on every 32-bit host. Off by default; off changes
+# nothing.
+option(XBOXRECOMP_IDENTITY_LAYOUT
+    "32-bit: guest addresses are host addresses (executable at 0x10000)" OFF)
+if(XBOXRECOMP_IDENTITY_LAYOUT)
+    if(NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 4 OR NOT XBOXRECOMP_ADDR_MASK)
+        message(FATAL_ERROR
+            "XBOXRECOMP_IDENTITY_LAYOUT needs a 32-bit MSVC build with XBOXRECOMP_ADDR_MASK=ON")
+    endif()
+    list(APPEND _xbr_addr_mask_defs RECOMP_FIXED_BASE=0u RECOMP_IDENTITY_LAYOUT=1)
+endif()
+if(_xbr_addr_mask_defs)
     add_compile_definitions(${_xbr_addr_mask_defs})
 endif()
 
@@ -198,6 +224,26 @@ list(APPEND XBOXRECOMP_LIBS
     xbox_video
 )
 add_library(xboxrecomp INTERFACE)
+if(XBOXRECOMP_IDENTITY_LAYOUT)
+    # First of all the interface items: the window object goes to the game's
+    # link as its first input (see src/kernel/identity_window.c). As an
+    # interface item it lands among the linker's dependencies, which MSBuild
+    # places before the target's own objects and before the link options
+    # (where the XP thunk object is), and ahead of the runtime libraries.
+    add_library(xbr_identity_window OBJECT src/kernel/identity_window.c)
+    target_compile_options(xbr_identity_window PRIVATE /Gy /GL-)
+    add_dependencies(xboxrecomp xbr_identity_window)
+    target_link_libraries(xboxrecomp INTERFACE $<TARGET_OBJECTS:xbr_identity_window>)
+    # /OPT:REF drops the window's anchor function; kept, it would give the
+    # section file data and the executable 256 MB of zeros. It is the
+    # linker's default without /DEBUG, and saying it there anyway breaks a
+    # profile-guided link whose training build did not (LNK1268), so only
+    # the configurations with debug information name it.
+    target_link_options(xboxrecomp INTERFACE
+        /BASE:0x10000 /FIXED /DYNAMICBASE:NO
+        $<$<CONFIG:Debug,RelWithDebInfo>:/OPT:REF>
+        /IGNORE:4254)   # .idbss merged into .idwin with other attributes: intended
+endif()
 if(_xbr_large_address_aware)
     # Reaches executables of projects that add_subdirectory() this root
     # (directory-scoped link options above do not cross into their scope).

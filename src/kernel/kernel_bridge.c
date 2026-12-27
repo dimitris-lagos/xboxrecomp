@@ -5532,17 +5532,24 @@ static DWORD WINAPI async_io_worker(LPVOID arg)
          * worker's duplicate must stop imposing its share mode first. */
         CloseHandle(r->file);
         /* Information before Status: a poller (GetOverlappedResult without
-         * waiting) takes the count once the status stops being pending. */
+         * waiting) takes the count once the status stops being pending.
+         * Status and event change under the lock async_io_submit resets them
+         * under. A title that saw the status and queued its next read with
+         * the same event could otherwise get this request's SetEvent after
+         * that reset: its wait for the new read ended at once, and it used
+         * what the buffer held before. */
+        EnterCriticalSection(&s_aio_lock);
         if (r->iostatus) {
             BRIDGE_MEM32(r->iostatus + 4) = (uint32_t)ios.Information;
             MemoryBarrier();
             BRIDGE_MEM32(r->iostatus) = (uint32_t)st;
         }
         MemoryBarrier();
-        if (r->event) {
+        if (r->event)
             SetEvent(r->event);
+        LeaveCriticalSection(&s_aio_lock);
+        if (r->event)
             CloseHandle(r->event);
-        }
         InterlockedIncrement(&s_aio_done);
         InterlockedDecrement(&s_aio_depth);
         if (r->thread) {
@@ -5616,17 +5623,18 @@ static int async_io_submit(int write, HANDLE file, uint32_t event_token, uint32_
     r->queued_ns = xbox_HostNowNs();
     if (apc_routine)
         g_aio_apc_outstanding++;
-    /* The event is cleared when the request is queued, as the kernel does,
-     * and the block says pending until the completion writes it. */
-    if (ev)
-        ResetEvent(ev);
-    if (iostatus)
-        BRIDGE_MEM32(iostatus) = 0x00000103u;      /* STATUS_PENDING */
     depth = InterlockedIncrement(&s_aio_depth);
     if (depth > s_aio_max_depth)
         s_aio_max_depth = depth;
     InterlockedIncrement(&s_aio_queued);
     EnterCriticalSection(&s_aio_lock);
+    /* The event is cleared when the request is queued, as the kernel does,
+     * and the block says pending until the completion writes it. Under the
+     * lock: not between a completion's status and its event. */
+    if (ev)
+        ResetEvent(ev);
+    if (iostatus)
+        BRIDGE_MEM32(iostatus) = 0x00000103u;      /* STATUS_PENDING */
     if (s_aio_tail)
         s_aio_tail->next = r;
     else

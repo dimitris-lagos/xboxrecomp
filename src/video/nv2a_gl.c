@@ -1232,6 +1232,7 @@ typedef struct {
     int      filled;
     int      failed;                    /* not decoded or refused, in `frame`: nothing to show */
     uint32_t frame;                     /* last decoded in */
+    uint32_t wait;                      /* failed: frames from `frame` to the next try */
     uint64_t last_used;
     uint64_t sig, psig;                 /* guest_dirty signatures at the decode */
     int      watched;                   /* sig/psig are live */
@@ -1638,7 +1639,7 @@ static GLenum texcache_bind(const Nv2aGpuTexture *tx, uint32_t slot, const GlTar
     }
     e->last_used = ++s_clock;
     e->used_frame = s_frame_no;
-    if (e->failed && e->frame == s_frame_no)
+    if (e->failed && s_frame_no - e->frame < e->wait)
         return 0;
     s_parm_of = &e->tparm;
     tex_bind(e->target, e->tex);
@@ -1830,18 +1831,24 @@ static GLenum texcache_bind(const Nv2aGpuTexture *tx, uint32_t slot, const GlTar
         s_decodes++;
     }
 bound:
+    e->wait = 0;
     if (cube && cur)
         cube_faces_from_targets(tx, e, cur);
     return e->target;
 
     /* No texture for this frame, and tried again in the next, written or not:
-     * the card may have room by then. What it holds of a refused image is
+     * the card may have room by then. While it keeps refusing, after 2, 4 and
+     * up to 64 frames: each try decodes the image and frees others, which a
+     * full card would pay in every frame. What it holds of a refused image is
      * undefined, so the next one goes up whole. */
 refused:
+    e->wait = e->wait ? (e->wait < 64 ? e->wait * 2 : 64) : 1;
     e->filled = 0;
     s_tc_bytes -= e->bytes;
     e->bytes = 0;
 failed:
+    if (!e->wait)
+        e->wait = 1;
     e->failed = 1;
     e->frame = s_frame_no;
     return 0;
@@ -5073,14 +5080,6 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     t->draws++;
     t->indices += d->index_count;
     s_last_draw_va = s->color_va;
-    need = NV2A_D3D9_MAX_VERTS(d->index_count);
-    if (cap < need) {
-        Nv2aD3d9Vtx *nb = (Nv2aD3d9Vtx *)realloc(buf, need * sizeof *buf);
-        if (!nb)
-            return;
-        buf = nb;
-        cap = need;
-    }
     sx = s->aa_sx ? (float)s->aa_sx : 1.0f;
     sy = s->aa_sy ? (float)s->aa_sy : 1.0f;
     zmax = s->zeta_format == 1 ? 65535.0f : s->zeta_format == 2 ? 16777215.0f : 1.0f;
@@ -5157,6 +5156,17 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
             glDisable(GL_ALPHA_TEST);
             glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
         }
+    }
+    /* Only here: a draw the card transforms needs none of this memory. */
+    need = NV2A_D3D9_MAX_VERTS(d->index_count);
+    if (cap < need) {
+        Nv2aD3d9Vtx *nb = (Nv2aD3d9Vtx *)realloc(buf, need * sizeof *buf);
+        if (!nb) {
+            fp_end(use_fp);
+            return;
+        }
+        buf = nb;
+        cap = need;
     }
     /* From the draw: what the context remembers of unit 0 is forgotten when a
      * later stage's texture takes a new place in the cache. The unit divides a

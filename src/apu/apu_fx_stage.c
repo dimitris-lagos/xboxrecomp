@@ -126,7 +126,7 @@ static int scratch_read(void *ctx, uint32_t off, uint32_t *out)
 static uint32_t *gp_mem(uint32_t at)
 {
     /* XBOX_HOST_ADDR: on a 32-bit host the window is not at base + VA. */
-    return xbox_GetMemoryOffset() ? (uint32_t *)XBOX_HOST_ADDR(GP_WINDOW + at) : NULL;
+    return xbox_MemoryLayoutReady() ? (uint32_t *)XBOX_HOST_ADDR(GP_WINDOW + at) : NULL;
 }
 
 /* ---- the loader's commands ---------------------------------------------- */

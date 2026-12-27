@@ -363,7 +363,9 @@ static const UCHAR *keys_certificate(void)
     uint32_t magic, base, cert_va, cert_off, cert_size;
 
     memcpy(&magic, hdr, 4);
-    if (magic != XBE_HDR_MAGIC)
+    /* The identity layout keeps the executable's "MZ" in the guest's copy;
+     * the magic as loaded says whether it is an XBE. */
+    if (magic != XBE_HDR_MAGIC && xbox_XbeHeaderMagic() != XBE_HDR_MAGIC)
         return NULL;
     memcpy(&base, hdr + XBE_HDR_BASE_ADDRESS, 4);
     memcpy(&cert_va, hdr + XBE_HDR_CERT_ADDRESS, 4);

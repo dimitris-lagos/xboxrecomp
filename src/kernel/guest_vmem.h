@@ -48,6 +48,16 @@ int guest_vmem_init(ptrdiff_t offset, uint64_t mirror_lo, uint64_t mirror_top);
  * Does nothing unless RECOMP_EXT_VMA is set. Returns 1 when live. */
 int guest_vmem_init_alias(ptrdiff_t offset, uint32_t ram_size, uint32_t mirrors_mapped);
 #endif
+#if defined(RECOMP_IDENTITY_LAYOUT)
+/* Identity layout (xbox_memory_layout.h): guest address = host address and
+ * the tracker covers [lo, top), memory of the executable's identity window
+ * that is already there (committed, zero at start). Nothing is reserved or
+ * mapped; a commit zeroes the pages, as a fresh commit reads. Placement is
+ * the stock one (a reservation owns whole 64 KB granules), and the page's
+ * address is the same folded or not, so lifted and native code agree.
+ * Does nothing unless RECOMP_EXT_VMA is set. Returns 1 when live. */
+int guest_vmem_init_identity(uint32_t lo, uint32_t top);
+#endif
 void guest_vmem_shutdown(void);
 
 /* True once guest_vmem_init has succeeded. */
