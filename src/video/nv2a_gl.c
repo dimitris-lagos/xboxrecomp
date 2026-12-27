@@ -5080,14 +5080,6 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     t->draws++;
     t->indices += d->index_count;
     s_last_draw_va = s->color_va;
-    need = NV2A_D3D9_MAX_VERTS(d->index_count);
-    if (cap < need) {
-        Nv2aD3d9Vtx *nb = (Nv2aD3d9Vtx *)realloc(buf, need * sizeof *buf);
-        if (!nb)
-            return;
-        buf = nb;
-        cap = need;
-    }
     sx = s->aa_sx ? (float)s->aa_sx : 1.0f;
     sy = s->aa_sy ? (float)s->aa_sy : 1.0f;
     zmax = s->zeta_format == 1 ? 65535.0f : s->zeta_format == 2 ? 16777215.0f : 1.0f;
@@ -5164,6 +5156,17 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
             glDisable(GL_ALPHA_TEST);
             glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
         }
+    }
+    /* Only here: a draw the card transforms needs none of this memory. */
+    need = NV2A_D3D9_MAX_VERTS(d->index_count);
+    if (cap < need) {
+        Nv2aD3d9Vtx *nb = (Nv2aD3d9Vtx *)realloc(buf, need * sizeof *buf);
+        if (!nb) {
+            fp_end(use_fp);
+            return;
+        }
+        buf = nb;
+        cap = need;
     }
     /* From the draw: what the context remembers of unit 0 is forgotten when a
      * later stage's texture takes a new place in the cache. The unit divides a
