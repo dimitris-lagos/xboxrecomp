@@ -2725,6 +2725,101 @@ void recomp_unimpl(const char *text, uint32_t va);
 #define XMN_MUL_SS(a, b)        _mm_mul_ss((a), (b))
 #define XMN_DIV_SS(a, b)        _mm_div_ss((a), (b))
 
+/* Instruction selection of tools/recomp/sse_forms.py, for hosts whose scalar
+ * SSE load (MOVSS from memory) is a slow instruction: Athlon XP, Pentium III.
+ * Each form is on unless its switch is defined as 0, which gives the code that
+ * host_sse.py alone writes; the results are the same bits either way.
+ *
+ * RECOMP_SSE_MEM_OPERAND: the second operand of a scalar instruction is read
+ * by the instruction itself (MULSS xmm, [m32]). The compiler folds a load of
+ * four floats that feeds only the low lane of one scalar intrinsic into that
+ * instruction's memory operand, so four bytes are read, as on the console.
+ * Never the first operand, never a packed operand, never used twice. */
+#if !defined(RECOMP_SSE_MEM_OPERAND)
+#define RECOMP_SSE_MEM_OPERAND 1
+#endif
+#if RECOMP_SSE_MEM_OPERAND
+#define XMN_MEM_SS(addr)        _mm_loadu_ps(XMN_PTR(addr))
+#define XMN_MEM_SS_STACK(addr)  _mm_loadu_ps((const float *)XMN_STACK_PTR(addr))
+#else
+#define XMN_MEM_SS(addr)        _mm_load_ss(XMN_PTR(addr))
+#define XMN_MEM_SS_STACK(addr)  _mm_load_ss((const float *)XMN_STACK_PTR(addr))
+#endif
+
+/* RECOMP_SSE_COMISS: COMISS and UCOMISS compare in the SSE registers. As float
+ * variables the two sides went through the x87 (store, load, store, load,
+ * FCOMIP). The intrinsics give C's answers for every pair, NaN included: false
+ * for an unordered pair but for "not equal". XMN_FCMP_OP is a memory operand
+ * written into the one compare that follows its instruction; a flag read
+ * anywhere else uses the two variables. */
+#if !defined(RECOMP_SSE_COMISS)
+#define RECOMP_SSE_COMISS 1
+#endif
+#if RECOMP_SSE_COMISS
+#define XMN_FCMP_DECL           __m128 _fca = _mm_setzero_ps(), _fcb = _mm_setzero_ps()
+#define XMN_FCMP_REG(x)         (x)
+#define XMN_FCMP_MEM(addr)      _mm_load_ss(XMN_PTR(addr))
+#define XMN_FCMP_MEM_STACK(addr) _mm_load_ss((const float *)XMN_STACK_PTR(addr))
+#define XMN_FCMP_OP(addr)       XMN_MEM_SS(addr)
+#define XMN_FCMP_OP_STACK(addr) XMN_MEM_SS_STACK(addr)
+#define XMN_FCMP_GT(a, b)       _mm_comigt_ss((a), (b))
+#define XMN_FCMP_GE(a, b)       _mm_comige_ss((a), (b))
+#define XMN_FCMP_LT(a, b)       _mm_comigt_ss((b), (a))
+#define XMN_FCMP_LE(a, b)       _mm_comige_ss((b), (a))
+#define XMN_FCMP_EQ(a, b)       _mm_comieq_ss((a), (b))
+#define XMN_FCMP_NE(a, b)       _mm_comineq_ss((a), (b))
+#define XMN_FCMP_UNORD(a, b)    (!(_mm_comige_ss((a), (b)) | _mm_comige_ss((b), (a))))
+#else
+#define XMN_FCMP_DECL           float _fca = 0.0f, _fcb = 0.0f
+#define XMN_FCMP_REG(x)         XMN_GET(x)
+#define XMN_FCMP_MEM(addr)      MEMF(addr)
+#define XMN_FCMP_MEM_STACK(addr) MEMF_STACK(addr)
+#define XMN_FCMP_OP(addr)       MEMF(addr)
+#define XMN_FCMP_OP_STACK(addr) MEMF_STACK(addr)
+#define XMN_FCMP_GT(a, b)       ((a) > (b))
+#define XMN_FCMP_GE(a, b)       ((a) >= (b))
+#define XMN_FCMP_LT(a, b)       ((a) < (b))
+#define XMN_FCMP_LE(a, b)       ((a) <= (b))
+#define XMN_FCMP_EQ(a, b)       ((a) == (b))
+#define XMN_FCMP_NE(a, b)       ((a) != (b))
+#define XMN_FCMP_UNORD(a, b)    ((a) != (a) || (b) != (b))
+#endif
+
+/* RECOMP_SSE_INT_COPY: a float that MOVSS only carries from memory to memory
+ * goes through an integer (two plain moves, any bit pattern unchanged). The
+ * pass proved that nothing reads the register between the load and the last
+ * of its stores, or after it. n is the register's number. */
+#if !defined(RECOMP_SSE_INT_COPY)
+#define RECOMP_SSE_INT_COPY 1
+#endif
+#define XMN_COPY_DECL(n)        uint32_t _xc##n = 0; (void)_xc##n
+#if RECOMP_SSE_INT_COPY
+#define XMN_COPY_LOAD(n, addr)          (_xc##n = MEM32(addr))
+#define XMN_COPY_LOAD_STACK(n, addr)    (_xc##n = MEM32_STACK(addr))
+#define XMN_COPY_STORE(addr, n)         (MEM32(addr) = _xc##n)
+#define XMN_COPY_STORE_STACK(addr, n)   (MEM32_STACK(addr) = _xc##n)
+#else
+#define XMN_COPY_LOAD(n, addr)          (xmm##n = XMN_LOAD_SS(addr))
+#define XMN_COPY_LOAD_STACK(n, addr)    (xmm##n = XMN_LOAD_SS_STACK(addr))
+#define XMN_COPY_STORE(addr, n)         XMN_STORE_SS(addr, xmm##n)
+#define XMN_COPY_STORE_STACK(addr, n)   XMN_STORE_SS_STACK(addr, xmm##n)
+#endif
+
+/* RECOMP_SSE_LOW_LOAD: MOVSS from a constant of the image becomes MOVLPS, one
+ * fast instruction. It reads eight bytes and leaves the register's upper half
+ * as it was, where MOVSS clears three floats: the pass uses it only where
+ * nothing reads those three before they are written again, and only for a
+ * section the image maps read-only, so that no store of four bytes can be
+ * waiting in front of the load of eight. n is the register's number. */
+#if !defined(RECOMP_SSE_LOW_LOAD)
+#define RECOMP_SSE_LOW_LOAD 1
+#endif
+#if RECOMP_SSE_LOW_LOAD
+#define XMN_LOAD_SS_RO(n, addr) _mm_loadl_pi(xmm##n, (const __m64 *)XMN_PTR(addr))
+#else
+#define XMN_LOAD_SS_RO(n, addr) _mm_load_ss(XMN_PTR(addr))
+#endif
+
 /* ESP-relative accesses: the guest stack is ordinary RAM, below the range the
  * address fold changes. */
 #define XMN_STACK_PTR(addr)     ((uintptr_t)(uint32_t)(addr) + _rmb)

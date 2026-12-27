@@ -49,7 +49,7 @@ ALL_GPR = (1 << len(GPR)) - 1
 _FUNC = re.compile(r"^void (sub_\w+)\(void\)\s*$")
 _NAME = re.compile(r"\b(?:%s)\b" % "|".join(REGS))
 _DEF = re.compile(r"\s*\{?\s*(%s) = (?!=)(.*)$" % "|".join(REGS), re.S)
-_LOW = re.compile(r"(?:XMN_GET\(|XMN_STORE_SS(?:_STACK)?\([^;]*, |_mm_cvtt?ss_si32\(|_mm_sqrt_ss\()(xmm\d)\)")
+_LOW = re.compile(r"(?:XMN_GET\(|XMN_FCMP_REG\(|XMN_STORE_SS(?:_STACK)?\([^;]*, |_mm_cvtt?ss_si32\(|_mm_sqrt_ss\()(xmm\d)\)")
 _SCALAR = re.compile(r"(XMN_[A-Z]+_SS|_mm_move_ss|_mm_cvtsi32_ss)\((xmm\d), (.*)\)", re.S)
 _POP = re.compile(r"\s*POP32\(esp, (\w+)\)\s*$")
 _GOTO = re.compile(r"\bgoto (loc_\w+);")
@@ -127,6 +127,10 @@ class Function:
     def __init__(self, name, lines, cached):
         self.name, self.cached = name, cached
         self.nodes, self.sites = [], {}
+        # per node, its plain parts in order: (line, use, def, whole). whole: the
+        # line is this part alone; else it is what a line does before its call
+        # or return (line None: what follows a call on its line)
+        self.pieces = []
         self.entry = self.leave = 0
         self.use = self.through = 0     # what it reads; what may pass through it
         self.live = []
@@ -142,6 +146,7 @@ class Function:
 
     def _parse(self, lines):
         raw, blocks = [], []           # blocks: is each open brace's block conditional
+        plain = {}                     # index in raw -> (line, the line is that entry alone)
         for at, line in enumerate(lines):
             text = _COMMENT.sub("", line)
             if text.startswith("#") or re.search(r"\br_\w+ = (?:g_|XMN_FROM)", text):
@@ -163,6 +168,7 @@ class Function:
                 before = _effects(text[:m.start()] + ";", top)
                 conditional = not top or _open(text[:m.start()])
                 raw.append((PLAIN, before[0], 0 if conditional else before[1], None, label, [], True, None))
+                plain[len(raw) - 1] = (at, False)
                 target = _target(inner)
                 goes_on = not gotos or conditional
                 raw.append((CALL, 0, 0, target, None, gotos, goes_on, at))
@@ -180,6 +186,7 @@ class Function:
                 conditional = not top or bool(m and _open(text[:m.start()]))
                 target = _target(inner) if inner else None
                 raw.append((PLAIN, before[0], 0 if conditional else before[1], None, label, [], True, None))
+                plain[len(raw) - 1] = (at, False)
                 raw.append((LEAVE, 0, 0, target, None, gotos, conditional, at))
                 continue
             m = _BARE.search(text)
@@ -187,6 +194,7 @@ class Function:
                 before = _effects(text[:m.start()], top)
                 conditional = not top or _open(text[:m.start()])
                 raw.append((PLAIN, before[0], 0 if conditional else before[1], None, label, [], True, None))
+                plain[len(raw) - 1] = (at, False)
                 target = _target(m.group(1)) if m.group(1) else None
                 if m.group(1) and not m.group(2):
                     raw.append((CALL, 0, 0, target, None, gotos, True, None))
@@ -198,9 +206,11 @@ class Function:
             use, wrote = _effects(text, top)
             stops = top and bool(re.match(r"\s*(\{ )?(RECOMP_BACK_EDGE\(\w+\); )?goto ", text))
             raw.append((PLAIN, use, wrote, None, label, gotos, not stops, None))
+            plain[len(raw) - 1] = (at, True)
         # join straight runs
         where, nodes, open_run = {}, [], False
-        for kind, use, wrote, target, label, gotos, goes_on, at in raw:
+        pieces = []
+        for k, (kind, use, wrote, target, label, gotos, goes_on, at) in enumerate(raw):
             if label:
                 where[label] = len(nodes)
                 open_run = False
@@ -209,8 +219,10 @@ class Function:
                 n[1] |= use & ~n[2]
                 n[2] |= wrote
                 n[4], n[5] = gotos, goes_on
+                pieces[-1].append(plain.get(k, (None, False)) + (use, wrote))
             else:
                 nodes.append([kind, use, wrote, target, gotos, goes_on, at])
+                pieces.append([plain.get(k, (None, False)) + (use, wrote)] if kind == PLAIN else [])
             open_run = kind == PLAIN and not gotos and goes_on
         count = len(nodes)
         self.nodes = []
@@ -220,6 +232,7 @@ class Function:
                 after.append(i + 1)
             self.nodes.append((kind, use, wrote, target, after, at))
         self.live = [0] * count
+        self.pieces = pieces
 
     def solve(self, entry_of, leave):
         """Live registers before each node with leave live at the returns."""
@@ -248,6 +261,17 @@ class Function:
         out = 0
         for a in self.nodes[i][4]:
             out |= self.live[a]
+        return out
+
+    def line_liveness(self):
+        """{line: registers live after it}, for the lines that are one plain entry."""
+        out = {}
+        for i, pieces in enumerate(self.pieces):
+            live = self.after(i)
+            for at, whole, use, wrote in reversed(pieces):
+                if whole:
+                    out[at] = live
+                live = use | (live & ~wrote)
         return out
 
 
@@ -456,6 +480,21 @@ def address_taken(image, names):
     return found
 
 
+def analyse(texts, image=None, manual=(), pointers_pass_sse=True):
+    """{file: lines} -> (functions, where, tree, rounds), the tree solved.
+
+    image: the executable's bytes, or None for every function's address taken;
+    manual: paths of the project's C files that refer to lifted functions."""
+    functions, where = read_tree(texts)
+    taken = set(functions) if image is None else address_taken(image, functions)
+    by_hand = set()
+    for path in manual:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            by_hand |= set(re.findall(r"\bsub_[0-9A-F]{8}(?:_gen)?\b", f.read()))
+    tree = Tree(functions, taken, by_hand, pointers_pass_sse)
+    return functions, where, tree, tree.solve()
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.strip().splitlines()[0])
     ap.add_argument("--gen", required=True, help="generated code directory (--reg-cache), changed in place")
@@ -474,17 +513,12 @@ def main():
             if MARK in text:
                 sys.exit("already done: " + name)
             texts[name] = text.split("\n")
-    functions, where = read_tree(texts)
-    taken = set(functions)
+    image = None
     if args.image:
         with open(args.image, "rb") as f:
-            taken = address_taken(f.read(), functions)
-    by_hand = set()
-    for path in args.manual:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            by_hand |= set(re.findall(r"\bsub_[0-9A-F]{8}(?:_gen)?\b", f.read()))
-    tree = Tree(functions, taken, by_hand, not args.no_sse_through_pointers)
-    rounds = tree.solve()
+            image = f.read()
+    functions, where, tree, rounds = analyse(texts, image, args.manual, not args.no_sse_through_pointers)
+    taken = tree.taken
     stats = [0, 0]
     for name, f in functions.items():
         if f.cached:
