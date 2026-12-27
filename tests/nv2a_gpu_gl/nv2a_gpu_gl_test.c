@@ -1093,6 +1093,16 @@ static void refused_textures(const Nv2aGpuBackend *b)
     if (!ok)
         printf("  %08X %08X %08X; asked %u, then %u times\n", c[0], c[1], c[2], n[0], n[1]);
     check("an image the driver refuses: no texture, and tried again in the next frame", ok);
+    b->flip(&s);
+    shown(b, &t);
+    n[0] = s_asked;                                     /* refused twice: two frames */
+    b->flip(&s);
+    shown(b, &t);
+    n[1] = s_asked;
+    ok = n[0] == 2 && n[1] == 3;
+    if (!ok)
+        printf("  asked %u, then %u times\n", n[0], n[1]);
+    check("an image refused again and again: tried less and less often", ok);
     s_tracked = 0;
     nv2a_gl_set_texture_decoder(NULL);
 }

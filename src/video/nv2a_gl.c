@@ -1232,6 +1232,7 @@ typedef struct {
     int      filled;
     int      failed;                    /* not decoded or refused, in `frame`: nothing to show */
     uint32_t frame;                     /* last decoded in */
+    uint32_t wait;                      /* failed: frames from `frame` to the next try */
     uint64_t last_used;
     uint64_t sig, psig;                 /* guest_dirty signatures at the decode */
     int      watched;                   /* sig/psig are live */
@@ -1638,7 +1639,7 @@ static GLenum texcache_bind(const Nv2aGpuTexture *tx, uint32_t slot, const GlTar
     }
     e->last_used = ++s_clock;
     e->used_frame = s_frame_no;
-    if (e->failed && e->frame == s_frame_no)
+    if (e->failed && s_frame_no - e->frame < e->wait)
         return 0;
     s_parm_of = &e->tparm;
     tex_bind(e->target, e->tex);
@@ -1830,18 +1831,24 @@ static GLenum texcache_bind(const Nv2aGpuTexture *tx, uint32_t slot, const GlTar
         s_decodes++;
     }
 bound:
+    e->wait = 0;
     if (cube && cur)
         cube_faces_from_targets(tx, e, cur);
     return e->target;
 
     /* No texture for this frame, and tried again in the next, written or not:
-     * the card may have room by then. What it holds of a refused image is
+     * the card may have room by then. While it keeps refusing, after 2, 4 and
+     * up to 64 frames: each try decodes the image and frees others, which a
+     * full card would pay in every frame. What it holds of a refused image is
      * undefined, so the next one goes up whole. */
 refused:
+    e->wait = e->wait ? (e->wait < 64 ? e->wait * 2 : 64) : 1;
     e->filled = 0;
     s_tc_bytes -= e->bytes;
     e->bytes = 0;
 failed:
+    if (!e->wait)
+        e->wait = 1;
     e->failed = 1;
     e->frame = s_frame_no;
     return 0;
