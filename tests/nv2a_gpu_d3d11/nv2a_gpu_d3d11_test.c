@@ -24,7 +24,8 @@
  * It also checks that the GPU path leaves guest memory alone and that the
  * flip hands the window the frame it rendered, and on the GPU alone which mip
  * level is read: with RECOMP_NV2A_D3D11_TITLE_LOD=1 the title's, which has a
- * run of its own, as has the combiners' interpreter.
+ * run of its own, as has the combiners' interpreter. A texture pack has one too
+ * ("pack"): the title's texture is drawn until its image has been loaded.
  *
  * Guest memory is a buffer addressed by the offsets the title would use (the
  * executor treats a DMA offset below the image as a plain address when the
@@ -144,42 +145,55 @@ static int lod_level(int bias, uint32_t min_lod, uint32_t max_lod, int alpha_tes
 /* The same texture replaced by an image twice its size, with stripes: where
  * lod_draw's pixels read, levels 0 and 1 are white and the coarser ones grey.
  * The title's level n is the image's n + 1. */
-#define PACK_DIR "nv2a-gpu-d3d11-pack"
-static void pack_write(void)
+static const char *s_pack_dir = "nv2a-gpu-d3d11-pack";   /* one per run: they may overlap */
+
+/* The pack's image (NULL: a file that is none) for the texture of format 0x06 at
+ * `texels`, as a 32-bit BMP, top row first. */
+static void pack_image(uint32_t tw, uint32_t th, const void *texels, size_t bytes,
+                       const uint32_t *px, uint32_t w, uint32_t h)
 {
-    static uint32_t px[128 * 128];
-    static uint32_t level0[64 * 64];
     char name[48], path[128];
     BITMAPFILEHEADER fh;
     BITMAPINFOHEADER ih;
     FILE *f;
-    uint32_t i;
 
-    _putenv("RECOMP_TEX_PACK=" PACK_DIR);
-    for (i = 0; i < 64 * 64; i++)
-        level0[i] = PACK_COLOUR;
-    for (i = 0; i < 128 * 128; i++)
-        px[i] = i % 8 >= 2 && i % 8 < 6 ? 0xFFFFFFFFu : 0xFF000000u;
-    tex_pack_name(name, sizeof name, 64, 64, 0x06, tex_pack_hash((uint8_t *)level0, sizeof level0,
+    tex_pack_name(name, sizeof name, tw, th, 0x06, tex_pack_hash((const uint8_t *)texels, bytes,
                                                                  NULL, 0));
     memset(&fh, 0, sizeof fh);
     memset(&ih, 0, sizeof ih);
     fh.bfType = 0x4D42;
     fh.bfOffBits = sizeof fh + sizeof ih;
-    fh.bfSize = fh.bfOffBits + sizeof px;
+    fh.bfSize = fh.bfOffBits + w * h * 4;
     ih.biSize = sizeof ih;
-    ih.biWidth = ih.biHeight = 128;
+    ih.biWidth = (LONG)w;
+    ih.biHeight = -(LONG)h;
     ih.biPlanes = 1;
     ih.biBitCount = 32;
-    CreateDirectoryA(PACK_DIR, NULL);
-    snprintf(path, sizeof path, PACK_DIR "/%s.png", name);   /* read by content, not by name */
+    CreateDirectoryA(s_pack_dir, NULL);
+    snprintf(path, sizeof path, "%s/%s.png", s_pack_dir, name);   /* read by content, not by name */
     CHECK((f = fopen(path, "wb")) != NULL);
     if (f) {
-        fwrite(&fh, sizeof fh, 1, f);
-        fwrite(&ih, sizeof ih, 1, f);
-        fwrite(px, sizeof px, 1, f);
+        if (px) {
+            fwrite(&fh, sizeof fh, 1, f);
+            fwrite(&ih, sizeof ih, 1, f);
+            fwrite(px, 4, (size_t)w * h, f);
+        }
         fclose(f);
     }
+}
+
+static void pack_write(void)
+{
+    static uint32_t px[128 * 128];
+    static uint32_t level0[64 * 64];
+    uint32_t i;
+
+    _putenv_s("RECOMP_TEX_PACK", s_pack_dir);
+    for (i = 0; i < 64 * 64; i++)
+        level0[i] = PACK_COLOUR;
+    for (i = 0; i < 128 * 128; i++)
+        px[i] = i % 8 >= 2 && i % 8 < 6 ? 0xFFFFFFFFu : 0xFF000000u;
+    pack_image(64, 64, level0, sizeof level0, px, 128, 128);
 }
 
 /* The title's range of levels is one of its own texture's levels. */
@@ -194,6 +208,12 @@ static void pack_levels(void)
     };
     int i;
 
+    /* The first draw asks for the image; the ones looked at come after it. */
+    nv2a_gpu_backend_register(nv2a_d3d11_backend());
+    s_lod_colour[0] = PACK_COLOUR;
+    lod_draw(0, 0, 0xFFF, 0);
+    s_lod_colour[0] = 0xFFFF0000u;
+    CHECK(tex_pack_wait(10000));
     for (i = 0; i < COUNT(c); i++) {
         uint32_t x, y, grey = 0, white = 0;
 
@@ -214,6 +234,180 @@ static void pack_levels(void)
                c[i].bias, c[i].least, c[i].most, grey, white, c[i].grey ? "grey" : "white");
         CHECK((c[i].grey ? grey : white) == 16 * 16);
     }
+}
+
+/* ---- a pack whose images are loaded while the title draws ------------------- */
+
+#define PT_SIDE 16u                             /* the textures: 16x16, or 8x8x2 */
+#define PT_VA(i) (TEX_VA + 0x1000u * (i))       /* a page each, below the vertices */
+#define PT_CROWD_VA 0x70000u                    /* 4x4 ones, 128 bytes apart */
+#define PT_CROWD 2100u                          /* more than the cache's 2048 entries */
+#define PT_CROWD_PACKED 1100u                   /* more than the images kept as textures */
+#define PT_OWN(i) (0xFF000000u | (0x102030u + 0x010203u * (i)))
+#define PT_PACK(i) (0xFF000000u | (0xF0E0D0u - 0x010203u * (i)))
+
+static void pt_fill(uint32_t at, uint32_t texels, uint32_t argb)
+{
+    while (texels--) {
+        put32(at, argb);
+        at += 4;
+    }
+}
+
+/* The middle of a quad with the texture at `at`; `volume`: its first slice. The
+ * plain path has no volumes, so they go through the combiners, and once sent
+ * those stay on. */
+static uint32_t pt_draw(uint32_t at, uint32_t log2, int volume)
+{
+    static int combiners;
+
+    clear(0xFF202020u, 0xF3);
+    m(0x1B00, at);
+    m(0x1B04, (0x06u << 8) | (1u << 16) | (log2 << 20) | (log2 << 24) | 8u
+              | (volume ? (1u << 28) | (3u << 4) : 2u << 4));
+    m(0x1B08, 3u | (3u << 8) | (3u << 16));
+    m(0x1B0C, 0x40000000u);
+    m(0x1B14, (1u << 16) | (1u << 24));
+    combiners |= volume;
+    if (combiners)
+        combiner_modulate(0, volume ? 2 : 1);    /* PROJECT3D, PROJECT2D */
+    draw(8, 0, 4);
+    if (!nv2a_d3d11_read_surface(SURF_VA, 32, 32, 1, 1, s_gpu))
+        return 0;
+    return s_gpu[0] | 0xFF000000u;
+}
+
+static void pt_flip(void) { m(0x0130, 0); }
+
+/* What was drawn, against the colour of the texture itself or of its image. */
+static void pt_check(const char *what, uint32_t got, uint32_t want)
+{
+    printf("RESULT pack, %s: %06X, want %06X\n", what, got & 0xFFFFFFu, want & 0xFFFFFFu);
+    CHECK(got == want);
+}
+
+static void pt_image(uint32_t i, int readable)
+{
+    static uint32_t px[32 * 32];
+    int k;
+
+    for (k = 0; k < 32 * 32; k++)
+        px[k] = PT_PACK(i);
+    pack_image(PT_SIDE, PT_SIDE, s_mem + PT_VA(i), PT_SIDE * PT_SIDE * 4, readable ? px : NULL, 32, 32);
+}
+
+/* The same, again and again (one frame all the while) until the combiners'
+ * program is compiled and something is drawn. */
+static uint32_t pt_combined(uint32_t at, uint32_t log2, int volume)
+{
+    uint32_t got = 0;
+    int k;
+
+    for (k = 0; k < 1000 && (got = pt_draw(at, log2, volume)) == 0xFF202020u; k++)
+        Sleep(10);
+    return got;
+}
+
+static int pack_run(int ahead)
+{
+    static uint32_t px[32 * 32];
+    uint32_t i, wrong = 0;
+
+    s_pack_dir = ahead ? "nv2a-gpu-d3d11-pack-ahead" : "nv2a-gpu-d3d11-pack-asked";
+
+    /* 0: never changes again. 1: written again with the same bytes. 2: changes
+     * while its image is on the way. 3: a file that is no image. 4: pushed out
+     * of the cache while its image is on the way. 5: a volume. */
+    for (i = 0; i < 5; i++) {
+        pt_fill(PT_VA(i), PT_SIDE * PT_SIDE, PT_OWN(i));
+        pt_image(i, i != 3);
+    }
+    pt_fill(PT_VA(5), 8 * 8 * 2, PT_OWN(5));
+    for (i = 0; i < 32 * 32; i++)
+        px[i] = i < 16 * 16 ? PT_PACK(5) : 0xFFFFFFFFu;     /* slice 0, slice 1 */
+    pack_image(8, 8, s_mem + PT_VA(5), 8 * 8 * 2 * 4, px, 16, 32);
+    for (i = 0; i < PT_CROWD; i++) {
+        pt_fill(PT_CROWD_VA + 128 * i, 16, 0xFF000000u | (i * 1000u + 7u));
+        if (i < PT_CROWD_PACKED) {
+            uint32_t k;
+            for (k = 0; k < 16; k++)
+                px[k] = 0xFFFFFFFFu - i * 1000u;
+            pack_image(4, 4, s_mem + PT_CROWD_VA + 128 * i, 64, px, 4, 4);
+        }
+    }
+    _putenv_s("RECOMP_TEX_PACK", s_pack_dir);
+    _putenv_s("RECOMP_TEX_PACK_AHEAD", ahead ? "64" : "0");
+    if (!nv2a_d3d11_init(1)) {
+        printf("FAIL: no WARP device\n");
+        return 1;
+    }
+    nv2a_gpu_backend_register(nv2a_d3d11_backend());
+    surface_setup();
+    ffp_setup();
+    vertex(0, -0.75f,  0.75f, 0.5f, 0xFFFFFFFFu, 0, 0);
+    vertex(1,  0.75f,  0.75f, 0.5f, 0xFFFFFFFFu, 1, 0);
+    vertex(2,  0.75f, -0.75f, 0.5f, 0xFFFFFFFFu, 1, 1);
+    vertex(3, -0.75f, -0.75f, 0.5f, 0xFFFFFFFFu, 0, 1);
+    arrays(0, 1);
+
+    if (ahead) {                                 /* loaded before anything is drawn */
+        CHECK(tex_pack_wait(60000));
+        pt_check("ahead", pt_draw(PT_VA(0), 4, 0), PT_PACK(0));
+        pt_check("ahead, no image", pt_draw(PT_VA(3), 4, 0), PT_OWN(3));
+        pt_check("ahead, volume", pt_combined(PT_VA(5), 3, 1), PT_PACK(5));
+        goto done;
+    }
+    for (i = 0; i < 4; i++)
+        pt_check("first frame", pt_draw(PT_VA(i), 4, 0), PT_OWN(i));
+    CHECK(tex_pack_wait(10000));
+    pt_check("later in that frame", pt_draw(PT_VA(0), 4, 0), PT_OWN(0));
+    pt_flip();
+    pt_check("unchanged", pt_draw(PT_VA(0), 4, 0), PT_PACK(0));
+    pt_fill(PT_VA(1), PT_SIDE * PT_SIDE, PT_OWN(1));
+    pt_check("written again", pt_draw(PT_VA(1), 4, 0), PT_PACK(1));
+    pt_fill(PT_VA(2), PT_SIDE * PT_SIDE, 0xFF445566u);
+    pt_check("changed meanwhile", pt_draw(PT_VA(2), 4, 0), 0xFF445566u);
+    pt_check("no image", pt_draw(PT_VA(3), 4, 0), PT_OWN(3));
+    pt_flip();
+    pt_check("a frame later", pt_draw(PT_VA(0), 4, 0), PT_PACK(0));
+    pt_fill(PT_VA(2), PT_SIDE * PT_SIDE, PT_OWN(2));
+    pt_check("changed back", pt_draw(PT_VA(2), 4, 0), PT_PACK(2));
+    pt_check("no image, later", pt_draw(PT_VA(3), 4, 0), PT_OWN(3));
+
+    /* More textures than the cache has entries, and than images are kept. */
+    pt_check("before the crowd", pt_draw(PT_VA(4), 4, 0), PT_OWN(4));
+    for (i = 0; i < PT_CROWD; i++) {
+        if (i % 500 == 0)
+            pt_flip();
+        if (pt_draw(PT_CROWD_VA + 128 * i, 2, 0) != (0xFF000000u | (i * 1000u + 7u)))
+            wrong++;
+    }
+    printf("RESULT pack, crowd: %u wrong in their first frame\n", wrong);
+    CHECK(wrong == 0);
+    CHECK(tex_pack_wait(60000));
+    pt_flip();
+    pt_check("after eviction", pt_draw(PT_VA(0), 4, 0), PT_PACK(0));
+    pt_check("after eviction on its way", pt_draw(PT_VA(4), 4, 0), PT_PACK(4));
+    for (i = 0; i < PT_CROWD; i++)               /* all of them at once in the table */
+        pt_draw(PT_CROWD_VA + 128 * i, 2, 0);
+    CHECK(tex_pack_wait(60000));
+    pt_flip();
+    for (i = wrong = 0; i < PT_CROWD_PACKED; i++)
+        wrong += pt_draw(PT_CROWD_VA + 128 * i, 2, 0) != 0xFFFFFFFFu - i * 1000u;
+    CHECK(tex_pack_wait(60000));
+    printf("RESULT pack, crowd: %u of %u without their image\n", wrong, PT_CROWD_PACKED);
+    CHECK(wrong == 0);
+
+    pt_check("volume, first frame", pt_combined(PT_VA(5), 3, 1), PT_OWN(5));
+    CHECK(tex_pack_wait(10000));
+    pt_flip();
+    pt_check("volume", pt_combined(PT_VA(5), 3, 1), PT_PACK(5));
+done:
+    nv2a_gpu_backend_register(NULL);
+    nv2a_d3d11_shutdown();
+    if (!s_fail)
+        printf("nv2a D3D11 texture pack: ok\n");
+    return s_fail;
 }
 
 /* At 16:9 a target is scaled more in width than in height, a cube's faces are
@@ -258,6 +452,8 @@ int main(int argc, char **argv)
 
     if (argc > 1 && !strcmp(argv[1], "wide"))
         return cube_wide();
+    if (argc > 1 && (!strcmp(argv[1], "pack") || !strcmp(argv[1], "pack-ahead")))
+        return pack_run(argv[1][4] != 0);
     if (title_lod)
         pack_write();
     if (!nv2a_d3d11_init(1)) {

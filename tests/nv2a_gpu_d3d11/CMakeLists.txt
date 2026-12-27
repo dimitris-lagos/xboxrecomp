@@ -29,6 +29,9 @@ endif()
 add_test(NAME nv2a-gpu-d3d11 COMMAND nv2a-gpu-d3d11-test)
 # Drawn cube faces at 16:9, where a target's axes are scaled differently.
 add_test(NAME nv2a-gpu-d3d11-wide COMMAND nv2a-gpu-d3d11-test wide)
+# A texture pack: its images come a frame or more after they are first drawn.
+add_test(NAME nv2a-gpu-d3d11-pack COMMAND nv2a-gpu-d3d11-test pack)
+add_test(NAME nv2a-gpu-d3d11-pack-ahead COMMAND nv2a-gpu-d3d11-test pack-ahead)
 # Again with the combiners interpreted instead of compiled per configuration.
 add_test(NAME nv2a-gpu-d3d11-interp COMMAND nv2a-gpu-d3d11-test)
 add_test(NAME nv2a-gpu-d3d11-wide-interp COMMAND nv2a-gpu-d3d11-test wide)

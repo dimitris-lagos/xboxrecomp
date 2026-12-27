@@ -136,6 +136,8 @@ The executor is itself opt-in: set `RECOMP_PB_EXEC=1` to execute the pushbuffer.
 | `RECOMP_TEX_STATE` | off | Texture state per report. | `nv2a_pb_exec.c` |
 | `RECOMP_TEX_DUMP=<prefix>` | off | Writes each distinct texture as a BMP, first use only. | `nv2a_pb_exec.c` |
 | `RECOMP_TEX_DUMP_EVERY=N` | 0 | Dumps every Nth texture bind instead. | `nv2a_pb_exec.c` |
+| `RECOMP_TEX_PACK=<dir>` | off | Direct3D 11 back end: draws the images of a texture pack in place of the title's textures (names and formats in `tex_pack.h`). They are loaded in the background; the title's own texture is drawn until its image is ready. | `tex_pack.c`, `nv2a_d3d11.c` |
+| `RECOMP_TEX_PACK_AHEAD=<MB>` | 512 (32-bit builds: 0) | With a pack: loads images before a draw asks for them, as many as fit in this much memory. `0`: only what is drawn. | `tex_pack.c` |
 | `RECOMP_FB_DUMP=<prefix>` | off | Writes the draw surface as a BMP at each report. | `nv2a_pb_exec.c`, `fb_present.c` |
 | `RECOMP_FB_DUMP_FLIPS` | off | `1` dumps every flip; any other value names a file whose existence turns dumping on. | `nv2a_pb_exec.c` |
 | `RECOMP_FIND_NAN` | off | Scans for NaN matrices at every report. | `nv2a_pb_exec.c` |

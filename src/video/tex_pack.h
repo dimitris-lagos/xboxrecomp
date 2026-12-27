@@ -16,7 +16,12 @@
  * RECOMP_TEX_PACK=<dir>: a texture whose name matches <dir>/<name>.png is
  * replaced by that image, at the image's own size, with a full mip chain made
  * from it. Sampling uses normalised coordinates, so a larger image (an
- * upscale) maps onto the same surface.
+ * upscale) maps onto the same surface. Images are read, decoded and made into
+ * textures on threads of their own; the title's own texture is drawn until its
+ * image is ready.
+ *
+ * RECOMP_TEX_PACK_AHEAD=<MB>: images loaded before a draw asks for them, as many
+ * as fit in that much memory (512; 0: none, the default of a 32-bit build).
  *
  * Both off unless set ("0" and "off" count as not set); the hash is computed
  * only then. Windows (WIC).
@@ -62,7 +67,55 @@ int tex_pack_has(const char *name);
  * size in *w, *h; NULL when there is none or it cannot be read. */
 uint32_t *tex_pack_load(const char *name, uint32_t *w, uint32_t *h);
 
-/* Finish the queued writes (at exit). */
+/* ---- the same without waiting for it ----
+ *
+ * Up to two threads below normal priority read an image, decode it and hand it
+ * to `make`, whose result waits here until it is taken. The functions below are
+ * for one thread, the one that draws; none of them waits for a worker, except
+ * tex_pack_start, tex_pack_stop and tex_pack_wait. Results that nobody takes are
+ * dropped, the oldest first, beyond 512 MB more than RECOMP_TEX_PACK_AHEAD;
+ * besides them each thread holds the one image it works on. */
+
+enum { TEX_PACK_NONE, TEX_PACK_WAITING, TEX_PACK_READY, TEX_PACK_FAILED };
+
+/* On a worker: what the caller wants to get for an image (w*h BGRA texels,
+ * `slices` images of the same height one under the other); NULL: not usable. */
+typedef void *(*TexPackMake)(void *arg, const char *name, const uint32_t *bgra,
+                             uint32_t w, uint32_t h, uint32_t slices);
+/* Gives a result up that was not taken. Any thread. */
+typedef void (*TexPackDrop)(void *made);
+
+/* Lists the pack and starts loading ahead. Without it, or with make NULL, the
+ * result is the texels (malloc'd). */
+void tex_pack_start(TexPackMake make, TexPackDrop drop, void *arg);
+
+/* Ends the workers and drops what was not taken; requests may follow a new
+ * start. 0: a worker is stuck in a read and may still call make. */
+int tex_pack_stop(void);
+
+/* The pack's image for name, to be used below; 0 when it has none. */
+uint32_t tex_pack_find(const char *name);
+
+/* Asks for the image if that was not done; returns its state. FAILED (not
+ * readable, or make refused it) stays: a file is tried once. */
+int tex_pack_request(uint32_t id, uint32_t slices);
+
+/* The state alone: one read of memory. */
+int tex_pack_state(uint32_t id);
+
+/* The result of a READY image, now the caller's, and the image's size. NULL when
+ * it is not ready (it may have been dropped since). The state is NONE again:
+ * a later request loads it anew. */
+void *tex_pack_take(uint32_t id, uint32_t *w, uint32_t *h);
+
+/* Waits until the workers have nothing left to do (tests); 0 after ms. */
+int tex_pack_wait(uint32_t ms);
+
+/* The next smaller mip level of a w x h image: each texel the average of those it
+ * covers, every channel (alpha too) by itself. dst: max(w/2, 1) * max(h/2, 1). */
+void tex_pack_half(uint32_t *dst, const uint32_t *src, uint32_t w, uint32_t h);
+
+/* Finish the queued dumps (at exit). */
 void tex_pack_flush(void);
 
 #ifdef __cplusplus

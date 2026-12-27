@@ -2083,6 +2083,10 @@ static int create_builtins(void)
         && s_cb_attr;
 }
 
+static void *pack_make(void *arg, const char *name, const uint32_t *px, uint32_t w, uint32_t h,
+                       uint32_t slices);
+static void pack_drop(void *made);
+
 int nv2a_d3d11_init(int warp)
 {
     static const D3D_FEATURE_LEVEL levels[] = {
@@ -2124,6 +2128,7 @@ int nv2a_d3d11_init(int warp)
         nv2a_d3d11_shutdown();
         return 0;
     }
+    tex_pack_start(pack_make, pack_drop, s_dev);
     fprintf(stderr, "  [NV2A-D3D11] rendering on %s\n", warp ? "WARP" : "the GPU");
     return 1;
 }
@@ -3129,6 +3134,7 @@ typedef struct {
      * whose level n + rshift matches the title's level n. */
     uint32_t packed;
     int rshift;
+    uint32_t pack_wait;             /* the pack image (tex_pack_find) to come in its place */
 } TexEntry;
 
 static TexEntry s_tex[MAX_TEXTURES];
@@ -3442,83 +3448,124 @@ static TexEntry *tex_slot_take(void)
     return e;
 }
 
-/* Pack images made into textures, by name: a streamed texture that comes
- * back (at any address) takes the same view without reading the file again.
- * An image that cannot be read keeps a NULL view, so it is tried once. */
+/* Pack images made into textures: a streamed texture that comes back (at any
+ * address) takes the same view without reading the file again. */
 #define MAX_PACKED 1024
-static struct { char name[48]; ID3D11ShaderResourceView *srv; int rshift; } s_packed[MAX_PACKED];
+static struct { uint32_t id; ID3D11ShaderResourceView *srv; int rshift; } s_packed[MAX_PACKED];
 static uint32_t s_packed_n, s_packed_old;
 
-static ID3D11ShaderResourceView *packed_view(const char *name, uint32_t width, uint32_t depth,
-                                             int *rshift)
+/* A pack image made into a texture, on one of the pack's threads: a D3D11 device
+ * may be called from any thread (the context may not), and a texture made with
+ * its texels and all its levels costs the thread that draws nothing. */
+static void *pack_make(void *arg, const char *name, const uint32_t *px, uint32_t w, uint32_t h,
+                       uint32_t slices)
 {
-    D3D11_TEXTURE2D_DESC td;
-    D3D11_TEXTURE3D_DESC vd;
-    ID3D11Texture2D *tex = NULL;
-    ID3D11Texture3D *vol = NULL;
+    ID3D11Device *dev = (ID3D11Device *)arg;
     ID3D11ShaderResourceView *srv = NULL;
-    uint32_t i, iw = 0, ih = 0, *px;
+    D3D11_SUBRESOURCE_DATA sr[16];
+
+    ZeroMemory(sr, sizeof sr);
+    sr[0].pSysMem = px;
+    sr[0].SysMemPitch = w * 4;
+    if (slices > 1) {
+        /* A volume: its slices one under the other, as the dump writes it;
+         * one level, as the title's car liveries (clean and worn) have. */
+        D3D11_TEXTURE3D_DESC vd;
+        ID3D11Texture3D *vol = NULL;
+        if (h % slices == 0) {
+            ZeroMemory(&vd, sizeof vd);
+            vd.Width = w; vd.Height = h / slices; vd.Depth = slices; vd.MipLevels = 1;
+            vd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            vd.Usage = D3D11_USAGE_IMMUTABLE;
+            vd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            sr[0].SysMemSlicePitch = w * (h / slices) * 4;
+            if (SUCCEEDED(ID3D11Device_CreateTexture3D(dev, &vd, sr, &vol))) {
+                if (FAILED(ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)vol, NULL, &srv)))
+                    srv = NULL;
+                ID3D11Texture3D_Release(vol);   /* the view holds it */
+            }
+        }
+        fprintf(stderr, "  [TEXPACK] %s: %ux%u image, %u slices%s\n", name, w, h, slices,
+                srv ? "" : " NOT USABLE (height not a multiple of the slices, or no memory)");
+    } else {
+        /* Level 0 from the image, the rest made from it. */
+        D3D11_TEXTURE2D_DESC td;
+        ID3D11Texture2D *tex = NULL;
+        const uint32_t *from = px;
+        uint32_t levels = 1, lw = w, lh = h, *chain, *to;
+        size_t n = 0;
+        while (lw > 1 || lh > 1) {
+            lw = lw > 1 ? lw / 2 : 1; lh = lh > 1 ? lh / 2 : 1;
+            n += (size_t)lw * lh;
+            levels++;
+        }
+        chain = to = (uint32_t *)malloc(n ? n * 4 : 4);
+        if (chain && levels <= 16) {
+            uint32_t lv;
+            for (lv = 1, lw = w, lh = h; lv < levels; lv++) {
+                tex_pack_half(to, from, lw, lh);
+                lw = lw > 1 ? lw / 2 : 1; lh = lh > 1 ? lh / 2 : 1;
+                sr[lv].pSysMem = from = to;
+                sr[lv].SysMemPitch = lw * 4;
+                to += (size_t)lw * lh;
+            }
+            ZeroMemory(&td, sizeof td);
+            td.Width = w; td.Height = h; td.MipLevels = levels; td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_IMMUTABLE;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            if (SUCCEEDED(ID3D11Device_CreateTexture2D(dev, &td, sr, &tex))) {
+                if (FAILED(ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)tex, NULL, &srv)))
+                    srv = NULL;
+                ID3D11Texture2D_Release(tex);   /* the view holds it */
+            }
+        }
+        free(chain);
+        fprintf(stderr, "  [TEXPACK] %s: %ux%u image%s\n", name, w, h, srv ? "" : " NOT USABLE");
+    }
+    return srv;
+}
+
+static void pack_drop(void *made)
+{
+    ID3D11ShaderResourceView_Release((ID3D11ShaderResourceView *)made);
+}
+
+/* The pack image's view, or NULL: *wait is then the image that is on its way
+ * (0: it cannot be used). */
+static ID3D11ShaderResourceView *packed_view(uint32_t id, uint32_t width, uint32_t depth,
+                                             int *rshift, uint32_t *wait)
+{
+    ID3D11ShaderResourceView *srv;
+    uint32_t i, iw = 0, ih = 0;
     int shift = 0;
 
+    *wait = 0;
     for (i = 0; i < s_packed_n; i++)
-        if (!strcmp(s_packed[i].name, name)) {
+        if (s_packed[i].id == id) {
             *rshift = s_packed[i].rshift;
             return s_packed[i].srv;
         }
-    if (!tex_pack_has(name))
+    if (tex_pack_request(id, depth) == TEX_PACK_FAILED)
         return NULL;
-    px = tex_pack_load(name, &iw, &ih);
-    if (px && depth > 1) {
-        /* A volume: its slices one under the other, as the dump writes it;
-         * one level, as the title's car liveries (clean and worn) have. */
-        if (ih % depth == 0) {
-            ZeroMemory(&vd, sizeof vd);
-            vd.Width = iw; vd.Height = ih / depth; vd.Depth = depth; vd.MipLevels = 1;
-            vd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-            vd.Usage = D3D11_USAGE_DEFAULT;
-            vd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-            if (SUCCEEDED(ID3D11Device_CreateTexture3D(s_dev, &vd, NULL, &vol))
-                && SUCCEEDED(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)vol,
-                                                                   NULL, &srv)))
-                ID3D11DeviceContext_UpdateSubresource(s_ctx, (ID3D11Resource *)vol, 0, NULL, px,
-                                                      iw * 4, iw * (ih / depth) * 4);
-            if (vol)
-                ID3D11Texture3D_Release(vol);   /* the view holds it */
-        }
-        free(px);
-        fprintf(stderr, "  [TEXPACK] %s: %ux%u image, %u slices%s\n", name, iw, ih, depth,
-                srv ? "" : " NOT USABLE (height not a multiple of the slices)");
-    } else if (px) {
-        /* Level 0 from the image, the rest made from it on the GPU. */
-        ZeroMemory(&td, sizeof td);
-        td.Width = iw; td.Height = ih; td.MipLevels = 0; td.ArraySize = 1;
-        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        td.SampleDesc.Count = 1;
-        td.Usage = D3D11_USAGE_DEFAULT;
-        td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-        td.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
-        if (SUCCEEDED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &tex))
-            && SUCCEEDED(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)tex, NULL, &srv))) {
-            ID3D11DeviceContext_UpdateSubresource(s_ctx, (ID3D11Resource *)tex, 0, NULL, px, iw * 4, 0);
-            ID3D11DeviceContext_GenerateMips(s_ctx, srv);
-        }
-        if (tex)
-            ID3D11Texture2D_Release(tex);   /* the view holds it */
-        free(px);
-        while (width && ((uint64_t)width << (shift + 1)) <= (uint64_t)iw * 3u / 2u)
-            shift++;                        /* the power of two nearest iw / width */
-        fprintf(stderr, "  [TEXPACK] %s: %ux%u image%s\n", name, iw, ih, srv ? "" : " NOT USABLE");
+    srv = (ID3D11ShaderResourceView *)tex_pack_take(id, &iw, &ih);
+    if (!srv) {
+        *wait = id;
+        return NULL;
     }
+    if (depth <= 1)
+        while (width && ((uint64_t)width << (shift + 1)) <= (uint64_t)iw * 3u / 2u)
+            shift++;                    /* the power of two nearest iw / width */
     /* A full table drops its oldest image; textures using it hold their own
      * reference, and it is read again when it comes back. */
     if (s_packed_n < MAX_PACKED) {
         i = s_packed_n++;
     } else {
         i = s_packed_old++ % MAX_PACKED;
-        if (s_packed[i].srv)
-            ID3D11ShaderResourceView_Release(s_packed[i].srv);
+        ID3D11ShaderResourceView_Release(s_packed[i].srv);
     }
-    snprintf(s_packed[i].name, sizeof s_packed[i].name, "%s", name);
+    s_packed[i].id = id;
     s_packed[i].srv = srv;
     s_packed[i].rshift = shift;
     *rshift = shift;
@@ -3527,13 +3574,15 @@ static ID3D11ShaderResourceView *packed_view(const char *name, uint32_t width, u
 
 /* RECOMP_TEX_DUMP_DIR / RECOMP_TEX_PACK, for a 2D or volume texture whose
  * bytes are new to the cache: written out once (a volume's slices one under
- * the other), and the pack's image handed out if it has one. Costs nothing
- * unless one of them is set. */
-static ID3D11ShaderResourceView *pack_texture(const Nv2aGpuTexture *t, const uint8_t *mem, int *rshift)
+ * the other), and the pack's image handed out if it has one that is ready; one
+ * on its way is left in *wait. Costs nothing unless one of them is set. */
+static ID3D11ShaderResourceView *pack_texture(const Nv2aGpuTexture *t, const uint8_t *mem, int *rshift,
+                                              uint32_t *wait)
 {
     static uint32_t *px;
     static size_t px_n;
     char name[48];
+    uint32_t id;
     int dump = tex_pack_dump_on(), load = tex_pack_load_on();
 
     uint32_t depth = t->depth > 1 ? t->depth : 1, n;
@@ -3564,14 +3613,39 @@ static ID3D11ShaderResourceView *pack_texture(const Nv2aGpuTexture *t, const uin
         if (need <= px_n && nv2a_gpu_decode_texture(t, px))
             tex_pack_dump(name, px, t->width, t->height * depth, t->color, t->offset, s_frame);
     }
-    return load ? packed_view(name, t->width, depth, rshift) : NULL;
+    id = load ? tex_pack_find(name) : 0;
+    return id ? packed_view(id, t->width, depth, rshift, wait) : NULL;
+}
+
+/* An entry whose bytes are what they were, used for the first time in this
+ * frame. One that still has the title's own texture takes the pack's image here
+ * once it has come: nothing else would look at a texture that never changes.
+ * Between frames only, so no draw holds the view that is released. */
+static TexEntry *tex_entry_same(TexEntry *e)
+{
+    if (e->pack_wait && tex_pack_state(e->pack_wait) != TEX_PACK_WAITING) {
+        int rshift = 0;
+        ID3D11ShaderResourceView *rs = packed_view(e->pack_wait, e->width, e->depth, &rshift,
+                                                   &e->pack_wait);
+        if (rs) {
+            ID3D11ShaderResourceView_AddRef(rs);
+            ID3D11ShaderResourceView_Release(e->srv);
+            if (e->tex) ID3D11Resource_Release(e->tex);
+            e->tex = NULL;
+            e->srv = rs;
+            e->packed = 1;
+            e->rshift = rshift;
+        }
+    }
+    e->checked = e->last_used = s_frame; e->draw = s_draws;
+    return e;
 }
 
 static TexEntry *texture_entry(const Nv2aGpuTexture *t)
 {
     const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
     TexEntry *e = NULL;
-    uint32_t h, lv, levels = mip_levels(t), watched;
+    uint32_t h, lv, levels = mip_levels(t), watched, pack_wait = 0;
     uint64_t sig = 0, psig = 0;
     DXGI_FORMAT bc = bc_format(t);
     int i;
@@ -3599,8 +3673,7 @@ static TexEntry *texture_entry(const Nv2aGpuTexture *t)
         && (!t->palette || !guest_dirty_changed(mem + t->palette, 256 * 4, e->psig))) {
         if (!verify_dirty() || texture_hash(t) == e->hash) {
             s_st.tex_clean++;
-            e->checked = e->last_used = s_frame; e->draw = s_draws;
-            return e;
+            return tex_entry_same(e);
         }
         s_st.dirty_missed++;
     }
@@ -3620,13 +3693,13 @@ static TexEntry *texture_entry(const Nv2aGpuTexture *t)
     else if (e) s_st.tex_written++;
     if (e && e->hash == h) {
         e->watched = watched; e->sig = sig; e->psig = psig;
-        e->checked = e->last_used = s_frame; e->draw = s_draws;
-        return e;
+        return tex_entry_same(e);
     }
-    /* New bytes: dumped once, and a pack's image in place of the texture. */
+    /* New bytes: dumped once, and a pack's image in place of the texture, now
+     * if it is ready, else in a later frame (tex_entry_same). */
     {
         int rshift = 0;
-        ID3D11ShaderResourceView *rs = pack_texture(t, mem, &rshift);
+        ID3D11ShaderResourceView *rs = pack_texture(t, mem, &rshift, &pack_wait);
         if (rs) {
             if (e)
                 tex_slot_free(e);
@@ -3666,7 +3739,8 @@ static TexEntry *texture_entry(const Nv2aGpuTexture *t)
         s_st.t_decode += qpc_ms() - q0;
         if (!ok) {
             s_st.tex_failed++;
-            texture_mark_bad(t, sig, watched);
+            if (!pack_wait)               /* else asked again: the pack's image is to come */
+                texture_mark_bad(t, sig, watched);
             return NULL;                  /* a format the sampler lacks */
         }
     }
@@ -3723,6 +3797,7 @@ static TexEntry *texture_entry(const Nv2aGpuTexture *t)
         s_st.t_upload += qpc_ms() - q0;
         s_st.tex_bc++; s_st.tex_bytes += t->bytes;
         e->hash = h;
+        e->pack_wait = pack_wait;
         e->watched = watched; e->sig = sig; e->psig = psig;
         e->checked = e->last_used = s_frame; e->draw = s_draws;
         return e;
@@ -3748,6 +3823,7 @@ static TexEntry *texture_entry(const Nv2aGpuTexture *t)
         s_st.t_upload += qpc_ms() - q0 - qd;
     }
     e->hash = h;
+    e->pack_wait = pack_wait;
     e->watched = watched; e->sig = sig; e->psig = psig;
     e->checked = e->last_used = s_frame; e->draw = s_draws;
     return e;
@@ -8275,6 +8351,11 @@ void nv2a_d3d11_shutdown(void)
 {
     int i, j;
 
+    if (!tex_pack_stop())
+        ID3D11Device_AddRef(s_dev);     /* a thread stuck in a read may still use it */
+    for (i = 0; i < (int)s_packed_n; i++)
+        ID3D11ShaderResourceView_Release(s_packed[i].srv);
+    s_packed_n = s_packed_old = 0;
     for (i = 0; i < MAX_TARGETS; i++) {
         target_release(&s_color[i]);
         target_release(&s_depth[i]);

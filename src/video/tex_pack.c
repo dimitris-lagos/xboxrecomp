@@ -5,7 +5,9 @@
  * ships with Windows: PNG for dumps; PNG, DDS, JPEG, BMP or TIFF in a pack.
  * Dumps are encoded on a thread of their own, so a track load that brings in
  * hundreds of textures does not stall the GPU thread for each PNG; the GPU
- * thread waits only when more than DUMP_QUEUE_BYTES are still queued.
+ * thread waits only when more than DUMP_QUEUE_BYTES are still queued. A pack's
+ * images are read, decoded and made into textures on threads of their own too
+ * (tex_pack_request).
  */
 #define COBJMACROS
 #ifndef WIN32_LEAN_AND_MEAN
@@ -22,6 +24,14 @@
 #include "../platform/recomp_exit_hook.h"   /* the windows end with ExitProcess */
 
 #define DUMP_QUEUE_BYTES (256u << 20)
+/* Pack images made and not taken yet: the oldest is given up beyond this and what
+ * was loaded ahead (a test sets a smaller one). */
+#ifndef TEX_PACK_HOLD_MB
+#define TEX_PACK_HOLD_MB 512
+#endif
+/* RECOMP_TEX_PACK_AHEAD's default: images made before a draw asks for them. */
+#define AHEAD_MB (sizeof(void *) >= 8 ? 512 : 0)
+#define LOAD_THREADS 2
 
 /* ---- settings ------------------------------------------------------------ */
 
@@ -240,23 +250,33 @@ static void scan_dir(NameSet *s, const char *dir, int depth, uint32_t *dups)
 /* ---- WIC ------------------------------------------------------------------- */
 
 /* A WIC factory for the calling thread (COM initialised there if it was not). */
+static __declspec(thread) IWICImagingFactory *t_wic;
+static __declspec(thread) int t_wic_tried, t_wic_com;
+
 static IWICImagingFactory *wic_factory(void)
 {
-    static __declspec(thread) IWICImagingFactory *f;
-    static __declspec(thread) int tried;
-    HRESULT hr;
-
-    if (f || tried)
-        return f;
-    tried = 1;
-    hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    (void)hr;                  /* S_FALSE or RPC_E_CHANGED_MODE: COM is already up */
+    if (t_wic || t_wic_tried)
+        return t_wic;
+    t_wic_tried = 1;
+    /* RPC_E_CHANGED_MODE: COM is already up, and not ours to end. */
+    t_wic_com = SUCCEEDED(CoInitializeEx(NULL, COINIT_MULTITHREADED));
     if (FAILED(CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
-                                &IID_IWICImagingFactory, (void **)&f)))
-        f = NULL;
-    if (!f)
+                                &IID_IWICImagingFactory, (void **)&t_wic)))
+        t_wic = NULL;
+    if (!t_wic)
         fprintf(stderr, "  [TEXPACK] the Windows Imaging Component is not available\n");
-    return f;
+    return t_wic;
+}
+
+/* Before a thread that used it ends. */
+static void wic_done(void)
+{
+    if (t_wic)
+        IWICImagingFactory_Release(t_wic);
+    if (t_wic_com)
+        CoUninitialize();
+    t_wic = NULL;
+    t_wic_tried = t_wic_com = 0;
 }
 
 static int wide_path(const char *path, WCHAR *out, int n)
@@ -404,10 +424,31 @@ static DWORD WINAPI dump_thread(LPVOID arg)
     }
 }
 
-static void flush_on_exit(const char *why)
+static int load_quit(DWORD ms);
+
+/* Both threads' work at the end of the process. */
+static void finish_on_exit(void)
+{
+    tex_pack_flush();
+    load_quit(2000);
+}
+
+static void finish_hook(const char *why)
 {
     (void)why;
-    tex_pack_flush();
+    finish_on_exit();
+}
+
+/* Through exit(), and through a window's ExitProcess, which skips atexit. */
+static void exit_hooks(void)
+{
+    static int done;
+
+    if (done)
+        return;
+    done = 1;
+    atexit(finish_on_exit);
+    recomp_exit_hook_add(finish_hook);
 }
 
 int tex_pack_dumped(const char *name)
@@ -442,10 +483,7 @@ void tex_pack_dump(const char *name, const uint32_t *bgra, uint32_t w, uint32_t 
             return;
         }
         SetThreadPriority(s_q_thread, THREAD_PRIORITY_BELOW_NORMAL);
-        /* Queued images are written before the process ends: through
-         * exit(), and through a window's ExitProcess, which skips atexit. */
-        atexit(tex_pack_flush);
-        recomp_exit_hook_add(flush_on_exit);
+        exit_hooks();              /* queued images are written before the process ends */
     }
     j = (DumpJob *)calloc(1, sizeof *j);
     if (!j || !(j->px = (uint32_t *)malloc(bytes))) {
@@ -505,20 +543,60 @@ void tex_pack_flush(void)
 
 /* ---- packs ------------------------------------------------------------------ */
 
+/* One image of the pack on its way to the caller. Its state says who may
+ * touch the rest: a worker while PIC_WAITING, whoever took it from PIC_READY to
+ * PIC_CLAIMED (the caller, or a worker that gives the oldest up) until it is
+ * PIC_NONE again. */
+enum { PIC_NONE = TEX_PACK_NONE, PIC_WAITING = TEX_PACK_WAITING, PIC_READY = TEX_PACK_READY,
+       PIC_FAILED = TEX_PACK_FAILED, PIC_CLAIMED };
+typedef struct {
+    volatile LONG state;
+    uint32_t want;                  /* slices asked for */
+    uint32_t w, h, slices, kb;
+    LONG seq;                       /* the order they were made in */
+    void *made;
+} Pic;
+
 static NameSet s_pack;
 static int s_pack_scanned;
+static Pic *s_pic;                      /* beside s_pack.slot; an id is the index + 1 */
+
+/* Requests, in order: only the caller's thread writes the ring and its head, so
+ * it never waits for a worker. An image is in it once at most, so it holds all. */
+static uint32_t *s_ring;
+static volatile LONG s_ring_head;
+static uint32_t s_ring_tail;            /* the workers', under s_load_cs */
+static CRITICAL_SECTION s_load_cs;
+static HANDLE s_load_sem, s_load_thread[LOAD_THREADS];
+static uint32_t s_load_threads;
+static volatile LONG s_load_quit, s_load_pending, s_load_seq, s_held_kb;
+static volatile LONG s_ahead_next;      /* the next slot to look at ahead of a draw */
+static LONG s_ahead_kb;
+static TexPackMake s_make;
+static TexPackDrop s_drop;
+static void *s_make_arg;
+
+static void pack_scan(void)
+{
+    uint32_t dups = 0;
+
+    if (s_pack_scanned)
+        return;
+    s_pack_scanned = 1;
+    scan_dir(&s_pack, s_pack_dir, 0, &dups);
+    fprintf(stderr, "  [TEXPACK] pack %s: %u replacement images%s\n", s_pack_dir, s_pack.n,
+            dups ? " (some textures have more than one; the first found is used)" : "");
+    if (s_pack.cap) {
+        s_pic = (Pic *)calloc(s_pack.cap, sizeof *s_pic);
+        s_ring = (uint32_t *)calloc(s_pack.cap, sizeof *s_ring);
+    }
+}
 
 int tex_pack_has(const char *name)
 {
     if (!tex_pack_load_on())
         return 0;
-    if (!s_pack_scanned) {
-        uint32_t dups = 0;
-        s_pack_scanned = 1;
-        scan_dir(&s_pack, s_pack_dir, 0, &dups);
-        fprintf(stderr, "  [TEXPACK] pack %s: %u replacement images%s\n", s_pack_dir, s_pack.n,
-                dups ? " (some textures have more than one; the first found is used)" : "");
-    }
+    pack_scan();
     return set_find(&s_pack, name) != NULL;
 }
 
@@ -533,4 +611,344 @@ uint32_t *tex_pack_load(const char *name, uint32_t *w, uint32_t *h)
     if (!px)
         fprintf(stderr, "  [TEXPACK] could not read %s\n", s->path);
     return px;
+}
+
+/* ---- packs, away from the caller's thread ------------------------------------ */
+
+static void pic_drop(Pic *p)            /* claimed */
+{
+    if (s_drop)
+        s_drop(p->made);
+    else
+        free(p->made);
+    p->made = NULL;
+    InterlockedExchangeAdd(&s_held_kb, -(LONG)p->kb);
+    InterlockedExchange(&p->state, PIC_NONE);
+}
+
+static int pic_claim(Pic *p)
+{
+    return InterlockedCompareExchange(&p->state, PIC_CLAIMED, PIC_READY) == PIC_READY;
+}
+
+/* Images nobody came for: the oldest go, but not the one just made. */
+static void held_trim(const Pic *keep)
+{
+    const LONG most = s_ahead_kb + TEX_PACK_HOLD_MB * 1024;
+
+    while (s_held_kb > most) {
+        Pic *old = NULL;
+        uint32_t i;
+
+        for (i = 0; i < s_pack.cap; i++)
+            if (s_pic[i].state == PIC_READY && &s_pic[i] != keep
+                && (!old || s_pic[i].seq - old->seq < 0))
+                old = &s_pic[i];
+        if (!old)
+            return;
+        if (pic_claim(old))
+            pic_drop(old);
+    }
+}
+
+/* The slices of an image made before a draw has said how many: they are one
+ * under the other, so it is that many times as tall as its name says. */
+static uint32_t slices_guess(const char *name, uint32_t w, uint32_t h)
+{
+    unsigned tw = 0, th = 0;
+    uint64_t a, b;
+
+    if (sscanf(name, "%ux%u", &tw, &th) != 2 || !tw || !th)
+        return 1;
+    a = (uint64_t)h * tw;
+    b = (uint64_t)w * th;
+    return a > b && a % b == 0 ? (uint32_t)(a / b) : 1;
+}
+
+static void pic_load(uint32_t i, int ahead)
+{
+    const NameSlot *s = &s_pack.slot[i];
+    Pic *p = &s_pic[i];
+    uint32_t *px = image_read(s->path, &p->w, &p->h);
+    const int readable = px != NULL;
+
+    p->made = px;
+    if (!px) {
+        fprintf(stderr, "  [TEXPACK] could not read %s\n", s->path);
+    } else {
+        uint64_t bytes = (uint64_t)p->w * p->h * 4;
+        p->slices = ahead ? slices_guess(s->name, p->w, p->h) : p->want;
+        if (s_make) {
+            p->made = s_make(s_make_arg, s->name, px, p->w, p->h, p->slices);
+            free(px);
+            if (p->slices == 1)
+                bytes += bytes / 3;                     /* the smaller levels */
+        }
+        p->kb = (uint32_t)(bytes >> 10) + 1;
+    }
+    p->seq = InterlockedIncrement(&s_load_seq);
+    if (p->made)
+        InterlockedExchangeAdd(&s_held_kb, (LONG)p->kb);
+    /* Refused ahead of a request: perhaps for slices it does not have. */
+    InterlockedExchange(&p->state, p->made ? PIC_READY : ahead && readable ? PIC_NONE : PIC_FAILED);
+    held_trim(p);
+}
+
+/* The next image to load; 0 when there is nothing to do. What a draw asked for
+ * goes first. s_load_pending counts it from here on. */
+static uint32_t load_next(int *ahead)
+{
+    uint32_t id = 0;
+
+    *ahead = 0;
+    EnterCriticalSection(&s_load_cs);
+    if (s_ring_tail != (uint32_t)s_ring_head)
+        id = s_ring[s_ring_tail++ & (s_pack.cap - 1)];
+    LeaveCriticalSection(&s_load_cs);
+    while (!id && s_held_kb < s_ahead_kb && (uint32_t)s_ahead_next < s_pack.cap) {
+        uint32_t i;
+        InterlockedIncrement(&s_load_pending);
+        i = (uint32_t)InterlockedIncrement(&s_ahead_next) - 1;
+        if (i < s_pack.cap && s_pack.slot[i].path
+            && InterlockedCompareExchange(&s_pic[i].state, PIC_WAITING, PIC_NONE) == PIC_NONE) {
+            *ahead = 1;
+            id = i + 1;
+        } else {
+            InterlockedDecrement(&s_load_pending);
+        }
+    }
+    return id;
+}
+
+static DWORD WINAPI load_thread(LPVOID arg)
+{
+    (void)arg;
+    while (!s_load_quit) {
+        int ahead;
+        uint32_t id = load_next(&ahead);
+        if (id) {
+            pic_load(id - 1, ahead);
+            InterlockedDecrement(&s_load_pending);
+        } else {
+            WaitForSingleObject(s_load_sem, INFINITE);
+        }
+    }
+    wic_done();
+    return 0;
+}
+
+static int load_start(void)
+{
+    static int no_threads;
+    SYSTEM_INFO si;
+    uint32_t n;
+
+    if (s_load_threads)
+        return 1;
+    if (no_threads || !s_pic || !s_ring)
+        return 0;
+    if (!s_load_sem) {
+        InitializeCriticalSection(&s_load_cs);
+        s_load_sem = CreateSemaphoreA(NULL, 0, 0x7FFFFFFF, NULL);
+    }
+    GetSystemInfo(&si);
+    n = si.dwNumberOfProcessors >= 4 ? LOAD_THREADS : 1;
+    while (s_load_sem && s_load_threads < n) {
+        HANDLE t = CreateThread(NULL, 0, load_thread, NULL, 0, NULL);
+        if (!t)
+            break;
+        SetThreadPriority(t, THREAD_PRIORITY_BELOW_NORMAL);
+        s_load_thread[s_load_threads++] = t;
+    }
+    if (!s_load_threads) {
+        no_threads = 1;
+        fprintf(stderr, "  [TEXPACK] no thread to load the pack's images; they are not used\n");
+        return 0;
+    }
+    exit_hooks();
+    return 1;
+}
+
+/* The workers end after the image in hand; 0 when one is still at it after ms. */
+static int load_quit(DWORD ms)
+{
+    if (!s_load_threads)
+        return 1;
+    InterlockedExchange(&s_load_quit, 1);
+    ReleaseSemaphore(s_load_sem, LOAD_THREADS, NULL);
+    return WaitForMultipleObjects(s_load_threads, s_load_thread, TRUE, ms) != WAIT_TIMEOUT;
+}
+
+void tex_pack_start(TexPackMake make, TexPackDrop drop, void *arg)
+{
+    const char *e;
+    long mb = (long)AHEAD_MB;
+
+    if (!tex_pack_load_on() || !tex_pack_stop())
+        return;
+    pack_scan();
+    s_make = make;
+    s_drop = drop;
+    s_make_arg = arg;
+    e = getenv("RECOMP_TEX_PACK_AHEAD");
+    if (e && *e)
+        mb = strtol(e, NULL, 10);
+    s_ahead_kb = (LONG)(mb < 0 ? 0 : mb > 65536 ? 65536 : mb) * 1024;
+    s_ahead_next = 0;
+    if (s_ahead_kb && s_pack.n)
+        load_start();
+}
+
+int tex_pack_stop(void)
+{
+    uint32_t i;
+
+    if (!s_load_threads)
+        return 1;
+    if (!load_quit(10000))
+        return 0;                       /* it may still use what the caller gave */
+    for (i = 0; i < s_load_threads; i++)
+        CloseHandle(s_load_thread[i]);
+    s_load_threads = 0;
+    for (i = 0; i < s_pack.cap; i++) {
+        if (pic_claim(&s_pic[i]))
+            pic_drop(&s_pic[i]);
+        else if (s_pic[i].state == PIC_WAITING)
+            s_pic[i].state = PIC_NONE;
+    }
+    s_ring_tail = (uint32_t)s_ring_head;
+    s_load_pending = 0;
+    s_load_quit = 0;
+    return 1;
+}
+
+uint32_t tex_pack_find(const char *name)
+{
+    NameSlot *s;
+
+    if (!tex_pack_has(name) || !(s = set_find(&s_pack, name)) || !s->path || !s_pic)
+        return 0;
+    return (uint32_t)(s - s_pack.slot) + 1;
+}
+
+int tex_pack_state(uint32_t id)
+{
+    LONG st = id && id <= s_pack.cap && s_pic ? s_pic[id - 1].state : PIC_FAILED;
+
+    return st == PIC_CLAIMED ? TEX_PACK_WAITING : (int)st;
+}
+
+int tex_pack_request(uint32_t id, uint32_t slices)
+{
+    int st = tex_pack_state(id);
+    Pic *p = id ? &s_pic[id - 1] : NULL;
+
+    if (st == TEX_PACK_READY && p->slices != slices) {  /* the guess was wrong */
+        if (pic_claim(p))
+            pic_drop(p);
+        st = tex_pack_state(id);
+    }
+    if (st != TEX_PACK_NONE)
+        return st;
+    if (s_load_quit)
+        return TEX_PACK_WAITING;                        /* the process is ending */
+    if (!load_start())
+        return TEX_PACK_FAILED;
+    p->want = slices;
+    if (InterlockedCompareExchange(&p->state, PIC_WAITING, PIC_NONE) == PIC_NONE) {
+        InterlockedIncrement(&s_load_pending);
+        s_ring[(uint32_t)s_ring_head & (s_pack.cap - 1)] = id;
+        InterlockedIncrement(&s_ring_head);
+        ReleaseSemaphore(s_load_sem, 1, NULL);
+    }
+    return TEX_PACK_WAITING;
+}
+
+void *tex_pack_take(uint32_t id, uint32_t *w, uint32_t *h)
+{
+    void *made;
+    Pic *p;
+
+    if (tex_pack_state(id) != TEX_PACK_READY || !pic_claim(p = &s_pic[id - 1]))
+        return NULL;
+    made = p->made;
+    *w = p->w;
+    *h = p->h;
+    p->made = NULL;
+    InterlockedExchangeAdd(&s_held_kb, -(LONG)p->kb);
+    InterlockedExchange(&p->state, PIC_NONE);
+    if (s_ahead_kb && (uint32_t)s_ahead_next < s_pack.cap)
+        ReleaseSemaphore(s_load_sem, 1, NULL);          /* room for one more ahead */
+    return made;
+}
+
+int tex_pack_wait(uint32_t ms)
+{
+    ULONGLONG end = GetTickCount64() + ms;
+
+    if (!s_load_threads)
+        return 1;
+    while (s_load_pending || (s_held_kb < s_ahead_kb && (uint32_t)s_ahead_next < s_pack.cap)) {
+        if (GetTickCount64() >= end)
+            return 0;
+        Sleep(1);
+    }
+    return 1;
+}
+
+/* The texels of a row of n that texel i of the next level covers, and how much of
+ * each: two, or parts of three when n is odd. Returns the whole. */
+static uint32_t half_taps(uint32_t n, uint32_t i, uint32_t t[3])
+{
+    uint32_t m = n / 2;
+
+    if (n == 1) {
+        t[0] = 1; t[1] = t[2] = 0;
+        return 1;
+    }
+    if (!(n & 1)) {
+        t[0] = t[1] = 1; t[2] = 0;
+        return 2;
+    }
+    t[0] = m - i; t[1] = m; t[2] = i + 1;
+    return n;
+}
+
+void tex_pack_half(uint32_t *dst, const uint32_t *src, uint32_t w, uint32_t h)
+{
+    uint32_t nw = w > 1 ? w / 2 : 1, nh = h > 1 ? h / 2 : 1, x, y;
+
+    if (!(w & 1) && !(h & 1)) {
+        for (y = 0; y < nh; y++, dst += nw) {
+            const uint32_t *a = src + (size_t)2 * y * w, *b = a + w;
+            const uint32_t m = 0x00FF00FFu, r = 0x00020002u;
+            for (x = 0; x < nw; x++) {
+                uint32_t p = a[2 * x], q = a[2 * x + 1], s = b[2 * x], t = b[2 * x + 1];
+                uint32_t lo = (p & m) + (q & m) + (s & m) + (t & m) + r;
+                uint32_t hi = ((p >> 8) & m) + ((q >> 8) & m) + ((s >> 8) & m) + ((t >> 8) & m) + r;
+                dst[x] = ((lo >> 2) & m) | (((hi >> 2) & m) << 8);
+            }
+        }
+        return;
+    }
+    for (y = 0; y < nh; y++, dst += nw) {
+        uint32_t ty[3], all_y = half_taps(h, y, ty);
+        for (x = 0; x < nw; x++) {
+            uint32_t tx[3], all_x = half_taps(w, x, tx), i, j, c, out = 0;
+            uint64_t sum[4] = { 0 }, all = (uint64_t)all_x * all_y;
+            for (j = 0; j < 3; j++)
+                for (i = 0; i < 3; i++) {
+                    uint64_t k = (uint64_t)tx[i] * ty[j];
+                    uint32_t v;
+                    if (!k)
+                        continue;
+                    v = src[(size_t)(2 * y + j) * w + 2 * x + i];
+                    for (c = 0; c < 4; c++)
+                        sum[c] += k * ((v >> (8 * c)) & 0xFF);
+                }
+            for (c = 0; c < 4; c++)
+                out |= (uint32_t)((sum[c] + all / 2) / all) << (8 * c);
+            dst[x] = out;
+        }
+    }
 }
