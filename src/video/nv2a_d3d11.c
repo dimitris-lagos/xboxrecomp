@@ -3454,6 +3454,43 @@ static TexEntry *tex_slot_take(void)
 static struct { uint32_t id; ID3D11ShaderResourceView *srv; int rshift; } s_packed[MAX_PACKED];
 static uint32_t s_packed_n, s_packed_old;
 
+/* The levels below a pack image's first, made from it (*held is freed by the
+ * caller once the texture has them); returns how many levels there are, 1 when
+ * there is no memory. `depth` slices, all alike, lie one under the other: D3D11
+ * halves a volume's depth with its sides, which mixes slices, so slices that
+ * differ have no levels. */
+static uint32_t pack_levels(const uint32_t *px, uint32_t w, uint32_t h, uint32_t depth,
+                            D3D11_SUBRESOURCE_DATA sr[16], uint32_t **held)
+{
+    uint32_t most = w > h ? w : h, levels = 1, lw = w, lh = h, ld = depth, lv, i, *to;
+    const uint32_t *from = px;
+    size_t n = 0;
+
+    if (depth > most)
+        most = depth;
+    while (levels < 16 && (most >> levels)) {
+        lw = lw > 1 ? lw / 2 : 1; lh = lh > 1 ? lh / 2 : 1; ld = ld > 1 ? ld / 2 : 1;
+        n += (size_t)lw * lh * ld;
+        levels++;
+    }
+    *held = to = (uint32_t *)malloc(n ? n * 4 : 4);
+    if (!to)
+        return 1;
+    for (lv = 1, lw = w, lh = h, ld = depth; lv < levels; lv++) {
+        size_t one;
+        tex_pack_half(to, from, lw, lh);
+        lw = lw > 1 ? lw / 2 : 1; lh = lh > 1 ? lh / 2 : 1; ld = ld > 1 ? ld / 2 : 1;
+        one = (size_t)lw * lh;
+        for (i = 1; i < ld; i++)
+            memcpy(to + i * one, to, one * 4);
+        sr[lv].pSysMem = from = to;
+        sr[lv].SysMemPitch = lw * 4;
+        sr[lv].SysMemSlicePitch = lw * lh * 4;
+        to += one * ld;
+    }
+    return levels;
+}
+
 /* A pack image made into a texture, on one of the pack's threads: a D3D11 device
  * may be called from any thread (the context may not), and a texture made with
  * its texels and all its levels costs the thread that draws nothing. */
@@ -3463,18 +3500,24 @@ static void *pack_make(void *arg, const char *name, const uint32_t *px, uint32_t
     ID3D11Device *dev = (ID3D11Device *)arg;
     ID3D11ShaderResourceView *srv = NULL;
     D3D11_SUBRESOURCE_DATA sr[16];
+    uint32_t *held = NULL;
 
     ZeroMemory(sr, sizeof sr);
     sr[0].pSysMem = px;
     sr[0].SysMemPitch = w * 4;
     if (slices > 1) {
-        /* A volume: its slices one under the other, as the dump writes it;
-         * one level, as the title's car liveries (clean and worn) have. */
+        /* A volume: its slices one under the other, as the dump writes it. Slices
+         * that differ (a car's clean and worn livery) keep one level. */
         D3D11_TEXTURE3D_DESC vd;
         ID3D11Texture3D *vol = NULL;
         if (h % slices == 0) {
+            const size_t one = (size_t)w * (h / slices);
+            uint32_t i = 1;
+            while (i < slices && !memcmp(px, px + i * one, one * 4))
+                i++;
             ZeroMemory(&vd, sizeof vd);
-            vd.Width = w; vd.Height = h / slices; vd.Depth = slices; vd.MipLevels = 1;
+            vd.Width = w; vd.Height = h / slices; vd.Depth = slices;
+            vd.MipLevels = i == slices ? pack_levels(px, w, h / slices, slices, sr, &held) : 1;
             vd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
             vd.Usage = D3D11_USAGE_IMMUTABLE;
             vd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
@@ -3491,39 +3534,21 @@ static void *pack_make(void *arg, const char *name, const uint32_t *px, uint32_t
         /* Level 0 from the image, the rest made from it. */
         D3D11_TEXTURE2D_DESC td;
         ID3D11Texture2D *tex = NULL;
-        const uint32_t *from = px;
-        uint32_t levels = 1, lw = w, lh = h, *chain, *to;
-        size_t n = 0;
-        while (lw > 1 || lh > 1) {
-            lw = lw > 1 ? lw / 2 : 1; lh = lh > 1 ? lh / 2 : 1;
-            n += (size_t)lw * lh;
-            levels++;
+        ZeroMemory(&td, sizeof td);
+        td.Width = w; td.Height = h; td.ArraySize = 1;
+        td.MipLevels = pack_levels(px, w, h, 1, sr, &held);
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_IMMUTABLE;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        if (SUCCEEDED(ID3D11Device_CreateTexture2D(dev, &td, sr, &tex))) {
+            if (FAILED(ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)tex, NULL, &srv)))
+                srv = NULL;
+            ID3D11Texture2D_Release(tex);   /* the view holds it */
         }
-        chain = to = (uint32_t *)malloc(n ? n * 4 : 4);
-        if (chain && levels <= 16) {
-            uint32_t lv;
-            for (lv = 1, lw = w, lh = h; lv < levels; lv++) {
-                tex_pack_half(to, from, lw, lh);
-                lw = lw > 1 ? lw / 2 : 1; lh = lh > 1 ? lh / 2 : 1;
-                sr[lv].pSysMem = from = to;
-                sr[lv].SysMemPitch = lw * 4;
-                to += (size_t)lw * lh;
-            }
-            ZeroMemory(&td, sizeof td);
-            td.Width = w; td.Height = h; td.MipLevels = levels; td.ArraySize = 1;
-            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-            td.SampleDesc.Count = 1;
-            td.Usage = D3D11_USAGE_IMMUTABLE;
-            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-            if (SUCCEEDED(ID3D11Device_CreateTexture2D(dev, &td, sr, &tex))) {
-                if (FAILED(ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)tex, NULL, &srv)))
-                    srv = NULL;
-                ID3D11Texture2D_Release(tex);   /* the view holds it */
-            }
-        }
-        free(chain);
         fprintf(stderr, "  [TEXPACK] %s: %ux%u image%s\n", name, w, h, srv ? "" : " NOT USABLE");
     }
+    free(held);
     return srv;
 }
 
@@ -3554,9 +3579,14 @@ static ID3D11ShaderResourceView *packed_view(uint32_t id, uint32_t width, uint32
         *wait = id;
         return NULL;
     }
-    if (depth <= 1)
-        while (width && ((uint64_t)width << (shift + 1)) <= (uint64_t)iw * 3u / 2u)
-            shift++;                    /* the power of two nearest iw / width */
+    if (depth > 1) {
+        D3D11_SHADER_RESOURCE_VIEW_DESC vd;
+        ID3D11ShaderResourceView_GetDesc(srv, &vd);
+        if (vd.Texture3D.MipLevels <= 1)
+            width = 0;                  /* no levels: none above the title's */
+    }
+    while (width && ((uint64_t)width << (shift + 1)) <= (uint64_t)iw * 3u / 2u)
+        shift++;                        /* the power of two nearest iw / width */
     /* A full table drops its oldest image; textures using it hold their own
      * reference, and it is read again when it comes back. */
     if (s_packed_n < MAX_PACKED) {
@@ -4298,12 +4328,17 @@ static ID3D11SamplerState *sampler_lod_max(const Nv2aGpuTexture *t, int rshift, 
     uint32_t mag = (t->filter >> 24) & 0xF, min = (t->filter >> 16) & 0xFF;
     int lmag = mag == 2 || mag == 4, lmin = min == 2 || min == 4 || min == 6;
     int mip = min >= 3 && min <= 6, lmip = min == 5 || min == 6;
+    /* A pack image of a texture the title draws from level 0 alone: down to the
+     * level of the title's own size, or what the image has finer than that
+     * breaks into dots wherever it is drawn smaller. Never coarser than the
+     * title's texture. */
+    int above = !mip && lmin && rshift > 0;
 
     ZeroMemory(&sd, sizeof sd);
     /* MIN 1/2 sample level 0 only, 3/4 the nearest level, 5/6 blend two;
      * odd is a nearest texel, even a tent. D3D11's filter bits: MIN linear
      * 0x10, MAG linear 0x4, MIP linear 0x1. */
-    sd.Filter = (D3D11_FILTER)((lmin ? 0x10 : 0) | (lmag ? 0x4 : 0) | (lmip ? 0x1 : 0));
+    sd.Filter = (D3D11_FILTER)((lmin ? 0x10 : 0) | (lmag ? 0x4 : 0) | (lmip || above ? 0x1 : 0));
     sd.AddressU = address(t->addr_u, t->border_color);
     sd.AddressV = address(t->addr_v, t->border_color);
     sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -4327,9 +4362,9 @@ static ID3D11SamplerState *sampler_lod_max(const Nv2aGpuTexture *t, int rshift, 
             least += (float)rshift;
         sd.MinLOD = least < max_lod ? least : max_lod;
     }
-    sd.MaxLOD = mip ? max_lod : 0.0f;
+    sd.MaxLOD = mip ? max_lod : above ? fminf((float)rshift, max_lod) : 0.0f;
     sd.MipLODBias = mip ? lod_bias : 0.0f;
-    if (s_aniso && lmin && mip) {
+    if (s_aniso && lmin && (mip || above)) {
         sd.Filter = D3D11_FILTER_ANISOTROPIC;
         sd.MaxAnisotropy = s_aniso;
     }

@@ -681,8 +681,7 @@ static void pic_load(uint32_t i, int ahead)
         if (s_make) {
             p->made = s_make(s_make_arg, s->name, px, p->w, p->h, p->slices);
             free(px);
-            if (p->slices == 1)
-                bytes += bytes / 3;                     /* the smaller levels */
+            bytes += bytes / (p->slices == 1 ? 3 : 6);  /* the smaller levels */
         }
         p->kb = (uint32_t)(bytes >> 10) + 1;
     }

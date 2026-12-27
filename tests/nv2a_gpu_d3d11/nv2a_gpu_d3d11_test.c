@@ -254,20 +254,23 @@ static void pt_fill(uint32_t at, uint32_t texels, uint32_t argb)
     }
 }
 
+static uint32_t s_pt_min = 1, s_pt_wrap;        /* pt_draw: MIN filter, repeated or clamped */
+
 /* The middle of a quad with the texture at `at`; `volume`: its first slice. The
  * plain path has no volumes, so they go through the combiners, and once sent
  * those stay on. */
 static uint32_t pt_draw(uint32_t at, uint32_t log2, int volume)
 {
     static int combiners;
+    const uint32_t addr = s_pt_wrap ? 1u : 3u;
 
     clear(0xFF202020u, 0xF3);
     m(0x1B00, at);
     m(0x1B04, (0x06u << 8) | (1u << 16) | (log2 << 20) | (log2 << 24) | 8u
               | (volume ? (1u << 28) | (3u << 4) : 2u << 4));
-    m(0x1B08, 3u | (3u << 8) | (3u << 16));
+    m(0x1B08, addr | (addr << 8) | (3u << 16));
     m(0x1B0C, 0x40000000u);
-    m(0x1B14, (1u << 16) | (1u << 24));
+    m(0x1B14, (s_pt_min << 16) | (1u << 24));
     combiners |= volume;
     if (combiners)
         combiner_modulate(0, volume ? 2 : 1);    /* PROJECT3D, PROJECT2D */
@@ -308,6 +311,68 @@ static uint32_t pt_combined(uint32_t at, uint32_t log2, int volume)
     return got;
 }
 
+/* A texture of 8x8, or 8x8x2, that the title draws from its one level (linear),
+ * replaced by an image of upright stripes with four times its sides and drawn
+ * far smaller than either. Its texels of one image pixel must come out grey;
+ * those as wide as a texel of the title's stay, since the image goes no coarser
+ * than the title's. Slices that differ cannot be made smaller. */
+static const struct { const char *what; uint32_t volume, stripe, differ, grey; } s_pt_small[] = {
+    { "2D, fine", 0, 1, 0, 1 },     { "2D, the title's own", 0, 4, 0, 0 },
+    { "volume, fine", 1, 1, 0, 1 }, { "volume, the title's own", 1, 4, 0, 0 },
+    { "volume, slices that differ", 1, 1, 1, 0 },
+};
+#define PT_SMALL_VA(i) PT_VA(6u + (i))
+
+static void pt_small_images(void)
+{
+    static uint32_t px[32 * 32 * 2];
+    uint32_t i, k;
+
+    for (i = 0; i < (uint32_t)COUNT(s_pt_small); i++) {
+        const uint32_t slices = 1 + s_pt_small[i].volume;
+        for (k = 0; k < 32 * 32 * 2; k++)
+            px[k] = (k / s_pt_small[i].stripe) & 1 ? 0xFFFFFFFFu : 0xFF000000u;
+        if (s_pt_small[i].differ)
+            px[32 * 32] = 0xFF123456u;
+        pt_fill(PT_SMALL_VA(i), 8 * 8 * slices, PT_OWN(6 + i));
+        pack_image(8, 8, s_mem + PT_SMALL_VA(i), 8 * 8 * slices * 4, px, 32, 32 * slices);
+    }
+}
+
+static void pt_small_draw(uint32_t i)
+{
+    s_pt_min = 2; s_pt_wrap = 1;                 /* linear, the first level only; repeated */
+    vertex(1, 0.75f, 0.75f, 0.5f, 0xFFFFFFFFu, 8.2f, 0);
+    vertex(2, 0.75f, -0.75f, 0.5f, 0xFFFFFFFFu, 8.2f, 8);
+    pt_combined(PT_SMALL_VA(i), 3, (int)s_pt_small[i].volume);
+    s_pt_min = 1; s_pt_wrap = 0;
+    vertex(1, 0.75f, 0.75f, 0.5f, 0xFFFFFFFFu, 1, 0);
+    vertex(2, 0.75f, -0.75f, 0.5f, 0xFFFFFFFFu, 1, 1);
+}
+
+static void pt_small_check(void)
+{
+    uint32_t i, k;
+
+    for (i = 0; i < (uint32_t)COUNT(s_pt_small); i++)
+        pt_small_draw(i);
+    CHECK(tex_pack_wait(10000));
+    pt_flip();
+    for (i = 0; i < (uint32_t)COUNT(s_pt_small); i++) {
+        uint32_t least = 255, most = 0;
+        pt_small_draw(i);
+        CHECK(nv2a_d3d11_read_surface(SURF_VA, 0, 0, W, H, s_gpu));
+        for (k = 0; k < 32; k++) {
+            uint32_t v = s_gpu[32 * W + 16 + k] & 0xFF;
+            least = v < least ? v : least;
+            most = v > most ? v : most;
+        }
+        printf("RESULT pack, drawn small, %s: %u to %u, want %s\n", s_pt_small[i].what, least, most,
+               s_pt_small[i].grey ? "grey" : "stripes");
+        CHECK(s_pt_small[i].grey ? least > 0x78 && most < 0x88 : most - least > 0x40);
+    }
+}
+
 static int pack_run(int ahead)
 {
     static uint32_t px[32 * 32];
@@ -326,6 +391,7 @@ static int pack_run(int ahead)
     for (i = 0; i < 32 * 32; i++)
         px[i] = i < 16 * 16 ? PT_PACK(5) : 0xFFFFFFFFu;     /* slice 0, slice 1 */
     pack_image(8, 8, s_mem + PT_VA(5), 8 * 8 * 2 * 4, px, 16, 32);
+    pt_small_images();
     for (i = 0; i < PT_CROWD; i++) {
         pt_fill(PT_CROWD_VA + 128 * i, 16, 0xFF000000u | (i * 1000u + 7u));
         if (i < PT_CROWD_PACKED) {
@@ -402,6 +468,7 @@ static int pack_run(int ahead)
     CHECK(tex_pack_wait(10000));
     pt_flip();
     pt_check("volume", pt_combined(PT_VA(5), 3, 1), PT_PACK(5));
+    pt_small_check();
 done:
     nv2a_gpu_backend_register(NULL);
     nv2a_d3d11_shutdown();
