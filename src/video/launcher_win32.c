@@ -48,6 +48,7 @@ typedef struct {
     int y;                   /* its row on the page, -1 while it is not listed */
     int hidden;              /* the title has no use for it: never listed, held at
                                 sel, and neither read from the ini nor written */
+    const char *high;        /* as low_pc, in High quality (NULL: left as it is) */
 } Setting;
 
 enum { PAGE_VIDEO, PAGE_PAD, PAGE_DIAG, PAGE_FILES, PAGE_COUNT };
@@ -98,8 +99,8 @@ static const struct { int first; const char *title; } s_sections[] = {
 /* A row that not every graphics back end acts on names those that do
  * (on_value of S_API): the others would leave it without effect. */
 static Setting s_set[S_COUNT] = {
-    { "Performance preset", "preset", { "Custom", "Low PC" },
-      { "custom", "low_pc" }, 2, 0, NULL },
+    { "Performance preset", "preset", { "Custom", "Low PC", "High quality" },
+      { "custom", "low_pc", "high" }, 3, 0, NULL },
     { "Graphics API", "api", { 0 }, { 0 }, 0, 0, NULL },         /* fill_backends */
     { "Resolution", "resolution", { 0 }, { 0 }, 0, 0, NULL },
     /* 16:9 tells the title the console is set to widescreen (its EEPROM video
@@ -238,6 +239,15 @@ static const char *const s_low_pc[S_COUNT] = {
     [S_OVERLAY] = "off", [S_SPIKES] = "off", [S_INCIDENT] = "on",
     [S_SAMPLE] = "off", [S_AUDIO_HOST] = "off", [S_DEBUG_WIN] = "off",
     [S_PIPELINE] = "0", [S_PACKET_RUN] = "1",
+};
+
+/* The best picture, on a graphics card that has the memory for it. A title at
+ * high detail samples more textures than the smallest cache holds, so the cache
+ * goes with it. What is not named here (resolution, window, frame rate, sound,
+ * logs) stays as the user has it. */
+static const char *const s_high[S_COUNT] = {
+    [S_API] = "d3d11", [S_AA] = "ssaa2", [S_ANISO] = "16", [S_ATEST] = "screen",
+    [S_TEXCACHE] = "8192", [S_PRECACHE] = "on", [S_PIPELINE] = "1",
 };
 
 /* The title's own settings (recomp_launcher_add_title_setting), listed after
@@ -486,9 +496,21 @@ static int layout_rows(int top, int row_h, int head_h, int all, int *bottom)
     return moved;
 }
 
+static void select_value(Setting *s, const char *value)
+{
+    int k;
+    for (k = 0; k < s->count; ++k)
+        if (!strcmp(s->values[k], value)) {
+            s->sel = k;
+            if (s->combo)
+                SendMessageA(s->combo, CB_SETCURSEL, k, 0);
+            break;
+        }
+}
+
 static void select_low_pc(void)
 {
-    int i, k;
+    int i;
     for (i = 1; i < ALL_COUNT; ++i) {
         Setting *s = setting_at(i);
         const char *value = i < S_COUNT ? s_low_pc[i] : s->low_pc;
@@ -496,17 +518,31 @@ static void select_low_pc(void)
             continue;
         if (!value)
             value = s->values[s->log_off ? s->log_off - 1 : 0];
-        for (k = 0; k < s->count; ++k)
-            if (!strcmp(s->values[k], value)) {
-                s->sel = k;
-                if (s->combo)
-                    SendMessageA(s->combo, CB_SETCURSEL, k, 0);
-                break;
-            }
+        select_value(s, value);
     }
 }
 
-int recomp_launcher_set_title_low_pc(const char *key, const char *value)
+static void select_high(void)
+{
+    int i;
+    for (i = 1; i < ALL_COUNT; ++i) {
+        Setting *s = setting_at(i);
+        const char *value = i < S_COUNT ? s_high[i] : s->high;
+        if (value && !s->hidden)
+            select_value(s, value);
+    }
+}
+
+/* The values of the chosen preset; Custom leaves every setting alone. */
+static void select_preset(int preset)
+{
+    if (preset == 1)
+        select_low_pc();
+    else if (preset == 2)
+        select_high();
+}
+
+static int set_title_preset(const char *key, const char *value, int high)
 {
     int i, k;
     for (i = 0; i < s_tset_n; ++i) {
@@ -515,11 +551,21 @@ int recomp_launcher_set_title_low_pc(const char *key, const char *value)
             continue;
         for (k = 0; k < s->count; ++k)
             if (!strcmp(s->values[k], value)) {
-                s->low_pc = s->values[k];
+                *(high ? &s->high : &s->low_pc) = s->values[k];
                 return 1;
             }
     }
     return 0;
+}
+
+int recomp_launcher_set_title_low_pc(const char *key, const char *value)
+{
+    return set_title_preset(key, value, 0);
+}
+
+int recomp_launcher_set_title_high(const char *key, const char *value)
+{
+    return set_title_preset(key, value, 1);
 }
 
 static int add_title_setting(int page, const char *label, const char *key, const char *env,
@@ -1246,8 +1292,7 @@ static LRESULT CALLBACK launcher_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if ((HWND)lp != setting_at(i)->combo)
                     continue;
                 if (i == S_PRESET) {
-                    if (SendMessageA(s_set[S_PRESET].combo, CB_GETCURSEL, 0, 0) == 1)
-                        select_low_pc();
+                    select_preset((int)SendMessageA(s_set[S_PRESET].combo, CB_GETCURSEL, 0, 0));
                 } else {
                     SendMessageA(s_set[S_PRESET].combo, CB_SETCURSEL, 0, 0);
                 }
@@ -1605,8 +1650,7 @@ int recomp_launcher_run(const char *title)
         FreeLibrary(d3d11);
     else if (!s_set[S_PRESET].hidden && GetFileAttributesA(s_ini) == INVALID_FILE_ATTRIBUTES)
         s_set[S_PRESET].sel = 1;            /* an old PC's first start */
-    if (s_set[S_PRESET].sel == 1)
-        select_low_pc();
+    select_preset(s_set[S_PRESET].sel);
     if (!show(title))
         return 0;
     save();

@@ -69,6 +69,10 @@ int recomp_launcher_hide_backend(const char *value);
  * Returns 0 if the key or value is unavailable. */
 int recomp_launcher_set_title_low_pc(const char *key, const char *value);
 
+/* The same for the High quality preset, which leaves a title setting without
+ * such a value as the user has it. */
+int recomp_launcher_set_title_high(const char *key, const char *value);
+
 /* The same for a diagnosis aid of the title's own (a log, a profile, an A/B
  * switch), listed under "Game" on the Diagnostics page. */
 int recomp_launcher_add_title_diagnostic(const char *label, const char *key, const char *env,

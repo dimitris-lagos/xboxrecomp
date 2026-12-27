@@ -246,6 +246,41 @@ static void hidden_backends(void)
 #endif
 }
 
+/* High quality: the picture's settings with the large texture cache, and
+ * nothing of the window, the pace or the title's settings it has no value for. */
+static void high_quality(void)
+{
+    static const char *const names[] = { "First", "Second" };
+    static const char *const values[] = { "0", "1" };
+    int fps, res;
+
+    CHECK(recomp_launcher_add_title_setting("Detail", "detail", "T_DETAIL", names, values, 2));
+    CHECK(recomp_launcher_add_title_setting("Other", "other", "T_OTHER", names, values, 2));
+    CHECK(recomp_launcher_set_title_high("detail", "1"));
+    CHECK(!recomp_launcher_set_title_high("detail", "2") && !recomp_launcher_set_title_high("none", "1"));
+    fill_backends(1, 1);
+    select_low_pc();
+    choose("other", "1");
+    s_set[S_FPS].sel = 1;
+    fps = s_set[S_FPS].sel;
+    res = s_set[S_RES].sel;
+    CHECK(!strcmp(s_set[S_TEXCACHE].values[s_set[S_TEXCACHE].sel], "2048"));
+    select_preset(0);
+    CHECK(!strcmp(s_set[S_TEXCACHE].values[s_set[S_TEXCACHE].sel], "2048"));
+    select_preset(2);
+    CHECK(!strcmp(s_set[S_API].values[s_set[S_API].sel], "d3d11"));
+    CHECK(!strcmp(s_set[S_TEXCACHE].values[s_set[S_TEXCACHE].sel], "8192"));
+    CHECK(!strcmp(s_set[S_AA].values[s_set[S_AA].sel], "ssaa2"));
+    CHECK(!strcmp(s_set[S_ANISO].values[s_set[S_ANISO].sel], "16"));
+    CHECK(s_set[S_FPS].sel == fps && s_set[S_RES].sel == res);
+    CHECK(setting_at(S_COUNT)->sel == 1 && setting_at(S_COUNT + 1)->sel == 1);
+    select_preset(1);
+    CHECK(!strcmp(s_set[S_TEXCACHE].values[s_set[S_TEXCACHE].sel], "2048"));
+    CHECK(setting_at(S_COUNT)->sel == 0);
+    s_tset_n = 0;
+    memset(s_tset, 0, sizeof s_tset);
+}
+
 int main(void)
 {
     static const char *const names[] = { "First", "Second" };
@@ -255,6 +290,7 @@ int main(void)
     setvbuf(stdout, NULL, _IONBF, 0);
     api_list();
     backend_rows();
+    high_quality();
 
     /* The runtime alone: the effects' engine only with the effects on. */
     choose("audio_dsp", "off");
