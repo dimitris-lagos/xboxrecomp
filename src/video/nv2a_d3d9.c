@@ -53,7 +53,7 @@ typedef struct {
     uint32_t height;
     uint32_t tw, th;                    /* the texture: width, height at the internal resolution */
     uint32_t aax, aay;                  /* the title's anti-aliasing that allows for */
-    uint32_t zeta_format;               /* of depth_stencil */
+    uint32_t zeta_format, zeta_va;      /* of depth_stencil */
     uint64_t last_used;                 /* moves with every draw and clear into it */
     uint32_t drawn_frame;               /* s_frame_no of the last one */
     uint32_t seen_frame;                /* ... or when last sampled or shown */
@@ -61,7 +61,7 @@ typedef struct {
     IDirect3DSurface9 *render_target;   /* level 0 of rt_texture */
     IDirect3DTexture9 *rt_texture;      /* the target as a texture: draws that
                                          * sample this surface read it here */
-    IDirect3DSurface9 *depth_stencil;   /* kept while the title draws without depth */
+    IDirect3DSurface9 *depth_stencil;   /* from s_depths; kept while the title draws without depth */
     IDirect3DSurface9 *depth;           /* depth_stencil, or NULL when the surface in use has none */
 } D3D9TargetEntry;
 
@@ -85,11 +85,42 @@ static uint32_t s_rt_self_samples = 0;  /* ... the one they draw into (untexture
  * stands for the swap's framebuffer (as the D3D11 back end does). */
 static uint32_t s_last_draw_va = 0;
 
+/* Flips since start: the texture cache's "decoded in this frame" stamp
+ * (s_flip_count is reset by the statistics line every 10 s). */
+static uint32_t s_frame_no = 0;
+
 static D3D9TargetEntry s_targets[MAX_TARGETS];
 static uint32_t s_num_targets = 0;
 
-/* Release a target's colour texture, its surface and its depth surface; the
- * slot holds none until a new one is made in it. */
+/* Depth surfaces, by the title's address as in its memory: titles draw into
+ * several colour surfaces with one depth buffer (a scene and the two it is
+ * shown from, the faces of a cube map). At 1280x1024 one of its own for each
+ * target took 12 MB of a 64 MB card, and textures no longer fitted beside them. */
+static struct {
+    uint32_t va, format, w, h;
+    uint32_t used_frame;
+    IDirect3DSurface9 *surface;         /* NULL: a free slot */
+} s_depths[2 * MAX_TARGETS];
+
+/* Release the depth surfaces that go with no target and were not used for
+ * `idle` frames. */
+static void depths_trim(uint32_t idle)
+{
+    uint32_t i, k;
+    for (i = 0; i < 2 * MAX_TARGETS; i++) {
+        if (!s_depths[i].surface || s_frame_no - s_depths[i].used_frame < idle)
+            continue;
+        for (k = 0; k < s_num_targets && s_targets[k].depth_stencil != s_depths[i].surface; k++)
+            ;
+        if (k == s_num_targets) {
+            IDirect3DSurface9_Release(s_depths[i].surface);
+            s_depths[i].surface = NULL;
+        }
+    }
+}
+
+/* Release a target's colour texture and its surface; the slot holds none until
+ * a new one is made in it. Its depth surface goes with depths_trim. */
 static void d3d9_forget_setup(void);
 static void target_release(D3D9TargetEntry *e)
 {
@@ -102,11 +133,7 @@ static void target_release(D3D9TargetEntry *e)
         IDirect3DTexture9_Release(e->rt_texture);
         e->rt_texture = NULL;
     }
-    if (e->depth_stencil) {
-        IDirect3DSurface9_Release(e->depth_stencil);
-        e->depth_stencil = NULL;
-        e->depth = NULL;
-    }
+    e->depth_stencil = e->depth = NULL;
     e->zeta_format = NO_DEPTH_YET;
     e->color_va = NO_TARGET;
 }
@@ -147,9 +174,6 @@ static uint64_t s_access_counter = 0;
 
 /* Statistics */
 static uint32_t s_flip_count = 0;
-/* Flips since start: the texture cache's "decoded in this frame" stamp
- * (s_flip_count is reset by the statistics line every 10 s). */
-static uint32_t s_frame_no = 0;
 static uint32_t s_clear_count = 0;
 static uint32_t s_partial_colour_masks = 0;
 #include "nv2a_d3d9_verts.h"
@@ -732,6 +756,7 @@ static int d3d9_reset(uint32_t w, uint32_t h)
         target_release(&s_targets[i]);
     }
     s_num_targets = 0;
+    depths_trim(0);
 
     d3d9_cubes_release();
     nv2a_d3d9_overlay_release();
@@ -871,6 +896,7 @@ void nv2a_d3d9_shutdown(void)
         target_release(&s_targets[i]);
     }
     s_num_targets = 0;
+    depths_trim(0);
     d3d9_cubes_release();
     nv2a_d3d9_overlay_release();
 
@@ -930,7 +956,7 @@ void nv2a_d3d9_set_window(void *hwnd)
  * back what nobody looks at, and what still does not fit is drawn at the
  * guest's own size. The mesh pool stays whole: the driver of a GeForce4 keeps
  * dynamic buffers in AGP memory, so a smaller pool leaves the targets no more
- * room and costs a race most of its frames in meshes copied again. */
+ * room, and meshes are copied again and again. */
 #define TARGET_IDLE_FRAMES 150          /* longer than CUBE_FACE_FRAMES */
 static int s_want_room;                 /* the driver refused a texture or a draw */
 static uint32_t d3d9_pool_bytes(void);
@@ -940,7 +966,10 @@ static uint32_t d3d9_target_bytes(void)
     uint32_t i, sum = 0;
     for (i = 0; i < s_num_targets; i++)
         if (s_targets[i].rt_texture)
-            sum += s_targets[i].tw * s_targets[i].th * (s_targets[i].depth_stencil ? 8 : 4);
+            sum += s_targets[i].tw * s_targets[i].th * 4;
+    for (i = 0; i < 2 * MAX_TARGETS; i++)
+        if (s_depths[i].surface)
+            sum += s_depths[i].w * s_depths[i].h * 4;
     return sum;
 }
 
@@ -994,7 +1023,7 @@ static void d3d9_unbind_targets(void)
     }
 }
 
-/* Release the targets out of use, between draws. 0: there are none. */
+/* Release the targets and depth surfaces out of use, between draws. 0: there are none. */
 static int d3d9_make_room(void)
 {
     const uint32_t held = d3d9_target_bytes();
@@ -1005,9 +1034,10 @@ static int d3d9_make_room(void)
             target_release(&s_targets[i]);
             n++;
         }
-    if (!n)
+    depths_trim(1);
+    if (d3d9_target_bytes() == held)
         return 0;
-    fprintf(stderr, "  [NV2A-D3D9] frame %u: %u targets out of use released, %u KB\n", s_frame_no, n,
+    fprintf(stderr, "  [NV2A-D3D9] frame %u: %u targets out of use released, %u KB with depth\n", s_frame_no, n,
             (held - d3d9_target_bytes()) >> 10);
     IDirect3DDevice9_EvictManagedResources(s_device);
     return 1;
@@ -1023,10 +1053,9 @@ static int target_to_guest_size(D3D9TargetEntry *e)
     if (e->tw == e->width && e->th == e->height)
         return 0;
     d3d9_unbind_targets();
-    if (e->depth_stencil)
-        IDirect3DSurface9_Release(e->depth_stencil);
     e->depth_stencil = e->depth = NULL;
     e->zeta_format = NO_DEPTH_YET;
+    depths_trim(0);
     n = *e;
     n.guest_size = 1;
     n.rt_texture = NULL;
@@ -1066,45 +1095,64 @@ static int target_shrink_other(const D3D9TargetEntry *keep)
     return 1;
 }
 
-/* The depth surface that goes with target `e` for guest surface `s`. A title
- * draws into one colour surface now with depth and now without; the colour
- * texture stays, and the depth surface is made again only for another format.
- * Making surfaces is dear: on a GeForce4 under Windows XP two targets made
- * again in each frame took half of the frame. */
+/* The depth surface that goes with target `e` for guest surface `s`: the one
+ * all targets of that size share for the title's address and format, made when
+ * there is none. Making surfaces is dear: on a GeForce4 under Windows XP two
+ * targets made again in each frame took half of the frame. So one stays while
+ * the title draws without depth or with another. */
 static void target_depth(D3D9TargetEntry *e, const Nv2aGpuSurface *s)
 {
-    if (s->zeta_va != 0 && e->zeta_format != s->zeta_format) {
+    uint32_t i, slot;
+    if (s->zeta_va != 0 && (e->zeta_format != s->zeta_format || e->zeta_va != s->zeta_va)) {
         D3DFORMAT zfmt = (s->zeta_format == 1) ? D3DFMT_D16 : D3DFMT_D24S8;
-        HRESULT hr;
+        HRESULT hr = D3D_OK;
+        IDirect3DSurface9 *made = NULL;
         d3d9_forget_setup();
-        if (e->depth_stencil) {
-            d3d9_set_target(e->render_target, NULL);
-            IDirect3DSurface9_Release(e->depth_stencil);
-            e->depth_stencil = NULL;
-        }
+        e->depth_stencil = e->depth = NULL;
+        e->zeta_format = NO_DEPTH_YET;
         for (;;) {
-            const uint32_t bytes = e->tw * e->th * 4;
-            hr = d3d9_budget(bytes);
+            for (i = 0, slot = 2 * MAX_TARGETS; i < 2 * MAX_TARGETS; i++)
+                if (!s_depths[i].surface)
+                    slot = i;
+                else if (s_depths[i].va == s->zeta_va && s_depths[i].format == s->zeta_format
+                         && s_depths[i].w == e->tw && s_depths[i].h == e->th)
+                    break;
+            if (i < 2 * MAX_TARGETS)
+                break;
+            if (slot == 2 * MAX_TARGETS) {      /* there are at most MAX_TARGETS in use */
+                depths_trim(0);
+                continue;
+            }
+            hr = d3d9_budget(e->tw * e->th * 4);
             if (SUCCEEDED(hr))
                 hr = IDirect3DDevice9_CreateDepthStencilSurface(s_device, e->tw, e->th, zfmt,
-                                                                D3DMULTISAMPLE_NONE, 0, TRUE,
-                                                                &e->depth_stencil, NULL);
-            if (!d3d9_short("a depth surface", e->tw, e->th, hr))
+                                                                D3DMULTISAMPLE_NONE, 0, TRUE, &made, NULL);
+            if (!d3d9_short("a depth surface", e->tw, e->th, hr)) {
+                i = slot;
+                s_depths[i].va = s->zeta_va;
+                s_depths[i].format = s->zeta_format;
+                s_depths[i].w = e->tw;
+                s_depths[i].h = e->th;
+                s_depths[i].surface = made;
+                s_surfaces_made++;
                 break;
-            e->depth_stencil = NULL;
+            }
             if (!d3d9_is_full(hr) || !(d3d9_make_room() || target_to_guest_size(e) || !e->render_target
                                        || target_shrink_other(e)))
                 break;
             if (!e->render_target)
                 return;
         }
-        s_surfaces_made++;
-        if (FAILED(hr) && !s_depth_warned) {
+        if (SUCCEEDED(hr)) {
+            e->depth_stencil = s_depths[i].surface;
+            s_depths[i].used_frame = s_frame_no;
+        } else if (!s_depth_warned) {
             s_depth_warned = 1;
             fprintf(stderr, "  [NV2A-D3D9] depth surface %ux%u failed (0x%08X): drawing without depth\n",
                     e->tw, e->th, (unsigned int)hr);
         }
         e->zeta_format = s->zeta_format;
+        e->zeta_va = s->zeta_va;
     }
     e->depth = s->zeta_va != 0 ? e->depth_stencil : NULL;
 }
@@ -4365,6 +4413,7 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
     frame_times_flip();
     s_flip_count++;
     s_frame_no++;
+    depths_trim(TARGET_IDLE_FRAMES);
     d3d9_forget_setup();
 
     /* Adopt a window handed from the other thread before touching D3D9. */

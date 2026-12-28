@@ -25,6 +25,7 @@ uint32_t nv2a_gpu_texture_face_stride(const Nv2aGpuTexture *t) { return t->width
 
 static const Nv2aGpuBackend *b;
 static int failures;
+static uint32_t one_depth;              /* the address all surfaces have their depth at; 0: each its own */
 #define CHECK(c) do { if (!(c)) { failures++; printf("FAIL line %d: %s\n", __LINE__, #c); } } while (0)
 
 static Nv2aGpuSurface surface(uint32_t i)
@@ -32,7 +33,7 @@ static Nv2aGpuSurface surface(uint32_t i)
     Nv2aGpuSurface s;
     memset(&s, 0, sizeof s);
     s.color_va = VA(i);
-    s.zeta_va = VA(i) + 0x80000u;
+    s.zeta_va = one_depth ? one_depth : VA(i) + 0x80000u;
     s.zeta_format = 2;
     s.width = 640;
     s.height = 480;
@@ -158,6 +159,17 @@ int main(void)
         CHECK(pixel(i, 10, 10) == 0);
     clear(2, COLOUR(2));                        /* and it can come back */
     CHECK(pixel(2, 10, 10) == COLOUR(2));
+
+    /* Surfaces with one depth buffer share what is in it, as in the console's
+     * memory: what 8 drew in front hides a draw into 9. */
+    _putenv("RECOMP_NV2A_D3D9_BUDGET_MB=0");
+    one_depth = VA(20);
+    clear(8, COLOUR(8));
+    draw(8, 16777215.0f * 0.25f, -1);
+    draw(9, 16777215.0f * 0.4f, -1);
+    CHECK(pixel(9, 200, 200) != 0xFFFFFFFFu);
+    draw(9, 16777215.0f * 0.1f, -1);
+    CHECK(pixel(9, 200, 200) == 0xFFFFFFFFu);
 
     nv2a_d3d9_shutdown();
     printf("%s\n", failures ? "FAIL" : "PASS: a full card loses no draw it could make smaller");
