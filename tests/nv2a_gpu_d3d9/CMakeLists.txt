@@ -42,7 +42,17 @@ target_compile_definitions(nv2a-gpu-d3d9-scenes PRIVATE _CRT_SECURE_NO_WARNINGS
                            SCENES_D3D9)
 target_link_libraries(nv2a-gpu-d3d9-scenes PRIVATE d3d9 user32 gdi32)
 add_test(NAME nv2a-gpu-d3d9-scenes COMMAND nv2a-gpu-d3d9-scenes)
-set_tests_properties(nv2a-gpu-d3d9-scenes PROPERTIES SKIP_RETURN_CODE 77)
+# The same as a GeForce3/4 draws them: combiners as ps_1_1 to ps_1_3.
+add_test(NAME nv2a-gpu-d3d9-scenes-ps1x COMMAND nv2a-gpu-d3d9-scenes)
+set_tests_properties(nv2a-gpu-d3d9-scenes nv2a-gpu-d3d9-scenes-ps1x PROPERTIES SKIP_RETURN_CODE 77)
+set_tests_properties(nv2a-gpu-d3d9-scenes-ps1x PROPERTIES ENVIRONMENT "RECOMP_NV2A_D3D9_PS=11")
+
+# The ps_1_x compiler by itself, no GPU.
+add_executable(nv2a-ps11-test nv2a_ps11_test.c ${S}/video/nv2a_d3d9_ps11.c
+    ${S}/kernel/nv2a_combiner.c)
+target_include_directories(nv2a-ps11-test PRIVATE ${S}/video ${S}/kernel)
+target_compile_definitions(nv2a-ps11-test PRIVATE _CRT_SECURE_NO_WARNINGS)
+add_test(NAME nv2a-ps11 COMMAND nv2a-ps11-test)
 
 # When a texture is read from guest memory again, and DXT as stored.
 add_executable(nv2a-d3d9-texcache-test nv2a_d3d9_texcache_test.c ${RUNTIME})
