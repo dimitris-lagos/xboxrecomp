@@ -9,7 +9,7 @@ if(NOT WIN32)
 endif()
 add_executable(nv2a-gpu-d3d9-test nv2a_gpu_d3d9_test.c
     ../../src/video/frame_times.c ../../src/video/slow_frame.c ../../src/kernel/host_thread_cpu.c ../../src/video/nv2a_d3d9.c ../../src/video/nv2a_d3d9_verts.c ../../src/video/nv2a_d3d9_vs11.c ../../src/video/nv2a_ffp_vsh.c ../../src/video/nv2a_d3d9_ps11.c
-    ../../src/video/nv2a_d3d9_ps2x.c ../../src/video/nv2a_gl_rcfp.c
+    no_overlay.c ../../src/video/nv2a_d3d9_ps2x.c ../../src/video/nv2a_gl_rcfp.c
     ../../src/kernel/nv2a_vsh_interp.c ../../src/kernel/nv2a_combiner.c
     ../../src/kernel/guest_dirty.c)
 target_include_directories(nv2a-gpu-d3d9-test PRIVATE
@@ -33,7 +33,7 @@ set(RUNTIME
     ${S}/platform/recomp_log.c ${S}/video/nv2a_d3d9_verts.c ${S}/video/nv2a_d3d9_vs11.c
     ${S}/video/nv2a_ffp_vsh.c
     ${S}/video/nv2a_d3d9.c ${S}/video/nv2a_d3d9_ps11.c
-    ${S}/video/nv2a_d3d9_ps2x.c ${S}/video/nv2a_gl_rcfp.c)
+    no_overlay.c ${S}/video/nv2a_d3d9_ps2x.c ${S}/video/nv2a_gl_rcfp.c)
 add_executable(nv2a-gpu-d3d9-scenes ../nv2a_gpu_gl/nv2a_gpu_legacy_scenes_test.c ${RUNTIME})
 target_include_directories(nv2a-gpu-d3d9-scenes PRIVATE
     ${S}/kernel ${S} ${S}/video ../nv2a_gpu_d3d11)
@@ -76,3 +76,13 @@ set_tests_properties(nv2a-d3d9-texcache nv2a-d3d9-no-volumes nv2a-d3d9-setup nv2
 add_executable(nv2a-index-pack-test nv2a_index_pack_test.c)
 target_include_directories(nv2a-index-pack-test PRIVATE ${S}/video)
 add_test(NAME nv2a-index-pack COMMAND nv2a-index-pack-test)
+
+# The title's movies over the frame, converted by the card and by the CPU.
+add_executable(nv2a-d3d9-overlay-test nv2a_d3d9_overlay_test.c ${S}/video/nv2a_d3d9_overlay.c)
+target_include_directories(nv2a-d3d9-overlay-test PRIVATE ${S}/kernel ${S} ${S}/video)
+target_compile_definitions(nv2a-d3d9-overlay-test PRIVATE _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN)
+target_link_libraries(nv2a-d3d9-overlay-test PRIVATE d3d9 user32)
+add_test(NAME nv2a-d3d9-overlay COMMAND nv2a-d3d9-overlay-test)
+add_test(NAME nv2a-d3d9-overlay-cpu COMMAND nv2a-d3d9-overlay-test)
+set_tests_properties(nv2a-d3d9-overlay-cpu PROPERTIES ENVIRONMENT "RECOMP_NV2A_D3D9_YUY2=0")
+set_tests_properties(nv2a-d3d9-overlay nv2a-d3d9-overlay-cpu PROPERTIES SKIP_RETURN_CODE 77)

@@ -48,7 +48,7 @@ cpu_read_test(d3d11 READ_D3D11 1 ${S}/video/nv2a_d3d11.c ${S}/video/tex_pack.c
 target_link_libraries(nv2a-cpu-read-d3d11 PRIVATE d3d11 dxgi dxguid d3dcompiler windowscodecs
                       ole32 user32 gdi32)
 cpu_read_test(d3d9 READ_D3D9 1 ${LEGACY} ${S}/video/nv2a_d3d9.c ${S}/video/nv2a_d3d9_ps11.c
-              ${S}/video/nv2a_d3d9_ps2x.c)
+              ${S}/video/nv2a_d3d9_ps2x.c ../nv2a_gpu_d3d9/no_overlay.c)
 target_link_libraries(nv2a-cpu-read-d3d9 PRIVATE d3d9 user32 gdi32)
 cpu_read_test(gl READ_GL 0 ${LEGACY} ${S}/video/nv2a_gl.c ${S}/video/nv2a_gl_nvemu.c)
 target_link_libraries(nv2a-cpu-read-gl PRIVATE opengl32 user32 gdi32)

@@ -19,6 +19,7 @@
 #include <math.h>
 #include "nv2a_index_pack.h"
 #include "nv2a_d3d9.h"
+#include "nv2a_d3d9_overlay.h" /* the title's movies */
 #include "frame_times.h"
 #include "nv2a_combiner.h"   /* nv2a_rc_eval: stage 0 from the title's combiners */
 #include "nv2a_ffp_vsh.h"      /* the fixed-function unit as one of them */
@@ -724,6 +725,7 @@ static int d3d9_reset(uint32_t w, uint32_t h)
     s_num_targets = 0;
 
     d3d9_cubes_release();
+    nv2a_d3d9_overlay_release();
     d3d9_vb_release_all();              /* and the rings */
     if (!s_device) return -1;
 
@@ -861,6 +863,7 @@ void nv2a_d3d9_shutdown(void)
     }
     s_num_targets = 0;
     d3d9_cubes_release();
+    nv2a_d3d9_overlay_release();
 
     if (s_zero_tex) {
         IDirect3DTexture9_Release(s_zero_tex);
@@ -4087,6 +4090,24 @@ static void d3d9_yield_to_card(void)
         Sleep(1);
 }
 
+/* The frame below the overlay for its colour key, at the size of the scanout. */
+static int d3d9_overlay_frame(void *ctx, uint32_t w, uint32_t h, uint32_t *argb)
+{
+    const D3D9TargetEntry *t = (const D3D9TargetEntry *)ctx;
+    uint32_t x, y, *px;
+    int ok;
+
+    if (!t)
+        return 0;
+    px = (uint32_t *)malloc((size_t)t->width * t->height * 4);
+    ok = px && nv2a_d3d9_read_surface(t->color_va, 0, 0, t->width, t->height, px) == 0;
+    for (y = 0; ok && y < h; y++)
+        for (x = 0; x < w; x++)
+            argb[(size_t)y * w + x] = px[(size_t)(y * t->height / h) * t->width + x * t->width / w];
+    free(px);
+    return ok;
+}
+
 static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
 {
     frame_cap_wait();
@@ -4167,7 +4188,8 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
 
     d3d9_scene_end();
     d3d9_probe_wait();
-    if (t && t->render_target && s_device) {
+    const int movie = s_device && nv2a_d3d9_overlay_update(s_device);
+    if (((t && t->render_target) || movie) && s_device) {
         IDirect3DSurface9 *back_buf = NULL;
         HRESULT hr = IDirect3DDevice9_GetBackBuffer(s_device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &back_buf);
         if (SUCCEEDED(hr) && back_buf) {
@@ -4176,19 +4198,23 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
             static int wide = -1;
             int32_t at[4];
             RECT to;
+            /* a movie may play before anything was drawn */
+            const uint32_t w = max((t ? t->width : front->width) / (front->aa_sx ? front->aa_sx : 1), 1u);
+            const uint32_t h = max((t ? t->height : front->height) / (front->aa_sy ? front->aa_sy : 1), 1u);
             if (wide < 0) {
                 const char *e = getenv("RECOMP_WIDESCREEN");
                 wide = e && e[0] == '1';
             }
-            nv2a_d3d9_frame_rect(wide ? 16 : t->width / (front->aa_sx ? front->aa_sx : 1),
-                                 wide ? 9 : t->height / (front->aa_sy ? front->aa_sy : 1),
-                                 s_bb_w, s_bb_h, at);
+            nv2a_d3d9_frame_rect(wide ? 16 : w, wide ? 9 : h, s_bb_w, s_bb_h, at);
             SetRect(&to, at[0], at[1], at[2], at[3]);
-            if (to.left || to.top)
+            if (to.left || to.top || !t)
                 IDirect3DDevice9_ColorFill(s_device, back_buf, NULL, 0xFF000000u);
-            PROBE(PC_COPY, IDirect3DDevice9_StretchRect(s_device, t->render_target, NULL, back_buf, &to,
+            if (t)
+                PROBE(PC_COPY, IDirect3DDevice9_StretchRect(s_device, t->render_target, NULL, back_buf, &to,
                                          t->tw != t->width || t->th != t->height ? D3DTEXF_LINEAR
                                                                                  : D3DTEXF_NONE));
+            if (movie)
+                nv2a_d3d9_overlay_draw(s_device, back_buf, &to, w, h, d3d9_overlay_frame, t);
             IDirect3DSurface9_Release(back_buf);
         }
     }

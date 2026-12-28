@@ -44,7 +44,8 @@ if(WIN32)
                                        launcher_pad_win32.c launcher_import_win32.c
                                        perf_overlay.cpp)
     if(XBOXRECOMP_NV2A_D3D9)
-        target_sources(xbox_video PRIVATE nv2a_d3d9.c nv2a_d3d9_ps11.c nv2a_d3d9_ps2x.c)
+        target_sources(xbox_video PRIVATE nv2a_d3d9.c nv2a_d3d9_ps11.c nv2a_d3d9_ps2x.c
+                                           nv2a_d3d9_overlay.c)
         target_compile_definitions(xbox_video PRIVATE XBOXRECOMP_NV2A_D3D9=1)
         target_link_libraries(xbox_video PUBLIC d3d9)
     endif()
