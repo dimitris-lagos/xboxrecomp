@@ -4223,7 +4223,7 @@ static uint32_t identity_header_gap(const uint8_t *xbe, size_t xbe_size,
  * signature). The NT headers move into a run of zeros of the XBE header
  * (identity_header_gap), and e_lfanew points there before anything of the
  * old ones is overwritten. Tested on Windows XP SP3 and Windows 10 WOW64
- * (workspace probe "split"). */
+ * (a small test program). */
 static BOOL identity_copy_header(const uint8_t *xbe, size_t xbe_size, uint32_t header_size)
 {
     uint8_t *img = (uint8_t *)(uintptr_t)XBOX_BASE_ADDRESS;
