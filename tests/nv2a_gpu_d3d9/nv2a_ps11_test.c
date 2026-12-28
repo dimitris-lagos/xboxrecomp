@@ -353,12 +353,59 @@ static int road(void)
     return 0;
 }
 
+/* A car's paint: a texture with its own colour where its alpha is 1 and white
+ * where the paint shows, t0 v0 - (1 - t0.a) v0 + (1 - t0.a) paint v0, and a
+ * mirror image that can be negative; beside it the shine. Drawn in parts that
+ * each stop at zero it loses the paint and stays white. Every paint shares the
+ * shaders of the first. */
+static int paint(void)
+{
+    static const uint32_t colour[] = { 0xFFB00808u, 0xFF102F89u, 0xFFFF0000u, 0xFFFFFF00u, 0xFFACACA9u,
+                                       0xFF000000u, 0xFFFFFFFFu };
+    uint64_t first = 0;
+    int fail = 0;
+    uint32_t k;
+    for (k = 0; k < sizeof colour / sizeof *colour; k++) {
+        const uint32_t flags = NV2A_PS11_FOG | NV2A_PS11_ALPHA | NV2A_PS11_1_3;
+        Nv2aCombiner rc;
+        float mean = 0, worst = 0;
+        int bad;
+        memset(&rc, 0, sizeof rc);
+        rc.control = 0x11106;
+        rc.stage_program = 0x08421;
+        rc.color_icw[0] = 0xCBDBCB8B; rc.color_ocw[0] = 0x00010B00;     /* 2 (t3 t3.a + t3 (t3 - .5)) */
+        rc.alpha_icw[0] = 0xD4D90000; rc.alpha_ocw[0] = 0x00000040;     /* v0.a t1.a */
+        rc.alpha_icw[1] = 0xD5C90000; rc.alpha_ocw[1] = 0x00000050;     /* v1.a t1.b: the sun, less its shadow */
+        rc.color_icw[2] = 0xD5C4C4CA; rc.color_ocw[2] = 0x00000400;     /* v0 (v1.a + t2) */
+        rc.alpha_icw[2] = 0x5BDA0000; rc.alpha_ocw[2] = 0x000000C0;     /* the shine: (2 t3.a - 1) t2.a */
+        rc.color_icw[3] = 0xC1C40000; rc.color_ocw[3] = 0x000000C0;     /* paint v0 */
+        rc.color_icw[4] = 0xCC38D4CB; rc.color_ocw[4] = 0x00000C00;     /* r0 (1 - t0.a) + v0.a t3 */
+        rc.color_icw[5] = 0xC8C438E4; rc.color_ocw[5] = 0x00000500;     /* t0 v0 - (1 - t0.a) v0 */
+        rc.alpha_icw[5] = 0x1C300000; rc.alpha_ocw[5] = 0x000000C0;
+        rc.factor0[3] = colour[k];
+        rc.final0 = 0x13030E0B; rc.final1 = 0x00001C80;
+        if (!nv2a_ps11_build(&rc, flags, 0x806040, &g) || !nv2a_ps11_compile(&g, &prog)) {
+            printf("FAIL paint %08X: %s\n", colour[k], g.fail ? g.fail : prog.fail);
+            fail = 1;
+            continue;
+        }
+        if (!k) first = g.hash;
+        bad = compare(&rc, flags, 0, 4000, &mean, &worst);
+        if (bad < 0 || bad > 200 || prog.passes > 2 || (k == 1 && g.hash != first)) {
+            printf("FAIL paint %08X: %d of 4000 differ, mean %.2f worst %.0f, %u passes\n", colour[k], bad,
+                   mean, worst, prog.passes);
+            fail = 1;
+        }
+    }
+    return fail;
+}
+
 int main(int argc, char **argv)
 {
     int fail;
     if (argc > 1 && strcmp(argv[1], "-v"))
         return survey(argv[1], argc > 2);
-    fail = road() + random_programs(4000, argc > 1);
+    fail = road() + paint() + random_programs(4000, argc > 1);
     printf("%s\n", fail ? "FAIL" : "PASS");
     return fail;
 }

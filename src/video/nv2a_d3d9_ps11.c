@@ -654,6 +654,8 @@ static int reads_fog(const Graph *g, Arg a, uint8_t *seen)
     return 0;
 }
 
+static void join_paint(Graph *g, Arg *list, uint32_t *n);
+
 static uint64_t mix(uint64_t h, uint32_t v)
 {
     return (h ^ v) * 1099511628211ull;
@@ -712,6 +714,8 @@ int nv2a_ps11_build(const Nv2aCombiner *rc, uint32_t flags, uint32_t fog_color,
     }
     if (g->fail)
         return 0;
+    join_paint(g, g->in, &g->nin);
+    join_paint(g, g->out, &g->nout);
     memset(seen, 0, sizeof seen);
     for (i = 0; i < g->nin; i++)
         if (reads_fog(g, g->in[i], seen)) g->fail = "the fog register in the stages";
@@ -826,6 +830,73 @@ static int flatten(const Graph *g, const uint8_t *uses, Arg a, Product *t, uint3
             return flatten(g, uses, x->a[0], t, n, fogged, lrp, 0);
     }
     return put_product(g, t, n, a, NOTHING, 1, fogged);
+}
+
+/* z * y - x * y + x * (c * y) as (z + x * (c - 1)) * y: a texture z whose own
+ * colour shows outside the mask x and is painted c under it, all lit by y. As
+ * three products they fit no shader together with what else a car's paint has;
+ * drawn in parts, -y and the paint end below zero, and the next part adds the
+ * texture alone: white cars. Made when the graph is, since c - 1 is a constant
+ * of its own, which each paint has to have its value for. */
+static void join_paint(Graph *g, Arg *list, uint32_t *n)
+{
+    uint8_t uses[NV2A_PS11_NODES];
+    Arg root[9];
+    Product t[MAX_TERMS];
+    uint32_t i, j, k, m, nroot = 0, nt = 0;
+
+    if (g->n + MAX_TERMS + 3 > NV2A_PS11_NODES)
+        return;
+    for (i = 0; i < g->nin; i++) root[nroot++] = g->in[i];
+    for (i = 0; i < g->nout; i++) root[nroot++] = g->out[i];
+    root[nroot++] = g->alpha;
+    count_uses(g, root, nroot, uses);
+    for (i = 0; i < *n; i++)
+        if (!flatten(g, uses, list[i], t, &nt, 0, 0, 0))
+            return;
+    for (j = 0; j < nt; j++)                    /* x * -y */
+        for (m = 0; m < 2 && t[j].n == 2; m++) {
+            const Arg x = m ? t[j].b : t[j].a, ny = m ? t[j].a : t[j].b;
+            Arg y = ny, c = NOTHING, z = NOTHING, acc;
+            uint32_t paint = MAX_TERMS, own = MAX_TERMS;
+            if (ny.mod != MOD_NEG || ny.blue)
+                continue;
+            y.mod = MOD_NONE;
+            for (i = 0; i < nt; i++)
+                for (k = 0; k < 2 && i != j && t[i].n == 2; k++) {
+                    const Arg p = k ? t[i].b : t[i].a, q = k ? t[i].a : t[i].b;
+                    const Node *o = &g->node[q.node];
+                    if (same(p, y)) {
+                        own = i;
+                        z = q;
+                    } else if (same(p, x) && q.mod == MOD_NONE && !q.blue && o->kind == K_OP
+                               && o->op == OP_MUL && !o->shift) {
+                        const int at = is_const(g, o->a[0]) ? 0 : 1;
+                        if (is_const(g, o->a[at]) && !g->node[o->a[at].node].neg
+                            && same(o->a[!at], y)) {
+                            paint = i;
+                            c = o->a[at];
+                        }
+                    }
+                }
+            if (paint == MAX_TERMS || own == MAX_TERMS)
+                continue;
+            {
+                const Node *v = &g->node[c.node];
+                c = constant(g, v->v[0] - 1.0f, v->v[1] - 1.0f, v->v[2] - 1.0f, v->scalar);
+            }
+            acc = op(g, OP_MAD, 0, 0, 0, 3, x, c, z);
+            acc = op(g, OP_MUL, 0, 0, 0, 2, acc, y, NOTHING);
+            for (i = 0; i < nt; i++) {
+                if (i == j || i == paint || i == own)
+                    continue;
+                acc = t[i].n == 2 ? op(g, OP_MAD, 0, 0, 0, 3, t[i].a, t[i].b, acc)
+                                  : op(g, OP_ADD, 0, 0, 0, 2, acc, t[i].a, NOTHING);
+            }
+            list[0] = acc;
+            *n = 1;
+            return;
+        }
 }
 
 /* The sum of the products in `set`, as a chain of multiply-adds with the
