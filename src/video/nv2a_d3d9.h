@@ -55,5 +55,9 @@ void nv2a_d3d9_set_volumes_enabled(int on);
  * many of those were not the texture's first read in their frame. */
 void nv2a_d3d9_texture_reads(uint32_t reads[3]);
 
+/* So far: draws that found the last one's setup standing, those of them with its
+ * constants too, others that kept its render state, stages that kept their texture. */
+void nv2a_d3d9_kept(uint32_t out[4]);
+
 #endif
 #endif

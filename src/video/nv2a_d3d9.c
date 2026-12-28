@@ -85,8 +85,10 @@ static D3D9TargetEntry s_targets[MAX_TARGETS];
 static uint32_t s_num_targets = 0;
 
 /* Release a target's colour texture, its surface and its depth surface. */
+static void d3d9_forget_setup(void);
 static void target_release(D3D9TargetEntry *e)
 {
+    d3d9_forget_setup();
     if (e->render_target) {
         IDirect3DSurface9_Release(e->render_target);
         e->render_target = NULL;
@@ -122,6 +124,7 @@ static HRESULT target_create_color(IDirect3DDevice9 *dev, D3D9TargetEntry *e,
         e->rt_texture = NULL;
         return hr;
     }
+    d3d9_forget_setup();                /* a texture read from memory may be this target now */
     hr = IDirect3DTexture9_GetSurfaceLevel(e->rt_texture, 0, &e->render_target);
     if (FAILED(hr)) {
         IDirect3DTexture9_Release(e->rt_texture);
@@ -334,11 +337,52 @@ static struct {
 } s_bound;
 static int s_resend = -1;
 
+/* ---- What the last draw set up, for a next one that would set up the same --
+ * Most draws of a race change the object's constants and geometry alone: the
+ * registers are the same (Nv2aGpuDraw.regs_gen), so target, state, textures
+ * and combiners stand as they are. Whoever changes any of these without a
+ * draw calls d3d9_forget_setup().
+ * RECOMP_NV2A_D3D9_REUSE=0: every draw sets up everything (comparison). */
+typedef struct {
+    Nv2aGpuTexture tx;
+    const D3D9TargetEntry *t;
+    IDirect3DBaseTexture9 *tex;
+    uint32_t epoch, frame;
+    uint8_t ok, kind;
+} D3D9StageSetup;
+static struct {
+    uint32_t regs_gen;                  /* 0: nothing to reuse */
+    uint32_t epoch, frame, mode, combiners;
+    Nv2aGpuSurface surf;
+    const D3D9TargetEntry *t;
+    IDirect3DSurface9 *depth;
+    const void *ps1;                    /* D3D9Ps1State; NULL: ps_2_x */
+    float tex_scale[4], ps1_scale[4][4], fog_mad[4];
+    const void *vs;                     /* the constants held are this program's ... */
+    uint32_t constants_gen, constants_ok;   /* ... and these */
+} s_setup;
+static struct {                         /* d3d9_apply_state's last call */
+    Nv2aRenderState rs;
+    int ok, has_depth, drawn;
+    float zmax, slope, wnear;
+} s_state_in;
+static D3D9StageSetup s_stage_in[NV2A_GPU_STAGES];
+static uint32_t s_kept[4], s_kept_told[4];      /* draws: the setup, its constants too; else the state; stages */
+
+static void d3d9_forget_setup(void)
+{
+    s_setup.regs_gen = 0;
+    s_setup.vs = NULL;
+    s_state_in.ok = 0;
+    s_stage_in[0].ok = s_stage_in[1].ok = s_stage_in[2].ok = s_stage_in[3].ok = 0;
+}
+
 static void nv2a_d3d9_set_render_state(D3DRENDERSTATETYPE type, DWORD value);
 
 static void d3d9_forget_bound(void)
 {
     memset(&s_bound, 0, sizeof s_bound);
+    d3d9_forget_setup();
 }
 
 static int d3d9_same(int same)
@@ -512,6 +556,23 @@ static int d3d9_probe_on(void)
         s_probe = e ? atoi(e) : 0;
     }
     return s_probe;
+}
+
+/* May a draw build on what the last one set up? */
+static int d3d9_reuse(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_NV2A_D3D9_REUSE");
+        on = !(e && e[0] == '0');
+    }
+    return on && d3d9_same(1) && s_probe_mode <= PM_WAIT;
+}
+
+/* What names the draw's registers; 0 when nothing does. */
+static uint32_t d3d9_regs_key(const Nv2aGpuDraw *d)
+{
+    return d->regs_gen ? d->regs_gen : d->state_gen;
 }
 
 #define PROBE(k, call) do { \
@@ -848,6 +909,7 @@ static void target_depth(D3D9TargetEntry *e, const Nv2aGpuSurface *s)
     if (s->zeta_va != 0 && e->zeta_format != s->zeta_format) {
         D3DFORMAT zfmt = (s->zeta_format == 1) ? D3DFMT_D16 : D3DFMT_D24S8;
         HRESULT hr;
+        d3d9_forget_setup();
         if (e->depth_stencil) {
             d3d9_set_target(e->render_target, NULL);
             IDirect3DSurface9_Release(e->depth_stencil);
@@ -1260,6 +1322,7 @@ static uint32_t s_cube_up_size;
 static void d3d9_cubes_release(void)
 {
     uint32_t i;
+    d3d9_forget_setup();
     for (i = 0; i < MAX_CUBES; i++)
         if (s_cubes[i].tex)
             IDirect3DCubeTexture9_Release(s_cubes[i].tex);
@@ -1409,6 +1472,7 @@ static void nv2a_d3d9_clear_internal(const Nv2aGpuSurface *s, const Nv2aRenderSt
     D3D9TargetEntry *t = nv2a_d3d9_get_or_create_target(s);
     if (!t || !t->render_target) return;
 
+    s_setup.regs_gen = 0;                   /* target and scissor only */
     d3d9_set_target(t->render_target, t->depth);
     d3d9_set_scissor(NULL);
 
@@ -1588,7 +1652,7 @@ static float d3d9_wdepth_near(const Nv2aRenderState *rs, int has_depth, float zm
 
 /* `slope`: how much less depth changes from one pixel to the next at the
  * internal resolution than at the guest's. */
-static int d3d9_apply_state(const Nv2aRenderState *rs, int has_depth, float zmax, float slope, float wnear)
+static int d3d9_apply_state_now(const Nv2aRenderState *rs, int has_depth, float zmax, float slope, float wnear)
 {
     /* ---- Cull mode -------------------------------------------------------- */
     static int s_cull_on = -1;
@@ -1691,6 +1755,30 @@ static int d3d9_apply_state(const Nv2aRenderState *rs, int has_depth, float zmax
     /* Return 1 when the draw should be skipped (FRONT_AND_BACK cull with env
      * switch on). */
     return !(rs && rs->cull_enable && rs->cull_face == 0x408);
+}
+
+/* The same, unless it was called with the same last and nothing came between:
+ * a new texture or combiner constant leaves the render state alone. */
+static int d3d9_apply_state(const Nv2aRenderState *rs, int has_depth, float zmax, float slope, float wnear)
+{
+    if (!rs || !d3d9_reuse()) {
+        s_state_in.ok = 0;
+        return d3d9_apply_state_now(rs, has_depth, zmax, slope, wnear);
+    }
+    if (s_state_in.ok && s_state_in.has_depth == has_depth && s_state_in.zmax == zmax
+        && s_state_in.slope == slope && s_state_in.wnear == wnear
+        && !memcmp(&s_state_in.rs, rs, sizeof *rs)) {
+        s_kept[2]++;
+        return s_state_in.drawn;
+    }
+    s_state_in.drawn = d3d9_apply_state_now(rs, has_depth, zmax, slope, wnear);
+    s_state_in.rs = *rs;
+    s_state_in.has_depth = has_depth;
+    s_state_in.zmax = zmax;
+    s_state_in.slope = slope;
+    s_state_in.wnear = wnear;
+    s_state_in.ok = 1;
+    return s_state_in.drawn;
 }
 
 /* Stage 0's colour and alpha operations, from the title's register combiners
@@ -1833,7 +1921,8 @@ typedef struct {
 } D3D9VsEntry;
 
 static uint32_t s_vs_last_flags;
-static uint32_t s_vs_last_gen;          /* d3d9_vs_get's last draw (0: none) */
+static uint32_t s_vs_last_regs;         /* d3d9_vs_get's last draw (0: none) */
+static uint32_t s_vs_last_gen, s_vs_last_start;     /* its program */
 static D3D9VsEntry *s_vs_last;
 
 #define VS_CACHE 256
@@ -1846,7 +1935,8 @@ static uint32_t s_vs_made, s_vs_refused, s_vs_draws, s_vs_cpu_draws;
 void nv2a_d3d9_set_vs_enabled(int on)
 {
     s_vs_on = on;
-    s_vs_last_gen = 0;                  /* the remembered program may differ now */
+    s_vs_last_regs = 0;                 /* the remembered program may differ now */
+    d3d9_forget_setup();
 }
 
 static float s_draw_wnear;                  /* d3d9_wdepth_near() of the draw in hand */
@@ -1918,6 +2008,8 @@ static D3D9VsEntry *d3d9_vs_lookup(const Nv2aGpuDraw *d)
 #undef VS_IS
     *at = (uint8_t)victim;
     e = &s_vs[victim];
+    if (s_setup.vs == e)
+        s_setup.vs = NULL;                      /* another program's place from now on */
     if (e->vs)
         IDirect3DVertexShader9_Release(e->vs);
     memset(e, 0, sizeof *e);
@@ -1999,19 +2091,24 @@ static D3D9VsEntry *d3d9_vs_lookup(const Nv2aGpuDraw *d)
     return e;
 }
 
-/* Fast path: when no state method changed since the previous draw, reuse
- * the previously looked-up entry (including NULL). state_gen == 0 means
- * unknown, so always fall through to the slow path. The remembered entry is
- * the newest lookup's, so a cache slot it names is never replaced behind it;
- * emptying the cache or switching shaders on/off forgets it (s_vs_last_gen 0). */
+/* Fast path: with the registers and the program of the previous draw, reuse
+ * the previously looked-up entry (including NULL); new constants, which most
+ * draws have, make no other program. A generation of 0 means unknown, so
+ * always fall through to the slow path. The remembered entry is the newest
+ * lookup's, so a cache slot it names is never replaced behind it; emptying
+ * the cache or switching shaders on/off forgets it (s_vs_last_regs 0). */
 static D3D9VsEntry *d3d9_vs_get(const Nv2aGpuDraw *d)
 {
-    if (d->state_gen && d->state_gen == s_vs_last_gen
+    const uint32_t regs = d->xf.program_gen ? d3d9_regs_key(d) : d->state_gen;
+    if (regs && regs == s_vs_last_regs && d->xf.program_gen == s_vs_last_gen
+        && d->xf.program_start == s_vs_last_start
         && s_vs_last_flags == (uint32_t)(s_draw_wnear > 0.0f))        /* the target's too */
         return s_vs_last;
     s_vs_last = d3d9_vs_lookup(d);
     s_vs_last_flags = s_draw_wnear > 0.0f;
-    s_vs_last_gen = d->state_gen;
+    s_vs_last_regs = regs;
+    s_vs_last_gen = d->xf.program_gen;
+    s_vs_last_start = d->xf.program_start;
     return s_vs_last;
 }
 
@@ -2121,8 +2218,9 @@ static IDirect3DVertexDeclaration9 *d3d9_decl_get(uint64_t format)
 static void d3d9_vs_release_all(void)
 {
     uint32_t i;
-    s_vs_last_gen = 0;
+    s_vs_last_regs = 0;
     s_vs_last = NULL;
+    d3d9_forget_setup();
     for (i = 0; i < VS_CACHE; i++) {
         if (s_vs[i].vs)
             IDirect3DVertexShader9_Release(s_vs[i].vs);
@@ -2219,6 +2317,7 @@ typedef struct {
     const void *data[16];
     size_t bytes[16];
     uint64_t sig[16];
+    uint32_t epoch;                     /* guest_dirty_epoch when last found unwritten */
     uint64_t last_use;
 } D3D9VbEntry;
 
@@ -2261,6 +2360,7 @@ static D3DPOOL d3d9_index_pool(void)
 /* The dynamic rings live in D3DPOOL_DEFAULT: released before a reset. */
 static void d3d9_rings_release(void)
 {
+    d3d9_forget_setup();
     if (s_device) {                             /* they stay bound from draw to draw */
         d3d9_set_stream(NULL, 0, 0);
         d3d9_set_indices(NULL);
@@ -2499,20 +2599,23 @@ static int ring_ib_put(const void *src, uint32_t count, int wide, uint32_t first
 static int d3d9_vertices(const Nv2aGpuDraw *d, uint32_t inputs, uint64_t format, IDirect3DVertexBuffer9 **vb,
                          uint32_t *base, uint32_t *stride)
 {
-    uint64_t key = 1469598103934665603ull;
+    uint32_t h1 = 2166136261u, h2 = 0x9E3779B9u;    /* 32 bits each: a 64-bit product is a call on x86 */
     uint32_t a, probe, slot = VB_CACHE, oldest_slot = 0, nwatch = 0, bytes;
-    uint64_t oldest = ~0ull;
+    uint64_t oldest = ~0ull, key;
+    const uint32_t epoch = guest_dirty_epoch();     /* before the ranges are looked at */
     int watchable = 1;
     const uint8_t *packed;
     D3D9VbEntry *e = NULL;
 
-#define KEY(v) (key = (key ^ (uint64_t)(v)) * 1099511628211ull)
-    KEY(inputs); KEY(format); KEY(d->vertex_count);
+#define KEY(v) do { const uint32_t v_ = (uint32_t)(v); \
+        h1 = (h1 ^ v_) * 16777619u; h2 = ((h2 << 7 | h2 >> 25) + v_) * 2246822519u; } while (0)
+    KEY(inputs); KEY(format); KEY(format >> 32); KEY(d->vertex_count);
     for (a = 0; a < 16; a++) {
         const Nv2aGpuAttr *at = &d->attr[a];
         if (!(inputs & (1u << a)))
             continue;
-        KEY((uintptr_t)at->data); KEY(at->type); KEY(at->size); KEY(at->stride);
+        KEY((uintptr_t)at->data); KEY((uint64_t)(uintptr_t)at->data >> 32);
+        KEY(at->type | at->size << 8 | at->stride << 16);
         if (!at->data) {
             uint32_t c[4];
             memcpy(c, at->current, 16);
@@ -2522,16 +2625,19 @@ static int d3d9_vertices(const Nv2aGpuDraw *d, uint32_t inputs, uint64_t format,
         }
     }
 #undef KEY
+    h1 ^= h1 >> 15;                             /* the slot is taken from the low bits */
+    key = (uint64_t)h2 << 32 | h1;
     if (watchable) {
         for (probe = 0; probe < VB_PROBE; probe++) {
             uint32_t i = (uint32_t)(key + probe) & (VB_CACHE - 1);
             e = &s_vbc[i];
             if (d3d9_vb_holds(e) && e->key == key && e->nverts == d->vertex_count && e->inputs == inputs) {
-                uint32_t w;
-                for (w = 0; w < e->nwatch; w++)
+                uint32_t w = e->epoch == epoch ? e->nwatch : 0;
+                for (; w < e->nwatch; w++)
                     if (guest_dirty_changed(e->data[w], e->bytes[w], e->sig[w]))
                         break;
                 if (w == e->nwatch) {
+                    e->epoch = epoch;
                     e->last_use = ++s_vb_clock;
                     s_vb_hits++;
                     *vb = e->vb;
@@ -2589,6 +2695,7 @@ static int d3d9_vertices(const Nv2aGpuDraw *d, uint32_t inputs, uint64_t format,
         e->stride = *stride;
         e->inputs = inputs;
         e->nwatch = nwatch;
+        e->epoch = epoch;
         e->last_use = ++s_vb_clock;
         s_vb_uploads++;
         s_vb_upload_bytes += bytes;
@@ -2720,6 +2827,7 @@ static uint32_t s_ps2_made, s_ps2_refused, s_ps2_draws;
 static void d3d9_ps2x_release_all(void)
 {
     uint32_t i;
+    d3d9_forget_setup();
     s_ps2_last_gen = 0;
     s_ps2_last = NULL;
     for (i = 0; i < PS2_CACHE; i++) {
@@ -2914,6 +3022,7 @@ static uint32_t s_ps_made, s_ps_refused, s_ps_draws, s_ps_passes, s_ps_ffp_draws
 static void d3d9_ps1x_forget(void)
 {
     uint32_t i, k;
+    d3d9_forget_setup();
     s_ps1_last_gen = 0;
     s_ps1_last = NULL;
     for (i = 0; i < s_ps1_progs; i++)
@@ -3073,10 +3182,11 @@ static D3D9Ps1State *d3d9_ps1x_lookup(const Nv2aGpuDraw *d, uint32_t flags, uint
 /* The same fast path for the pixel shader (see d3d9_vs_get). */
 static D3D9Ps1State *d3d9_ps1x_get(const Nv2aGpuDraw *d)
 {
-    if (d->state_gen && d->state_gen == s_ps1_last_gen)
+    const uint32_t regs = d3d9_regs_key(d);
+    if (regs && regs == s_ps1_last_gen)
         return s_ps1_last;
     s_ps1_last = d3d9_ps1x_lookup(d, d3d9_ps1x_flags(d), d->regs ? d->regs[0x02A8 / 4] : 0u);
-    s_ps1_last_gen = d->state_gen;
+    s_ps1_last_gen = regs;
     return s_ps1_last;
 }
 
@@ -3151,6 +3261,7 @@ static void d3d9_ps1x_pass(const D3D9Ps1State *e, uint32_t k, const Nv2aGpuDraw 
     s_ps_passes++;
     if (!k)
         return;
+    s_state_in.ok = 0;                          /* the next draw's state again */
     if (rs && rs->depth_test_enable && rs->depth_write)
         nv2a_d3d9_set_render_state(D3DRS_ZFUNC, D3DCMP_EQUAL);
     nv2a_d3d9_set_render_state(D3DRS_ZWRITEENABLE, FALSE);
@@ -3201,7 +3312,16 @@ static const D3D9TargetEntry *d3d9_bind_stage(const Nv2aGpuDraw *d, uint32_t i,
     const D3D9TargetEntry *src = NULL;
     const Nv2aGpuTexture *tx = &d->tex[i];
     IDirect3DBaseTexture9 *tex = NULL;
+    D3D9StageSetup *was = &s_stage_in[i];
+    const uint32_t epoch = guest_dirty_epoch();     /* before the texture is looked at */
     uint32_t k, mag, min;
+    if (was->ok && was->epoch == epoch && was->frame == s_frame_no && was->t == t
+        && s_bound.tex_ok[i] && s_bound.tex[i] == was->tex && !memcmp(&was->tx, tx, sizeof *tx)) {
+        *kind = was->kind;
+        s_kept[3]++;
+        return NULL;
+    }
+    was->ok = 0;
     if (tx->valid && tx->enabled && tx->color >= 0x2A && tx->color <= 0x31) {
         /* before the targets: the shadow pass's colour target can share the
          * depth buffer's address */
@@ -3259,6 +3379,17 @@ static const D3D9TargetEntry *d3d9_bind_stage(const Nv2aGpuDraw *d, uint32_t i,
                                      (min == 2 || min == 4 || min == 6) ? D3DTEXF_LINEAR
                                                                         : D3DTEXF_POINT);
     d3d9_set_sampler(i, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+    /* A picture from memory stays the same while nothing is written (epoch)
+     * and no target is made; what comes from a target is looked at again. */
+    if (!src && !tx->cube && d3d9_reuse()) {
+        was->tx = *tx;
+        was->t = t;
+        was->tex = tex;
+        was->epoch = epoch;
+        was->frame = s_frame_no;
+        was->kind = *kind;
+        was->ok = 1;
+    }
     return src;
 }
 
@@ -3323,6 +3454,11 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     float tex_scale[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
     float ps1_scale[4][4] = { { 1, 1, 1, 1 }, { 1, 1, 1, 1 }, { 1, 1, 1, 1 }, { 1, 1, 1, 1 } };
     float fog_mad[4] = { 0.0f, 1.0f, 0.0f, 0.0f };     /* oFog * x + y */
+    const uint32_t epoch = guest_dirty_epoch(), mode = d->xf.mode;  /* before the textures are looked at */
+    const int reuse = d->regs_gen && combiners && d3d9_reuse();
+    int same = reuse && s_setup.regs_gen == d->regs_gen && s_setup.epoch == epoch
+               && s_setup.frame == s_frame_no && s_setup.t == t && s_setup.depth == t->depth
+               && s_setup.mode == mode && !memcmp(&s_setup.surf, s, sizeof *s);
     memset(&st, 0, sizeof st);
     s_draw_wnear = d3d9_wdepth_near(d->state, t->depth != NULL, zmax);
     if (d->xf.mode == NV2A_GPU_XF_PROGRAM && d->xf.program)
@@ -3353,11 +3489,30 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     s_bad_attr += st.bad_attr;
 
     if (n == 0) return;
+    same &= vs != NULL;
+    if (!same)
+        s_setup.regs_gen = 0;                   /* until this one is through */
 
     /* Track w-buffer and depth-clamp draws for statistics. */
     if (d->state && d->state->z_perspective) s_wbuffer_draws++;
     if (d->state && d->state->depth_clip == 0) s_depth_clamp_draws++;
 
+    if (same) {
+        ps1 = (const D3D9Ps1State *)s_setup.ps1;
+        memcpy(tex_scale, s_setup.tex_scale, sizeof tex_scale);
+        memcpy(ps1_scale, s_setup.ps1_scale, sizeof ps1_scale);
+        memcpy(fog_mad, s_setup.fog_mad, sizeof fog_mad);
+        s_kept[0]++;
+        if (ps1)
+            s_ps_draws++;
+        else
+            s_ps2_draws++;
+        if (!s_state_in.ok)                     /* a second pass had its own */
+            d3d9_apply_state(d->state, t->depth != NULL, zmax,
+                             max((float)t->tw / (float)t->width, (float)t->th / (float)t->height),
+                             s_draw_wnear);
+        goto shaded;
+    }
     PROBE(PC_TARGET, d3d9_set_target(t->render_target, t->depth));
     /* The surface and window clips: a title draws a small view (a track map,
      * a mirror) whose geometry reaches past it. */
@@ -3390,23 +3545,23 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
         /* everything in the pixel shader, the fog too: our program for the
          * fixed-function unit leaves the factor in oFog, the title's the
          * distance */
-        uint32_t mode = 0;
+        uint32_t fog_mode = 0;
         if (d->regs && d->regs[0x02A4 / 4])         /* SET_FOG_ENABLE, _MODE */
-            mode = d == &ffp ? NV2A_PS2X_FOG_FACTOR
-                             : (d->regs[0x029C / 4] & 0xFFFF) | NV2A_RCFP_FOG_ON;
-        if (d3d9_ps2x_begin(d, d->combiner, t, 1, mode, tex_scale)) {
+            fog_mode = d == &ffp ? NV2A_PS2X_FOG_FACTOR
+                                 : (d->regs[0x029C / 4] & 0xFFFF) | NV2A_RCFP_FOG_ON;
+        if (d3d9_ps2x_begin(d, d->combiner, t, 1, fog_mode, tex_scale)) {
             nv2a_d3d9_set_render_state(D3DRS_FOGENABLE, FALSE);
-            goto shaded;
+            goto set_up;
         }
     }
     if (d->regs && d->regs[0x02A4 / 4]) {               /* SET_FOG_ENABLE */
         /* what the vertex program leaves in oFog: the factor (ours for the
          * fixed-function unit) or the distance (the title's) */
-        uint32_t mode = d->regs[0x029C / 4];
+        uint32_t fog_mode = d->regs[0x029C / 4];
         if (d == &ffp) {
             fog_mad[0] = 1.0f;
             fog_mad[1] = 0.0f;
-        } else if (mode == 0x2601) {
+        } else if (fog_mode == 0x2601) {
             memcpy(&fog_mad[1], &d->regs[0x09C0 / 4], 4);   /* SET_FOG_PARAMS */
             memcpy(&fog_mad[0], &d->regs[0x09C4 / 4], 4);
             fog_mad[1] -= 1.0f;
@@ -3429,7 +3584,7 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
             if (ps1->fog_inverse)
                 buf[i].specular ^= 0xFF000000u;
         }
-        goto shaded;
+        goto set_up;
     }
     d3d9_project(0, 0);
     comb = d3d9_fog_split(d, &fog);
@@ -3489,6 +3644,7 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
                 buf[i].v *= inv_h;
             }
         }
+        s_stage_in[0].ok = 0;                   /* its own sampler states */
         d3d9_set_texture(0, (IDirect3DBaseTexture9 *)tex0);
         d3d9_stage0_ops(d, comb, 1);
         d3d9_set_stage(0, D3DTSS_TEXCOORDINDEX, 0);
@@ -3541,6 +3697,25 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
         }
     }
 
+    goto shaded;
+
+set_up:
+    /* the whole draw in shaders: the next one may build on it */
+    if (reuse && vs) {
+        s_setup.regs_gen = d->regs_gen;
+        s_setup.epoch = epoch;
+        s_setup.frame = s_frame_no;
+        s_setup.mode = mode;
+        s_setup.surf = *s;
+        s_setup.t = t;
+        s_setup.depth = t->depth;
+        s_setup.ps1 = ps1;
+        memcpy(s_setup.tex_scale, tex_scale, sizeof tex_scale);
+        memcpy(s_setup.ps1_scale, ps1_scale, sizeof ps1_scale);
+        memcpy(s_setup.fog_mad, fog_mad, sizeof fog_mad);
+        s_setup.vs = NULL;
+    }
+
 shaded:
     /* RECOMP_NV2A_D3D9_TRACE=<n>: the first n draws into the swap's
      * framebuffer surfaces after the first flip that names one, with their
@@ -3576,9 +3751,19 @@ shaded:
         static float cb[96][4];
         const uint64_t format = d3d9_vertex_format(d, vs->info.inputs);
         IDirect3DVertexDeclaration9 *decl = d3d9_decl_get(format);
-        uint32_t i, nconst;
-        if (!decl)
+        uint32_t i, nconst = 0;
+        /* the last draw's program and constants, and all that goes with them */
+        const int held = same && s_setup.vs == vs && s_setup.constants_ok && d->xf.constants_gen_ok
+                         && s_setup.constants_gen == d->xf.constants_gen;
+        if (!decl) {
+            s_setup.regs_gen = 0;               /* its shader is not set yet */
             return;
+        }
+        if (held) {
+            s_kept[1]++;
+            goto constants_known;
+        }
+        s_setup.vs = NULL;
         for (i = 0; i < vs->info.cmap_n; i++)
             memcpy(cb[i], d->xf.constants[vs->info.cmap[i]], 16);
         cb[vs->info.c_conv][0] = 2.0f * sx / (float)t->width;
@@ -3605,6 +3790,7 @@ shaded:
                 if (vs->flags & NV2A_VS11_SCALE(i))
                     memcpy(cb[nconst++], ps1_scale[i], 16);
         }
+constants_known:
         {
             IDirect3DVertexBuffer9 *vb = NULL;
             uint32_t base = 0, istart = 0;
@@ -3613,8 +3799,10 @@ shaded:
             if (have)
                 PROBE(PC_IB, have = ring_ib_put(idx16 ? (const void *)idx16 : (const void *)idx32, n,
                                                 idx16 == NULL, idx_less, &istart));
-            if (!have)
+            if (!have) {
+                s_setup.regs_gen = 0;
                 return;
+            }
             if (s_probe == 1) {
                 s_probe_verts += d->vertex_count;
                 s_probe_idx += n;
@@ -3629,7 +3817,7 @@ shaded:
             }
             d3d9_set_decl(decl);
             d3d9_set_vs(vs->vs);
-            if (s_probe_mode != PM_CONST_KEPT || !s_vs_sent) {
+            if (!held && (s_probe_mode != PM_CONST_KEPT || !s_vs_sent)) {
                 uint32_t lo, hi = 0;
                 while ((hi = d3d9_const_run((const float (*)[4])cb, (const float (*)[4])s_vs_c, s_vs_sent, hi,
                                             nconst, &lo)) != 0) {
@@ -3637,12 +3825,17 @@ shaded:
                     memcpy(s_vs_c[lo], cb[lo], 16 * (hi - lo));
                 }
                 if (nconst > s_vs_sent) s_vs_sent = nconst;
+                s_setup.vs = vs;
+                s_setup.constants_gen = d->xf.constants_gen;
+                s_setup.constants_ok = d->xf.constants_gen_ok;
             }
             d3d9_set_stream(vb, 0, vstride);
             d3d9_set_indices(idx16 ? s_ring_ib16 : s_ring_ib32);
             d3d9_scene_begin();
             for (i = 0; i < (ps1 ? ps1->prog->prog.passes : 1u); i++) {
-                if (ps1)
+                if (ps1 && same && ps1->prog->prog.passes == 1)
+                    s_ps_passes++;              /* the shader and its fog stand */
+                else if (ps1)
                     PROBE(PC_PS, d3d9_ps1x_pass(ps1, i, d));
                 PROBE(PC_DRAW, IDirect3DDevice9_DrawIndexedPrimitive(s_device, prim, (INT)base, 0,
                                                                     d->vertex_count, istart, prims));
@@ -3837,6 +4030,7 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
     frame_times_flip();
     s_flip_count++;
     s_frame_no++;
+    d3d9_forget_setup();
 
     /* Adopt a window handed from the other thread before touching D3D9. */
     if (s_window_req && s_window_req != s_window) {
@@ -3990,6 +4184,11 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
                 s_tex_reads[TEX_STORED] - s_tex_told[TEX_STORED],
                 (unsigned long long)(s_texcache_bytes_stored >> 10),
                 s_tex_reads[TEX_AGAIN] - s_tex_told[TEX_AGAIN]);
+        fprintf(stderr, "  [NV2A-D3D9]   of the draws, %u had the last one's registers, %u its constants too; "
+                "of the others %u kept the render state, and %u stages their texture\n",
+                s_kept[0] - s_kept_told[0], s_kept[1] - s_kept_told[1],
+                s_kept[2] - s_kept_told[2], s_kept[3] - s_kept_told[3]);
+        memcpy(s_kept_told, s_kept, sizeof s_kept_told);
         memcpy(s_tex_told, s_tex_reads, sizeof s_tex_told);
         s_last_stats_tick = now;
         s_flip_count = 0; s_clear_count = 0; s_partial_colour_masks = 0;
@@ -4095,6 +4294,7 @@ int nv2a_d3d9_read_surface(uint32_t color_va, uint32_t x, uint32_t y,
 static void d3d9_textures_forget(void)
 {
     uint32_t i, f;
+    d3d9_forget_setup();
     for (i = 0; i < TEXCACHE_SIZE; i++)
         s_texcache[i].src.filled = 0;
     for (i = 0; i < MAX_CUBES; i++)
@@ -4114,6 +4314,11 @@ void nv2a_d3d9_set_volumes_enabled(int on)
     if (s_volumes_off != !on)
         d3d9_textures_forget();
     s_volumes_off = !on;
+}
+
+void nv2a_d3d9_kept(uint32_t out[4])
+{
+    memcpy(out, s_kept, sizeof s_kept);
 }
 
 void nv2a_d3d9_texture_reads(uint32_t reads[3])
@@ -4336,6 +4541,7 @@ static int pst_run(int ps2, int n, uint32_t seed, int verbose, int tol, int *unt
             q[i].c0 = c0; q[i].c1 = c1;
             for (j = 0; j < 4; j++) { q[i].uv[j][0] = 0.5f; q[i].uv[j][1] = 0.5f; }
         }
+        d3d9_forget_setup();
         d3d9_set_target(t->render_target, NULL);
         d3d9_set_scissor(NULL);
         d3d9_set_vs(NULL);

@@ -63,7 +63,14 @@ target_compile_definitions(nv2a-d3d9-texcache-test PRIVATE _CRT_SECURE_NO_WARNIN
 target_link_libraries(nv2a-d3d9-texcache-test PRIVATE d3d9 user32 gdi32)
 add_test(NAME nv2a-d3d9-texcache COMMAND nv2a-d3d9-texcache-test)
 add_test(NAME nv2a-d3d9-no-volumes COMMAND nv2a-d3d9-texcache-test no-volumes)
-set_tests_properties(nv2a-d3d9-texcache nv2a-d3d9-no-volumes PROPERTIES SKIP_RETURN_CODE 77)
+# What a draw keeps of the one before it: ps_2_x, ps_1_x, and nothing kept.
+add_test(NAME nv2a-d3d9-setup COMMAND nv2a-d3d9-texcache-test setup)
+add_test(NAME nv2a-d3d9-setup-ps1x COMMAND nv2a-d3d9-texcache-test setup)
+add_test(NAME nv2a-d3d9-setup-off COMMAND nv2a-d3d9-texcache-test setup)
+set_tests_properties(nv2a-d3d9-setup-ps1x PROPERTIES ENVIRONMENT "RECOMP_NV2A_D3D9_PS=11")
+set_tests_properties(nv2a-d3d9-setup-off PROPERTIES ENVIRONMENT "RECOMP_NV2A_D3D9_REUSE=0")
+set_tests_properties(nv2a-d3d9-texcache nv2a-d3d9-no-volumes nv2a-d3d9-setup nv2a-d3d9-setup-ps1x
+                     nv2a-d3d9-setup-off PROPERTIES SKIP_RETURN_CODE 77)
 
 # Index lists into 16 bits, four or eight at a time.
 add_executable(nv2a-index-pack-test nv2a_index_pack_test.c)

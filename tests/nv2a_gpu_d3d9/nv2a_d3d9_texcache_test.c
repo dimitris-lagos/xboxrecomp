@@ -2,7 +2,8 @@
  * the runtime's own decoders and write tracking (guest_dirty.h): textures,
  * palettes, cube faces and slices left alone are read once, written ones are
  * read again; DXT sent as stored looks as it does decoded; and the other
- * modes of RECOMP_NV2A_D3D9_TEXCACHE. With the argument no-volumes, a volume
+ * modes of RECOMP_NV2A_D3D9_TEXCACHE. With the argument setup, what a draw
+ * keeps of the one before it. With the argument no-volumes, a volume
  * on a device without them, in a process of its own: what it can break is the
  * heap. Synthetic data only. 77, skipped, without a Direct3D 9 device. */
 #define COBJMACROS
@@ -597,6 +598,177 @@ static void no_volumes(void)
           "with them, wrapped at r = 0, its last slice is mixed in");
 }
 
+/* ---- draws that build on the one before (RECOMP_NV2A_D3D9_REUSE) ---------
+ * regs_gen stays the same from draw to draw while something else changes in
+ * between, by hand: the executor would renumber some of these cases itself. */
+static uint32_t s_prog[2][NV2A_GPU_PROGRAM_SLOTS][4], s_kelvin[0x2000 / 4];
+static float s_consts[NV2A_GPU_CONSTANTS][4];
+static Nv2aCombiner s_rc;
+static Nv2aRenderState s_rs;
+static Nv2aGpuDraw s_d;
+
+/* mov <output>, <input or constant>; xyzw */
+static void mov(uint32_t *w, uint32_t cidx, uint32_t vidx, uint32_t mux, uint32_t oaddr, uint32_t final)
+{
+    w[0] = 0;
+    w[1] = 1u << 21 | cidx << 13 | vidx << 9 | 0x1B;
+    w[2] = mux << 26 | 0x1Bu << 17 | 0x1Bu << 2;
+    w[3] = 0xFu << 12 | 1u << 11 | oaddr << 3 | final;
+}
+
+/* The left or right half of the target, c[0] (or c[1]: program 1) times the
+ * texture. New vertices in every call, as a title's next mesh. */
+static void half(const Nv2aGpuSurface *s, int right)
+{
+    static const uint32_t idx[4] = { 0, 1, 2, 3 };
+    static const float tc[8] = { 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f };
+    static float pos[8][12];
+    static int at;
+    const float x0 = right ? W / 2 : 0, x1 = right ? W : W / 2;
+    const float p[12] = { x0,0,0, x1,0,0, x1,H,0, x0,H,0 };
+    at = (at + 1) & 7;
+    memcpy(pos[at], p, sizeof p);
+    s_d.indices = idx;
+    s_d.attr[0].data = (const uint8_t *)pos[at];
+    s_d.attr[9].data = (const uint8_t *)tc;
+    b->draw(s, &s_d);
+}
+
+static void colour(uint32_t i, float r, float g, float bl)
+{
+    s_consts[i][0] = r; s_consts[i][1] = g; s_consts[i][2] = bl; s_consts[i][3] = 1.0f;
+    s_d.xf.constants_gen++;
+}
+
+/* The two halves of a target, and how much was kept since the last call. */
+static uint32_t s_got[2], s_more[4];
+static int halves(uint32_t va, uint32_t left, uint32_t right)
+{
+    static uint32_t before[4];
+    uint32_t now[4];
+    int i;
+    nv2a_d3d9_kept(now);
+    for (i = 0; i < 4; i++)
+        s_more[i] = now[i] - before[i];
+    memcpy(before, now, sizeof before);
+    memset(s_px, 0, sizeof s_px);
+    CHECK(!nv2a_d3d9_read_surface(va, 0, 0, W, H, s_px));
+    s_got[0] = s_px[H / 2 * W + W / 4];
+    s_got[1] = s_px[H / 2 * W + 3 * W / 4];
+    printf("  %08X %08X (to be %08X %08X), kept %u %u %u %u\n", s_got[0], s_got[1], left, right,
+           s_more[0], s_more[1], s_more[2], s_more[3]);
+    return s_got[0] == left && s_got[1] == right;
+}
+
+static void setup_kept(int on)
+{
+    const uint32_t other = TARGET + 0x10000, black = 0xFF000000u, red = 0xFFFF0000u, green = 0xFF00FF00u,
+                   blue = 0xFF0000FFu, white = 0xFFFFFFFFu;
+    const Nv2aGpuSurface s = surface(TARGET, W, H), o = surface(other, W, H);
+    const uint32_t k = on ? 1 : 0;
+    int i, ok;
+
+    for (i = 0; i < 2; i++) {
+        mov(s_prog[i][0], 0, 0, 2, 0, 0);           /* oPos = v0, in pixels */
+        mov(s_prog[i][1], (uint32_t)i, 0, 3, 3, 0); /* oD0 = c[i] */
+        mov(s_prog[i][2], 0, 9, 2, 9, 1);           /* oT0 = v9 */
+    }
+    s_rc.control = 1;                               /* r0 = diffuse * texture 0 */
+    s_rc.stage_program = 1;
+    s_rc.color_icw[0] = 0x04080000u;
+    s_rc.alpha_icw[0] = 0x14180000u;
+    s_rc.color_ocw[0] = s_rc.alpha_ocw[0] = 0xC00;
+    s_rc.final0 = 0xC;
+    s_rc.final1 = 0x1C80;
+    s_rs.color_mask = 0x01010101u;
+    words(TEX, 0x4000, white);
+    s_d.primitive = 8;
+    s_d.index_count = s_d.vertex_count = 4;
+    s_d.attr[0].type = 2; s_d.attr[0].size = 3; s_d.attr[0].stride = 12; s_d.attr[0].span = 48;
+    s_d.attr[9].type = 2; s_d.attr[9].size = 2; s_d.attr[9].stride = 8; s_d.attr[9].span = 32;
+    s_d.attr[0].current[3] = s_d.attr[9].current[3] = 1.0f;
+    s_d.xf.mode = NV2A_GPU_XF_PROGRAM;
+    s_d.xf.program = (const uint32_t (*)[4])s_prog[0];
+    s_d.xf.program_gen = 1;
+    s_d.xf.constants = (const float (*)[4])s_consts;
+    s_d.xf.constants_gen_ok = 1;
+    s_d.textured = 1;
+    s_d.tex[0] = texture(TEX, 0x06, 64, 64, 1, 0);
+    s_d.combiner = &s_rc;
+    s_d.combiner_active = 1;
+    s_d.state = &s_rs;
+    s_d.regs = s_kelvin;
+    s_d.regs_gen = 7;
+
+    fill(TARGET, W, H, black);
+    colour(0, 1, 0, 0); colour(1, 0, 0, 1);
+    half(&s, 0);
+    half(&s, 1);
+    ok = halves(TARGET, red, red);
+    check(ok && s_more[0] == k && s_more[1] == k, "a second mesh keeps setup and constants");
+
+    fill(TARGET, W, H, black);
+    half(&s, 0);
+    colour(0, 0, 1, 0);
+    half(&s, 1);
+    ok = halves(TARGET, red, green);
+    check(ok && s_more[0] == k && s_more[1] == 0, "new constants reach a kept setup");
+
+    fill(TARGET, W, H, black);
+    half(&s, 0);
+    s_d.xf.program = (const uint32_t (*)[4])s_prog[1];
+    s_d.xf.program_gen = 2;
+    half(&s, 1);
+    ok = halves(TARGET, green, blue);
+    check(ok && s_more[0] == k && s_more[1] == 0, "so does another program with the same constants");
+    s_d.xf.program = (const uint32_t (*)[4])s_prog[0];
+    s_d.xf.program_gen = 1;
+    colour(0, 1, 1, 1);
+
+    fill(TARGET, W, H, black);
+    half(&s, 0);
+    words(TEX, 0x4000, red);
+    half(&s, 1);
+    ok = halves(TARGET, white, red);
+    check(ok && s_more[0] == 0, "a texture written between two draws is read");
+
+    fill(TARGET, W, H, black);
+    half(&s, 0);
+    fill(other, W, H, blue);
+    half(&s, 1);
+    ok = halves(TARGET, red, red) & halves(other, blue, blue);
+    check(ok, "a clear of another target between them does not take the second");
+
+    fill(TARGET, W, H, black);
+    half(&s, 0);
+    half(&o, 1);
+    ok = halves(TARGET, red, black) & halves(other, blue, red);
+    check(ok, "a draw to another target goes there");
+
+    fill(TARGET, W, H, black);
+    half(&s, 0);
+    halves(TARGET, red, black);
+    s_rs.color_mask = 0x00010000u;                  /* new registers, the same texture */
+    s_d.regs_gen = 8;
+    half(&s, 0);
+    s_rs.color_mask = 0x01010101u;
+    s_d.regs_gen = 9;
+    half(&s, 1);
+    s_d.regs_gen = 10;
+    half(&s, 1);
+    ok = halves(TARGET, red, red);
+    check(ok && s_more[0] == 0 && s_more[2] == k, "new registers: the state is kept only where it is equal");
+    check(s_more[3] == 3 * k, "and the texture while nothing is written");
+
+    half(&s, 0);
+    halves(TARGET, red, red);
+    next_frame();
+    fill(TARGET, W, H, black);
+    half(&s, 1);
+    ok = halves(TARGET, black, red);
+    check(ok && s_more[0] == 0, "the first draw of a frame sets up everything");
+}
+
 int main(int argc, char **argv)
 {
     g_xbox_mem_offset = xbox_GetMemoryOffset();
@@ -608,6 +780,12 @@ int main(int argc, char **argv)
     }
     if (argc > 1 && !strcmp(argv[1], "no-volumes")) {
         no_volumes();
+        return s_fail;
+    }
+    if (argc > 1 && !strcmp(argv[1], "setup")) {
+        const char *e = getenv("RECOMP_NV2A_D3D9_REUSE");
+        start("", "");
+        setup_kept(!(e && *e == '0'));
         return s_fail;
     }
     start("", "");
