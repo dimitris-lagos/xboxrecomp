@@ -158,6 +158,7 @@ int main(void)
         return 77;
     }
     run("clear", scene_clear, 0, 0.0);
+    run("clear-channels", scene_clear_channels, 4, 0.01);
     run("vertex-program", scene_program, 4, 0.01);
     run("program-starts", scene_program_starts, 4, 0.01);
     run("rewritten-arrays", scene_rewritten_arrays, 4, 0.01);
@@ -178,6 +179,7 @@ int main(void)
     run("fog-final-off", scene_fog_final_off, 4, 0.01);
     run("fog-final-on", scene_fog_final_on, 4, 0.01);
     run("fog-inverted", scene_fog_inverted, 4, 0.01);
+    run("stencil-sum", scene_stencil_sum, 4, 0.01);
     run_texgen(s_texgen_combiners, COUNT(s_texgen_combiners));
     run("cube-stage0", scene_cube_stage0, 4, 0.01);
 #if !defined(SCENES_D3D9)

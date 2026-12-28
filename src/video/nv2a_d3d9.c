@@ -927,11 +927,12 @@ void nv2a_d3d9_set_window(void *hwnd)
  * Targets are the only things that must lie in the card's own memory, and at
  * 1280x1024 a dozen of them with their depth fill a 64 MB card. One that could
  * not be made used to lose every draw into it without a word. Now the card gets
- * back what nobody looks at, then most of the mesh pool, and what still does
- * not fit is drawn at the guest's own size. */
+ * back what nobody looks at, and what still does not fit is drawn at the
+ * guest's own size. The mesh pool stays whole: the driver of a GeForce4 keeps
+ * dynamic buffers in AGP memory, so a smaller pool leaves the targets no more
+ * room and costs a race most of its frames in meshes copied again. */
 #define TARGET_IDLE_FRAMES 150          /* longer than CUBE_FACE_FRAMES */
 static int s_want_room;                 /* the driver refused a texture or a draw */
-static int d3d9_pool_shrink(uint32_t bytes);
 static uint32_t d3d9_pool_bytes(void);
 
 static uint32_t d3d9_target_bytes(void)
@@ -944,12 +945,12 @@ static uint32_t d3d9_target_bytes(void)
 }
 
 /* RECOMP_NV2A_D3D9_BUDGET_MB=<size>: as on a card with that much for targets
- * and the mesh pool (for tests: a large card never runs out). */
+ * (for tests: a large card never runs out). */
 static HRESULT d3d9_budget(uint32_t bytes)
 {
     const char *e = getenv("RECOMP_NV2A_D3D9_BUDGET_MB");
     const uint64_t mb = e && e[0] ? strtoul(e, NULL, 10) : 0;
-    return mb && (uint64_t)d3d9_target_bytes() + d3d9_pool_bytes() + bytes > mb << 20
+    return mb && (uint64_t)d3d9_target_bytes() + bytes > mb << 20
            ? D3DERR_OUTOFVIDEOMEMORY : D3D_OK;
 }
 
@@ -993,8 +994,8 @@ static void d3d9_unbind_targets(void)
     }
 }
 
-/* Free about `bytes` of the card, between draws. 0: nothing is left to give. */
-static int d3d9_make_room(uint32_t bytes)
+/* Release the targets out of use, between draws. 0: there are none. */
+static int d3d9_make_room(void)
 {
     const uint32_t held = d3d9_target_bytes();
     uint32_t i, n = 0;
@@ -1004,11 +1005,10 @@ static int d3d9_make_room(uint32_t bytes)
             target_release(&s_targets[i]);
             n++;
         }
-    if (n)
-        fprintf(stderr, "  [NV2A-D3D9] frame %u: %u targets out of use released, %u KB\n", s_frame_no, n,
-                (held - d3d9_target_bytes()) >> 10);
-    else if (!d3d9_pool_shrink(bytes))
+    if (!n)
         return 0;
+    fprintf(stderr, "  [NV2A-D3D9] frame %u: %u targets out of use released, %u KB\n", s_frame_no, n,
+            (held - d3d9_target_bytes()) >> 10);
     IDirect3DDevice9_EvictManagedResources(s_device);
     return 1;
 }
@@ -1092,7 +1092,7 @@ static void target_depth(D3D9TargetEntry *e, const Nv2aGpuSurface *s)
             if (!d3d9_short("a depth surface", e->tw, e->th, hr))
                 break;
             e->depth_stencil = NULL;
-            if (!d3d9_is_full(hr) || !(d3d9_make_room(bytes) || target_to_guest_size(e) || !e->render_target
+            if (!d3d9_is_full(hr) || !(d3d9_make_room() || target_to_guest_size(e) || !e->render_target
                                        || target_shrink_other(e)))
                 break;
             if (!e->render_target)
@@ -1144,7 +1144,7 @@ static D3D9TargetEntry *nv2a_d3d9_get_or_create_target(const Nv2aGpuSurface *s)
     }
     if (s_want_room) {                  /* for the textures and draws refused since */
         static uint32_t last = ~0u;
-        if (last != s_frame_no && !d3d9_make_room(4u << 20))
+        if (last != s_frame_no && !d3d9_make_room())
             target_shrink_other(NULL);
         last = s_frame_no;
         s_want_room = 0;
@@ -1181,7 +1181,7 @@ static D3D9TargetEntry *nv2a_d3d9_get_or_create_target(const Nv2aGpuSurface *s)
             hr = target_create_color(s_device, e, w, h, aax, aay);
             if (!d3d9_short("a target", e->tw, e->th, hr))
                 break;
-            if (d3d9_is_full(hr) && d3d9_make_room(e->tw * e->th * 4))
+            if (d3d9_is_full(hr) && d3d9_make_room())
                 continue;
             if (d3d9_is_full(hr) && e->tw == w && e->th == h && target_shrink_other(e))
                 continue;
@@ -1661,6 +1661,49 @@ static IDirect3DBaseTexture9 *d3d9_cube_from_targets(const Nv2aGpuTexture *tx,
     return (IDirect3DBaseTexture9 *)c->tex;
 }
 
+/* A clear of some of the colour channels: Direct3D 9's own Clear() writes all
+ * of them, whatever D3DRS_COLORWRITEENABLE says. flags: 0x10 red, 0x20 green,
+ * 0x40 blue, 0x80 alpha. The target is set, rc is in its pixels. */
+static void d3d9_clear_channels(const D3DRECT *rc, uint32_t flags, uint32_t argb)
+{
+    struct { float x, y, z, rhw; uint32_t c; } q[4];
+    int i;
+
+    for (i = 0; i < 4; i++) {
+        q[i].x = (float)(i & 1 ? rc->x2 : rc->x1) - 0.5f;
+        q[i].y = (float)(i & 2 ? rc->y2 : rc->y1) - 0.5f;
+        q[i].z = 0.5f;
+        q[i].rhw = 1.0f;
+        q[i].c = argb;
+    }
+    d3d9_forget_setup();
+    d3d9_set_ps(NULL);
+    d3d9_set_vs(NULL);
+    d3d9_set_fvf(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+    d3d9_set_texture(0, NULL);
+    d3d9_set_stage(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    d3d9_set_stage(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+    d3d9_set_stage(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+    d3d9_set_stage(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
+    d3d9_set_stage(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    d3d9_set_stage(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+    nv2a_d3d9_set_render_state(D3DRS_ZENABLE, FALSE);
+    nv2a_d3d9_set_render_state(D3DRS_STENCILENABLE, FALSE);
+    nv2a_d3d9_set_render_state(D3DRS_ALPHATESTENABLE, FALSE);
+    nv2a_d3d9_set_render_state(D3DRS_ALPHABLENDENABLE, FALSE);
+    nv2a_d3d9_set_render_state(D3DRS_FOGENABLE, FALSE);
+    nv2a_d3d9_set_render_state(D3DRS_SPECULARENABLE, FALSE);
+    nv2a_d3d9_set_render_state(D3DRS_CULLMODE, D3DCULL_NONE);
+    nv2a_d3d9_set_render_state(D3DRS_COLORWRITEENABLE,
+                               (flags & 0x10 ? D3DCOLORWRITEENABLE_RED : 0)
+                               | (flags & 0x20 ? D3DCOLORWRITEENABLE_GREEN : 0)
+                               | (flags & 0x40 ? D3DCOLORWRITEENABLE_BLUE : 0)
+                               | (flags & 0x80 ? D3DCOLORWRITEENABLE_ALPHA : 0));
+    d3d9_scene_begin();
+    IDirect3DDevice9_DrawPrimitiveUP(s_device, D3DPT_TRIANGLESTRIP, 2, q, sizeof q[0]);
+    s_bound.vb_ok = 0;                          /* it unbinds stream 0 */
+}
+
 static void nv2a_d3d9_clear_internal(const Nv2aGpuSurface *s, const Nv2aRenderState *rs,
                                     const Nv2aGpuClear *c)
 {
@@ -1678,7 +1721,8 @@ static void nv2a_d3d9_clear_internal(const Nv2aGpuSurface *s, const Nv2aRenderSt
 
     DWORD flags = 0;
     /* D3DCLEAR_STENCIL is invalid on a depth format without stencil (D16) */
-    if ((c->flags & 0xF0) != 0) {
+    const uint32_t channels = c->flags & 0xF0;
+    if (channels == 0xF0) {
         flags |= D3DCLEAR_TARGET;
     }
     if ((c->flags & 0x1) != 0 && t->depth != NULL) {
@@ -1688,7 +1732,7 @@ static void nv2a_d3d9_clear_internal(const Nv2aGpuSurface *s, const Nv2aRenderSt
         flags |= D3DCLEAR_STENCIL;
     }
 
-    if (flags != 0) {
+    if (flags != 0 || channels != 0) {
         D3DRECT rect;
         rect.x1 = (LONG)c->x0;
         rect.y1 = (LONG)c->y0;
@@ -1723,7 +1767,10 @@ static void nv2a_d3d9_clear_internal(const Nv2aGpuSurface *s, const Nv2aRenderSt
                 stencil = c->zstencil & 0xFF;
             }
 
-            PROBE(PC_CLEAR, IDirect3DDevice9_Clear(s_device, 1, &rect, flags, d3d_color, depth, stencil));
+            if (flags != 0)
+                PROBE(PC_CLEAR, IDirect3DDevice9_Clear(s_device, 1, &rect, flags, d3d_color, depth, stencil));
+            if (channels != 0 && channels != 0xF0)
+                PROBE(PC_CLEAR, d3d9_clear_channels(&rect, channels, argb));
         }
     }
 
@@ -2637,7 +2684,6 @@ static void d3d9_pool_make(void)
 {
     const uint32_t want = d3d9_pool_want();
     while (s_pool_n < want
-           && SUCCEEDED(d3d9_budget(POOL_CHUNK_BYTES))
            && SUCCEEDED(IDirect3DDevice9_CreateVertexBuffer(s_device, POOL_CHUNK_BYTES,
                                                             D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY, 0,
                                                             D3DPOOL_DEFAULT, &s_pool[s_pool_n].vb, NULL))) {
@@ -2650,31 +2696,6 @@ static void d3d9_pool_make(void)
     if (want)
         fprintf(stderr, "  [NV2A-D3D9] mesh pool: %u of %u MB\n", s_pool_n * (POOL_CHUNK_BYTES >> 20),
                 want * (POOL_CHUNK_BYTES >> 20));
-}
-
-/* Give the card back `bytes` of the pool, but keep the least of it. The next
- * mesh starts the first chunk again. 0: nothing to give. */
-static int d3d9_pool_shrink(uint32_t bytes)
-{
-    const uint32_t had = s_pool_n;
-    uint32_t n = (bytes + POOL_CHUNK_BYTES - 1) / POOL_CHUNK_BYTES;
-    if (s_pool_state <= 0 || s_pool_n <= POOL_CHUNKS_LEAST)
-        return 0;
-    d3d9_forget_setup();
-    d3d9_set_stream(NULL, 0, 0);
-    for (; n && s_pool_n > POOL_CHUNKS_LEAST; n--) {
-        const uint32_t k = --s_pool_n;
-        IDirect3DVertexBuffer9_Release(s_pool[k].vb);
-        s_pool[k].vb = NULL;
-        s_pool[k].written = 0;
-        d3d9_pool_give_up(k);
-    }
-    s_pool_at = s_pool_n - 1;
-    s_pool_pos = POOL_CHUNK_BYTES;
-    d3d9_pool_give_up(0);
-    fprintf(stderr, "  [NV2A-D3D9] mesh pool: %u MB of %u given back to the card\n",
-            (had - s_pool_n) * (POOL_CHUNK_BYTES >> 20), had * (POOL_CHUNK_BYTES >> 20));
-    return 1;
 }
 
 static uint32_t d3d9_pool_bytes(void)
@@ -3406,7 +3427,7 @@ static uint32_t d3d9_ps1x_flags(const Nv2aGpuDraw *d)
         if (nv2a_blendop_to_d3d9(rs->blend_eq) != D3DBLENDOP_ADD)
             f |= NV2A_PS11_ONE_PASS;
     }
-    if (rs->stencil_enable && rs->stencil_write_mask
+    if (rs->stencil_enable && rs->stencil_write_mask && rs->stencil_func != 0x207   /* GL_ALWAYS */
         && (nv2a_stencil_op_to_d3d9(rs->stencil_fail) != D3DSTENCILOP_KEEP
             || nv2a_stencil_op_to_d3d9(rs->stencil_zfail) != D3DSTENCILOP_KEEP
             || nv2a_stencil_op_to_d3d9(rs->stencil_zpass) != D3DSTENCILOP_KEEP))
@@ -3549,6 +3570,9 @@ static void d3d9_ps1x_pass(const D3D9Ps1State *e, uint32_t k, const Nv2aGpuDraw 
     if (rs && rs->depth_test_enable && rs->depth_write)
         nv2a_d3d9_set_render_state(D3DRS_ZFUNC, D3DCMP_EQUAL);
     nv2a_d3d9_set_render_state(D3DRS_ZWRITEENABLE, FALSE);
+    /* a test that always passes: the first pass has written the stencil */
+    if (rs && rs->stencil_enable && rs->stencil_func == 0x207)
+        nv2a_d3d9_set_render_state(D3DRS_STENCILENABLE, FALSE);
     nv2a_d3d9_set_render_state(D3DRS_SRCBLEND,
                                rs && rs->blend_enable ? nv2a_blend_to_d3d9(rs->blend_src) : D3DBLEND_ONE);
     nv2a_d3d9_set_render_state(D3DRS_DESTBLEND, D3DBLEND_ONE);

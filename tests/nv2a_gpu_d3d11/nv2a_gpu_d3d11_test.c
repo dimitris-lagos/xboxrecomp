@@ -537,6 +537,7 @@ int main(int argc, char **argv)
     }
 
     run("clear", scene_clear, 0, 0.0);
+    run("clear-channels", scene_clear_channels, 4, 0.01);
     run("vertex-program", scene_program, 4, 0.01);
     run("program-starts", scene_program_starts, 4, 0.01);
     run("rewritten-arrays", scene_rewritten_arrays, 4, 0.01);

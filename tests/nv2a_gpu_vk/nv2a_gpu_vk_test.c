@@ -189,6 +189,7 @@ int main(void)
     programs_unroll();
 
     run("clear", scene_clear, 0, 0.0);
+    run("clear-channels", scene_clear_channels, 4, 0.01);
     run("vertex-program", scene_program, 4, 0.01);
     run("program-starts", scene_program_starts, 4, 0.01);
     run("immediate", scene_immediate, 4, 0.01);

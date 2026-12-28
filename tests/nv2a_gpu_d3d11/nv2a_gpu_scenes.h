@@ -219,6 +219,29 @@ static void scene_clear(void)
     m(0x0204, (uint32_t)H << 16);
 }
 
+/* A clear of some colour channels leaves the others: alpha with depth and
+ * stencil, then red and green, each in its own rectangle; and what is drawn
+ * after them has its own state again. */
+static void scene_clear_channels(void)
+{
+    surface_setup();
+    clear(0xFF336699u, 0xF3);
+    m(0x0200, 4u | (40u << 16));
+    m(0x0204, 8u | (24u << 16));
+    clear(0x40C08020u, 0x83);
+    m(0x0200, 24u | (32u << 16));
+    m(0x0204, 20u | (36u << 16));
+    clear(0x80E010FFu, 0x30);
+    m(0x0200, (uint32_t)W << 16);
+    m(0x0204, (uint32_t)H << 16);
+    ffp_setup();
+    vertex(0, -0.9f, -0.5f, 0.5f, 0xFFFFFF00u, 0, 0);
+    vertex(1, -0.2f, -0.5f, 0.5f, 0xFF00FFFFu, 0, 0);
+    vertex(2, -0.5f, -0.9f, 0.5f, 0xFFFF00FFu, 0, 0);
+    arrays(0, 0);
+    draw(5, 0, 3);
+}
+
 static void scene_program(void)
 {
     surface_setup();
@@ -1249,6 +1272,63 @@ static void scene_fog_final_off(void) { fog_final_draw(0, 0x130E0300u, 1.25f); }
 static void scene_fog_final_on(void)  { fog_final_draw(1, 0x130E0300u, 1.25f); }
 /* fog.a * fog + (1 - fog.a) * r0 */
 static void scene_fog_inverted(void)  { fog_final_draw(1, 0x13030C00u, 1.0f); }
+
+/* Diffuse squared and diffuse times seven constants, over seven stages: more than one
+ * ps_1_x shader holds, so Direct3D 9 draws it as a sum in the target. The draw
+ * also writes the stencil, with a test that always passes, as a reflection
+ * does; the second one draws where that value stands. */
+static void scene_stencil_sum(void)
+{
+    uint32_t k;
+
+    surface_setup();
+    clear(0xFF202020u, 0xF3);
+    ffp_setup();
+    m(0x1E60, 0x11007u);                         /* seven stages, each with its own constants */
+    m(0x1E70, 0);
+    for (k = 0; k < 8; k++) {
+        m(0x0AC0 + 4 * k, 0);
+        m(0x0260 + 4 * k, 0);
+        m(0x1E40 + 4 * k, 0);
+        m(0x0AA0 + 4 * k, 0);
+        m(0x0A60 + 4 * k, 0xFF100804u << (k & 1) | 0xFF000000u);
+        m(0x0A80 + 4 * k, 0xFF040810u + k);
+    }
+    for (k = 0; k < 7; k++) {
+        const int sum = k && !(k & 1);           /* stages 2, 4, 6: r0 = r0 + r1 */
+        m(0x0AC0 + 4 * k, sum ? 0x0C200D20u : k ? 0x04010402u : 0x04040402u);
+        m(0x1E40 + 4 * k, sum || !k ? 0xC00u : 0xD00u);
+    }
+    m(0x0260, 0x30300000u);                      /* alpha 1 */
+    m(0x0AA0, 0x000000C0u);
+    m(0x0288, 0x0000000Cu);
+    m(0x028C, 0x00001C80u);
+    m(0x032C, 1);                                /* SET_STENCIL_TEST_ENABLE */
+    m(0x0360, 1);                                /* _MASK */
+    m(0x0364, 0x207);                            /* _FUNC: ALWAYS */
+    m(0x0368, 3);                                /* _FUNC_REF */
+    m(0x036C, 1);                                /* _FUNC_MASK */
+    m(0x0370, 0x1E00); m(0x0374, 0x1E00);        /* fail, zfail: KEEP */
+    m(0x0378, 0x1E01);                           /* zpass: REPLACE */
+    /* colours in one plane: drivers cut a quad along either diagonal */
+    vertex(0, -0.9f,  0.9f, 0.5f, 0xFFC0C0C0u, 0, 0);
+    vertex(1,  0.9f,  0.9f, 0.5f, 0xFF40C040u, 0, 0);
+    vertex(2,  0.9f, -0.9f, 0.5f, 0xFF404040u, 0, 0);
+    vertex(3, -0.9f, -0.9f, 0.5f, 0xFFC040C0u, 0, 0);
+    vertex(4, -0.5f,  0.2f, 0.5f, 0xFFFF4020u, 0, 0);
+    vertex(5,  0.5f,  0.2f, 0.5f, 0xFFFF4020u, 0, 0);
+    vertex(6,  0.5f, -0.4f, 0.5f, 0xFFFF4020u, 0, 0);
+    vertex(7, -0.5f, -0.4f, 0.5f, 0xFFFF4020u, 0, 0);
+    arrays(0, 0);
+    draw(8, 0, 4);
+    m(0x1E60, 1);
+    m(0x0AC0, 0x04200000u);
+    m(0x1E40, 0x00000C00u);
+    m(0x0364, 0x202);                            /* EQUAL */
+    m(0x0378, 0x1E00);
+    draw(8, 4, 4);
+    m(0x032C, 0);
+}
 
 /* ---- comparing ----------------------------------------------------------- */
 

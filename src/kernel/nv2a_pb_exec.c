@@ -2678,6 +2678,11 @@ static void clear_surface(uint32_t param)
     uint32_t area[4];
     uint32_t bpp = surface_bpp();
     uint32_t y, x;
+    /* the channels it clears: 0x10 red, 0x20 green, 0x40 blue, 0x80 alpha */
+    const uint32_t set = (param & 0x10 ? 0x00FF0000u : 0) | (param & 0x20 ? 0x0000FF00u : 0)
+                       | (param & 0x40 ? 0x000000FFu : 0) | (param & 0x80 ? 0xFF000000u : 0);
+    const uint16_t set16 = (uint16_t)((param & 0x10 ? 0xF800 : 0) | (param & 0x20 ? 0x07E0 : 0)
+                                      | (param & 0x40 ? 0x001F : 0));
 
     /* A GPU-level back end clears its own targets; guest memory is not
      * touched. The rectangle is the one the CPU path below fills. */
@@ -2744,10 +2749,13 @@ static void clear_surface(uint32_t param)
         for (y = area[1]; y < area[3]; y++)
             for (x = area[0]; x < area[2]; x++) {
                 size_t i = swizzle_deposit(x, s_swz_mx) | swizzle_deposit(y, s_swz_my);
-                if (bpp == 4)
-                    ((uint32_t *)base)[i] = s_gpu.clear_color;
-                else if (bpp == 2)
-                    ((uint16_t *)base)[i] = v16;
+                if (bpp == 4) {
+                    uint32_t *p = (uint32_t *)base + i;
+                    *p = (s_gpu.clear_color & set) | (*p & ~set);
+                } else if (bpp == 2) {
+                    uint16_t *p = (uint16_t *)base + i;
+                    *p = (uint16_t)((v16 & set16) | (*p & ~set16));
+                }
             }
     } else
     for (y = area[1]; y < area[3]; y++) {
@@ -2755,7 +2763,7 @@ static void clear_surface(uint32_t param)
         if (bpp == 4) {
             uint32_t *p = (uint32_t *)row;
             for (x = area[0]; x < area[2]; x++)
-                p[x] = s_gpu.clear_color;
+                p[x] = (s_gpu.clear_color & set) | (p[x] & ~set);
         } else if (bpp == 2) {
             /* The clear value is always given as A8R8G8B8; a 16-bit surface
              * takes the same colour reduced to 5:6:5. */
@@ -2764,7 +2772,7 @@ static void clear_surface(uint32_t param)
                                   | ((s_gpu.clear_color >> 3) & 0x001F));
             uint16_t *p = (uint16_t *)row;
             for (x = area[0]; x < area[2]; x++)
-                p[x] = v;
+                p[x] = (uint16_t)((v & set16) | (p[x] & ~set16));
         }
     }
     /* A colour clear makes this the drawn surface: a frame that only clears
