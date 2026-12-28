@@ -35,6 +35,10 @@ void nv2a_d3d9_frame_rect(uint32_t w, uint32_t h, uint32_t cw, uint32_t ch, int3
  * least one Present has succeeded into it; 0 otherwise. */
 int nv2a_d3d9_presenting(void);
 
+/* 1 while the screen is the title's own (RECOMP_NV2A_D3D9_EXCLUSIVE): Windows
+ * must draw nothing of the window's frame, it lands on the picture. */
+int nv2a_d3d9_fullscreen(void);
+
 /* Read back the D3D9 target standing for the colour surface at guest address
  * `color_va`: w x h real pixels from (x, y), as 0xAARRGGBB, row-major. Returns
  * 0 on success, non-zero on error (no target or outside). */

@@ -657,6 +657,13 @@ static void d3d9_scene_end(void)
  * title's own and Present swaps pages. In a window Present copies the frame,
  * and the driver of a GeForce4 spends processor time on it. */
 static int s_exclusive_refused;
+static volatile LONG s_fullscreen;
+
+int nv2a_d3d9_fullscreen(void)
+{
+    return s_fullscreen;
+}
+
 static int d3d9_exclusive(uint32_t *w, uint32_t *h, uint32_t *hz)
 {
     static int on = -1;
@@ -728,7 +735,11 @@ static int d3d9_reset(uint32_t w, uint32_t h)
     d3d9_back_size(&w, &h);
     d3d9_present_params(&pp, w, h, s_window && s_window != s_hidden_window);
 
-    HRESULT hr = IDirect3DDevice9_Reset(s_device, &pp);
+    HRESULT hr;
+    if (!pp.Windowed)
+        s_fullscreen = 1;               /* before it: Reset has the window drawn */
+    hr = IDirect3DDevice9_Reset(s_device, &pp);
+    s_fullscreen = SUCCEEDED(hr) && !pp.Windowed;
     if (!pp.Windowed) {
         fprintf(stderr, "  [NV2A-D3D9] full screen %ux%u: %s (0x%08X)\n", w, h,
                 SUCCEEDED(hr) ? "ok" : "failed", (unsigned)hr);
@@ -891,6 +902,7 @@ void nv2a_d3d9_shutdown(void)
     }
     s_window = NULL;
     s_window_req = NULL;
+    s_fullscreen = 0;
     s_initialized = 0;
 }
 

@@ -428,6 +428,17 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_KILLFOCUS:
         xbox_InputKeysClear();
         return 0;
+
+    /* The caption and the borders are still the window's in full screen, and
+     * GDI would draw them into the page on show. */
+    case WM_NCPAINT:
+        if (nv2a_d3d9_fullscreen())
+            return 0;
+        break;
+    case WM_NCACTIVATE:
+        if (nv2a_d3d9_fullscreen())
+            return TRUE;
+        break;
     }
     return DefWindowProcA(h, m, w, l);
 }
@@ -723,7 +734,8 @@ static DWORD WINAPI fb_thread(LPVOID unused)
             static DWORD t0;
             static LONG f0;
             DWORD now = GetTickCount();
-            if (now - t0 >= 1000) {
+            /* Not in full screen: a new title draws the caption over the picture. */
+            if (now - t0 >= 1000 && !nv2a_d3d9_fullscreen()) {
                 LONG f = s_flips;
                 wchar_t tb[128];
                 _snwprintf(tb, 127, L"%ls | FPS: %.1f | draws: %ld", s_title,
