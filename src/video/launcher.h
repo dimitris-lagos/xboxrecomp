@@ -86,6 +86,48 @@ int recomp_launcher_add_title_log(const char *label, const char *key, const char
                                   const char *const *names, const char *const *values,
                                   int count);
 
+/* A page of its own on which the user brings content of another game into this
+ * one: a file (a disc image) and, if wanted, a folder, and Start runs a Python
+ * program that makes a folder of finished content of them. It runs hidden and
+ * below normal priority and ends with the window, so it must be able to go on
+ * where it stopped. It prints UTF-8 lines:
+ *   progress <done> <total> <text>
+ *   note <text>       shown at the end
+ *   found <text>      with check_arguments: the inputs are right
+ *   error <text>      what is wrong, one sentence; then exit code 1
+ *   ready <folder>    the content is there; then exit code 0
+ * Cancel makes stop_file, for the program to end by itself after what it is at
+ * work on; a second time, or without a stop_file, it is ended at once.
+ * Once the content is there, a box beside Play chooses the game with it: then
+ * the variables below are set, and the title plays on saves of its own, so that
+ * a save never meets content its game does not have.
+ * The arguments' {file}, {folder}, {game} (the folder on the Files page) and
+ * {out} stand for the paths, in quotes; {out} in a variable's value without. */
+typedef struct {
+    const char *tab;                        /* the tab and the page's heading */
+    const char *intro;                      /* up to two lines */
+    const char *file_label, *file_hint;
+    const char *file_filter;                /* as GetOpenFileName takes it */
+    const char *folder_label, *folder_hint; /* NULL: no folder is asked for */
+    const char *script;                     /* the Python program */
+    const char *arguments;
+    const char *folder_arguments;           /* added when a folder was chosen */
+    const char *check_arguments;            /* added to look at the inputs only */
+    const char *stop_file;                  /* may be NULL */
+    const char *out;                        /* the folder of the content */
+    const char *out_must;                   /* a file in it, there when it is finished */
+    const char *play_label;                 /* the box beside Play */
+    const char *saves;                      /* save folder for playing with it: made the
+                                               first time, a copy of the usual one */
+    const char *const (*env)[2];            /* { name, value } */
+    int env_count;
+} RecompLauncherImport;
+
+/* Adds the page; call before recomp_launcher_run, with a struct and strings
+ * that outlive it. Relative paths count from the working directory. Returns 0
+ * if something needed is missing. */
+int recomp_launcher_set_import(const RecompLauncherImport *page);
+
 #ifdef __cplusplus
 }
 #endif

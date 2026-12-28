@@ -8,7 +8,9 @@
  * Diagnostics, the same kind of lists for logging, profiling and debugging
  * aids (the runtime's, then the title's own under "Game"); and Files, the
  * game folder, the save folder copied from the console and the console's key
- * file, each a text box with a Browse button ([paths] section).
+ * file, each a text box with a Browse button ([paths] section). A title can add
+ * a fifth, on which content of another game is imported
+ * (launcher_import_win32.c).
  * Play and Exit buttons on a band below. The settings are read from and saved to an
  * ini file ([graphics], [paths] and [controller] sections); the graphics ones are
  * applied as environment variables through _putenv_s, which updates both the
@@ -16,6 +18,7 @@
  * layer reads [controller] from the file named by RECOMP_SETTINGS.
  */
 #include "launcher.h"
+#include "launcher_import.h"
 #include "launcher_pad.h"
 #include "recomp_log.h"
 
@@ -51,7 +54,7 @@ typedef struct {
     const char *high;        /* as low_pc, in High quality (NULL: left as it is) */
 } Setting;
 
-enum { PAGE_VIDEO, PAGE_PAD, PAGE_DIAG, PAGE_FILES, PAGE_COUNT };
+enum { PAGE_VIDEO, PAGE_PAD, PAGE_DIAG, PAGE_FILES, PAGE_IMPORT, PAGE_COUNT };
 
 /* The Files tab: paths the runtime reads from the environment, saved in the
  * ini's [paths] section; empty leaves the variable as it was (a title's own
@@ -764,12 +767,13 @@ static void load(void)
         if (!p->value[0] && (e = getenv(p->env)) != NULL)
             GetFullPathNameA(e, sizeof p->value, p->value, NULL);
     }
+    launcher_import_load(s_ini);
     launcher_pad_load(s_ini);
 }
 
 /* A path as saved: relative to the working directory when it is on the same
  * drive, so a moved or copied folder keeps working; else as it is. */
-static void path_for_ini(const char *v, char *out, size_t n)
+void launcher_path_for_ini(const char *v, char *out, size_t n)
 {
     char cwd[MAX_PATH], full[MAX_PATH];
     size_t k;
@@ -805,7 +809,7 @@ static void save(void)
     int i;
     for (i = 0; i < PATH_COUNT; i++) {
         char v[MAX_PATH];
-        path_for_ini(s_paths[i].value, v, sizeof v);
+        launcher_path_for_ini(s_paths[i].value, v, sizeof v);
         WritePrivateProfileStringA("paths", s_paths[i].key, v, s_ini);
     }
     for (i = 0; i < S_COUNT; i++)
@@ -957,6 +961,7 @@ static void apply(void)
                     s_tset[i].values[s_tset[i].sel], s_tset_env[i]);
         }
     }
+    launcher_import_apply();               /* over the paths and the title's settings */
     if (!strcmp(s_set[S_API].values[s_set[S_API].sel], "vk"))
         fprintf(stderr, "  [LAUNCHER] edge smoothing %s\n", s_set[S_SMOOTH].values[s_set[S_SMOOTH].sel]);
     fprintf(stderr, "  [LAUNCHER] %s %s %s, %s, AA %s, anisotropic %s, %s, vsync %s (%s)\n",
@@ -981,6 +986,7 @@ static void log_switches_enable(void)
 #define ID_PLAY 100
 #define ID_EXIT 101
 #define ID_TABS 102
+#define ID_WITH 103                       /* launcher_import_choice */
 #define ID_BROWSE 200                     /* + the path's index */
 
 /* The folder picker opens at the folder the box names. */
@@ -992,25 +998,24 @@ static int CALLBACK browse_init(HWND hwnd, UINT msg, LPARAM lp, LPARAM data)
     return 0;
 }
 
-static void browse(HWND owner, int i)
+void launcher_browse(HWND owner, HWND edit, int folder, const char *title, const char *filter)
 {
-    PathSetting *p = &s_paths[i];
     char cur[MAX_PATH];
 
-    GetWindowTextA(p->edit, cur, sizeof cur);
-    if (p->folder) {
+    GetWindowTextA(edit, cur, sizeof cur);
+    if (folder) {
         BROWSEINFOA bi;
         PIDLIST_ABSOLUTE id;
         char out[MAX_PATH];
         ZeroMemory(&bi, sizeof bi);
         bi.hwndOwner = owner;
-        bi.lpszTitle = p->hint;
+        bi.lpszTitle = title;
         bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
         bi.lpfn = browse_init;
         bi.lParam = (LPARAM)cur;
         if ((id = SHBrowseForFolderA(&bi)) != NULL) {
             if (SHGetPathFromIDListA(id, out))
-                SetWindowTextA(p->edit, out);
+                SetWindowTextA(edit, out);
             CoTaskMemFree(id);
         }
     } else {
@@ -1020,14 +1025,22 @@ static void browse(HWND owner, int i)
         ZeroMemory(&of, sizeof of);
         of.lStructSize = sizeof of;
         of.hwndOwner = owner;
-        of.lpstrFilter = "Key files (*.txt, *.bin)\0*.txt;*.bin\0All files (*.*)\0*.*\0";
+        of.lpstrFilter = filter;
         of.lpstrFile = out;
         of.nMaxFile = sizeof out;
-        of.lpstrTitle = p->hint;
+        of.lpstrTitle = title;
         of.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
         if (GetOpenFileNameA(&of))
-            SetWindowTextA(p->edit, out);
+            SetWindowTextA(edit, out);
     }
+}
+
+static void browse(HWND owner, int i)
+{
+    const PathSetting *p = &s_paths[i];
+
+    launcher_browse(owner, p->edit, p->folder, p->hint,
+                    "Key files (*.txt, *.bin)\0*.txt;*.bin\0All files (*.*)\0*.*\0");
 }
 
 /* The Files tab on Play: each box into its setting; 0 (and a message, the
@@ -1064,7 +1077,7 @@ static int paths_take(HWND owner)
 
 /* The list pages' controls, each shown while its page's tab is selected (page
  * -1: a row that is not listed now). */
-#define GFX_MAX ((S_COUNT + TITLE_SET_MAX) * 2 + HEAD_COUNT * 2 + PATH_COUNT * 4 + 2)
+#define GFX_MAX ((S_COUNT + TITLE_SET_MAX) * 2 + HEAD_COUNT * 2 + PATH_COUNT * 4 + 3)
 static HWND s_gfx_ctl[GFX_MAX];
 static int s_gfx_page[GFX_MAX];
 static HWND s_files_head, s_hints[PATH_COUNT];
@@ -1080,7 +1093,7 @@ static HWND s_tabs;
 #define COL_HEAD     RGB(0, 95, 184)
 static HFONT s_font_title, s_font_head;
 static HBRUSH s_br_band, s_br_foot, s_br_page;
-static HWND s_heads[HEAD_COUNT], s_play, s_exit;
+static HWND s_heads[HEAD_COUNT], s_play, s_exit, s_with_import;
 static int s_head_ctl[HEAD_COUNT];        /* a heading in s_gfx_ctl; its rule is the next */
 static int s_band_h, s_foot_h, s_pad, s_dpi, s_top, s_row_h, s_head_h;
 static char s_title[128];
@@ -1271,10 +1284,16 @@ static LRESULT CALLBACK launcher_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_COMMAND:
         if (LOWORD(wp) == ID_PLAY || LOWORD(wp) == ID_EXIT || LOWORD(wp) == IDOK
             || LOWORD(wp) == IDCANCEL) {
+            if (!launcher_import_may_leave(hwnd))
+                return 0;
             s_result = LOWORD(wp) == ID_PLAY || LOWORD(wp) == IDOK;
             if (s_result && !paths_take(hwnd)) {
                 TabCtrl_SetCurSel(s_tabs, PAGE_FILES);
                 show_page(PAGE_FILES);
+                s_result = 0;
+                return 0;
+            }
+            if (s_result && !launcher_import_take(hwnd)) {
                 s_result = 0;
                 return 0;
             }
@@ -1318,6 +1337,8 @@ static LRESULT CALLBACK launcher_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         paint(hwnd);
         return 0;
     case WM_CLOSE:
+        if (!launcher_import_may_leave(hwnd))
+            return 0;
         s_result = 0;
         DestroyWindow(hwnd);
         return 0;
@@ -1334,7 +1355,7 @@ static LRESULT CALLBACK launcher_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         for (i = 0; i < PATH_COUNT; i++)
             if ((HWND)lp == s_hints[i])
                 SetTextColor((HDC)wp, RGB(96, 96, 96));
-        return (LRESULT)s_br_page;
+        return (LRESULT)(s_with_import && (HWND)lp == s_with_import ? s_br_foot : s_br_page);
     case WM_CTLCOLORBTN:
         /* Themed buttons fill their corners with the parent's colour. */
         return (LRESULT)((HWND)lp == s_play || (HWND)lp == s_exit ? s_br_foot : s_br_page);
@@ -1398,6 +1419,8 @@ static int show(const char *title)
         layout_rows(top, rh, hh, 1, bottom);
         bottom[PAGE_FILES] = top + hh + PATH_COUNT * rh * 2;     /* a path's row and its hint */
         bottom[PAGE_PAD] = top + page_h;
+        if (launcher_import_on())
+            bottom[PAGE_IMPORT] = top + launcher_import_height(dpi);
         for (p = 0; p < PAGE_COUNT; p++) {
             if (page_h < bottom[p] - top)
                 page_h = bottom[p] - top;
@@ -1482,6 +1505,10 @@ static int show(const char *title)
         TabCtrl_InsertItem(s_tabs, 2, &ti);
         ti.pszText = "Files";
         TabCtrl_InsertItem(s_tabs, 3, &ti);
+        if (launcher_import_on()) {
+            ti.pszText = (char *)launcher_import_tab();
+            TabCtrl_InsertItem(s_tabs, 4, &ti);
+        }
         /* Just the tabs: a taller control draws an empty pane below them. */
         if (TabCtrl_GetItemRect(s_tabs, 0, &r))
             SetWindowPos(s_tabs, NULL, 0, 0, page_w, r.bottom + 1, SWP_NOMOVE | SWP_NOZORDER);
@@ -1572,11 +1599,20 @@ static int show(const char *title)
             y += rh * 2;
         }
     }
+    if (launcher_import_on()) {
+        HWND l = launcher_import_create(s_pane, font, s_font_head, pad, top, page_w, dpi,
+                                        s_paths[0].edit, s_paths[1].edit);
+        if (l) {
+            s_gfx_page[s_gfx_n] = PAGE_IMPORT;
+            s_gfx_ctl[s_gfx_n++] = l;
+        }
+    }
     log_switches_enable();
     launcher_pad_create(s_pane, font, pad, top, page_w, dpi);
     show_page(0);
     {
         int by = h - s_foot_h + (s_foot_h - bh) / 2;
+        s_with_import = launcher_import_choice(hwnd, font, pad, by, w - pad * 3 - bw * 2, bh, ID_WITH);
         s_play = CreateWindowA("BUTTON", "Play", WS_CHILD | WS_VISIBLE | WS_TABSTOP
                                | BS_DEFPUSHBUTTON, w - pad - bw * 2 - pad / 2, by, bw, bh,
                                hwnd, (HMENU)ID_PLAY, wc.hInstance, NULL);
@@ -1611,6 +1647,7 @@ static int show(const char *title)
         if (m.message == WM_KEYDOWN && s_pane != hwnd)
             pane_reveal(GetFocus());
     }
+    launcher_import_close();
     s_pane = NULL;
     DeleteObject(font);
     DeleteObject(s_font_title);
