@@ -54,6 +54,7 @@
 #include "nv2a_backend.h"
 #include "nv2a_gpu_backend.h"
 #include "nv2a_index_range.h"
+#include "nv2a_index_lists.h"
 #if defined(_WIN32)
 #include <windows.h>
 #define NV_TLS __declspec(thread)
@@ -415,9 +416,13 @@ static struct {
 /* The batch's indices while s_idx_narrow, and s_gpu.idx does not have them:
  * ARRAY_ELEMENT16's as they came, for a back end that takes them so
  * (Nv2aGpuBackend.narrow_indices). Everything else asks idx_widen first.
- * While narrow, s_gpu.idx_lo and idx_hi are always known. */
+ * While narrow, s_gpu.idx_lo and idx_hi are always known.
+ * They are at s_idx16_at: s_idx16, or a kept list, whose name s_idx_list then
+ * is (nv2a_index_lists.h). */
 static uint16_t s_idx16[NV_MAX_INDICES];
-static int s_idx_narrow, s_takes_narrow;
+static const uint16_t *s_idx16_at = s_idx16;
+static uint32_t s_idx_list;
+static int s_idx_narrow, s_takes_narrow, s_takes_lists;
 
 static void idx_widen(void)
 {
@@ -426,7 +431,7 @@ static void idx_widen(void)
     if (!s_idx_narrow)
         return;
     for (i = 0; i < s_gpu.idx_count; i++)
-        s_gpu.idx[i] = s_idx16[i];
+        s_gpu.idx[i] = s_idx16_at[i];
     s_idx_narrow = 0;
 }
 
@@ -2054,6 +2059,7 @@ void nv2a_gpu_backend_register(const Nv2aGpuBackend *backend)
 {
     s_gpu_backend = pl_wrap(backend);
     s_takes_narrow = backend && s_gpu_backend == backend && backend->narrow_indices;
+    s_takes_lists = s_takes_narrow && backend->index_lists;
 }
 
 const Nv2aGpuBackend *nv2a_gpu_backend_current(void)
@@ -5719,6 +5725,7 @@ static void gpu_draw_batch(void)
     d->primitive    = s_gpu.prim;
     d->indices      = s_gpu.idx;
     d->indices16    = NULL;
+    d->index_list   = 0;
     d->index_count  = s_gpu.idx_count;
     d->first        = lo;
     d->vertex_count = hi - lo + 1;
@@ -5866,7 +5873,8 @@ static void gpu_draw_kept(void)
     gen = state_gen_at_draw();
     d->primitive    = s_gpu.prim;
     d->indices      = s_idx_narrow ? NULL : s_gpu.idx;
-    d->indices16    = s_idx_narrow ? s_idx16 : NULL;
+    d->indices16    = s_idx_narrow ? s_idx16_at : NULL;
+    d->index_list   = s_idx_narrow ? s_idx_list : 0;
     d->index_count  = s_gpu.idx_count;
     d->first        = lo;
     d->vertex_count = n;
@@ -6184,7 +6192,7 @@ static void draw_primitive(void)
     if (!packets_on() || (s_gpu.draws & 63) == 1) {
         float p[4];
         s_gpu.looked++;
-        if (fetch_attr(&s_gpu.attr[0], s_idx_narrow ? s_idx16[0] : s_gpu.idx[0], p)) {
+        if (fetch_attr(&s_gpu.attr[0], s_idx_narrow ? s_idx16_at[0] : s_gpu.idx[0], p)) {
             if (p[0] != 0.0f || p[1] != 0.0f || p[2] != 0.0f) {
                 s_gpu.nonzero_draws++;
                 if (p[0] < s_gpu.min_x) s_gpu.min_x = p[0];
@@ -6875,6 +6883,7 @@ static void flip_hold_report(void)
 }
 
 static int s_exec_inited;
+static void append_list(uint32_t name);
 
 /* SET_TRANSFORM_CONSTANT(i), 0x0B80..0x0BFC on the 3D subchannel, without
  * the general dispatch. A title that skins or animates on the GPU uploads
@@ -7197,6 +7206,10 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         }
         s_gpu.min_x = s_gpu.min_y = 1e30f;
         s_gpu.max_x = s_gpu.max_y = -1e30f;
+    }
+    if (subch == 0 && method == NV2A_INDEX_LIST_METHOD) {   /* no register of the class */
+        append_list(param);
+        return;
     }
     s_rs_stale = s_surf_stale = 1;
     if (subch == 0) {                      /* the 3D class's register file */
@@ -7861,6 +7874,7 @@ enum {
     PK_ONCE,                /* rare: skipped when it changes nothing, else the old way */
     PK_NOTE,                /* the register file and the count of methods without a decoder */
     PK_TEXTURE, PK_WINDOW, PK_ARRAY_AT, PK_ARRAY_FORMAT, PK_VERTEX, PK_VSH, PK_BEGIN_END,
+    PK_LIST,                /* an index list by name (nv2a_index_lists.h) */
     /* those whose command may repeat the one method */
     PK_PROGRAM, PK_CONSTANT, PK_INDEX16, PK_INDEX32, PK_ARRAYS, PK_INLINE
 };
@@ -7925,6 +7939,7 @@ static void pk_init(void)
     s_pk_class[0x1808 / 4] = PK_INDEX32;
     s_pk_class[NV097_DRAW_ARRAYS / 4] = PK_ARRAYS;
     s_pk_class[NV097_INLINE_ARRAY / 4] = PK_INLINE;
+    s_pk_class[NV2A_INDEX_LIST_METHOD / 4] = PK_LIST;
 
     for (i = 0; i < 8; i++) {
         pk_store(0x0260 + 4 * i, &s_gpu.rc.alpha_icw[i], PK_STORE_RC);
@@ -8176,11 +8191,16 @@ PK_FORCE void indices_added(uint32_t n, uint32_t lo, uint32_t hi)
 }
 
 /* May more 16-bit indices go behind the batch's others in s_idx16? An empty
- * batch starts there when the back end takes such lists. */
+ * batch starts there when the back end takes such lists; a kept list in their
+ * place is copied there first. */
 PK_FORCE int batch_narrow(void)
 {
     if (!s_gpu.idx_count)
         s_idx_narrow = s_takes_narrow;
+    else if (s_idx_narrow && s_idx_list)
+        memcpy(s_idx16, s_idx16_at, (size_t)s_gpu.idx_count * 2);
+    s_idx16_at = s_idx16;
+    s_idx_list = 0;
     return s_idx_narrow;
 }
 
@@ -8305,6 +8325,47 @@ static void append_run(uint32_t first, uint32_t count)
     indices_added(count, first, first + count - 1);
 }
 
+/* NV2A_INDEX_LIST_METHOD: the indices of the list `name`, as if the title had
+ * sent them here. The batch reads the list itself while it is all it has; the
+ * list is given back when the next one comes. */
+static int (*s_list_get)(uint32_t name, Nv2aIndexList *out);
+
+int nv2a_pb_exec_index_lists(int (*get)(uint32_t name, Nv2aIndexList *out))
+{
+    s_list_get = get;
+    return s_takes_lists && s_exec_inited && packets_on();
+}
+
+static void append_list(uint32_t name)
+{
+    static volatile uint32_t *held;
+    Nv2aIndexList l;
+
+    if (!s_list_get || !s_list_get(name, &l))
+        return;
+    if (s_idx_narrow && s_idx_list && s_gpu.idx_count)
+        batch_narrow();                         /* the batch lies in the one before */
+    if (held)
+        ++*held;
+    held = l.done;
+    if (!s_gpu.prim)
+        return;
+    if (!s_gpu.idx_count && s_takes_lists && packets_on()) {
+        s_idx_narrow = 1;
+        s_idx16_at = l.indices;
+        s_idx_list = name;
+        s_gpu.idx_lo = l.lo;
+        s_gpu.idx_hi = l.hi;
+        s_gpu.idx_known = s_gpu.idx_count = l.count;
+        return;
+    }
+    append_indices16((const uint32_t *)(const void *)l.indices, l.count / 2);
+    if (l.count & 1u) {
+        uint32_t last = l.indices[l.count - 1];
+        append_indices32(&last, 1);
+    }
+}
+
 /* One word for register k, of class c. The class is a constant where this is
  * inlined, but for the walk's own switch. */
 PK_FORCE void pk_word(uint32_t c, uint32_t k, uint32_t v)
@@ -8398,6 +8459,9 @@ PK_FORCE void pk_word(uint32_t c, uint32_t k, uint32_t v)
             nv2a_vsh_constant_component(k < 0x0A20 / 4 ? 57 : k < 0x0A50 / 4 ? 59
                                         : k < 0x0AF0 / 4 ? 56 : 58, k & 3, v);
         break;
+    case PK_LIST:
+        append_list(v);
+        break;
     default:                                    /* PK_BEGIN_END */
         s_reg[k] = v;
         if (v) {
@@ -8440,6 +8504,7 @@ static void pk_words(uint32_t w, uint32_t k, const uint32_t *p, uint32_t n)
     PK_EACH(PK_ARRAY_FORMAT);
     PK_EACH(PK_VSH);
     PK_EACH(PK_BEGIN_END);
+    PK_EACH(PK_LIST);
 #undef PK_EACH
     case PK_VERTEX:
         if (n > 1 && imm_compact() && imm_whole(k * 4, p, n))

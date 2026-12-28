@@ -24,6 +24,7 @@ typedef struct {
     int      record;                /* 0: draws and the rest are dropped (timing) */
     int      deep;                  /* hash the executor's own state at every event */
     int      cpu;                   /* no GPU back end: the CPU draws */
+    int      lists;                 /* only one side gets its indices as lists */
     int      piped;                 /* RECOMP_PB_PIPELINE=1: events come from its thread */
     /* After every event, for a title that writes while the walk is running. */
     void   (*on_event)(void *user, const PbpEvent *e, uint32_t index);
@@ -41,6 +42,10 @@ typedef struct {
     void (*forget)(void);
     uint32_t (*acks)(void);
     uint32_t (*narrow)(void);           /* draws whose indices came in 16 bits */
+    /* The word that names these indices (nv2a_index_lists.h), 0: not taken;
+     * draws that were one list, and how many of them, or of the uses, were wrong. */
+    uint32_t (*list)(const uint16_t *indices, uint32_t count);
+    uint32_t (*lists_drawn)(uint32_t *bad);
 } PbpApi;
 
 #define PBP_API_NAME "pbp_api"

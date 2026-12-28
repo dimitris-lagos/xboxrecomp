@@ -21,3 +21,4 @@ target_compile_definitions(nv2a-pb-packets-test PRIVATE _CRT_SECURE_NO_WARNINGS 
 target_link_libraries(nv2a-pb-packets-test PRIVATE dbghelp)
 target_link_options(nv2a-pb-packets-test PRIVATE /LARGEADDRESSAWARE)
 add_test(NAME nv2a-pushbuffer-packets COMMAND nv2a-pb-packets-test)
+add_test(NAME nv2a-pushbuffer-lists COMMAND nv2a-pb-packets-test --lists)

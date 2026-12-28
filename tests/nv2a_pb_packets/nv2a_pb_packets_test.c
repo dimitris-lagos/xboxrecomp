@@ -12,6 +12,7 @@
  *     --count a|b     instructions executed, per function (single step; slow)
  *     --lines         and per source line
  *     --frames N      only the first N frames of the file
+ *     --lists         some of B's indices by name (nv2a_index_lists.h)
  *     --piped         through the pipeline's submit thread (random streams)
  *   --a DLL, --b DLL, --a-env NAME=VALUE, --b-env NAME=VALUE: other builds or
  *     switches; as it is, A is this build with RECOMP_PB_PACKETS=0.
@@ -60,6 +61,27 @@ static void on_event(void *user, const PbpEvent *e, uint32_t index)
     }
 }
 
+/* Copies earlier piped runs had to leave; those of a process that lives stay. */
+static void delete_unused(const char *pattern, const char *dir)
+{
+    WIN32_FIND_DATAA f;
+    HANDLE h = FindFirstFileA(pattern, &f);
+    char path[2 * MAX_PATH];
+
+    if (h == INVALID_HANDLE_VALUE)
+        return;
+    do {
+        HANDLE owner = OpenProcess(SYNCHRONIZE, FALSE, strtoul(strrchr(f.cFileName, '-') + 1, NULL, 10));
+        if (owner) {
+            CloseHandle(owner);
+            continue;
+        }
+        snprintf(path, sizeof path, "%s\\%s", dir, f.cFileName);
+        DeleteFileA(path);
+    } while (FindNextFileA(h, &f));
+    FindClose(h);
+}
+
 static int load(Side *s, const char *dll, const char *const *env, int envs, const char *tag)
 {
     char from[MAX_PATH], to[MAX_PATH], dir[MAX_PATH], *slash;
@@ -72,6 +94,8 @@ static int load(Side *s, const char *dll, const char *const *env, int envs, cons
         GetModuleFileNameA(NULL, dir, sizeof dir);
         if ((slash = strrchr(dir, '\\')) != NULL)
             *slash = 0;
+        snprintf(from, sizeof from, "%s\\pb-path-%s-*.dll", dir, tag);
+        delete_unused(from, dir);
         snprintf(from, sizeof from, "%s\\pb-path.dll", dir);
         snprintf(to, sizeof to, "%s\\pb-path-%s-%lu.dll", dir, tag, GetCurrentProcessId());
         if (!CopyFileA(from, to, FALSE))
@@ -210,12 +234,67 @@ static uint32_t small_float(void) { return fbits((float)(int32_t)(below(2000)) -
 /* Mostly few values, so that writes often repeat what is there. */
 static uint32_t few(void) { return below(3) ? below(3) : rnd(); }
 
+/* With --lists side B gets some of the indices by name: other words in the
+ * place of A's, the rest of it empty commands. PUT may stop behind the first
+ * of them (a command begun on both sides), not inside. */
+#define ALTS 8192u
+static struct { uint32_t at, word; } s_alt[ALTS];
+static struct { uint32_t at, end; } s_alt_run[ALTS];
+static uint32_t s_alt_n, s_alt_runs;
+static int s_lists;
+
+static void alt_forget(void) { s_alt_n = s_alt_runs = 0; }
+static void alt(uint32_t at, uint32_t word)
+{
+    s_alt[s_alt_n].at = at;
+    s_alt[s_alt_n++].word = word;
+}
+static uint32_t alt_cut(uint32_t at)
+{
+    uint32_t i;
+    for (i = 0; i < s_alt_runs; i++)
+        if (at > s_alt_run[i].at + 1 && at < s_alt_run[i].end)
+            return s_alt_run[i].end;
+    return at;
+}
+
+/* n words of two indices, and one more behind them if `odd`. */
+static int gen_list(uint32_t n, uint32_t top, int odd)
+{
+    static uint16_t list[3602];
+    uint32_t i, count = 2 * n + (odd ? 1 : 0), at = s_out_n, words = n + 1 + (odd ? 2 : 0), name;
+
+    if (words > s_out_max - s_out_n || s_alt_n + words > ALTS || s_alt_runs == ALTS)
+        return 0;
+    for (i = 0; i < count; i++)
+        list[i] = (uint16_t)below(top);
+    name = s_side[1].api->list(list, count);
+    if (!name)
+        return 0;
+    put(non(n, 0x1800));
+    for (i = 0; i < n; i++)
+        put(list[2 * i] | (uint32_t)list[2 * i + 1] << 16);
+    if (odd) {
+        put(non(1, 0x1808));
+        put(list[count - 1]);
+    }
+    alt(at, inc(1, 0x1FF8));
+    alt(at + 1, name);
+    for (i = 2; i < words; i++)
+        alt(at + i, 0);
+    s_alt_run[s_alt_runs].at = at;
+    s_alt_run[s_alt_runs++].end = at + words;
+    return 1;
+}
+
 static void gen_indices(void)
 {
     uint32_t n = below(6) ? 1 + below(60) : 1 + below(1800), i, top = below(8) ? 200 : 0x10000;
 
     if (n + 2 > s_out_max - s_out_n)
         n = 1;
+    if (s_lists && below(4) && gen_list(n, top, !below(3)))
+        return;
     put(non(n, 0x1800));
     for (i = 0; i < n; i++)
         put(below(top) | below(top) << 16);
@@ -456,8 +535,11 @@ static int random_stream(uint32_t seed)
 
     s_rng = seed * 2654435761u | 1u;
     for (i = 0; i < 8; i++) {                           /* subroutines */
+        const int lists = s_lists;
         s_out = buf; s_out_n = 0; s_out_max = 1000;
+        s_lists = 0;                                    /* a name may come only as often as it was sent */
         gen_block(20 + below(300));
+        s_lists = lists;
         buf[s_out_n++] = 0x00020000u;
         for (n = 0; n < s_out_n; n++)
             poke_both(R_SUBS + i * 0x1000 + 4 * n, buf[n]);
@@ -473,6 +555,7 @@ static int random_stream(uint32_t seed)
         const PbpEvent *ev;
 
         s_out = buf; s_out_n = 0; s_out_max = 0x4000;
+        alt_forget();
         for (i = 1 + below(4); i--;) {
             gen_block(below(1500));
             if (slots < 8) {                            /* a place to patch */
@@ -490,6 +573,8 @@ static int random_stream(uint32_t seed)
         }
         for (i = 0; i < s_out_n; i++)
             poke_both(at + 4 * i, buf[i]);
+        for (i = 0; i < s_alt_n; i++)
+            memcpy(s_side[1].mem + at + 4 * s_alt[i].at, &s_alt[i].word, 4);
         at += 4 * s_out_n;
         n = 0;
         for (i = 0; i < slots; i++)                     /* at an event early in the kick */
@@ -507,6 +592,7 @@ static int random_stream(uint32_t seed)
              * the middle of a command */
             while (!segments && cut < at && cuts < 5) {
                 cut += 4 * (1 + below(s_out_n));
+                cut = start + 4 * alt_cut((cut - start) / 4);
                 if (cut < at)
                     puts[cuts++] = cut;
             }
@@ -557,6 +643,7 @@ static int random_streams(uint32_t from, uint32_t seeds, int piped)
         s->host.record = 1;
         s->host.piped = piped;
         s->host.deep = !piped;
+        s->host.lists = s_lists;
         s->api->init(&s->host);
         s->get = 0x1000;
     }
@@ -569,6 +656,11 @@ static int random_streams(uint32_t from, uint32_t seeds, int piped)
         uint32_t narrow = s_side[1].api->narrow();
         printf("    %u draws of B with 16-bit indices\n", narrow);
         bad += !narrow != piped;                        /* the pipeline takes none */
+    }
+    if (s_lists) {
+        uint32_t wrong, drawn = s_side[1].api->lists_drawn(&wrong);
+        printf("    %u draws of B were one list, %u wrong\n", drawn, wrong);
+        bad += !drawn != piped || wrong;                /* there they come as indices */
     }
     return !bad;
 }
@@ -893,6 +985,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--frames")) { frames = (uint32_t)atoi(v); i++; }
         else if (!strcmp(argv[i], "--cpu")) cpu = 1;
         else if (!strcmp(argv[i], "--piped")) piped = 1;
+        else if (!strcmp(argv[i], "--lists")) s_lists = 1;
         else if (!strcmp(argv[i], "--lines")) s_by_line = 1;
         else if (!strcmp(argv[i], "--time")) { pairs = atoi(v); i++; }
         else if (!strcmp(argv[i], "--count")) { count_side = v; i++; }
@@ -912,6 +1005,10 @@ int main(int argc, char **argv)
     s_narrow_b = !b && !b_n;
     ok = file ? kept_frames(file, cpu, pairs, count_side, frames) : random_streams(from, seeds, piped);
     fflush(stdout);
+    if (piped) {        /* the submit thread has no end, and its DLL cannot go from under it */
+        fflush(stderr);
+        TerminateProcess(GetCurrentProcess(), ok ? 0 : 1);
+    }
     unload((a ? 0 : 1) | (b ? 0 : 2));
     return ok ? 0 : 1;
 }

@@ -180,6 +180,10 @@ typedef struct {
     const uint16_t    *indices16;       /* or here, all of them, and `indices` is
                                          * NULL: only to a back end with
                                          * narrow_indices */
+    uint32_t           index_list;      /* they are all of a list the title sent
+                                         * by name (nv2a_index_lists.h): equal
+                                         * names, equal indices, `first` and
+                                         * count. 0: they are not */
     uint32_t           index_count;
     uint32_t           first;           /* lowest vertex number used */
     uint32_t           vertex_count;    /* highest - lowest + 1 */
@@ -229,6 +233,10 @@ typedef struct {
      * the title sent them. Not with the pipeline's submit thread. */
     int narrow_indices;
 #define NV2A_GPU_NARROW_INDICES 1
+    /* Set, beside narrow_indices: the title may name lists it sent before
+     * instead of sending them again. */
+    int index_lists;
+#define NV2A_GPU_INDEX_LISTS 1
 } Nv2aGpuBackend;
 
 /* Register (or, with NULL, remove) the GPU-level back end. Call before the

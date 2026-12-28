@@ -96,8 +96,13 @@ static uint32_t hash_executor(void)
     H(s, s_zminmax_seen); H(s, s_tex_reg); H(s, s_tex_set);
 #ifdef NV2A_GPU_NARROW_INDICES
     if (s_idx_narrow) {
+#ifdef NV2A_GPU_INDEX_LISTS
+        const uint16_t *at = s_idx16_at;
+#else
+        const uint16_t *at = s_idx16;
+#endif
         for (i = 0; i < s_gpu.idx_count; i++)
-            s = mix(s, s_idx16[i]);
+            s = mix(s, at[i]);
         if (s_gpu.idx_known != s_gpu.idx_count)
             s++;                                /* promised to be known */
     } else
@@ -138,7 +143,14 @@ static void event_end(PbpEvent *e)
     if (h.piped)
         return;
     e->part[PBP_EXECUTOR] = hash_executor();
-    H(s, s_reg);
+    if (h.lists) {              /* not all indices go through these */
+        const uint32_t last16 = s_reg[0x1800 / 4], last32 = s_reg[0x1808 / 4];
+        s_reg[0x1800 / 4] = s_reg[0x1808 / 4] = 0;
+        H(s, s_reg);
+        s_reg[0x1800 / 4] = last16;
+        s_reg[0x1808 / 4] = last32;
+    } else
+        H(s, s_reg);
     e->part[PBP_REGS] = s;
     s = e->part[PBP_MISC];
     s = mix(s, *h.latch);                       /* and the last fence released */
@@ -181,6 +193,68 @@ static uint32_t same_gens(const Nv2aGpuDraw *d)
     return bits;
 }
 
+#ifdef NV2A_GPU_INDEX_LISTS
+/* Lists the stream names: the newest LISTS of them, which is more than are
+ * ever on their way. */
+#define LISTS 4096u
+static struct { uint16_t *indices; uint32_t count, lo, hi, name; volatile uint32_t done; } s_list[LISTS];
+static uint32_t s_list_n, s_list_draws, s_list_bad;
+
+static int list_get(uint32_t name, Nv2aIndexList *out)
+{
+    uint32_t i = name % LISTS;
+
+    if (!name || s_list[i].name != name)
+        return 0;
+    out->indices = s_list[i].indices;
+    out->count = s_list[i].count;
+    out->lo = s_list[i].lo;
+    out->hi = s_list[i].hi;
+    out->done = &s_list[i].done;
+    return 1;
+}
+
+static uint32_t pbp_list(const uint16_t *indices, uint32_t count)
+{
+    uint32_t i = s_list_n++ % LISTS, k;
+
+    if (!nv2a_pb_exec_index_lists(list_get))
+        return 0;
+    if (s_list[i].name) {
+        /* Its use is done, or it was dropped on the way. Whoever reads it now finds other vertices. */
+        s_list_bad += s_list[i].done > 1;
+        memset(s_list[i].indices, 0xEE, s_list[i].count * 2u);
+        free(s_list[i].indices);
+    }
+    s_list[i].indices = (uint16_t *)malloc(count * 2u);
+    memcpy(s_list[i].indices, indices, count * 2u);
+    s_list[i].count = count;
+    s_list[i].lo = 0xFFFF;
+    s_list[i].hi = 0;
+    for (k = 0; k < count; k++) {
+        if (indices[k] < s_list[i].lo) s_list[i].lo = indices[k];
+        if (indices[k] > s_list[i].hi) s_list[i].hi = indices[k];
+    }
+    s_list[i].done = 0;
+    return s_list[i].name = (s_list_n & 0xFFFFFu) << 12 | i;
+}
+
+/* A draw that says it is one list has to be that one, all of it. */
+static void list_drawn(const Nv2aGpuDraw *d)
+{
+    uint32_t i = d->index_list % LISTS;
+
+    s_list_draws++;
+    s_list_bad += s_list[i].name != d->index_list || s_list[i].count != d->index_count || s_list[i].lo != d->first
+               || s_list[i].hi - s_list[i].lo + 1 != d->vertex_count || s_list[i].done
+               || memcmp(s_list[i].indices, d->indices16, d->index_count * 2u);
+}
+static uint32_t pbp_lists_drawn(uint32_t *bad) { *bad = s_list_bad; return s_list_draws; }
+#else
+static uint32_t pbp_list(const uint16_t *indices, uint32_t count) { (void)indices; (void)count; return 0; }
+static uint32_t pbp_lists_drawn(uint32_t *bad) { *bad = 0; return 0; }
+#endif
+
 static void rec_draw(const Nv2aGpuSurface *surf, const Nv2aGpuDraw *d)
 {
     PbpEvent *e;
@@ -196,6 +270,10 @@ static void rec_draw(const Nv2aGpuSurface *surf, const Nv2aGpuDraw *d)
         for (i = 0; i < d->index_count; i++)
             s = mix(s, d->indices16[i]);
         s_narrow_draws++;
+#ifdef NV2A_GPU_INDEX_LISTS
+        if (d->index_list)
+            list_drawn(d);
+#endif
         e->part[PBP_INDICES] = s;
     } else
 #endif
@@ -272,6 +350,9 @@ static void pbp_init(const PbpHost *host)
 #ifdef NV2A_GPU_NARROW_INDICES
     s_rec.narrow_indices = !getenv("PBP_WIDE");
 #endif
+#ifdef NV2A_GPU_INDEX_LISTS
+    s_rec.index_lists = 1;
+#endif
     if (!h.cpu)
         nv2a_gpu_backend_register(&s_rec);
 }
@@ -292,6 +373,7 @@ static uint32_t pbp_narrow(void) { return s_narrow_draws; }
 __declspec(dllexport) const PbpApi *pbp_api(void)
 {
     static const PbpApi api = { pbp_init, pbp_set, nv2a_pb_exec_method, nv2a_pb_resync, pbp_walk,
-                                pbp_segment, pbp_events, pbp_forget, pbp_acks, pbp_narrow };
+                                pbp_segment, pbp_events, pbp_forget, pbp_acks, pbp_narrow,
+                                pbp_list, pbp_lists_drawn };
     return &api;
 }

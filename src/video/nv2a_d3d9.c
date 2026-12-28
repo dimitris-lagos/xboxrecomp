@@ -2332,6 +2332,14 @@ static uint64_t s_vb_upload_bytes, s_ring_bytes;
 static IDirect3DVertexBuffer9 *s_ring_vb;
 static IDirect3DIndexBuffer9 *s_ring_ib16, *s_ring_ib32;
 static uint32_t s_ring_vb_pos, s_ring_ib16_pos, s_ring_ib32_pos;
+/* The lists the title names (Nv2aGpuDraw.index_list), each put there once and
+ * drawn from there until the buffer is full and starts again: s_list_turn. */
+#define LIST_IB_BYTES (8u << 20)
+static IDirect3DIndexBuffer9 *s_list_ib;
+static uint32_t s_list_pos, s_list_turn = 1;
+static struct { uint32_t name, turn, start; } s_list_at[4096];
+static uint32_t s_list_draws, s_list_puts, s_list_turns;
+static uint64_t s_list_bytes;
 static uint32_t s_vs_sent;              /* vertex constants the device holds: s_vs_c[0 .. n-1] */
 static float s_vs_c[96][4];
 
@@ -2369,7 +2377,10 @@ static void d3d9_rings_release(void)
     if (s_ring_vb) { IDirect3DVertexBuffer9_Release(s_ring_vb); s_ring_vb = NULL; }
     if (s_ring_ib16) { IDirect3DIndexBuffer9_Release(s_ring_ib16); s_ring_ib16 = NULL; }
     if (s_ring_ib32) { IDirect3DIndexBuffer9_Release(s_ring_ib32); s_ring_ib32 = NULL; }
+    if (s_list_ib) { IDirect3DIndexBuffer9_Release(s_list_ib); s_list_ib = NULL; }
     s_ring_vb_pos = s_ring_ib16_pos = s_ring_ib32_pos = 0;
+    s_list_pos = 0;
+    s_list_turn++;
 }
 
 /* The mesh pool. A course sends hundreds of new meshes in ten seconds; with a
@@ -2589,6 +2600,43 @@ static int ring_ib_put(const void *src, uint32_t count, int wide, uint32_t first
     *posp = pos + bytes;
     s_ring_bytes += bytes;
     *start = pos / isz;
+    return 1;
+}
+
+/* The draw's indices are a list the title named: where it is in s_list_ib, put
+ * there first when it is not. 0 on failure. */
+static int d3d9_list_at(const Nv2aGpuDraw *d, uint32_t *start)
+{
+    const uint32_t i = d->index_list % (sizeof s_list_at / sizeof s_list_at[0]), bytes = d->index_count * 2u;
+
+    if (s_list_at[i].name != d->index_list || s_list_at[i].turn != s_list_turn) {
+        DWORD flags = D3DLOCK_NOOVERWRITE;
+        void *dst;
+        if (!s_list_ib
+            && FAILED(IDirect3DDevice9_CreateIndexBuffer(s_device, LIST_IB_BYTES, D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY,
+                                                         D3DFMT_INDEX16, d3d9_index_pool(), &s_list_ib, NULL))) {
+            s_list_ib = NULL;
+            return 0;
+        }
+        if (s_list_pos + bytes > LIST_IB_BYTES) {
+            s_list_pos = 0;
+            s_list_turn++;
+            s_list_turns++;
+            flags = D3DLOCK_DISCARD;
+        }
+        if (FAILED(IDirect3DIndexBuffer9_Lock(s_list_ib, s_list_pos, bytes, &dst, flags)))
+            return 0;
+        nv2a_index_lower16(d->indices16, d->index_count, d->first, (uint16_t *)dst);
+        IDirect3DIndexBuffer9_Unlock(s_list_ib);
+        s_list_at[i].name = d->index_list;
+        s_list_at[i].turn = s_list_turn;
+        s_list_at[i].start = s_list_pos / 2u;
+        s_list_pos += bytes;
+        s_list_puts++;
+        s_list_bytes += bytes;
+    }
+    s_list_draws++;
+    *start = s_list_at[i].start;
     return 1;
 }
 
@@ -3794,9 +3842,12 @@ constants_known:
         {
             IDirect3DVertexBuffer9 *vb = NULL;
             uint32_t base = 0, istart = 0;
-            int have;
+            int have, listed = 0;
             PROBE(PC_VB, have = d3d9_vertices(d, vs->info.inputs, format, &vb, &base, &vstride));
-            if (have)
+            /* a list or strip as the title has it, not one made of a fan or quads */
+            if (have && idx16 && idx16 == d->indices16 && d->index_list)
+                PROBE(PC_IB, listed = d3d9_list_at(d, &istart));
+            if (have && !listed)
                 PROBE(PC_IB, have = ring_ib_put(idx16 ? (const void *)idx16 : (const void *)idx32, n,
                                                 idx16 == NULL, idx_less, &istart));
             if (!have) {
@@ -3830,7 +3881,7 @@ constants_known:
                 s_setup.constants_ok = d->xf.constants_gen_ok;
             }
             d3d9_set_stream(vb, 0, vstride);
-            d3d9_set_indices(idx16 ? s_ring_ib16 : s_ring_ib32);
+            d3d9_set_indices(listed ? s_list_ib : idx16 ? s_ring_ib16 : s_ring_ib32);
             d3d9_scene_begin();
             for (i = 0; i < (ps1 ? ps1->prog->prog.passes : 1u); i++) {
                 if (ps1 && same && ps1->prog->prog.passes == 1)
@@ -4188,6 +4239,12 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
                 "of the others %u kept the render state, and %u stages their texture\n",
                 s_kept[0] - s_kept_told[0], s_kept[1] - s_kept_told[1],
                 s_kept[2] - s_kept_told[2], s_kept[3] - s_kept_told[3]);
+        if (s_list_draws)
+            fprintf(stderr, "  [NV2A-D3D9]   index lists by name: %u draws, %u put in the buffer (%llu KB), "
+                    "%u times full\n", s_list_draws, s_list_puts, (unsigned long long)(s_list_bytes >> 10),
+                    s_list_turns);
+        s_list_draws = s_list_puts = s_list_turns = 0;
+        s_list_bytes = 0;
         memcpy(s_kept_told, s_kept, sizeof s_kept_told);
         memcpy(s_tex_told, s_tex_reads, sizeof s_tex_told);
         s_last_stats_tick = now;
@@ -4330,7 +4387,8 @@ static const Nv2aGpuBackend s_vtbl = {
     nv2a_d3d9_clear_internal,
     nv2a_d3d9_draw_internal,
     nv2a_d3d9_flip_internal,
-    1                                   /* narrow_indices */
+    1,                                  /* narrow_indices */
+    1                                   /* index_lists */
 };
 
 int nv2a_d3d9_presenting(void)
