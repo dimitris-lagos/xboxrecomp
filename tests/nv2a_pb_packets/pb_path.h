@@ -40,6 +40,7 @@ typedef struct {
     uint32_t (*events)(const PbpEvent **list);
     void (*forget)(void);
     uint32_t (*acks)(void);
+    uint32_t (*narrow)(void);           /* draws whose indices came in 16 bits */
 } PbpApi;
 
 #define PBP_API_NAME "pbp_api"

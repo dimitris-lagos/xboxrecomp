@@ -47,6 +47,13 @@ set_tests_properties(nv2a-gpu-gl-shorts-nv PROPERTIES SKIP_RETURN_CODE 77
 add_test(NAME nv2a-gpu-gl-shorts-nv-own COMMAND nv2a-gpu-gl-test)
 set_tests_properties(nv2a-gpu-gl-shorts-nv-own PROPERTIES SKIP_RETURN_CODE 77
                      ENVIRONMENT "RECOMP_NV2A_GL_LEAN=0;RECOMP_NV2A_GL_NORM_SHORTS=1;RECOMP_NV2A_GL_NVRC=emu")
+# Index lists in 16 bits, on the shared buffers' path and on that card's.
+add_test(NAME nv2a-gpu-gl-indices16 COMMAND nv2a-gpu-gl-test)
+set_tests_properties(nv2a-gpu-gl-indices16 PROPERTIES SKIP_RETURN_CODE 77
+                     ENVIRONMENT "NV2A_TEST_INDICES16=1")
+add_test(NAME nv2a-gpu-gl-indices16-nv-own COMMAND nv2a-gpu-gl-test)
+set_tests_properties(nv2a-gpu-gl-indices16-nv-own PROPERTIES SKIP_RETURN_CODE 77
+                     ENVIRONMENT "NV2A_TEST_INDICES16=1;RECOMP_NV2A_GL_LEAN=0;RECOMP_NV2A_GL_IBO=0;RECOMP_NV2A_GL_NORM_SHORTS=1;RECOMP_NV2A_GL_NVRC=emu")
 
 # The D3D11 test's scenes, through the executor, against its CPU path.
 set(S ../../src)

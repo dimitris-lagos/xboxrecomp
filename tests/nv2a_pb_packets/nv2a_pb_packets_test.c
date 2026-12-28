@@ -239,8 +239,13 @@ static void gen_draw(void)
     put(inc(1, 0x17FC)); put(below(20) ? 1 + below(10) : rnd());
     switch (below(8)) {
     case 0: case 1: case 2: case 3:
-        for (n = 1 + below(3); n--;)
+        for (n = 1 + below(3); n--;) {
             gen_indices();
+            if (below(3) == 0) {                        /* an odd number's last, now and then a wide one */
+                put(non(1, 0x1808));
+                put(below(8) ? below(0x10000) : below(0x2000000));
+            }
+        }
         break;
     case 4:
         n = 1 + below(4);
@@ -536,6 +541,8 @@ static int random_stream(uint32_t seed)
     return 1;
 }
 
+static int s_narrow_b;                  /* B is this build, as it is */
+
 static int random_streams(uint32_t from, uint32_t seeds, int piped)
 {
     uint32_t i, bad = 0;
@@ -558,6 +565,11 @@ static int random_streams(uint32_t from, uint32_t seeds, int piped)
         bad += !random_stream(i + 1);
     printf("%s: %u streams, %u events, %u draws, %u differ; DMA_GET at most %u bytes behind\n",
            bad ? "FAIL" : "ok", i - from, s_events, s_draws, bad, s_lag_max);
+    if (s_narrow_b) {
+        uint32_t narrow = s_side[1].api->narrow();
+        printf("    %u draws of B with 16-bit indices\n", narrow);
+        bad += !narrow != piped;                        /* the pipeline takes none */
+    }
     return !bad;
 }
 
@@ -897,6 +909,7 @@ int main(int argc, char **argv)
         SetEnvironmentVariableA("RECOMP_PB_PACKETS", NULL);
     if (!load(&s_side[1], b, b_env, b_n, "b"))
         return 2;
+    s_narrow_b = !b && !b_n;
     ok = file ? kept_frames(file, cpu, pairs, count_side, frames) : random_streams(from, seeds, piped);
     fflush(stdout);
     unload((a ? 0 : 1) | (b ? 0 : 2));

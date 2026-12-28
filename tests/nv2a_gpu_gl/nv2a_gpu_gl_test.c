@@ -1271,6 +1271,25 @@ static void refused_textures(const Nv2aGpuBackend *b)
     nv2a_gl_set_texture_decoder(NULL);
 }
 
+/* NV2A_TEST_INDICES16=1: every draw's indices reach the back end in 16 bits, as
+ * the executor sends them; a list with a larger one stays as it is. */
+static const Nv2aGpuBackend *s_narrow_to;
+static uint32_t s_narrowed;
+static void draw_narrow(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
+{
+    static uint16_t list[1u << 17];
+    Nv2aGpuDraw n = *d;
+    uint32_t k;
+    for (k = 0; k < d->index_count && k < 1u << 17 && d->indices[k] <= 0xFFFFu; k++)
+        list[k] = (uint16_t)d->indices[k];
+    if (k == d->index_count) {
+        n.indices = NULL;
+        n.indices16 = list;
+        s_narrowed++;
+    }
+    s_narrow_to->draw(s, &n);
+}
+
 int main(int argc, char **argv)
 {
     const int twice = argc > 1 && !strcmp(argv[1], "960");
@@ -1289,6 +1308,13 @@ int main(int argc, char **argv)
     _putenv("RECOMP_NV2A_GL_NO_BGRA_EXT=1");
     _putenv(twice ? "RECOMP_RESOLUTION=1280x960" : "RECOMP_RESOLUTION=");
     b = nv2a_gl_backend();
+    if (getenv("NV2A_TEST_INDICES16")) {
+        static Nv2aGpuBackend narrow;
+        s_narrow_to = b;
+        narrow = *b;
+        narrow.draw = draw_narrow;
+        b = &narrow;
+    }
     c = clear_of(0xF3, 0xFF336699u, 0, 0, 64, 48);
     b->clear(&s1, NULL, &c);
     if (nv2a_gl_read_surface(0x1000, 0, 0, 64, 48, px) != 0) {
@@ -2321,6 +2347,8 @@ int main(int argc, char **argv)
         b->flip(&f);
         check("flip without a window", 1);
     }
+    if (s_narrow_to)
+        check("draws sent in 16 bits", s_narrowed > 100);
     printf("%s\n", s_fail ? "FAIL: some checks failed" : "PASS: all checks passed");
     return s_fail;
 }
