@@ -143,14 +143,16 @@ int main(void)
     for (i = 0; i < 6; i++)
         CHECK(pixel(i, 10, 10) == COLOUR(i));
 
-    /* Out of use after a while, targets make room for new ones; not one that
-     * is still drawn (0) or that a draw still looks at (1). */
+    /* Out of use after a while, targets go without waiting for a new one to
+     * fail; not one that is still drawn (0) or that a draw still looks at (1). */
     for (frame = 0; frame < 200; frame++) {
         clear(0, COLOUR(0));
         draw(0, 0.0f, 1);
         b->flip(&front);
     }
     CHECK(pixel(0, 101, 101) == COLOUR(1));
+    for (i = 2; i < 6; i++)
+        CHECK(pixel(i, 10, 10) == 0);
     clear(6, COLOUR(6));
     CHECK(pixel(6, 10, 10) == COLOUR(6));
     CHECK(pixel(0, 10, 10) == COLOUR(0));
@@ -170,6 +172,14 @@ int main(void)
     CHECK(pixel(9, 200, 200) != 0xFFFFFFFFu);
     draw(9, 16777215.0f * 0.1f, -1);
     CHECK(pixel(9, 200, 200) == 0xFFFFFFFFu);
+
+    /* With room to spare a target out of use stays. */
+    _putenv("RECOMP_NV2A_D3D9_BUDGET_MB=512");
+    for (frame = 0; frame < 200; frame++) {
+        clear(0, COLOUR(0));
+        b->flip(&front);
+    }
+    CHECK(pixel(8, 10, 10) == COLOUR(8));
 
     nv2a_d3d9_shutdown();
     printf("%s\n", failures ? "FAIL" : "PASS: a full card loses no draw it could make smaller");

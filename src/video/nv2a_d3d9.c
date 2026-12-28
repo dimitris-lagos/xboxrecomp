@@ -1043,6 +1043,26 @@ static int d3d9_make_room(void)
     return 1;
 }
 
+/* At a flip: a card with little left does not wait for a surface to fail. What a
+ * driver takes back by itself are the textures, and then it sends them again in
+ * each frame; the targets of the menus before a race cost it that way without
+ * one error. With room to spare they stay, in case the title comes back to them. */
+#define TIGHT_BYTES (32u << 20)
+static void d3d9_trim_targets(void)
+{
+    const char *e = getenv("RECOMP_NV2A_D3D9_BUDGET_MB");
+    const uint32_t mb = e && e[0] ? strtoul(e, NULL, 10) : 0, held = d3d9_target_bytes();
+    uint32_t i;
+    if (!s_device || s_need_reset)
+        return;
+    for (i = 0; i < s_num_targets; i++)
+        if (s_targets[i].render_target && s_frame_no - s_targets[i].seen_frame > TARGET_IDLE_FRAMES)
+            break;
+    if (i < s_num_targets && (mb ? (uint64_t)held + TIGHT_BYTES > (uint64_t)mb << 20
+                                 : IDirect3DDevice9_GetAvailableTextureMem(s_device) < TIGHT_BYTES))
+        d3d9_make_room();
+}
+
 /* Target `e` at the guest's size, with what was drawn in it. Its depth goes
  * first, so that both fit for a moment; the next draw makes another. 0: it has
  * that size, or not even that fits (then it has no texture). */
@@ -4414,6 +4434,8 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
     s_flip_count++;
     s_frame_no++;
     depths_trim(TARGET_IDLE_FRAMES);
+    if (s_frame_no % 32 == 0)
+        d3d9_trim_targets();
     d3d9_forget_setup();
 
     /* Adopt a window handed from the other thread before touching D3D9. */
