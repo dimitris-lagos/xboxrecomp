@@ -231,6 +231,11 @@ save dir. The cache root `<cache_dir>` is `<save_dir>/Cache` unless:
   do not move with it. Created if missing; absolute is best, and the folder
   must be below a drive root (`R:\xboxrecomp`, not `R:\`) for the volatile
   mode below.
+- `RECOMP_CACHE_KEEP=1` (Windows; wins over `RECOMP_CACHE_VOLATILE`) keeps the cache
+  partitions while they are whole: only after a run that ended in order, with no file
+  still being written and no bad data reported; else they start empty. Files the title
+  always has open for writing go into `RECOMP_CACHE_SCRATCH` (beginnings of names, `;`).
+  See `cache_keep.h`; test: `tests/cache_keep`.
 - `RECOMP_CACHE_VOLATILE=1` empties the cache partitions at every start and
   resets their images, so the title sees a first boot and installs its
   caches again, as if they were memory. Only `<cache_dir>/Partition3` to

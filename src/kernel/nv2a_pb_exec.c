@@ -2057,9 +2057,13 @@ static void pl_op(uint32_t type, uint32_t a, uint32_t b, uint32_t c, volatile ui
 
 void nv2a_gpu_backend_register(const Nv2aGpuBackend *backend)
 {
+    const char *e = getenv("RECOMP_NV2A_INDICES16");    /* 0: 32 bits always */
+
     s_gpu_backend = pl_wrap(backend);
-    s_takes_narrow = backend && s_gpu_backend == backend && backend->narrow_indices;
+    s_takes_narrow = backend && s_gpu_backend == backend && backend->narrow_indices && !(e && *e == '0');
     s_takes_lists = s_takes_narrow && backend->index_lists;
+    if (backend && backend->narrow_indices)
+        fprintf(stderr, "[PB] index lists: %s (RECOMP_NV2A_INDICES16)\n", s_takes_narrow ? "16 bits where they fit" : "32 bits");
 }
 
 const Nv2aGpuBackend *nv2a_gpu_backend_current(void)

@@ -89,7 +89,10 @@ The executor is itself opt-in: set `RECOMP_PB_EXEC=1` to execute the pushbuffer.
 |---|---|---|---|
 | `RECOMP_PB_EXEC` | off | Executes the title's pushbuffer. | `nv2a_pb_scan.c`, `xbox_memory_layout.c` |
 | `RECOMP_PB_SCAN` | off | Read-only survey of the pushbuffer; ranks what is not implemented. | `nv2a_pb_scan.c`, `xbox_memory_layout.c` |
+| `RECOMP_NV2A_GL_LEAN=0/1` | on with `GL_ARB_fragment_program`, else off | OpenGL: 0 a buffer for each mesh and index list, 1 shared ones (slower on a GeForce4 Ti). | `nv2a_gl.c` |
+| `RECOMP_NV2A_GL_MULTI=0` | on | OpenGL: one call for each draw, instead of joining equal ones. | `nv2a_gl.c` |
 | `RECOMP_PB_PACKETS=0` | on | Executes every pushbuffer word by itself and describes every draw from nothing, instead of whole commands and a kept description. | `nv2a_pb_exec.c` |
+| `RECOMP_NV2A_INDICES16=0` | on | Widens every index list to 32 bits, instead of handing a back end that takes them (Direct3D 9, OpenGL) the title's 16-bit ones. | `nv2a_pb_exec.c` |
 | `RECOMP_PB_WALK=dma` | off | Walks the pushbuffer as the DMA engine does, which delivers D3D's software-method interrupt. | `nv2a_pb_scan.c` |
 | `RECOMP_NV2A_TRACE` | off | Shows whether `DMA_PUT` moves at all. | `xbox_memory_layout.c` |
 | `RECOMP_PB_REPORT_MS=N` | 10000 | Milliseconds between `[GPU]` reports (minimum 100). | `xbox_memory_layout.c` |

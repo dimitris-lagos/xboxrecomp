@@ -503,7 +503,7 @@ NTSTATUS __stdcall xbox_NtCreateFile(
          * the OS keep the data in memory while it has room. Only there and
          * only in that mode -- a cache that persists is written back like
          * any other file, and the saves always are. */
-        if (xbox_cache_volatile() && xbox_host_path_in_cache(win_path))
+        if (xbox_cache_volatile() && !xbox_cache_kept() && xbox_host_path_in_cache(win_path))
             flags_and_attrs |= FILE_ATTRIBUTE_TEMPORARY;
         WIN32_FILE_ATTRIBUTE_DATA fad;
         /* An overwrite of an existing non-empty file is deferred (see

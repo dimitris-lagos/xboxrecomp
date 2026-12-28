@@ -172,7 +172,7 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
 /* ---- presses counted for a title that looks once a frame (input_latch.h) --- */
 
 static SRWLOCK s_latch_lock = SRWLOCK_INIT;
-static InputLatch s_latch;
+static InputLatch s_latch = { .one_axis = 1 };
 static volatile LONG s_latch_on;        /* 0 not asked yet, 1 counting, -1 not possible */
 
 void xbox_InputLatchEvent(void)
@@ -182,7 +182,7 @@ void xbox_InputLatchEvent(void)
         return;
     AcquireSRWLockExclusive(&s_latch_lock);
     if (xbox_InputGetState(0, &st) == ERROR_SUCCESS)
-        xbox_InputLatch_Feed(&s_latch, &st.Gamepad);
+        xbox_InputLatch_Feed(&s_latch, &st.Gamepad, GetTickCount());
     ReleaseSRWLockExclusive(&s_latch_lock);
 }
 
@@ -218,7 +218,7 @@ int xbox_InputLatchRead(XBOX_GAMEPAD *g)
     if (ok) {
         static int trace = -1;
         const uint16_t was = s_latch.shown;
-        xbox_InputLatch_Show(&s_latch, &st.Gamepad);
+        xbox_InputLatch_Show(&s_latch, &st.Gamepad, GetTickCount());
         *g = st.Gamepad;
         if (trace < 0) {
             const char *v = getenv("RECOMP_KEY_TRACE");

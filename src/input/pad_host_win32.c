@@ -388,7 +388,9 @@ static DWORD WINAPI reader(LPVOID arg)
 {
     int was_sdl = -1;
     (void)arg;
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    /* A press that begins and ends while this thread waits for a processor is
+     * lost for good, and one look every 2 ms costs next to nothing. */
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     for (;;) {
         int sdl = use_sdl();
 #ifdef XBOX_INPUT_HAVE_SDL3

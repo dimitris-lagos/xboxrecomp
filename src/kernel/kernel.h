@@ -600,13 +600,14 @@ uint32_t xbox_partition_cluster_bytes(int n);
 
 /* The cache partitions (Partition3-5, the utility drives), one folder each
  * under the cache root: <save>/Cache, or RECOMP_CACHE_DIR. xbox_cache_volatile
- * is 1 under RECOMP_CACHE_VOLATILE, when xbox_path_init emptied them, and
+ * is 1 under RECOMP_CACHE_VOLATILE or _KEEP, when no write is worth a wait, and
  * xbox_host_path_in_cache says whether a translated host path is under the
  * root, so the file layer can mark what the title writes there temporary.
  * xbox_cache_wipe_allowed is the volatile mode's guard: dir must be exactly
  * root\PartitionN (N 3-5) and root an absolute, normalised path below a
  * volume root and in no save tree. Pure: it looks at no file. */
 int xbox_cache_volatile(void);
+int xbox_cache_kept(void);  /* RECOMP_CACHE_KEEP: what is written there is to last (cache_keep.h) */
 int xbox_host_path_in_cache(const xbox_host_char *host_path);
 int xbox_cache_wipe_allowed(const xbox_host_char *root, const xbox_host_char *dir);
 

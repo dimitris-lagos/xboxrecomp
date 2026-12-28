@@ -46,6 +46,7 @@
 #include "nv2a_ffp_vsh.h"       /* the fixed-function unit as one of them */
 #include "nv2a_d3d9_vs11.h"      /* the vertex programs, translated once for both APIs */
 #include "nv2a_res_scale.h"
+#include "nv2a_index_pack.h"
 #include "nv2a_gl_rcfp.h"        /* the combiners as ARB fragment programs */
 #include "nv2a_gl_nvemu.h"       /* NV_register_combiners on a PC without them */
 #include "pvideo_scanout.h"      /* the video overlay, composed on the CPU */
@@ -2326,6 +2327,13 @@ static int apply_state(const Nv2aGpuDraw *d, const GlTarget *t)
  * all without ARB_vertex_program, run on the CPU path. RECOMP_NV2A_GL_VP=0
  * keeps everything on the CPU (diagnosis). */
 
+/* Where a program's inputs lay in its last draw from the shared buffers. */
+typedef struct {
+    uint32_t n, stride, packed, extent, konst, stamp;   /* n: inputs read from an array */
+    struct { uint32_t attr, type, size, off, bytes; } in[16];
+    uint32_t key[16];                   /* s_arr.key of each attribute */
+} GlLayout;
+
 typedef struct {
     uint32_t hash, start;
     GLuint prog;
@@ -2333,11 +2341,14 @@ typedef struct {
     int failed;
     uint64_t last_use;
     uint32_t bgra;                /* bit i: input v[i] is D3DCOLOR without BGRA ext; x<->z swapped */
+    uint32_t shorts, norm;        /* norm_inputs() it was made for, and those of them it scales itself */
     uint32_t wdepth;              /* NV2A_VS11_GL_WDEPTH or 0 */
     int alt;                      /* RECOMP_NV2A_GL_ALT variant (2, 3) or 0 */
     uint32_t scaled;              /* bit i: oT[i] (1-3) scaled by c[c_tex + i] */
     uint32_t const_gen, have[4];  /* constants_gen its locals hold; locals set so far */
     float loc[128][4];            /* and their values */
+    GlLayout lay;
+    uint32_t conv;                /* the s_conv.stamp its other locals are of, 0: none */
 } GlVp;
 
 #define VP_CACHE 256
@@ -2345,6 +2356,9 @@ static GlVp s_vpc[VP_CACHE];
 static uint32_t s_vp_hash[VP_CACHE];    /* each entry's hash: an entry is over 2 KB */
 static uint32_t s_vp_used;              /* entries in use, from the first */
 static int s_vp_on = -1;
+static uint32_t s_vp_changes;           /* entries made or made again */
+static uint64_t s_vp_clock;
+static uint64_t s_vp_words[VP_CACHE];   /* the lean path's hash of each program; 0 unknown */
 static uint32_t s_vp_made, s_vp_refused, s_vp_draws, s_vp_cpu_draws;
 
 /* The scale of each stage's coordinates to the texture bound there, where the
@@ -2390,6 +2404,9 @@ static void vp_dst(char *b, size_t n, uint32_t t)
     }
 }
 
+/* Inputs a program under way reads scaled, from a temporary: its number + 1. */
+static uint8_t s_norm_temp[16];
+
 static void vp_src(char *b, size_t n, uint32_t t, int scalar, uint32_t bgra)
 {
     static const char sw[] = "xyzw";
@@ -2397,6 +2414,8 @@ static void vp_src(char *b, size_t n, uint32_t t, int scalar, uint32_t bgra)
     size_t l;
     char r[40];
     vp_reg(r, sizeof r, t);
+    if (tok_regtype(t) == 1 && (t & 0x7FF) < 16 && s_norm_temp[t & 0x7FF])
+        snprintf(r, sizeof r, "R%u", s_norm_temp[t & 0x7FF] - 1u);
     snprintf(b, n, "%s%s", ((t >> 24) & 0xF) == 1 ? "-" : "", r);
     l = strlen(b);
     /* When reading an input register and the draw's bgra mask has its bit set,
@@ -2420,9 +2439,10 @@ static void vp_src(char *b, size_t n, uint32_t t, int scalar, uint32_t bgra)
 
 /* !!ARBvp1.0 text for a vs_1_1 token stream; 0 when it holds something
  * this does not know. `bgra`: bit i set means input v[i] arrives with x and
- * z swapped (D3DCOLOR read without GL_EXT/ARB_vertex_array_bgra). */
+ * z swapped (D3DCOLOR read without GL_EXT/ARB_vertex_array_bgra). `norm`
+ * (norm_inputs): inputs that arrive as whole numbers and are scaled here. */
 static int vp_text(const uint32_t *tok, uint32_t ntok, uint32_t nconst, char *out, size_t cap,
-                   uint32_t bgra, uint32_t scaled)
+                   uint32_t bgra, uint32_t scaled, uint32_t norm)
 {
     size_t len = 0;
     uint32_t i = 1, temps = 0, k, c_tex = nconst - 1;
@@ -2434,6 +2454,19 @@ static int vp_text(const uint32_t *tok, uint32_t ntok, uint32_t nconst, char *ou
     for (k = 1; k < ntok; k++)
         if ((tok[k] & 0x80000000u) && tok_regtype(tok[k]) == 0)
             temps |= 1u << (tok[k] & 0xF);
+    memset(s_norm_temp, 0, sizeof s_norm_temp);
+    if (norm && nconst + (scaled ? 3u : 0u) + 2u > 96)
+        return 0;
+    for (k = 0; k < 16; k++)
+        if (norm & (1u << k)) {
+            uint32_t r;
+            for (r = 0; r < 12 && (temps & (1u << r)); r++)
+                ;
+            if (r == 12)
+                return 0;
+            temps |= 1u << r;
+            s_norm_temp[k] = (uint8_t)(r + 1);
+        }
     /* a scaled coordinate written by anything but a MOV (which becomes a MUL)
      * waits for the end in a temporary the program leaves free */
     if (scaled) {
@@ -2469,6 +2502,12 @@ static int vp_text(const uint32_t *tok, uint32_t ntok, uint32_t nconst, char *ou
             arl = 1;
     if (arl)
         PUT("ADDRESS A0;\n");
+    if (norm)                                   /* a component the array lacks is 0, w 1: w only of four */
+        PUT("PARAM norm = { %.10g, %.10g, %.10g, 1 };\n", 1.0 / 32767.0, 1.0 / 32767.0, 1.0 / 32767.0);
+    for (k = 0; k < 16; k++)
+        if (norm & (1u << k))
+            PUT("MUL R%u, vertex.attrib[%u], norm%s;\n", s_norm_temp[k] - 1u, k,
+                norm & (0x10000u << k) ? ".x" : "");
     /* outputs the program may not write: oD1 (0, 0, 0, 1), oFog 0 */
     PUT("MOV result.color.secondary, outdef;\nMOV result.fogcoord, outdef.x;\n");
     /* texture coordinates the program leaves unwritten are (0, 0, 0, 1), as
@@ -2546,16 +2585,16 @@ static int vp_text(const uint32_t *tok, uint32_t ntok, uint32_t nconst, char *ou
 }
 
 static uint32_t bgra_inputs(const Nv2aGpuDraw *d);
+static uint32_t norm_inputs(const Nv2aGpuDraw *d);
 static float s_draw_wnear;                  /* wdepth_near() of the draw in hand */
 
 static GlVp *vp_lookup(const Nv2aGpuDraw *d, uint32_t wdepth, uint32_t scaled)
 {
     static uint32_t tok[NV2A_VS11_MAX_TOKENS];
     static char text[48 * 1024];
-    uint32_t h, i, victim = 0, bgra;
-    int alt;
+    uint32_t h, i, victim = 0, bgra, shorts;
+    int alt, made;
     uint64_t oldest = ~0ull;
-    static uint64_t clock;
     GlVp *e;
 
     if (s_vp_on < 0) {
@@ -2577,14 +2616,15 @@ static GlVp *vp_lookup(const Nv2aGpuDraw *d, uint32_t wdepth, uint32_t scaled)
     if (!h)
         return NULL;
     bgra = bgra_inputs(d);
+    shorts = norm_inputs(d);
     alt = h == (uint32_t)s_alt_vp && (s_alt == 2 || s_alt == 3) ? s_alt : 0;
     for (i = 0; i < s_vp_used; i++) {
         if (s_vp_hash[i] != h)
             continue;
         e = &s_vpc[i];
         if ((e->prog || e->failed) && e->start == d->xf.program_start
-            && e->bgra == bgra && e->alt == alt && e->wdepth == wdepth && e->scaled == scaled) {
-            e->last_use = ++clock;
+            && e->bgra == bgra && e->shorts == shorts && e->alt == alt && e->wdepth == wdepth && e->scaled == scaled) {
+            e->last_use = ++s_vp_clock;
             return e->failed ? NULL : e;
         }
     }
@@ -2602,17 +2642,27 @@ static GlVp *vp_lookup(const Nv2aGpuDraw *d, uint32_t wdepth, uint32_t scaled)
     if (e->prog)
         p_glDeleteProgramsARB(1, &e->prog);
     s_ctx.vp = 0;
+    s_vp_changes++;
+    s_vp_words[victim] = 0;
     memset(e, 0, sizeof *e);
     e->scaled = scaled;
     e->hash = h;
     e->start = d->xf.program_start;
     e->bgra = bgra;
+    e->shorts = shorts;
     e->alt = alt;
     e->wdepth = wdepth;
-    e->last_use = ++clock;
-    if (!nv2a_vs11_translate_ex(d->xf.program, NV2A_GPU_PROGRAM_SLOTS, d->xf.program_start, tok,
-                                NV2A_VS11_MAX_TOKENS, &e->info, NV2A_VS11_GL_DEPTH | wdepth)
-        || !vp_text(tok, e->info.ntok, e->info.c_tex + 1, text, sizeof text, bgra, scaled)) {
+    e->last_use = ++s_vp_clock;
+    made = nv2a_vs11_translate_ex(d->xf.program, NV2A_GPU_PROGRAM_SLOTS, d->xf.program_start, tok,
+                                  NV2A_VS11_MAX_TOKENS, &e->info, NV2A_VS11_GL_DEPTH | wdepth);
+    if (made) {
+        uint32_t used = shorts & (e->info.inputs | e->info.inputs << 16);
+        made = vp_text(tok, e->info.ntok, e->info.c_tex + 1, text, sizeof text, bgra, scaled, used);
+        e->norm = made ? used : 0;
+        if (!made && used)                      /* no room for the scaling: the driver does it */
+            made = vp_text(tok, e->info.ntok, e->info.c_tex + 1, text, sizeof text, bgra, scaled, 0);
+    }
+    if (!made) {
         e->failed = 1;
         if (s_vp_refused++ < 16)
             fprintf(stderr, "  [NV2A-GL] vertex program %08X %s: %s\n", h,
@@ -2704,12 +2754,37 @@ static void pack_one(const Nv2aGpuAttr *at, uint32_t k, float *o)
     }
 }
 
+/* The draw's indices in 32 bits, for what does not take indices16 as they are;
+ * NULL: no memory. Written out once a draw. */
+static int s_wide_ok;
+static const uint32_t *wide_indices(const Nv2aGpuDraw *d)
+{
+    static uint32_t *list, cap;
+    uint32_t k;
+    if (!d->indices16)
+        return d->indices;
+    if (s_wide_ok)
+        return list;
+    if (d->index_count > cap) {
+        uint32_t *l = (uint32_t *)realloc(list, d->index_count * sizeof *l);
+        if (!l)
+            return NULL;
+        list = l;
+        cap = d->index_count;
+    }
+    for (k = 0; k < d->index_count; k++)
+        list[k] = d->indices16[k];
+    s_wide_ok = 1;
+    return list;
+}
+
 /* The inputs `mask` reads as float4s, one input's array after another, vertex
  * 0 (d->first) first: `vc` vertices each. Only the vertices of the
  * draw's indices are filled when those are fewer than the range they span. */
 static float *pack_inputs(const Nv2aGpuDraw *d, uint32_t mask)
 {
     const uint32_t *idx = d->indices;
+    const uint16_t *idx16 = d->indices16;
     uint32_t n = d->index_count, f = d->first;
     static float *raw, *buf;
     static size_t cap;
@@ -2741,11 +2816,13 @@ static float *pack_inputs(const Nv2aGpuDraw *d, uint32_t mask)
         bytes = nv2a_gpu_attr_bytes(at->type, at->size);
         in = !at->data || at->span < bytes ? 0 : !at->stride ? vc : (at->span - bytes) / at->stride + 1;
         if (n < vc) {
-            for (k = 0; k < n; k++)
-                if (idx[k] - f < in)
-                    pack_one(at, idx[k] - f, o + 4 * (size_t)(idx[k] - f));
+            for (k = 0; k < n; k++) {
+                const uint32_t v = (idx16 ? idx16[k] : idx[k]) - f;
+                if (v < in)
+                    pack_one(at, v, o + 4 * (size_t)v);
                 else
-                    memcpy(o + 4 * (size_t)(idx[k] - f), at->current, 16);
+                    memcpy(o + 4 * (size_t)v, at->current, 16);
+            }
         } else {
             for (k = 0; k < vc && k < in; k++)
                 pack_one(at, k, o + 4 * (size_t)k);
@@ -2762,18 +2839,20 @@ static float *pack_inputs(const Nv2aGpuDraw *d, uint32_t mask)
  * the program's slots). */
 static GlVp *vp_get(const Nv2aGpuDraw *d)
 {
-    static uint32_t gen, pgen, start, last_bgra;
+    static uint32_t gen, pgen, start, last_bgra, last_shorts;
     static GlVp *last;
     static int last_alt = -1;
     static uint32_t last_wd, last_scaled;
     uint32_t wd = s_draw_wnear > 0.0f ? NV2A_VS11_GL_WDEPTH : 0, bgra;
 
     if (d->xf.program_gen) {                    /* the program itself, and how its inputs are read */
+        const uint32_t shorts = norm_inputs(d);
         bgra = bgra_inputs(d);
         if (last_alt == s_alt && d->xf.program_gen == pgen && d->xf.program_start == start
-            && bgra == last_bgra && wd == last_wd && s_scaled == last_scaled)
+            && bgra == last_bgra && shorts == last_shorts && wd == last_wd && s_scaled == last_scaled)
             return last;
         last_bgra = bgra;
+        last_shorts = shorts;
     } else if (d->state_gen && d->state_gen == gen && !pgen && s_alt == last_alt && wd == last_wd
                && s_scaled == last_scaled) {
         return last;
@@ -2798,12 +2877,12 @@ static GlVp *vp_get(const Nv2aGpuDraw *d)
  * array. Packed 11:11:10 goes through pack_inputs; an input with no array is
  * a constant attribute (draw_vp). RECOMP_NV2A_GL_NATIVE_ATTRS=0 decodes
  * everything on the CPU (diagnosis). */
-static uint32_t s_native;               /* the current draw's, when s_native_ok */
-static int s_native_ok;
+static uint32_t s_native, s_native_bgra, s_native_norm; /* the current draw's, when s_native_ok; */
+static int s_native_ok;                 /* those of them bgra_inputs and norm_inputs give */
 static uint32_t native_inputs(const Nv2aGpuDraw *d, uint32_t mask)
 {
     static int on = -1;
-    uint32_t i, r = 0;
+    uint32_t i, r = 0, bgra = 0, norm = 0;
 
     if (s_native_ok)
         return s_native & mask;
@@ -2812,9 +2891,7 @@ static uint32_t native_inputs(const Nv2aGpuDraw *d, uint32_t mask)
         const char *e = getenv("RECOMP_NV2A_GL_NATIVE_ATTRS");
         on = !(e && e[0] == '0');
     }
-    if (!on || !d->vertex_count)
-        return 0;
-    for (i = 0; i < 16; i++) {
+    for (i = 0; i < 16 && on && d->vertex_count; i++) {
         const Nv2aGpuAttr *at = &d->attr[i];
         if (!at->data || !at->stride || at->size < 1 || at->size > 4
             || !(at->type == 1 || at->type == 2 || at->type == 4 || at->type == 5
@@ -2824,8 +2901,14 @@ static uint32_t native_inputs(const Nv2aGpuDraw *d, uint32_t mask)
             > at->span)
             continue;
         r |= 1u << i;
+        if (at->type == 0)
+            bgra |= 1u << i;
+        else if (at->type == 1)
+            norm |= (at->size == 4 ? 0x10001u : 1u) << i;
     }
     s_native = r;
+    s_native_bgra = bgra;
+    s_native_norm = norm;
     s_native_ok = 1;
     return r & mask;
 }
@@ -2835,15 +2918,37 @@ static uint32_t native_inputs(const Nv2aGpuDraw *d, uint32_t mask)
  * mask keys the program; draw_vp checks the draw still agrees with it. */
 static uint32_t bgra_inputs(const Nv2aGpuDraw *d)
 {
-    uint32_t n, i, m = 0;
-
     if (s_attr_bgra)
         return 0;
-    n = native_inputs(d, 0xFFFFu);
-    for (i = 0; i < 16; i++)
-        if ((n & (1u << i)) && d->attr[i].type == 0)
-            m |= 1u << i;
-    return m;
+    native_inputs(d, 0);
+    return s_native_bgra;
+}
+
+/* Bit i: attribute i is normalised shorts, read in place as whole numbers and
+ * scaled by the program; bit 16 + i: all four components of it. The driver of
+ * the GeForce3/4 Ti (1.5.3) gives the card shorts only when they are not to be
+ * normalised. One array that is makes it write out every vertex of the draw,
+ * index for index, though all of them lie in the card's memory: a third of the
+ * draws of a race. The card in turn is slow to read an odd number of shorts or
+ * ones off a multiple of four bytes, so a buffer holds them laid out anew
+ * (vb_odd_shorts). A kept frame there: 58.9 ms by the driver, 55.9 this way,
+ * 101 without the new layout. A program with no temporary left to scale in
+ * gets floats. RECOMP_NV2A_GL_NORM_SHORTS=1 or 0: always or never (default: on
+ * cards without fragment programs). */
+static int s_norm_on = -1;
+static uint32_t norm_inputs(const Nv2aGpuDraw *d)
+{
+    if (s_norm_on < 0) {
+        const char *e = getenv("RECOMP_NV2A_GL_NORM_SHORTS");
+        s_norm_on = e && *e ? *e != '0'
+                    : !has_ext((const char *)glGetString(GL_EXTENSIONS), "GL_ARB_fragment_program");
+        fprintf(stderr, "  [NV2A-GL] normalised shorts scaled by the %s (RECOMP_NV2A_GL_NORM_SHORTS)\n",
+                s_norm_on ? "vertex program" : "driver");
+    }
+    if (!s_norm_on)
+        return 0;
+    native_inputs(d, 0);
+    return s_native_norm;
 }
 
 /* ---- vertices in the card's memory ----------------------------------------
@@ -2867,6 +2972,7 @@ typedef struct {
     const uint8_t *data[16];            /* each input's array, */
     uint32_t fmt[16];                   /* its format and stride */
     uint32_t at[16];                    /* where each input's array starts */
+    uint32_t stride, even;              /* not 0: read in place, but laid out anew; of these shorts one more */
     const uint8_t *lo[16];
     uint32_t len[16];
     uint64_t sig[16];
@@ -2899,6 +3005,7 @@ static void vb_drop(GlVb *e)
 /* Room for `need` more bytes: buffers not used for a while go, round the
  * table; 0 when everything in it is in use. */
 static uint32_t s_vb_limit;
+static int s_vb_skip;                   /* this draw's vertices are not to be kept (the lean path) */
 static int vb_room(uint32_t need)
 {
     static uint32_t hand, exhausted_frame;
@@ -2915,7 +3022,7 @@ static int vb_room(uint32_t need)
     if (s_vb_room_fast && exhausted && exhausted_frame == s_frame_no
         && s_vb_total + need > s_vb_limit)
         return 0;
-    for (n = 0; s_vb_total + need > s_vb_limit && n < VB_CACHE; n++) {
+    for (n = 0; s_vbs && s_vb_total + need > s_vb_limit && n < VB_CACHE; n++) {
         GlVb *e = &s_vbs[hand++ & (VB_CACHE - 1)];
         if (e->buf && s_frame_no - e->frame > 2)
             vb_drop(e);
@@ -2929,11 +3036,39 @@ static int vb_room(uint32_t need)
     return s_vb_total + need <= s_vb_limit;
 }
 
+/* Shorts the card is slow to read as the title has them: an odd number of
+ * them, or not on a multiple of four bytes. */
+static int vb_odd_shorts(const Nv2aGpuDraw *d, uint32_t native)
+{
+    uint32_t i;
+    if (!s_norm_on)
+        return 0;
+    for (i = 0; i < 16; i++) {
+        const Nv2aGpuAttr *at = &d->attr[i];
+        if ((native & (1u << i)) && (at->type == 1 || at->type == 5)
+            && ((at->size & 1) || ((uintptr_t)at->data & 3) || (at->stride & 3)))
+            return 1;
+    }
+    return 0;
+}
+
 static int vb_fill(GlVb *e, const Nv2aGpuDraw *d)
 {
     static uint8_t *tmp;
     static uint32_t cap;
     uint32_t i, k, g, total = 0, base[16];
+
+    e->stride = e->even = 0;
+    if (vb_odd_shorts(d, e->native))
+        for (i = 0; i < 16; i++) {
+            const Nv2aGpuAttr *at = &d->attr[i];
+            if (!(e->native & (1u << i)))
+                continue;
+            e->at[i] = e->stride;
+            e->stride += (nv2a_gpu_attr_bytes(at->type, at->size) + 3u) & ~3u;
+            if ((at->type == 1 || at->type == 5) && (at->size & 1))
+                e->even |= 1u << i;
+        }
 
     /* the blocks of guest memory: arrays of one stride, less than it apart */
     e->nrange = 0;
@@ -2963,13 +3098,14 @@ static int vb_fill(GlVb *e, const Nv2aGpuDraw *d)
                 && d->attr[i].data < e->lo[g] + e->len[g])
                 used = 1;
         base[g] = total;
-        if (used)
+        if (used && !e->stride)
             total += (e->len[g] + 15u) & ~15u;
         else
             base[g] = ~0u;                      /* only decoded inputs: the bytes stay out */
     }
+    total += (e->stride * e->count + 15u) & ~15u;
     for (i = 0; i < 16; i++) {
-        if (!(e->inputs & (1u << i)))
+        if (!(e->inputs & (1u << i)) || (e->stride && (e->native & (1u << i))))
             continue;
         if (e->native & (1u << i)) {
             for (g = 0; base[g] == ~0u || d->attr[i].data < e->lo[g]
@@ -3001,6 +3137,19 @@ static int vb_fill(GlVb *e, const Nv2aGpuDraw *d)
     for (g = 0; g < e->nrange; g++)
         if (base[g] != ~0u)
             memcpy(tmp + base[g], e->lo[g], e->len[g]);
+    for (i = 0; e->stride && i < 16; i++)
+        if (e->native & (1u << i)) {
+            const Nv2aGpuAttr *at = &d->attr[i];
+            const uint32_t bytes = nv2a_gpu_attr_bytes(at->type, at->size);
+            for (k = 0; k < e->count; k++) {
+                uint8_t *to = tmp + e->at[i] + e->stride * k;
+                memcpy(to, at->data + (size_t)at->stride * k, bytes);
+                if (e->even & (1u << i)) {      /* the one more: y 0, w 1 */
+                    const int16_t more = at->size == 3;
+                    memcpy(to + bytes, &more, 2);
+                }
+            }
+        }
     for (i = 0; i < 16; i++)
         if ((e->inputs & ~e->native) & (1u << i))
             for (k = 0; k < e->count; k++)
@@ -3142,6 +3291,8 @@ static const void *rebase_indices(const Nv2aGpuDraw *d, uint32_t c, GLenum type)
     static uint32_t cap;
     uint32_t f = d->first, k;
 
+    if (d->indices16 && !f)
+        return d->indices16;            /* (no index over 65535: the type is short) */
     if (c > cap) {
         uint16_t *a = (uint16_t *)realloc(i16, c * sizeof *i16);
         uint32_t *b = (uint32_t *)realloc(i32, c * sizeof *i32);
@@ -3151,16 +3302,27 @@ static const void *rebase_indices(const Nv2aGpuDraw *d, uint32_t c, GLenum type)
             return NULL;
         cap = c;
     }
+    if (d->indices16) {
+        nv2a_index_lower16(d->indices16, c, f, i16);
+        return i16;
+    }
     if (type == GL_UNSIGNED_SHORT) {
-        const uint32_t *in = d->indices;
-        for (k = 0; k < c; k++)
-            i16[k] = (uint16_t)(in[k] - f);
+        nv2a_index_pack16(d->indices, c, f, i16);
         return i16;
     }
     for (k = 0; k < c; k++)
         i32[k] = d->indices[k] - f;
     return i32;
 }
+
+/* The arrays as the lean path (below) last set them: attribute i's format and
+ * offset, 0 when something else set it since. */
+static struct {
+    GLuint   buf;                       /* 0: s_inl */
+    uint32_t stride, key[16], stamp;    /* stamp: the GlLayout all of it is of, 0 mixed */
+} s_arr;
+static int s_lean = -1;                 /* draws from shared buffers */
+static void queue_flush(void);
 
 /* A local of the bound vertex program, sent when it is not what it holds. */
 static void vp_local(GlVp *vp, uint32_t i, const float *v)
@@ -3189,6 +3351,22 @@ static void array_at(uint32_t i, GLint size, GLenum type, int norm, GLsizei stri
     s_ctx.ptr[i].norm = norm;
     s_ctx.ptr[i].stride = stride;
     s_ctx.ptr[i].ok = 1;
+    s_arr.key[i] = s_arr.stamp = 0;
+}
+
+/* Whether two pieces of memory of whole 32-bit words are the same, inline: a
+ * call of memcmp takes some seven instructions a word on 32-bit Windows. */
+static int same_words(const void *a, const void *b, size_t bytes)
+{
+    const float *p = (const float *)a, *q = (const float *)b;
+    union { __m128 v; uint32_t u[4]; } any;
+    size_t k;
+    any.v = _mm_setzero_ps();
+    for (k = bytes >> 4; k; k--, p += 4, q += 4)
+        any.v = _mm_or_ps(any.v, _mm_xor_ps(_mm_loadu_ps(p), _mm_loadu_ps(q)));
+    for (k = bytes >> 2 & 3; k; k--)
+        any.u[0] |= *(const uint32_t *)p++ ^ *(const uint32_t *)q++;
+    return !(any.u[0] | any.u[1] | any.u[2] | any.u[3]);
 }
 
 /* Which vertex attribute arrays are on. */
@@ -3208,8 +3386,12 @@ static void arrays_set(uint32_t want)
 /* Index buffers on the card for batches whose vertices are in one there: the
  * same model is drawn with the same indices frame after frame, and indices in
  * the caller's memory are copied by the driver at every draw. Keyed by their
- * rebased contents; made the second time a key is seen. RECOMP_NV2A_GL_IBO=0
- * disables the index buffers. RECOMP_NV2A_GL_IBO_RAW_CACHE=0 disables the
+ * rebased contents; made the second time a key is seen. Off on cards without
+ * fragment programs (GeForce3/4 Ti): measured on a GeForce4 Ti with driver
+ * 1.5.3, kept race frames took 58.9 ms from the caller's memory and 59.6 ms
+ * with the buffers: finding one needs the whole list compared, and the draw
+ * itself is no cheaper there. RECOMP_NV2A_GL_IBO=0 or 1 sets it.
+ * RECOMP_NV2A_GL_IBO_RAW_CACHE=0 disables the
  * memo of the original indices, retaining the rebased lookup. */
 #define IB_CACHE 4096u
 #define IB_RAW_CACHE (IB_CACHE * 4u)
@@ -3240,6 +3422,15 @@ static int sequential_indices(const Nv2aGpuDraw *d, uint32_t n, int buffered)
     }
     if (!s_array_fast || (buffered && !s_array_vbo_fast) || n != d->vertex_count)
         return 0;
+    if (d->indices16) {
+        const uint16_t *in = d->indices16;
+        if (in[0] != d->first || in[n - 1] != d->first + n - 1)
+            return 0;
+        for (i = 0; i < n; i++)
+            if (in[i] != d->first + i)
+                return 0;
+        return 1;
+    }
     if (d->indices[0] != d->first || d->indices[n - 1] != d->first + n - 1)
         return 0;
     for (i = 0; i < n; i++)
@@ -3262,7 +3453,9 @@ static void ib_init(void)
 {
     if (s_ibo < 0) {
         const char *v = getenv("RECOMP_NV2A_GL_IBO");
-        s_ibo = !(v && *v == '0');
+        s_ibo = v && *v ? *v != '0'
+                : has_ext((const char *)glGetString(GL_EXTENSIONS), "GL_ARB_fragment_program");
+        fprintf(stderr, "  [NV2A-GL] index buffers: %s (RECOMP_NV2A_GL_IBO)\n", s_ibo ? "on" : "off");
         v = getenv("RECOMP_NV2A_GL_IBO_RAW_CACHE");
         s_ibo_raw = !(v && *v == '0');
         v = getenv("RECOMP_NV2A_GL_IBO_BIND_CACHE");
@@ -3272,9 +3465,8 @@ static void ib_init(void)
 
 /* A few positions choose the memo slot; the full index array is compared
  * before it can hit. The lowest index and type also determine rebasing. */
-static uint32_t ib_raw_hash(const Nv2aGpuDraw *d, uint32_t n, GLenum type)
+static uint32_t ib_raw_hash(const Nv2aGpuDraw *d, const uint32_t *w, uint32_t n, GLenum type)
 {
-    const uint32_t *w = d->indices;
     uint32_t h = (2166136261u ^ n ^ type ^ d->first) * 16777619u;
     uint32_t step = n >> 3, k;
     for (k = 0; k < 8; k++)
@@ -3286,16 +3478,17 @@ static uint32_t ib_raw_hash(const Nv2aGpuDraw *d, uint32_t n, GLenum type)
 /* A confirmed hit needs neither rebasing nor hashing every index. */
 static int ib_raw_get(const Nv2aGpuDraw *d, uint32_t n, GLenum type)
 {
+    const uint32_t *w;
     uint32_t h;
     GlIb *e;
     ib_init();
-    if (!s_ibo || !s_ibo_raw || n < 32)
+    if (!s_ibo || !s_ibo_raw || n < 32 || (w = wide_indices(d)) == NULL)
         return 0;
-    h = ib_raw_hash(d, n, type);
+    h = ib_raw_hash(d, w, n, type);
     e = s_ib_raw[h & (IB_RAW_CACHE - 1)];
     if (!e || !e->buf || !e->raw || e->raw_hash != h || e->raw_first != d->first
         || e->n != n || e->type != type
-        || memcmp(e->raw, d->indices, (size_t)n * sizeof *e->raw))
+        || memcmp(e->raw, w, (size_t)n * sizeof *e->raw))
         return 0;
     e->frame = s_frame_no;
     ibo_bind(e->buf);
@@ -3308,15 +3501,16 @@ static int ib_raw_get(const Nv2aGpuDraw *d, uint32_t n, GLenum type)
  * (16 MB) on the host. A collision only displaces a memo slot. */
 static void ib_raw_remember(GlIb *e, const Nv2aGpuDraw *d)
 {
+    const uint32_t *w = wide_indices(d);
     size_t bytes = (size_t)e->n * sizeof *e->raw;
-    if (!s_ibo_raw || e->raw)
+    if (!s_ibo_raw || e->raw || !w)
         return;
     e->raw = (uint32_t *)malloc(bytes);
     if (!e->raw)
         return;
-    memcpy(e->raw, d->indices, bytes);
+    memcpy(e->raw, w, bytes);
     e->raw_first = d->first;
-    e->raw_hash = ib_raw_hash(d, e->n, e->type);
+    e->raw_hash = ib_raw_hash(d, w, e->n, e->type);
     s_ib_raw[e->raw_hash & (IB_RAW_CACHE - 1)] = e;
 }
 
@@ -3427,12 +3621,13 @@ static int draw_vp(const Nv2aGpuDraw *d, const Nv2aGpuSurface *s, const GlTarget
     if (!n)
         return 1;                               /* nothing drawn either way */
     native = native_inputs(d, vp->info.inputs);
-    if (bgra_inputs(d) != vp->bgra)
-        return 0;                               /* colours swapped differently: CPU path */
+    native &= ~(vp->shorts & ~vp->norm);        /* shorts it has no room to scale: decoded, not the driver's */
+    if (bgra_inputs(d) != vp->bgra || norm_inputs(d) != vp->shorts)
+        return 0;                               /* read differently: CPU path */
     for (i = 0, konst = 0; i < 16; i++)
         if ((vp->info.inputs & (1u << i)) && !d->attr[i].data)
             konst |= 1u << i;
-    vb = vb_get(d, vp->info.inputs & ~konst, native);
+    vb = s_vb_skip ? NULL : vb_get(d, vp->info.inputs & ~konst, native);
     s_draw_vb = vb;
     if (!vb) {
         if (s_vbo)
@@ -3456,6 +3651,7 @@ static int draw_vp(const Nv2aGpuDraw *d, const Nv2aGpuSurface *s, const GlTarget
         for (i = 0; i < vp->info.cmap_n; i++)
             vp_local(vp, i, d->xf.constants[vp->info.cmap[i]]);
     vp->const_gen = d->xf.constants_gen_ok ? d->xf.constants_gen + 1u : 0;
+    vp->conv = 0;                               /* set below, not from s_conv */
     /* screen to clip for this pbuffer (row 0 at the bottom), the depth clamp
      * flag, OpenGL's z; then the scale of oT0 for the bound texture */
     cv[0] = 2.0f * sx / (float)t->pw;
@@ -3486,8 +3682,10 @@ static int draw_vp(const Nv2aGpuDraw *d, const Nv2aGpuSurface *s, const GlTarget
                  * (0, 0, 0, 1) as the NV2A does */
                 ty = at->type == 2 ? GL_FLOAT
                      : at->type == 4 || at->type == 0 ? GL_UNSIGNED_BYTE : GL_SHORT;
-                array_at(i, at->type == 0 && s_attr_bgra ? GL_BGRA : (GLint)at->size, ty,
-                         at->type == 0 || at->type == 1 || at->type == 4, (GLsizei)at->stride,
+                array_at(i, at->type == 0 && s_attr_bgra ? GL_BGRA
+                            : (GLint)at->size + (vb && (vb->even & (1u << i))), ty,
+                         at->type == 0 || at->type == 4 || (at->type == 1 && !(vp->norm & (1u << i))),
+                         (GLsizei)(vb && vb->stride ? vb->stride : at->stride),
                          vb ? (const uint8_t *)0 + vb->at[i] : at->data);
                 arrays |= 1u << i;
             } else if (konst & (1u << i)) {
@@ -3543,10 +3741,1110 @@ static int draw_vp(const Nv2aGpuDraw *d, const Nv2aGpuSurface *s, const GlTarget
 
 static GlVp *vp_get(const Nv2aGpuDraw *d);
 
+/* ---- draws from shared buffers --------------------------------------------
+ *
+ * A buffer for each mesh and one for each index list had every draw bind both
+ * and name every attribute's array again, which on an old driver costs more
+ * than the draw. Here the guest's vertex arrays share large buffers, one
+ * vertex size to a buffer, each from its lowest to its highest vertex drawn;
+ * a draw's indices are moved to where its array lies, so the arrays'
+ * pointers stay as they are from one draw to the next. A packed normal, which
+ * OpenGL does not read, lies decoded behind each vertex. The index lists
+ * share buffers too. Draws between which nothing in OpenGL's state changes
+ * wait in a queue and go to the driver in one glMultiDrawElements, in their
+ * order: whoever is about to change something sends the queue first
+ * (queue_flush). A draw whose registers are the last one's on the same surface
+ * skips the target, the render state, the textures and the combiners.
+ * What does not fit (several arrays of different strides, an array the title
+ * writes all the time) is drawn from memory as before.
+ * Off on cards without fragment programs, where it is slower (lean_on).
+ * RECOMP_NV2A_GL_LEAN=0: none of this (comparison), as with any of the
+ * diagnosis switches that follow draws one by one. RECOMP_NV2A_GL_MULTI=0:
+ * the queue's draws go one call each. */
+#define POOL_CHUNKS 48
+#define POOL_GAPS 96
+typedef struct { uint32_t at, n, frame; } PoolGap;
+typedef struct {
+    GLuint   buf;                       /* 0: unused */
+    uint32_t unit;                      /* bytes of an element: a vertex, or an index */
+    uint32_t cap, top, live;            /* elements it holds; the first never used; in use */
+    uint32_t ngap;
+    PoolGap  gap[POOL_GAPS];            /* freed below top, and when */
+} PoolChunk;
+static PoolChunk s_vpool[POOL_CHUNKS], s_ipool[POOL_CHUNKS];
+static uint32_t s_ipool_bytes;
+
+typedef struct {
+    uintptr_t base;                     /* where the array's vertex 0 is (or would be) */
+    uint32_t stride, packed;            /* packed: 1 + the packed normal's offset, 0 without */
+    uint32_t extent;                    /* bytes of a vertex that are read */
+    uint32_t want_lo, want_hi, want_frame;  /* vertices drawn so far; when that last grew */
+    uint32_t lo, hi;                    /* those in the buffer; equal: none */
+    uint32_t chunk, at, room_lo, room;  /* its place holds vertices room_lo .. room_lo + room - 1 */
+    uint32_t epoch, frame, filled, rewrites, rest_until;
+    uint64_t sig;
+} GlStream;
+#define STREAMS 4096                    /* a power of two */
+#define STREAM_PROBE 8
+static GlStream *s_streams;
+
+typedef struct {
+    uint32_t hash, n, sub, frame;
+    uint32_t at;                        /* first element in its buffer */
+    uint32_t chunk;
+    int16_t *idx;                       /* the list (list_equal); NULL: seen once, not kept */
+} GlList;
+#define LISTS 8192                      /* a power of two */
+#define LIST_PROBE 4
+static GlList *s_lists;
+
+static uint32_t s_lay_stamp;
+static int s_multi;
+static uint32_t s_lean_same, s_lean_joined, s_lean_sent, s_lean_grown, s_lean_lines;
+typedef void (APIENTRY *PFNBUFFERSUB)(GLenum, ptrdiff_t, ptrdiff_t, const void *);
+typedef void (APIENTRY *PFNMULTIDRAW)(GLenum, const GLsizei *, GLenum, const void **, GLsizei);
+static PFNBUFFERSUB p_glBufferSubDataARB;
+static PFNMULTIDRAW p_glMultiDrawElements;
+
+static int s_conv_scaled = 1;           /* s_conv has the scales of stages 1-3 */
+static struct { float v[6][4]; uint32_t stamp; } s_conv;    /* the locals that are not the title's */
+static struct {
+    int ok;
+    uint32_t regs_gen;
+    GlTarget *t;
+    Nv2aGpuSurface s;
+} s_same;                               /* the last draw, when all it set still stands */
+
+/* Vertices of inline draws, gathered: the pointers stay the same. */
+#define INL_BYTES (64u << 10)
+static union { __m128 align; uint8_t b[INL_BYTES]; } s_inl_mem;
+#define s_inl s_inl_mem.b
+static uint32_t s_inl_used;
+
+#define QUEUE 64
+enum { Q_LISTS = 1, Q_ARRAYS };
+static struct {
+    uint32_t n, kind;
+    GLenum   mode;
+    uint32_t lo, hi, draws;             /* the vertices used, when n is 1 */
+    GLsizei  count[QUEUE];
+    const void *at[QUEUE];
+} s_q;
+
+/* Send what waits. Called before anything that changes what a draw reads. */
+static void queue_send(void)
+{
+    const uint32_t n = s_q.n;
+    uint32_t i;
+    GLC_BEGIN_DRAW();
+    s_q.n = 0;
+    s_lean_sent++;
+    if (s_q.kind == Q_ARRAYS) {
+        glDrawArrays(s_q.mode, (GLint)s_q.lo, s_q.count[0]);
+        s_inl_used = 0;
+    } else if (n > 1 && s_multi) {
+        p_glMultiDrawElements(s_q.mode, s_q.count, GL_UNSIGNED_SHORT, s_q.at, (GLsizei)n);
+    } else if (n == 1 && p_glDrawRangeElements) {
+        p_glDrawRangeElements(s_q.mode, s_q.lo, s_q.hi, s_q.count[0], GL_UNSIGNED_SHORT, s_q.at[0]);
+    } else {
+        for (i = 0; i < n; i++)
+            glDrawElements(s_q.mode, s_q.count[i], GL_UNSIGNED_SHORT, s_q.at[i]);
+    }
+    s_glc_ticks[GLC_DRAW] += glc_now() - glc_t0_;
+    s_glc_n[GLC_DRAW] += s_q.draws;
+}
+
+static void queue_flush(void)
+{
+    if (s_q.n)
+        queue_send();
+}
+
+/* The array buffer for the lean path's own calls. */
+static void lean_vbo(GLuint b)
+{
+    if (s_ctx.vbo != b) {
+        queue_flush();
+        vbo_bind(b);
+    }
+}
+
+static void lean_ibo(GLuint b)
+{
+    if (s_ib_bound != b) {
+        queue_flush();
+        ibo_bind(b);
+    }
+}
+
+static void pool_bind(int index, GLuint b)
+{
+    if (index)
+        lean_ibo(b);
+    else
+        lean_vbo(b);
+}
+
+static void pool_free(PoolChunk *c, uint32_t at, uint32_t n)
+{
+    uint32_t i;
+    c->live -= n;
+    if (!c->live) {                     /* and what a full list of gaps lost */
+        c->gap[0].at = 0;
+        c->gap[0].n = c->top;
+        c->gap[0].frame = s_frame_no;
+        c->ngap = 1;
+        return;
+    }
+    for (i = 0; i < c->ngap; i++) {
+        PoolGap *g = &c->gap[i];
+        if (g->at + g->n == at || at + n == g->at) {
+            if (at < g->at)
+                g->at = at;
+            g->n += n;
+            g->frame = s_frame_no;
+            return;
+        }
+    }
+    if (c->ngap < POOL_GAPS) {
+        c->gap[c->ngap].at = at;
+        c->gap[c->ngap].n = n;
+        c->gap[c->ngap++].frame = s_frame_no;
+    }
+}
+
+/* The empty buffers' memory back, for one of another vertex size. */
+static void pool_trim(PoolChunk *p, int index)
+{
+    uint32_t i;
+    for (i = 0; i < POOL_CHUNKS; i++) {
+        PoolChunk *c = &p[i];
+        if (!c->buf || c->live)
+            continue;
+        queue_flush();
+        if (index) {
+            if (s_ib_bound == c->buf)
+                ibo_bind(0);
+            s_ipool_bytes -= c->cap * c->unit;
+        } else {
+            if (s_ctx.vbo == c->buf)
+                vbo_bind(0);
+            if (s_arr.buf == c->buf)
+                memset(&s_arr, 0, sizeof s_arr);
+            memset(s_ctx.ptr, 0, sizeof s_ctx.ptr);     /* its name may come back */
+            s_vb_total -= c->cap * c->unit;
+        }
+        p_glDeleteBuffersARB(1, &c->buf);
+        memset(c, 0, sizeof *c);
+    }
+}
+
+/* A place for n elements of `unit` bytes; 0 when there is no room. A freed
+ * place rests for some frames: the card may still be reading it, and the
+ * driver would wait for it. */
+static int pool_alloc(PoolChunk *p, int index, uint32_t unit, uint32_t n, uint32_t *chunk, uint32_t *at)
+{
+    uint32_t i, k, have = 0, cap;
+    PoolChunk *c;
+    for (i = 0; i < POOL_CHUNKS; i++) {
+        c = &p[i];
+        if (!c->buf || c->unit != unit)
+            continue;
+        have++;
+        for (k = 0; k < c->ngap; k++) {
+            PoolGap *g = &c->gap[k];
+            if (g->n < n || s_frame_no - g->frame <= 3)
+                continue;
+            *at = g->at;
+            g->at += n;
+            g->n -= n;
+            if (!g->n)
+                *g = c->gap[--c->ngap];
+            c->live += n;
+            *chunk = i;
+            return 1;
+        }
+        if (c->cap - c->top >= n) {
+            *at = c->top;
+            c->top += n;
+            c->live += n;
+            *chunk = i;
+            return 1;
+        }
+    }
+    for (i = 0; i < POOL_CHUNKS && p[i].buf; i++)
+        ;
+    if (i == POOL_CHUNKS)
+        return 0;
+    c = &p[i];
+    cap = (index ? 1024u << 10 : have ? 2048u << 10 : 256u << 10) / unit;
+    if (!index && cap > 65536u)
+        cap = 65536u;                   /* what 16-bit indices reach */
+    if (cap < n)
+        cap = n;
+    if (index ? s_ipool_bytes + cap * unit > (8u << 20) : !vb_room(cap * unit))
+        return 0;
+    queue_flush();
+    p_glGenBuffersARB(1, &c->buf);
+    pool_bind(index, c->buf);
+    gl_error_clear("a shared buffer");
+    p_glBufferDataARB(index ? GL_ELEMENT_ARRAY_BUFFER_ARB : GL_ARRAY_BUFFER_ARB, (ptrdiff_t)(cap * unit),
+                      NULL, GL_STATIC_DRAW_ARB);
+    if (gl_refused(index ? "index buffer" : "vertex buffer", 0, cap, unit, cap * unit)) {
+        pool_bind(index, 0);
+        p_glDeleteBuffersARB(1, &c->buf);
+        c->buf = 0;
+        if (!index)
+            s_vb_limit = s_vb_total > (4u << 20) ? s_vb_total : 4u << 20;
+        return 0;
+    }
+    c->unit = unit;
+    c->cap = cap;
+    c->top = c->live = n;
+    c->ngap = 0;
+    if (index)
+        s_ipool_bytes += cap * unit;
+    else
+        s_vb_total += cap * unit;
+    *chunk = i;
+    *at = 0;
+    return 1;
+}
+
+static void stream_drop(GlStream *e)
+{
+    if (e->room)
+        pool_free(&s_vpool[e->chunk], e->at, e->room);
+    e->room = e->lo = e->hi = 0;
+}
+
+static uint32_t stream_size(const GlStream *e)
+{
+    return e->stride + (e->packed ? 12u : 0u);
+}
+
+/* Vertices [lo, hi) of the guest's array to their place. */
+static int stream_send(const GlStream *e, uint32_t lo, uint32_t hi)
+{
+    static uint8_t *tmp;
+    static uint32_t cap;
+    const uint32_t size = stream_size(e), n = hi - lo, bytes = n * size;
+    const uint8_t *p = (const uint8_t *)(e->base + (uintptr_t)lo * e->stride);
+    uint32_t k;
+    if (bytes > cap) {
+        uint8_t *t = (uint8_t *)realloc(tmp, bytes);
+        if (!t)
+            return 0;
+        tmp = t;
+        cap = bytes;
+    }
+    if (!e->packed) {
+        memcpy(tmp, p, (size_t)(n - 1) * size + e->extent);
+        memset(tmp + (size_t)(n - 1) * size + e->extent, 0, size - e->extent);
+    } else {
+        Nv2aGpuAttr at;
+        memset(&at, 0, sizeof at);
+        at.type = 6;
+        at.size = 1;
+        at.stride = e->stride;
+        at.data = p + (e->packed - 1);
+        for (k = 0; k < n; k++) {
+            union { __m128 align; float f[4]; } o;
+            uint8_t *to = tmp + (size_t)k * size;
+            if (k + 1 < n) {
+                memcpy(to, p + (size_t)k * e->stride, e->stride);
+            } else {
+                memcpy(to, p + (size_t)k * e->stride, e->extent);
+                memset(to + e->extent, 0, e->stride - e->extent);
+            }
+            pack_one(&at, k, o.f);
+            memcpy(to + e->stride, o.f, 12);
+        }
+    }
+    queue_flush();
+    lean_vbo(s_vpool[e->chunk].buf);
+    p_glBufferSubDataARB(GL_ARRAY_BUFFER_ARB, (ptrdiff_t)(e->at + lo - e->room_lo) * size,
+                         (ptrdiff_t)bytes, tmp);
+    s_vb_uploads++;
+    s_geom_bytes += bytes;
+    return 1;
+}
+
+/* The array as drawn so far into its place: all of it, or what is new. */
+static int stream_fill(GlStream *e)
+{
+    static uint32_t swept;
+    const uint32_t lo = e->want_lo, hi = e->want_hi, n = hi - lo, size = stream_size(e);
+    const uint8_t *p = (const uint8_t *)(e->base + (uintptr_t)lo * e->stride);
+    const size_t len = (size_t)(n - 1) * e->stride + e->extent;
+    uint64_t sig;
+    int fresh = e->lo == e->hi, i;
+
+    e->epoch = guest_dirty_epoch();
+    if (!guest_dirty_watch(p, len, &sig))       /* watched before it is read */
+        return 0;
+    if (!fresh && guest_dirty_changed((const uint8_t *)(e->base + (uintptr_t)e->lo * e->stride),
+                                      (size_t)(e->hi - e->lo - 1) * e->stride + e->extent, e->sig))
+        fresh = 1;
+    if (e->room && (lo < e->room_lo || hi - e->room_lo > e->room)) {
+        stream_drop(e);
+        fresh = 1;
+    }
+    if (!e->room) {
+        /* one that grew once will again: some room behind it */
+        uint32_t room = e->filled ? n + n / 2 : n;
+        if (room > 65536u)
+            room = 65536u;
+        for (i = 0; !pool_alloc(s_vpool, 0, size, room, &e->chunk, &e->at); i++) {
+            uint32_t k;
+            if (i || swept == s_frame_no)
+                return 0;
+            swept = s_frame_no;
+            for (k = 0; k < STREAMS; k++)
+                if (s_streams[k].room && s_frame_no - s_streams[k].frame > 2)
+                    stream_drop(&s_streams[k]);
+            pool_trim(s_vpool, 0);
+        }
+        e->room = room;
+        e->room_lo = lo;
+    }
+    if (fresh ? !stream_send(e, lo, hi)
+              : (lo < e->lo && !stream_send(e, lo, e->lo)) || (hi > e->hi && !stream_send(e, e->hi, hi)))
+        return 0;
+    if (e->filled)
+        s_lean_grown++;
+    e->lo = lo;
+    e->hi = hi;
+    e->sig = sig;
+    e->filled = s_frame_no;
+    return 1;
+}
+
+/* The stream with vertices [lo, hi) of the array in the card's memory; NULL:
+ * draw from the title's. */
+static const GlStream *stream_get(uintptr_t base, uint32_t stride, uint32_t packed, uint32_t extent,
+                                  uint32_t lo, uint32_t hi)
+{
+    uint32_t h = ((uint32_t)base ^ stride * 0x9E3779B1u) * 2246822519u, i, ep;
+    GlStream *e = NULL, *victim = NULL;
+
+    h ^= h >> 15;
+    for (i = 0; i < STREAM_PROBE; i++) {
+        GlStream *c = &s_streams[(h + i) & (STREAMS - 1)];
+        if (c->base == base && c->stride == stride && (c->packed == packed || !packed)) {
+            e = c;
+            break;
+        }
+        if (!victim || c->frame < victim->frame)
+            victim = c;
+    }
+    if (!e) {
+        if (victim->stride && victim->frame == s_frame_no)
+            return NULL;
+        stream_drop(victim);
+        memset(victim, 0, sizeof *victim);
+        victim->base = base;
+        victim->stride = stride;
+        victim->packed = packed;
+        victim->extent = extent;
+        victim->want_lo = lo;
+        victim->want_hi = hi;
+        victim->want_frame = victim->frame = s_frame_no;
+        return NULL;                            /* once is no reason to keep it */
+    }
+    e->frame = s_frame_no;
+    if (lo < e->want_lo || hi > e->want_hi || extent > e->extent) {
+        if (lo < e->want_lo) e->want_lo = lo;
+        if (hi > e->want_hi) e->want_hi = hi;
+        if (extent > e->extent) {
+            e->extent = extent;
+            e->lo = e->hi = 0;                  /* its last vertex lacks some bytes */
+        }
+        e->want_frame = s_frame_no;
+    }
+    if (e->rest_until > s_frame_no)
+        return NULL;
+    if (e->want_hi - e->want_lo > 65536u || (e->want_hi - e->want_lo) * stream_size(e) > (4u << 20)) {
+        stream_drop(e);
+        e->rest_until = s_frame_no + 600;
+        e->want_lo = lo;
+        e->want_hi = hi;
+        return NULL;
+    }
+    if ((e->lo != e->want_lo || e->hi != e->want_hi) && e->want_frame != s_frame_no) {
+        /* everything the last frames drew, at once */
+        if (!stream_fill(e)) {
+            stream_drop(e);
+            e->rest_until = s_frame_no + 60;
+            return NULL;
+        }
+    }
+    if (lo < e->lo || hi > e->hi)
+        return NULL;
+    ep = guest_dirty_epoch();
+    if (e->epoch != ep) {
+        if (guest_dirty_changed((const uint8_t *)(e->base + (uintptr_t)e->lo * e->stride),
+                                (size_t)(e->hi - e->lo - 1) * e->stride + e->extent, e->sig)) {
+            /* written: sent again, unless that is all it ever is */
+            e->rewrites = s_frame_no - e->filled < 8 ? e->rewrites + 1 : 0;
+            if (e->rewrites > 2 || e->want_frame == s_frame_no || !stream_fill(e)) {
+                if (e->want_frame != s_frame_no) {
+                    e->rewrites = 0;
+                    e->rest_until = s_frame_no + 600;
+                    stream_drop(e);
+                } else {
+                    e->lo = e->hi = 0;          /* whole in the next frame */
+                }
+                return NULL;
+            }
+        }
+        e->epoch = ep;
+    }
+    return e;
+}
+
+static void list_drop(GlList *l)
+{
+    if (l->idx) {
+        pool_free(&s_ipool[l->chunk], l->at, (l->n + 1) & ~1u);
+        free(l->idx);
+    }
+    memset(l, 0, sizeof *l);
+}
+
+/* n indices less `sub` against the 16-bit list `was`, which holds them less
+ * 32768 more: so they pack with signed saturation, the one packing MMX has.
+ * Most of a draw's own work is here; the title sends its lists anew each time,
+ * and only this tells that one is the same. */
+static int list_equal(const uint32_t *idx, const int16_t *was, uint32_t n, uint32_t sub)
+{
+    const uint32_t bias = sub + 32768u;
+    uint32_t k = n >> 4, diff;
+#if defined(_M_IX86) && defined(_MSC_VER)
+    const __m64 b = _mm_set1_pi32((int)bias);
+    __m64 any = _mm_setzero_si64();
+    for (; k; k--, idx += 16, was += 16) {
+        const __m64 *p = (const __m64 *)idx, *w = (const __m64 *)was;
+        _mm_prefetch((const char *)was + 128, _MM_HINT_T0);
+        any = _mm_or_si64(any, _mm_xor_si64(_mm_packs_pi32(_mm_sub_pi32(p[0], b), _mm_sub_pi32(p[1], b)), w[0]));
+        any = _mm_or_si64(any, _mm_xor_si64(_mm_packs_pi32(_mm_sub_pi32(p[2], b), _mm_sub_pi32(p[3], b)), w[1]));
+        any = _mm_or_si64(any, _mm_xor_si64(_mm_packs_pi32(_mm_sub_pi32(p[4], b), _mm_sub_pi32(p[5], b)), w[2]));
+        any = _mm_or_si64(any, _mm_xor_si64(_mm_packs_pi32(_mm_sub_pi32(p[6], b), _mm_sub_pi32(p[7], b)), w[3]));
+    }
+    diff = (uint32_t)_mm_cvtsi64_si32(_mm_or_si64(any, _mm_srli_si64(any, 32)));
+    _mm_empty();
+#else
+    diff = 0;
+    for (; k; k--, idx += 16, was += 16) {
+        uint32_t i;
+        for (i = 0; i < 16; i++)
+            diff |= (idx[i] - bias) ^ (uint32_t)(int32_t)was[i];
+    }
+#endif
+    for (k = n & 15; k; k--)
+        diff |= (*idx++ - bias) ^ (uint32_t)(int32_t)*was++;
+    return !diff;
+}
+
+/* The draw's indices less `sub` in the card's memory; NULL when they are not
+ * (seen for the first time, or no room). */
+static const GlList *list_get(const uint32_t *idx, uint32_t n, uint32_t sub)
+{
+    static uint32_t swept;
+    const uint32_t step = n >> 3;
+    uint32_t h = (2166136261u ^ n ^ sub * 0x9E3779B1u) * 16777619u, k, i;
+    GlList *l = NULL, *victim = NULL;
+
+    for (k = 0; k < 8; k++)
+        h = (h ^ idx[k * step]) * 16777619u;
+    h = (h ^ idx[n - 1]) * 16777619u;
+    h ^= h >> 16;
+    for (i = 0; i < LIST_PROBE; i++) {
+        GlList *c = &s_lists[(h + i) & (LISTS - 1)];
+        if (c->hash == h && c->n == n && c->sub == sub) {
+            if (!c->idx || list_equal(idx, c->idx, n, sub)) {
+                l = c;
+                break;
+            }
+        }
+        if (!victim || c->frame < victim->frame)
+            victim = c;
+    }
+    if (!l) {
+        if (victim->n && victim->frame == s_frame_no)
+            return NULL;
+        list_drop(victim);
+        victim->hash = h;
+        victim->n = n;
+        victim->sub = sub;
+        victim->frame = s_frame_no;
+        return NULL;
+    }
+    if (!l->idx) {
+        const uint32_t room = (n + 1) & ~1u;
+        static uint16_t *to;
+        static uint32_t cap;
+        if (l->frame == s_frame_no && swept == s_frame_no)
+            return NULL;
+        for (i = 0; !pool_alloc(s_ipool, 1, 2, room, &l->chunk, &l->at); i++) {
+            l->frame = s_frame_no;
+            if (i || swept == s_frame_no)
+                return NULL;
+            swept = s_frame_no;
+            for (k = 0; k < LISTS; k++)
+                if (s_lists[k].idx && s_frame_no - s_lists[k].frame > 2)
+                    list_drop(&s_lists[k]);
+        }
+        if (room > cap) {
+            uint16_t *t = (uint16_t *)realloc(to, room * sizeof *t);
+            if (t) {
+                to = t;
+                cap = room;
+            }
+        }
+        l->idx = room > cap ? NULL : (int16_t *)malloc(room * sizeof *l->idx);
+        if (!l->idx) {
+            pool_free(&s_ipool[l->chunk], l->at, room);
+            return NULL;
+        }
+        to[room - 1] = 0;
+        for (k = 0; k < n; k++) {
+            to[k] = (uint16_t)(idx[k] - sub);
+            l->idx[k] = (int16_t)(to[k] ^ 0x8000);
+        }
+        queue_flush();
+        lean_ibo(s_ipool[l->chunk].buf);
+        p_glBufferSubDataARB(GL_ELEMENT_ARRAY_BUFFER_ARB, (ptrdiff_t)l->at * 2, (ptrdiff_t)room * 2, to);
+        s_ib_made++;
+    }
+    l->frame = s_frame_no;
+    s_ib_hits++;
+    return l;
+}
+
+/* Whether draws may take the lean path at all. */
+static int lean_on(void)
+{
+    static const char *const follow[] = {       /* they look at one draw at a time, or at the old path */
+        "RECOMP_NV2A_GL_TRACE", "RECOMP_NV2A_GL_CHECK", "RECOMP_NV2A_GL_ALT", "RECOMP_NV2A_GL_PERF_PHASES",
+        "RECOMP_NV2A_GL_FP_MARK", "RECOMP_NV2A_GL_MARK_CPU", "RECOMP_NV2A_GL_NVRC_DIAG" };
+    static const char *const without[] = {      /* =0: a part of what it is made of left out */
+        "RECOMP_NV2A_GL_NATIVE_ATTRS", "RECOMP_NV2A_GL_IBO", "RECOMP_NV2A_GL_DRAW_ARRAYS",
+        "RECOMP_NV2A_GL_VBO_DRAW_ARRAYS", "RECOMP_NV2A_GL_STATE_DELTA" };
+    const char *e = getenv("RECOMP_NV2A_GL_LEAN");
+    uint32_t i;
+
+    /* Cards without fragment programs (GeForce3/4 Ti) keep a buffer a mesh:
+     * measured on a GeForce4 Ti with driver 1.5.3, the same race frames took
+     * 71 ms of draw calls from shared buffers and 28-32 ms without. */
+    s_lean = (e && *e ? *e != '0' : has_ext((const char *)glGetString(GL_EXTENSIONS), "GL_ARB_fragment_program"))
+             && s_vbo && s_vp;
+    for (i = 0; i < sizeof follow / sizeof *follow; i++)
+        if ((e = getenv(follow[i])) != NULL && *e && *e != '0')
+            s_lean = 0;
+    for (i = 0; i < sizeof without / sizeof *without; i++)
+        if ((e = getenv(without[i])) != NULL && *e == '0')
+            s_lean = 0;
+    p_glBufferSubDataARB = (PFNBUFFERSUB)wglGetProcAddress("glBufferSubDataARB");
+    p_glMultiDrawElements = (PFNMULTIDRAW)wglGetProcAddress("glMultiDrawElements");
+    if (!p_glMultiDrawElements)
+        p_glMultiDrawElements = (PFNMULTIDRAW)wglGetProcAddress("glMultiDrawElementsEXT");
+    e = getenv("RECOMP_NV2A_GL_MULTI");
+    s_multi = p_glMultiDrawElements && !(e && *e == '0');
+    if (s_lean) {
+        s_streams = (GlStream *)calloc(STREAMS, sizeof *s_streams);
+        s_lists = (GlList *)calloc(LISTS, sizeof *s_lists);
+        s_lean = p_glBufferSubDataARB && s_streams && s_lists;
+    }
+    s_conv.stamp = 1;
+    fprintf(stderr, "  [NV2A-GL] draws from shared buffers: %s%s (RECOMP_NV2A_GL_LEAN)\n",
+            s_lean ? "on" : "off", s_lean && s_multi ? ", equal ones in one call" : "");
+    return s_lean;
+}
+
+/* The program's locals that map its output to this target and texture, for
+ * the draws until the next that sets a target or a state. */
+static void conv_set(const Nv2aGpuDraw *d, const Nv2aGpuSurface *s, const GlTarget *t, float su, float sv)
+{
+    const float sx = s->aa_sx ? (float)s->aa_sx : 1.0f, sy = s->aa_sy ? (float)s->aa_sy : 1.0f;
+    const float zmax = s->zeta_format == 1 ? 65535.0f : s->zeta_format == 2 ? 16777215.0f : 1.0f;
+    const int w = s_draw_wnear > 0.0f;
+    float v[6][4];
+    uint32_t i;
+    static struct { uint32_t pw, ph, sx, sy, zf, clip, offs; float units, wnear, su, sv; } was, now;
+    now.pw = t->pw;
+    now.ph = t->ph;
+    now.sx = s->aa_sx;
+    now.sy = s->aa_sy;
+    now.zf = s->zeta_format;
+    now.clip = d->state && d->state->depth_clip == 0;
+    now.offs = d->state ? d->state->poly_offset_fill : 0;
+    now.units = d->state ? d->state->poly_offset_units : 0.0f;
+    now.wnear = s_draw_wnear;
+    now.su = su;
+    now.sv = sv;
+    if (!s_scaled && !s_conv_scaled && same_words(&now, &was, sizeof now))
+        return;
+    was = now;
+    s_conv_scaled = s_scaled != 0;
+    v[0][0] = 2.0f * sx / (float)t->pw;
+    v[0][1] = 2.0f * sy / (float)t->ph;
+    v[0][2] = w ? -2.0f * s_draw_wnear : 1.0f / zmax;
+    v[0][3] = w ? (d->state->poly_offset_fill ? 2.0f * s_draw_wnear * d->state->poly_offset_units : 0.0f)
+                : (d->state && d->state->depth_clip == 0) ? 1.0f : 0.0f;
+    v[1][0] = v[1][1] = -1.0f;
+    v[1][2] = w ? s_draw_wnear : 2.0f;
+    v[1][3] = 0.0f;
+    v[2][0] = su;
+    v[2][1] = sv;
+    for (i = 1; i < 4; i++) {
+        v[2 + i][0] = s_stage_scale[i][0];
+        v[2 + i][1] = s_stage_scale[i][1];
+    }
+    for (i = 2; i < 6; i++)
+        v[i][2] = v[i][3] = 1.0f;
+    if (memcmp(v, s_conv.v, sizeof v)) {
+        memcpy(s_conv.v, v, sizeof v);
+        s_conv.stamp++;
+    }
+}
+
+/* Locals from..: `n` of them, those that differ from what the program holds. */
+static void lean_locals(GlVp *vp, const Nv2aGpuDraw *d)
+{
+    const uint32_t n = vp->info.cmap_n;
+    uint32_t i;
+    for (i = 0; i < n; i++) {
+        const uint32_t *v = (const uint32_t *)d->xf.constants[vp->info.cmap[i]], *was;
+        if (i < 128) {
+            was = (const uint32_t *)vp->loc[i];
+            if (!((v[0] ^ was[0]) | (v[1] ^ was[1]) | (v[2] ^ was[2]) | (v[3] ^ was[3]))
+                && (vp->have[i >> 5] >> (i & 31) & 1))
+                continue;
+        }
+        queue_flush();
+        vp_local(vp, i, (const float *)v);
+    }
+}
+
+static int s_vp_other;                  /* the inputs' formats are not those it was made for */
+
+/* Two 32-bit hashes of the program's words up to its last slot, in one pass:
+ * a quarter of nv2a_vs11_hash's work, at every change of program. */
+static uint64_t vp_words(const uint32_t (*program)[4], uint32_t start)
+{
+    uint32_t a = 2166136261u ^ start, b = 2654435761u, s;
+    for (s = start; s < NV2A_GPU_PROGRAM_SLOTS; s++) {
+        const uint32_t *w = program[s];
+        a = (a ^ w[0]) * 16777619u + w[1];
+        b = (b ^ w[2]) * 2246822519u + w[3];
+        a ^= a >> 15;
+        b ^= b >> 13;
+        if (w[3] & 1)                           /* its last */
+            return (uint64_t)a << 32 | b;
+    }
+    return 0;
+}
+
+/* The draw's program among those made: found by its words, then by how the
+ * inputs it reads are laid out. NULL: vp_get decides. */
+static GlVp *vp_known(const Nv2aGpuDraw *d, uint32_t wdepth, uint64_t h)
+{
+    uint32_t i, bits;
+    unsigned long bit;
+    if (!h || s_vp_on <= 0 || !d->xf.program_gen)
+        return NULL;
+    for (i = 0; i < s_vp_used; i++) {
+        GlVp *e = &s_vpc[i];
+        if (s_vp_words[i] != h || !e->prog || e->start != d->xf.program_start || e->wdepth != wdepth
+            || e->scaled != s_scaled || e->alt)
+            continue;
+        for (bits = s_attr_bgra ? 0 : e->info.inputs; bits; bits &= bits - 1) {
+            _BitScanForward(&bit, bits);
+            if ((d->attr[bit].data && d->attr[bit].type == 0) != (int)(e->bgra >> bit & 1))
+                break;                          /* (a constant one comes in order) */
+        }
+        if (bits || (s_norm_on != 0 && norm_inputs(d) != e->shorts))
+            continue;
+        e->last_use = ++s_vp_clock;
+        return e;
+    }
+    return NULL;
+}
+
+/* The last draw's program when its words are the same; the inputs' formats
+ * are looked at in draw_lean. */
+static GlVp *vp_last(const Nv2aGpuDraw *d)
+{
+    static uint32_t gen, start, scaled, changes;
+    static int wd;
+    static GlVp *last;
+    const int w = s_draw_wnear > 0.0f;
+    uint64_t h;
+    if (!s_vp_other && last && d->xf.program_gen && d->xf.program_gen == gen && d->xf.program_start == start
+        && s_scaled == scaled && w == wd && changes == s_vp_changes)
+        return last;
+    h = vp_words(d->xf.program, d->xf.program_start);
+    last = s_vp_other ? NULL : vp_known(d, w ? NV2A_VS11_GL_WDEPTH : 0, h);
+    if (!last) {
+        last = vp_get(d);
+        if (last)
+            s_vp_words[last - s_vpc] = h;
+    }
+    s_vp_other = 0;
+    changes = s_vp_changes;
+    gen = d->xf.program_gen;
+    start = d->xf.program_start;
+    scaled = s_scaled;
+    wd = w;
+    return last;
+}
+
+/* How the draw's inputs lie in one array of the guest's, for its program.
+ * 0: they do not, or OpenGL does not read them there. */
+static int layout_make(const Nv2aGpuDraw *d, GlVp *vp, uintptr_t *at, int *guest)
+{
+    static const uint8_t unit[8] = { 0, 2, 4, 0, 1, 2, 0, 0 };  /* bytes of a component */
+    const uint32_t inputs = vp->info.inputs, vc = d->vertex_count;
+    uint32_t konst = 0, size[16], bits, i, stride = 0, extent = 0, packed = 0, in_guest = 0, memory = 0;
+    uintptr_t low = ~(uintptr_t)0;
+    GlLayout *l = &vp->lay;
+    unsigned long bit;
+
+    memset(l, 0, sizeof *l);
+    if (s_norm_on != 0 && norm_inputs(d) != vp->shorts) {
+        s_vp_other = 1;                         /* shorts read differently */
+        return 0;
+    }
+    for (bits = inputs; bits; bits &= bits - 1) {
+        const Nv2aGpuAttr *a;
+        _BitScanForward(&bit, bits);
+        a = &d->attr[bit];
+        if (!a->data) {
+            if (vp->bgra >> bit & 1) {          /* a constant comes in order */
+                s_vp_other = 1;
+                return 0;
+            }
+            konst |= 1u << bit;
+            continue;
+        }
+        if (!a->stride || (stride && a->stride != stride) || (a->stride & 3) || a->size - 1u > 3u)
+            return 0;
+        stride = a->stride;
+        if (a->type == 0 || a->type == 6) {
+            size[bit] = 4;
+            if (a->type == 6) {
+                if (packed)
+                    return 0;
+                packed = 1u + bit;
+            } else if (a->size != 4) {
+                return 0;
+            } else if ((!s_attr_bgra) != (int)(vp->bgra >> bit & 1)) {
+                s_vp_other = 1;                 /* colours swapped differently */
+                return 0;
+            }
+        } else {
+            if (a->type > 5 || a->type == 3)
+                return 0;
+            if (vp->bgra >> bit & 1) {
+                s_vp_other = 1;
+                return 0;
+            }
+            size[bit] = unit[a->type] * a->size;
+        }
+        if ((uint64_t)(vc - 1) * stride + size[bit] > a->span)
+            return 0;                            /* past its array */
+        if ((uintptr_t)a->data < low)
+            low = (uintptr_t)a->data;
+        if (a->guest_va)
+            in_guest = 1;
+        else
+            memory = 1;
+    }
+    if (!stride || in_guest == memory)
+        return 0;
+    for (bits = inputs & ~konst; bits; bits &= bits - 1) {
+        const Nv2aGpuAttr *a;
+        uintptr_t off;
+        _BitScanForward(&bit, bits);
+        a = &d->attr[bit];
+        off = (uintptr_t)a->data - low;
+        if (off + size[bit] > stride) {
+            l->n = 0;                           /* another array of the same stride */
+            return 0;
+        }
+        if ((uint32_t)off + size[bit] > extent)
+            extent = (uint32_t)off + size[bit];
+        l->in[l->n].attr = bit;
+        l->in[l->n].type = a->type;
+        l->in[l->n].size = a->size;
+        l->in[l->n].off = (uint32_t)off;
+        l->in[l->n++].bytes = size[bit];
+        l->key[bit] = 1u | (vp->norm & (1u << bit) ? 5u : a->type) << 1 | a->size << 4 | (uint32_t)off << 8;
+    }
+    if (packed) {
+        i = packed - 1;
+        packed = 1u + (l->key[i] >> 8);
+        l->key[i] = 1u | 6u << 1 | 3u << 4 | stride << 8;
+    }
+    l->stride = stride;
+    l->packed = packed;
+    l->extent = extent;
+    l->konst = konst;
+    *at = low;
+    *guest = (int)in_guest;
+    return 1;
+}
+
+/* Whether the draw's inputs lie as `l` says; then where, as layout_make. */
+static int layout_same(const GlLayout *l, const Nv2aGpuDraw *d, uintptr_t *at, int *guest)
+{
+    const uint32_t last = (d->vertex_count - 1) * l->stride, wide = l->stride > 0x7FFFu;
+    const uint8_t *low = d->attr[l->in[0].attr].data;
+    const int in_guest = d->attr[l->in[0].attr].guest_va != 0;
+    uint32_t i, bits;
+    unsigned long bit;
+    if (!low || wide)
+        return 0;
+    low -= l->in[0].off;
+    for (i = 0; i < l->n; i++) {
+        const Nv2aGpuAttr *a = &d->attr[l->in[i].attr];
+        if (a->data != low + l->in[i].off || a->type != l->in[i].type || a->size != l->in[i].size
+            || a->stride != l->stride || last + l->in[i].bytes > a->span || (a->guest_va != 0) != in_guest)
+            return 0;
+    }
+    for (bits = l->konst; bits; bits &= bits - 1) {
+        _BitScanForward(&bit, bits);
+        if (d->attr[bit].data)
+            return 0;
+    }
+    *at = (uintptr_t)low;
+    *guest = in_guest;
+    return 1;
+}
+
+/* Draw d with program vp from the shared buffers; 0: not one for them. Its
+ * target, state, textures and combiners are set. */
+static int draw_lean_with(const Nv2aGpuDraw *d, GlVp *vp)
+{
+    const uint32_t inputs = vp->info.inputs;
+    uint32_t konst, bits, n, sub, first, i, stride, extent, packed, vsize, kind, at, count;
+    const GlLayout *lay;
+    int guest;
+    uintptr_t low;
+    const uint32_t tris = s_tris, vc = d->vertex_count;
+    const GlList *l = NULL;
+    const void *client = NULL;
+    GLenum mode = 0, itype = 0;
+    GLuint buf, ibuf = 0;
+    unsigned long bit;
+
+    if (vc > 65536u || !vc || !d->xf.program_gen)
+        return 0;
+    n = index_layout(d, &itype, &mode);
+    if (!n)
+        return 1;                               /* nothing drawn either way */
+    if (vp->lay.n && layout_same(&vp->lay, d, &low, &guest)) {
+        /* laid out as in this program's last draw */
+    } else {
+        if (!layout_make(d, vp, &low, &guest))
+            goto no;
+        vp->lay.stamp = ++s_lay_stamp;
+    }
+    lay = &vp->lay;
+    stride = lay->stride;
+    packed = lay->packed;
+    extent = lay->extent;
+    konst = lay->konst;
+    if (guest) {
+        const GlStream *e = stream_get(low - (uintptr_t)d->first * stride, stride, packed, extent, d->first,
+                                       d->first + vc);
+        if (!e) {
+            s_vb_skip = 1;
+            goto no;
+        }
+        vsize = stream_size(e);
+        buf = s_vpool[e->chunk].buf;
+        sub = e->room_lo - e->at;               /* index less this: the vertex's place */
+        first = d->first - sub;
+        if (sequential_indices(d, n, 1)) {
+            kind = Q_ARRAYS;
+            s_array_draws++;
+            s_array_vbo_draws++;
+        } else {
+            const uint32_t *w = wide_indices(d);
+            if (!w)
+                goto no;
+            kind = Q_LISTS;
+            l = list_get(w, n, sub);
+            if (l)
+                ibuf = s_ipool[l->chunk].buf;
+            else {
+                static uint16_t *tmp;
+                static uint32_t cap;
+                if (n > cap) {
+                    uint16_t *t = (uint16_t *)realloc(tmp, n * sizeof *t);
+                    if (!t)
+                        goto no;
+                    tmp = t;
+                    cap = n;
+                }
+                for (i = 0; i < n; i++)
+                    tmp[i] = (uint16_t)(w[i] - sub);
+                client = tmp;
+            }
+            if (s_ib_bound != ibuf)
+                lean_ibo(ibuf);
+        }
+        s_vb_hits++;
+    } else {
+        /* An inline draw: its vertices after those that wait. */
+        uint32_t k;
+        vsize = stride + (packed ? 12u : 0u);
+        if (vc * vsize > INL_BYTES / 4 || !sequential_indices(d, n, 0))
+            goto no;
+        buf = 0;
+        kind = Q_ARRAYS;
+        if (s_arr.buf || s_arr.stride != vsize || !s_q.n || s_q.kind != Q_ARRAYS
+            || s_inl_used + vc * vsize > INL_BYTES)
+            queue_flush();
+        if (!s_q.n)
+            s_inl_used = 0;
+        first = s_inl_used / vsize;
+        for (k = 0; k < vc; k++) {
+            uint8_t *to = s_inl + s_inl_used + (size_t)k * vsize;
+            memcpy(to, (const uint8_t *)low + (size_t)k * stride, k + 1 < vc ? stride : extent);
+            if (packed) {
+                union { __m128 align; float f[4]; } o;
+                Nv2aGpuAttr p;
+                p.type = 6;
+                p.data = (const uint8_t *)low + (packed - 1);
+                p.stride = stride;
+                pack_one(&p, k, o.f);
+                memcpy(to + stride, o.f, 12);
+            }
+        }
+        s_vb_clients++;
+        s_array_draws++;
+    }
+    part_done(PART_VERTICES);
+
+    /* From here on each change sends what waits before it. */
+    if (!s_ctx.vp_on) {
+        queue_flush();
+        glEnable(GL_VERTEX_PROGRAM_ARB);
+        s_ctx.vp_on = 1;
+    }
+    if (s_ctx.vp != vp->prog) {
+        queue_flush();
+        p_glBindProgramARB(GL_VERTEX_PROGRAM_ARB, vp->prog);
+        s_ctx.vp = vp->prog;
+    }
+    if (!d->xf.constants_gen_ok || !vp->const_gen || vp->const_gen != d->xf.constants_gen + 1u) {
+        lean_locals(vp, d);
+        vp->const_gen = d->xf.constants_gen_ok ? d->xf.constants_gen + 1u : 0;
+    }
+    if (vp->conv != s_conv.stamp) {
+        queue_flush();
+        vp_local(vp, vp->info.c_conv, s_conv.v[0]);
+        vp_local(vp, vp->info.c_conv + 1, s_conv.v[1]);
+        vp_local(vp, vp->info.c_tex, s_conv.v[2]);
+        for (i = 1; i < 4; i++)
+            if (vp->scaled & (1u << i))
+                vp_local(vp, vp->info.c_tex + i, s_conv.v[2 + i]);
+        vp->conv = s_conv.stamp;
+    }
+    if (s_arr.buf != buf || s_arr.stride != vsize) {
+        queue_flush();
+        memset(&s_arr, 0, sizeof s_arr);
+        s_arr.buf = buf;
+        s_arr.stride = vsize;
+    }
+    for (bits = s_arr.stamp == lay->stamp ? 0 : inputs & ~konst; bits; bits &= bits - 1) {
+        uint32_t k, type;
+        _BitScanForward(&bit, bits);
+        k = lay->key[bit];
+        if (s_arr.key[bit] == k)
+            continue;
+        queue_flush();
+        vbo_bind(buf);
+        type = k >> 1 & 7;
+        p_glVertexAttribPointerARB(bit, type == 0 && s_attr_bgra ? GL_BGRA : (GLint)(k >> 4 & 7),
+                                   type == 2 || type == 6 ? GL_FLOAT : type == 4 || type == 0 ? GL_UNSIGNED_BYTE
+                                   : GL_SHORT, type == 0 || type == 1 || type == 4, (GLsizei)vsize,
+                                   (buf ? (const uint8_t *)0 : s_inl) + (k >> 8));
+        s_arr.key[bit] = k;
+        s_ctx.ptr[bit].ok = 0;
+    }
+    s_arr.stamp = lay->stamp;
+    if (s_ctx.arrays != (inputs & ~konst)) {
+        queue_flush();
+        arrays_set(inputs & ~konst);
+    }
+    for (bits = konst; bits; bits &= bits - 1) {
+        /* always: an array and OpenGL's own colour both change what it holds */
+        _BitScanForward(&bit, bits);
+        queue_flush();
+        p_glVertexAttrib4fvARB(bit, d->attr[bit].current);
+    }
+    part_done(PART_PROGRAM);
+
+    count = kind == Q_ARRAYS ? n : 0;
+    at = l ? l->at * 2 : 0;
+    if (s_q.n && (s_q.kind != kind || s_q.mode != mode || client))
+        queue_flush();
+    if (s_q.n && kind == Q_ARRAYS
+        && (mode != GL_QUADS || s_q.lo + (uint32_t)s_q.count[0] != first))
+        queue_flush();
+    if (s_q.n == QUEUE)
+        queue_flush();
+    if (!buf) {
+        s_inl_used = (first + vc) * vsize;      /* (sending the queue set it back) */
+    }
+    if (!s_q.n) {
+        if (s_nvemu)
+            nvemu_begin();
+        s_q.kind = kind;
+        s_q.mode = mode;
+        s_q.lo = first;
+        s_q.hi = first + vc - 1;
+        s_q.count[0] = (GLsizei)count;
+        s_q.draws = 0;
+        s_q.n = kind == Q_ARRAYS;
+    } else {
+        s_lean_joined++;
+        s_q.count[0] += (GLsizei)count;
+    }
+    if (kind == Q_LISTS) {
+        s_q.at[s_q.n] = client ? client : (const void *)((const uint8_t *)0 + at);
+        s_q.count[s_q.n++] = (GLsizei)n;
+    }
+    s_q.draws++;
+    if (client)
+        queue_flush();
+    part_done(PART_DRIVER);
+    s_vp_draws++;
+    return 1;
+no:
+    s_tris = tris;
+    return 0;
+}
+
+static int draw_lean(const Nv2aGpuDraw *d)
+{
+    GlVp *vp = vp_last(d);
+    if (!vp)
+        return 0;
+    if (draw_lean_with(d, vp))
+        return 1;
+    return s_vp_other && (vp = vp_last(d)) != NULL && draw_lean_with(d, vp);
+}
+
+
 /* The draw's vertices come from its vertex program on the GPU. */
 static int vp_will_run(const Nv2aGpuDraw *d)
 {
-    return d->xf.program && vp_get(d) != NULL;
+    return d->xf.program && (s_lean > 0 ? vp_last(d) : vp_get(d)) != NULL;
 }
 
 /* ---- the combiners as ARB fragment programs (phase G3) --------------------
@@ -4385,7 +5683,7 @@ static int nvrc_begin(const Nv2aGpuDraw *d, const GlTarget *cur, float *su, floa
         /* the last draw's stages: no state and no tracked memory changed */
     } else if (s_rc_diff && s_ctx.stages_gen && s_ctx.stages_epoch == guest_dirty_epoch()
                && s_ctx.stages_frame == s_frame_no && s_ctx.stages_t == cur
-               && s_stage_prog == rc->stage_program && !memcmp(s_stage_tex, d->tex, sizeof s_stage_tex)) {
+               && s_stage_prog == rc->stage_program && same_words(s_stage_tex, d->tex, sizeof s_stage_tex)) {
         s_ctx.stages_gen = gen;                 /* other state changed, the textures did not */
         s_stage_reuse++;
     } else {
@@ -4402,7 +5700,7 @@ again:
             GLenum target = 0;
             float u = 1.0f, v = 1.0f;
             if (keep && slot[i] == s_stage_slot[i] && mode == ((s_stage_prog >> (5 * i)) & 0x1F)
-                && !memcmp(&s_stage_tex[i], &d->tex[i], sizeof s_stage_tex[i])) {
+                && same_words(&s_stage_tex[i], &d->tex[i], sizeof s_stage_tex[i])) {
                 s_scaled |= had & (1u << i);
                 continue;
             }
@@ -4743,6 +6041,8 @@ static void gl_clear(const Nv2aGpuSurface *s, const Nv2aRenderState *rs, const N
     GLbitfield bits = 0;
     double depth = 1.0;
     (void)rs;
+    queue_flush();
+    s_same.ok = 0;
     if (!s || !c || (t = target_get(s)) == NULL || !target_draw_on(t))
         return;
     s_clears++;
@@ -5062,6 +6362,32 @@ static void check_end(void)
     }
 }
 
+/* A draw with the registers of the last one, on its surface: only the
+ * geometry, the program and its constants can differ. 0: not such a draw. */
+static int draw_same(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
+{
+    GlTarget *t = s_same.t;
+    if (!s_same.ok || d->regs_gen != s_same.regs_gen || !d->regs_gen || d->xf.mode != NV2A_GPU_XF_PROGRAM
+        || !d->xf.program || s_ctx.stages_epoch != guest_dirty_epoch() || s_cube_want.size
+        || !same_words(s, &s_same.s, sizeof *s))
+        return 0;
+    s_part_on = !(s_draws & 15);
+    if (s_part_on)
+        s_part_t = glc_now();
+    s_native_ok = s_wide_ok = 0;
+    if (!draw_lean(d))
+        return 0;
+    s_draws++;
+    s_same_state++;
+    s_nvrc_draws++;
+    s_lean_same++;
+    t->draws++;
+    t->indices += d->index_count;
+    t->last_used = ++s_clock;
+    t->drawn = ++s_clock;
+    return 1;
+}
+
 static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
 {
     static Nv2aD3d9Vtx *buf;
@@ -5072,11 +6398,15 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     uint32_t n, need, i, clip[4];
     float sx, sy, zmax, su, sv;
     GLenum target;
-    Nv2aGpuDraw ffp;
-    int textured, use_fp, magenta = 0, with_rq;
+    Nv2aGpuDraw ffp, wide;
+    int textured, use_fp, magenta = 0, with_rq, use_nvrc = 0;
 
     if (!s || !d)
         return;
+    if (draw_same(s, d))
+        return;
+    queue_flush();
+    s_same.ok = 0;
     if (!nv2a_gpu_surface_scissor(s, clip) && s->clip_w)
         return;                         /* the window clip leaves nothing */
     cube_make_pending();
@@ -5085,12 +6415,22 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
         s_part_t = glc_now();
     if ((t = target_get(s)) == NULL)
         return;
+    if (s_lean < 0)
+        lean_on();
     alt_update();
     s_draws++;
-    s_native_ok = 0;
+    s_native_ok = s_wide_ok = 0;
     t->draws++;
     t->indices += d->index_count;
     s_last_draw_va = s->color_va;
+    if (s_lean && (d->primitive < 5 || d->primitive > 10)) {
+        t->drawn = ++s_clock;                   /* points and lines: nothing is drawn */
+        t->drawn_frame = s_frame_no;
+        if (t->cube)
+            t->cube->drawn_frame = s_frame_no;
+        s_lean_lines++;
+        return;
+    }
     sx = s->aa_sx ? (float)s->aa_sx : 1.0f;
     sy = s->aa_sy ? (float)s->aa_sy : 1.0f;
     zmax = s->zeta_format == 1 ? 65535.0f : s->zeta_format == 2 ? 16777215.0f : 1.0f;
@@ -5119,7 +6459,7 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     if (use_fp) {
         su = sv = 1.0f;                         /* the program scales each stage */
     } else if (nvrc_begin(d, t, &su, &sv)) {
-        /* the combiners read the stages they bound */
+        use_nvrc = 1;                           /* they read the stages they bound */
     } else {
         fixed_function();
         s_scaled = 0;
@@ -5135,6 +6475,23 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
         stage0_env(d, textured);
     }
     part_done(PART_STAGES);
+    s_vb_skip = 0;
+    if (s_lean && d->xf.mode == NV2A_GPU_XF_PROGRAM && d->xf.program) {
+        conv_set(d, s, t, su, sv);
+        if (draw_lean(d)) {
+            if (use_nvrc) {
+                s_same.ok = d != &ffp;
+                s_same.regs_gen = d->regs_gen;
+                s_same.t = t;
+                s_same.s = *s;
+            } else {
+                queue_flush();
+                fp_end(use_fp);
+            }
+            return;
+        }
+        queue_flush();
+    }
     if (draw_vp(d, s, t, su, sv)) {
         fp_end(use_fp);
         trace_draw(s, d, t, "vp", use_fp);
@@ -5167,6 +6524,16 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
             glDisable(GL_ALPHA_TEST);
             glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
         }
+    }
+    if (d->indices16) {
+        wide = *d;
+        wide.indices = wide_indices(d);
+        wide.indices16 = NULL;
+        if (!wide.indices) {
+            fp_end(use_fp);
+            return;
+        }
+        d = &wide;
     }
     /* Only here: a draw the card transforms needs none of this memory. */
     need = NV2A_D3D9_MAX_VERTS(d->index_count);
@@ -5276,6 +6643,11 @@ static void stats(void)
     memset(s_rc_kind, 0, sizeof s_rc_kind);
     s_rc_dead = s_tex_binds = s_tex_parms = s_unit_sets = s_shader_ops = 0;
     s_nvrc_full = s_nvrc_const = s_rc_calls = s_rc_skipped = s_stage_reuse = 0;
+    if (s_lean > 0)
+        fprintf(stderr, "  [NV2A-GL] 10 s shared buffers: %u draws with all but the geometry as it was, %u joined "
+                "to the one before, %u calls; %u arrays grown, %u KB of indices held; %u draws of lines or points "
+                "left out\n", s_lean_same, s_lean_joined, s_lean_sent, s_lean_grown, s_ipool_bytes >> 10, s_lean_lines);
+    s_lean_same = s_lean_joined = s_lean_sent = s_lean_grown = s_lean_lines = 0;
     s_vb_hits = s_vb_uploads = s_geom_bytes = s_vb_clients = s_same_state = s_cube_binds = 0;
     {
         int k;
@@ -5562,6 +6934,8 @@ static void gl_flip(const Nv2aGpuSurface *front)
     int ov;
     const char *why = "the swap's framebuffer";
 
+    queue_flush();
+    s_same.ok = 0;
     frame_cap_wait();
     frame_times_flip();
     s_flips++;
@@ -5726,6 +7100,8 @@ int nv2a_gl_read_surface(uint32_t color_va, uint32_t x, uint32_t y, uint32_t w, 
                          uint32_t *argb)
 {
     GlTarget *t = find_target(color_va);
+    queue_flush();
+    s_same.ok = 0;
     if (!t || w > t->width || h > t->height || x > t->width - w || y > t->height - h
         || !target_draw_on(t))
         return -1;
@@ -5787,6 +7163,19 @@ int nv2a_gl_presenting(void)
  * the driver calls timed inside them is our own work or a call not timed. */
 static void gl_draw_timed(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
 {
+    static uint32_t turn;
+    if (s_lean > 0 && (turn++ & 15)) {          /* one of 16: the clock costs too */
+        gl_draw(s, d);
+        s_glc_n[GLC_ALL_DRAW]++;
+        return;
+    }
+    if (s_lean > 0) {
+        uint64_t t0 = glc_now();
+        gl_draw(s, d);
+        s_glc_ticks[GLC_ALL_DRAW] += (glc_now() - t0) * 16;
+        s_glc_n[GLC_ALL_DRAW]++;
+        return;
+    }
     GLC_BEGIN_DRAW();
     gl_draw(s, d);
     GLC_END_WALL(GLC_ALL_DRAW);
@@ -5799,7 +7188,7 @@ static void gl_flip_timed(const Nv2aGpuSurface *front)
     GLC_END_WALL(GLC_ALL_FLIP);
 }
 
-static const Nv2aGpuBackend s_vtbl = { gl_clear, gl_draw_timed, gl_flip_timed };
+static const Nv2aGpuBackend s_vtbl = { gl_clear, gl_draw_timed, gl_flip_timed, NV2A_GPU_NARROW_INDICES };
 
 const Nv2aGpuBackend *nv2a_gl_backend(void)
 {
