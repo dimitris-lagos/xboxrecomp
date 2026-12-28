@@ -58,6 +58,10 @@ void nv2a_d3d9_set_volumes_enabled(int on);
  * the CPU, one that failed counted too; DXT sent to the card as stored; and how
  * many of those were not the texture's first read in their frame. */
 void nv2a_d3d9_texture_reads(uint32_t reads[3]);
+/* Bytes of the textures made: all, those drawn in the last 300 frames, the most
+ * one frame drew with; and how many were read again within 600 frames of being
+ * released. The last two since the last 10 s line of the log. */
+void nv2a_d3d9_texture_memory(uint32_t of[4]);
 
 /* So far: draws that found the last one's setup standing, those of them with its
  * constants too, others that kept its render state, stages that kept their texture. */

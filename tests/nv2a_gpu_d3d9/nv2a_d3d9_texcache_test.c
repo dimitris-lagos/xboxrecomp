@@ -529,6 +529,13 @@ static void dxt(void)
               "a DXT texture as stored looks as it does decoded");
     }
     {
+        uint32_t of[4], bytes = 0;
+        for (k = 0; k < 3; k++)
+            bytes += s_dev.dxt[k] ? 64 * 64 >> !k : 64 * 64 * 4;
+        nv2a_d3d9_texture_memory(of);
+        check(of[0] == bytes && of[1] == bytes, "the textures' memory is counted as the card holds them");
+    }
+    {
         const Nv2aGpuTexture t = texture(TEX + 0x20000, 0x0C, 64, 64, 1, 0);
         const Nv2aGpuTexture s = texture(TEX + 0x20000, 0x0C, 2, 2, 1, 0);
         words(t.offset, t.bytes, 0);

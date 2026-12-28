@@ -248,6 +248,45 @@ static uint32_t s_texcache_entries = 0;
 static uint32_t s_texcache_evictions = 0;
 static uint32_t s_texcache_given_up = 0;
 static uint64_t s_tex_access_counter = 0;
+
+/* What the textures take of the card, for the 10 s line: a frame that draws
+ * with more than fits has the driver send them again and again, and one read
+ * again soon after it was given up should have stayed. */
+#define TEX_SOON_FRAMES 600
+static uint32_t s_tex_frame_bytes, s_tex_most_bytes;    /* drawn with: this frame, the most in one */
+static uint32_t s_tex_soon, s_tex_soon_bytes;
+static struct { uint32_t hash, frame; } s_tex_gone[1024];   /* the last ones released */
+
+static uint32_t tex_bytes(const D3D9TexCacheEntry *e)
+{
+    const uint32_t texels = (e->key[1] & 0xFFFF) * (e->key[1] >> 16);
+    if (!e->texture)
+        return 0;
+    return e->kind == 3 ? texels >> (e->key[2] == 0x0C)     /* DXT1: half a byte each */
+         : texels * 4 * (e->kind == 1 ? 6 : e->kind == 2 ? e->key[6] & 0xFFFF : 1);
+}
+
+static uint32_t texcache_hash(const uint32_t *key)
+{
+    uint32_t i, h = 2166136261u;
+    for (i = 0; i < TEXCACHE_KEY; i++)
+        h = (h ^ key[i]) * 16777619u;
+    h ^= h >> 15;                           /* the product's high bits carry the key */
+    h *= 2246822519u;
+    return h ^ h >> 13;
+}
+
+/* Release the texture of an entry and free its slot. */
+static void texcache_drop(D3D9TexCacheEntry *e)
+{
+    const uint32_t h = texcache_hash(e->key);
+    if (e->texture)
+        IDirect3DBaseTexture9_Release(e->texture);
+    s_tex_gone[h & 1023].hash = h;
+    s_tex_gone[h & 1023].frame = s_frame_no;
+    memset(e, 0, sizeof *e);
+    s_texcache_entries--;
+}
 static uint32_t s_texcache_textured_draws = 0;
 static uint32_t s_texcache_decodes = 0;
 static uint64_t s_texcache_bytes_decoded = 0;
@@ -1082,10 +1121,7 @@ static void texcache_trim(void)
         D3D9TexCacheEntry *e = &s_texcache[at++ & (TEXCACHE_SIZE - 1)];
         if (!e->used || s_frame_no - e->seen_frame <= TEX_IDLE_FRAMES * (e->kind == 2 ? 10u : 1u))
             continue;
-        if (e->texture)
-            IDirect3DBaseTexture9_Release(e->texture);
-        memset(e, 0, sizeof *e);
-        s_texcache_entries--;
+        texcache_drop(e);
         s_texcache_given_up++;
         gone++;
     }
@@ -1521,7 +1557,8 @@ static IDirect3DBaseTexture9 *nv2a_d3d9_texcache_get(const Nv2aGpuTexture *tex)
 {
     D3D9TexCacheEntry *e = NULL;
     uint64_t oldest = ~0ull;
-    uint32_t i, victim = 0, key[TEXCACHE_KEY];
+    uint32_t i, h, victim = 0, key[TEXCACHE_KEY];
+    int first, back = 0;
     const uint8_t *from = (const uint8_t *)XBOX_HOST_ADDR(tex->offset), *palette = NULL;
 
     if (tex->width == 0 || tex->height == 0 || tex->width > 4096 || tex->height > 4096) {
@@ -1541,14 +1578,9 @@ static IDirect3DBaseTexture9 *nv2a_d3d9_texcache_get(const Nv2aGpuTexture *tex)
      * (a scan of every entry cost more than the draws once the cache had to
      * hold the textures of four stages). The least recently used of the
      * probed slots makes room. */
+    h = texcache_hash(key);
     {
-        uint32_t h = 2166136261u;
         int free_slot = -1;
-        for (i = 0; i < TEXCACHE_KEY; i++)
-            h = (h ^ key[i]) * 16777619u;
-        h ^= h >> 15;                           /* the product's high bits carry the key */
-        h *= 2246822519u;
-        h ^= h >> 13;
         for (i = 0; i < TEXCACHE_PROBE; i++) {
             uint32_t k = (h + i) & (TEXCACHE_SIZE - 1);
             D3D9TexCacheEntry *c = &s_texcache[k];
@@ -1569,18 +1601,17 @@ static IDirect3DBaseTexture9 *nv2a_d3d9_texcache_get(const Nv2aGpuTexture *tex)
         if (!e && free_slot >= 0)
             victim = (uint32_t)free_slot;
     }
+    first = !e || e->seen_frame != s_frame_no;
     if (!e) {
         e = &s_texcache[victim];
         if (e->used) {
             s_texcache_evictions++;
-            if (e->texture)
-                IDirect3DBaseTexture9_Release(e->texture);
-        } else {
-            s_texcache_entries++;
+            texcache_drop(e);
         }
-        memset(e, 0, sizeof(*e));
+        s_texcache_entries++;
         e->used = 1;
         memcpy(e->key, key, sizeof key);
+        back = s_tex_gone[h & 1023].hash == h && s_frame_no - s_tex_gone[h & 1023].frame < TEX_SOON_FRAMES;
     }
     e->last_use = ++s_tex_access_counter;
     e->seen_frame = s_frame_no;
@@ -1590,6 +1621,12 @@ static IDirect3DBaseTexture9 *nv2a_d3d9_texcache_get(const Nv2aGpuTexture *tex)
         tex_source_read(&e->src, texcache_fill(e, tex));
         if (e->src.failed)
             s_texcache_decode_failures++;
+    }
+    if (first)
+        s_tex_frame_bytes += tex_bytes(e);
+    if (back) {
+        s_tex_soon++;
+        s_tex_soon_bytes += tex_bytes(e);
     }
     return e->src.failed ? NULL : e->texture;
 }
@@ -4462,6 +4499,8 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
     frame_times_flip();
     s_flip_count++;
     s_frame_no++;
+    s_tex_most_bytes = max(s_tex_most_bytes, s_tex_frame_bytes);
+    s_tex_frame_bytes = 0;
     depths_trim(TARGET_IDLE_FRAMES);
     if (s_frame_no % 32 == 0)
         d3d9_trim_targets();
@@ -4633,6 +4672,14 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
                 "of the others %u kept the render state, and %u stages their texture\n",
                 s_kept[0] - s_kept_told[0], s_kept[1] - s_kept_told[1],
                 s_kept[2] - s_kept_told[2], s_kept[3] - s_kept_told[3]);
+        {
+            uint32_t of[4];
+            nv2a_d3d9_texture_memory(of);
+            fprintf(stderr, "  [NV2A-D3D9]   textures hold %u KB, %u KB of them drawn in the last %u frames, "
+                    "at most %u KB in one; %u (%u KB) read again soon after they went\n",
+                    of[0] >> 10, of[1] >> 10, TEX_IDLE_FRAMES, of[2] >> 10, of[3], s_tex_soon_bytes >> 10);
+            s_tex_most_bytes = s_tex_soon = s_tex_soon_bytes = 0;
+        }
         if (s_list_draws)
             fprintf(stderr, "  [NV2A-D3D9]   index lists by name: %u draws, %u put in the buffer (%llu KB), "
                     "%u times full\n", s_list_draws, s_list_puts, (unsigned long long)(s_list_bytes >> 10),
@@ -4770,6 +4817,20 @@ void nv2a_d3d9_set_volumes_enabled(int on)
 void nv2a_d3d9_kept(uint32_t out[4])
 {
     memcpy(out, s_kept, sizeof s_kept);
+}
+
+void nv2a_d3d9_texture_memory(uint32_t of[4])
+{
+    uint32_t i;
+    of[0] = of[1] = 0;
+    for (i = 0; i < TEXCACHE_SIZE; i++) {
+        const uint32_t bytes = tex_bytes(&s_texcache[i]);
+        of[0] += bytes;
+        if (s_frame_no - s_texcache[i].seen_frame <= TEX_IDLE_FRAMES)
+            of[1] += bytes;
+    }
+    of[2] = s_tex_most_bytes;
+    of[3] = s_tex_soon;
 }
 
 void nv2a_d3d9_texture_reads(uint32_t reads[3])

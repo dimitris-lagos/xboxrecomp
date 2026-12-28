@@ -142,7 +142,7 @@ static uint32_t pixel(uint32_t i, uint32_t x, uint32_t y)
 int main(void)
 {
     const Nv2aGpuSurface front = surface(0);
-    uint32_t i, frame;
+    uint32_t i, frame, of[4], most = 0;
 
     _putenv("RECOMP_RESOLUTION=1280x1024");
     _putenv("RECOMP_WIDESCREEN=1");
@@ -207,17 +207,29 @@ int main(void)
 
     /* A texture no draw takes goes too, and is read again when one does. */
     _putenv("RECOMP_NV2A_D3D9_BUDGET_MB=29");
-    draw(0, 0.0f, -4);
-    draw(0, 0.0f, -2);
-    CHECK(pixel(0, 200, 200) == 0xFF00FF00u);
+    for (i = 0; i < 2; i++) {                   /* twice: the 10 s line begins the most anew */
+        draw(0, 0.0f, -4);
+        draw(0, 0.0f, -2);
+        draw(0, 0.0f, -2);
+        CHECK(pixel(0, 200, 200) == 0xFF00FF00u);
+        b->flip(&front);
+        nv2a_d3d9_texture_memory(of);
+        CHECK(of[0] == 3 * 1024 && of[1] == 3 * 1024 && of[3] == 0);
+        most = of[2] > most ? of[2] : most;
+    }
+    CHECK(most == 3 * 1024);
     for (frame = 0; frame < 400; frame++) {
         clear(0, COLOUR(0));
         draw(0, 0.0f, -3);
         b->flip(&front);
     }
     CHECK(reads[0] == 1 && reads[1] == 1);
+    nv2a_d3d9_texture_memory(of);               /* what went is out of the sum */
+    CHECK(of[0] == 3 * 1024 && of[1] == 1024 && of[3] == 0);
     draw(0, 0.0f, -2);
     CHECK(pixel(0, 200, 200) == 0xFF00FF00u);
+    nv2a_d3d9_texture_memory(of);
+    CHECK(of[0] == 4 * 1024 && of[1] == 2 * 1024 && of[3] == 1);
     CHECK(reads[0] == 2 && reads[1] == 1);
 
     /* One with depth is dear to read: it stays for longer, not for good. */
