@@ -238,6 +238,7 @@ typedef struct {
     uint32_t key[TEXCACHE_KEY];
     IDirect3DBaseTexture9 *texture;
     uint8_t kind;                 /* 0 = 2D, 1 = cube, 2 = volume, 3 = 2D, DXT as stored */
+    uint32_t seen_frame;          /* s_frame_no of the last draw with it */
     D3D9TexSource src;
     uint64_t last_use;
     uint8_t  used;                  /* the slot holds a key */
@@ -245,6 +246,7 @@ typedef struct {
 static D3D9TexCacheEntry s_texcache[TEXCACHE_SIZE];
 static uint32_t s_texcache_entries = 0;
 static uint32_t s_texcache_evictions = 0;
+static uint32_t s_texcache_given_up = 0;
 static uint64_t s_tex_access_counter = 0;
 static uint32_t s_texcache_textured_draws = 0;
 static uint32_t s_texcache_decodes = 0;
@@ -1048,19 +1050,45 @@ static int d3d9_make_room(void)
  * each frame; the targets of the menus before a race cost it that way without
  * one error. With room to spare they stay, in case the title comes back to them. */
 #define TIGHT_BYTES (32u << 20)
+static int s_tight;
 static void d3d9_trim_targets(void)
 {
     const char *e = getenv("RECOMP_NV2A_D3D9_BUDGET_MB");
-    const uint32_t mb = e && e[0] ? strtoul(e, NULL, 10) : 0, held = d3d9_target_bytes();
+    const uint32_t mb = e && e[0] ? strtoul(e, NULL, 10) : 0;
     uint32_t i;
-    if (!s_device || s_need_reset)
-        return;
-    for (i = 0; i < s_num_targets; i++)
-        if (s_targets[i].render_target && s_frame_no - s_targets[i].seen_frame > TARGET_IDLE_FRAMES)
+    s_tight = s_device && !s_need_reset
+              && (mb ? (uint64_t)d3d9_target_bytes() + TIGHT_BYTES > (uint64_t)mb << 20
+                     : IDirect3DDevice9_GetAvailableTextureMem(s_device) < TIGHT_BYTES);
+    for (i = 0; s_tight && i < s_num_targets; i++)
+        if (s_targets[i].render_target && s_frame_no - s_targets[i].seen_frame > TARGET_IDLE_FRAMES) {
+            d3d9_make_room();
             break;
-    if (i < s_num_targets && (mb ? (uint64_t)held + TIGHT_BYTES > (uint64_t)mb << 20
-                                 : IDirect3DDevice9_GetAvailableTextureMem(s_device) < TIGHT_BYTES))
-        d3d9_make_room();
+        }
+}
+
+/* The same for textures no draw took for a while: those of the menus, and of the
+ * parts of a course the title left behind. Direct3D gives a managed texture's
+ * place away only when a new one fits nowhere, and AGP memory counts as a place:
+ * the new ones went there while old ones filled the card. One that is wanted
+ * again is read again. Two at most in each frame: a release takes up to 2 ms on
+ * an Athlon XP, and a part of a course has hundreds. One with depth stays ten
+ * times as long: the processor decodes it, 20 ms there for the paint of one car. */
+#define TEX_IDLE_FRAMES 300
+static void texcache_trim(void)
+{
+    static uint32_t at;
+    uint32_t n, gone = 0;
+    for (n = 0; n < TEXCACHE_SIZE / 32 && gone < 2; n++) {
+        D3D9TexCacheEntry *e = &s_texcache[at++ & (TEXCACHE_SIZE - 1)];
+        if (!e->used || s_frame_no - e->seen_frame <= TEX_IDLE_FRAMES * (e->kind == 2 ? 10u : 1u))
+            continue;
+        if (e->texture)
+            IDirect3DBaseTexture9_Release(e->texture);
+        memset(e, 0, sizeof *e);
+        s_texcache_entries--;
+        s_texcache_given_up++;
+        gone++;
+    }
 }
 
 /* Target `e` at the guest's size, with what was drawn in it. Its depth goes
@@ -1555,6 +1583,7 @@ static IDirect3DBaseTexture9 *nv2a_d3d9_texcache_get(const Nv2aGpuTexture *tex)
         memcpy(e->key, key, sizeof key);
     }
     e->last_use = ++s_tex_access_counter;
+    e->seen_frame = s_frame_no;
     /* tex->bytes: every level, face and slice the decoders read */
     if (tex_source_stale(&e->src, from, tex->bytes, palette)) {
         tex_source_watch(&e->src, from, tex->bytes, palette);
@@ -4436,7 +4465,9 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
     depths_trim(TARGET_IDLE_FRAMES);
     if (s_frame_no % 32 == 0)
         d3d9_trim_targets();
-    d3d9_forget_setup();
+    d3d9_forget_setup();                /* before textures go: a kept draw set-up names them */
+    if (s_tight)
+        texcache_trim();
 
     /* Adopt a window handed from the other thread before touching D3D9. */
     if (s_window_req && s_window_req != s_window) {
@@ -4585,14 +4616,14 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
         fprintf(stderr, "  [NV2A-D3D9]   states: unknown enums %u, approximated blend factors %u, "
                 "W-buffer draws %u, clamped-depth draws %u, culled whole %u, sent %u, "
                 "skipped %u; textures: %u textured draws, %u decodes (%llu KB), %u failures, "
-                "%u entries, %u evictions, %u with mips not uploaded, %u cube maps (%u faces from targets), %u volume maps, %u cube as 2D, %u volume as 2D, %u shadow maps lit; "
+                "%u entries, %u evictions, %u given up, %u with mips not uploaded, %u cube maps (%u faces from targets), %u volume maps, %u cube as 2D, %u volume as 2D, %u shadow maps lit; "
                 "%u draws sampled a GPU target (%u their own, untextured); combiners approximated in %u draws; "
                 "%u triangles cut on the CPU; %u draws without their fog; %u DXT textures sent as stored (%llu KB), "
                 "%u textures read again within a frame\n",
                 s_unknown_enums, s_approx_blend_factors, s_wbuffer_draws, s_depth_clamp_draws,
                 s_culled_whole, s_state_sent, s_state_skipped, s_texcache_textured_draws,
                 s_texcache_decodes, (unsigned long long)(s_texcache_bytes_decoded >> 10),
-                s_texcache_decode_failures, s_texcache_entries, s_texcache_evictions,
+                s_texcache_decode_failures, s_texcache_entries, s_texcache_evictions, s_texcache_given_up,
                 s_texcache_mips_not_uploaded, s_texcache_cube_maps, s_cube_faces_copied, s_texcache_volume_maps, s_texcache_cube_as_2d, s_texcache_volume_as_2d, s_shadow_lit,
                 s_rt_samples, s_rt_self_samples, s_rc_approx, s_near_clipped, s_fog_left_out,
                 s_tex_reads[TEX_STORED] - s_tex_told[TEX_STORED],
@@ -4622,7 +4653,7 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
         s_texcache_bytes_decoded = 0;
         s_texcache_bytes_stored = 0;
         s_texcache_decode_failures = 0;
-        s_texcache_evictions = 0;
+        s_texcache_evictions = s_texcache_given_up = 0;
         s_texcache_mips_not_uploaded = 0;
         s_texcache_cube_maps = s_cube_faces_copied = 0;
         s_texcache_volume_maps = 0;

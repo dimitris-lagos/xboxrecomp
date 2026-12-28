@@ -13,11 +13,29 @@
 void host_sampler_mark(uint32_t tag) { (void)tag; }
 void host_sampler_frame(double ms) { (void)ms; }
 ptrdiff_t g_xbox_mem_offset;
-/* No texture is read from the title's memory here, and nothing registers. */
+/* Nothing registers. Of the title's memory only two textures and one with depth are read; how often. */
+#define TEXTURE(k) (0x4000000u + 0x1000u * (k))
+static uint32_t title_memory[4][0x400], reads[3];
 void nv2a_gpu_backend_register(const Nv2aGpuBackend *backend) { (void)backend; }
-int nv2a_gpu_decode_texture(const Nv2aGpuTexture *t, uint32_t *px) { (void)t; (void)px; return 0; }
+int nv2a_gpu_decode_texture(const Nv2aGpuTexture *t, uint32_t *px)
+{
+    const uint32_t k = t->offset == TEXTURE(1);
+    uint32_t i;
+    if (t->width != 16)
+        return 0;
+    for (i = 0; i < t->width * t->height; i++)
+        px[i] = 0xFF00FF00u;
+    reads[k]++;
+    return 1;
+}
 int nv2a_gpu_decode_texture_face(const Nv2aGpuTexture *t, uint32_t f, uint32_t *px) { (void)t; (void)f; (void)px; return 0; }
-int nv2a_gpu_decode_texture_level(const Nv2aGpuTexture *t, uint32_t l, uint32_t *px) { (void)t; (void)l; (void)px; return 0; }
+int nv2a_gpu_decode_texture_level(const Nv2aGpuTexture *t, uint32_t l, uint32_t *px) 
+{
+    (void)l;
+    memset(px, 0xFF, (size_t)t->width * t->height * t->depth * 4);
+    reads[2]++;
+    return 1;
+}
 uint32_t nv2a_gpu_texture_face_stride(const Nv2aGpuTexture *t) { return t->width * t->height * 4; }
 
 #define VA(i) (0x100000u * ((i) + 1u))
@@ -55,7 +73,7 @@ static void clear(uint32_t i, uint32_t argb)
 }
 
 /* A rectangle from (100, 100) to (300, 300) at depth z, white, or with target
- * `from` as its texture. */
+ * `from` as its texture, or with one from memory: -2, -3 and, with depth, -4. */
 static void draw(uint32_t i, float z, int from)
 {
     static const uint32_t idx[4] = { 0, 1, 2, 3 };
@@ -99,6 +117,18 @@ static void draw(uint32_t i, float z, int from)
         d.tex[0].addr_u = d.tex[0].addr_v = d.tex[0].addr_p = 3;
         d.tex[0].filter = 0x02020000;
     }
+    if (from < -1) {
+        d.textured = 1;
+        d.tex[0].valid = d.tex[0].enabled = d.tex[0].normalized = 1;
+        d.tex[0].offset = TEXTURE((uint32_t)(-2 - from));
+        d.tex[0].width = d.tex[0].height = 16;
+        d.tex[0].depth = from == -4 ? 2 : 1;
+        d.tex[0].bytes = 16 * 16 * 4 * d.tex[0].depth;
+        d.tex[0].levels = 1;
+        d.tex[0].color = 0x06;
+        d.tex[0].addr_u = d.tex[0].addr_v = d.tex[0].addr_p = 3;
+        d.tex[0].filter = 0x02020000;
+    }
     b->draw(&s, &d);
 }
 
@@ -118,6 +148,8 @@ int main(void)
     _putenv("RECOMP_WIDESCREEN=1");
     _putenv("RECOMP_NV2A_D3D9_BUDGET_MB=29");
     _putenv("RECOMP_NV2A_D3D9_POOL_MB=0");
+    _putenv("RECOMP_NV2A_D3D9_TEXCACHE=static");        /* read once, unless it was given up */
+    g_xbox_mem_offset = (ptrdiff_t)((uintptr_t)title_memory - TEXTURE(0));
     if (nv2a_d3d9_init(NULL) != 0) {
         printf("skip: no D3D9 device\n");
         return 77;
@@ -173,13 +205,46 @@ int main(void)
     draw(9, 16777215.0f * 0.1f, -1);
     CHECK(pixel(9, 200, 200) == 0xFFFFFFFFu);
 
-    /* With room to spare a target out of use stays. */
+    /* A texture no draw takes goes too, and is read again when one does. */
+    _putenv("RECOMP_NV2A_D3D9_BUDGET_MB=29");
+    draw(0, 0.0f, -4);
+    draw(0, 0.0f, -2);
+    CHECK(pixel(0, 200, 200) == 0xFF00FF00u);
+    for (frame = 0; frame < 400; frame++) {
+        clear(0, COLOUR(0));
+        draw(0, 0.0f, -3);
+        b->flip(&front);
+    }
+    CHECK(reads[0] == 1 && reads[1] == 1);
+    draw(0, 0.0f, -2);
+    CHECK(pixel(0, 200, 200) == 0xFF00FF00u);
+    CHECK(reads[0] == 2 && reads[1] == 1);
+
+    /* One with depth is dear to read: it stays for longer, not for good. */
+    CHECK(reads[2] == 1);
+    draw(0, 0.0f, -4);
+    CHECK(reads[2] == 1);
+    for (frame = 0; frame < 3100; frame++) {
+        clear(0, COLOUR(0));
+        draw(0, 0.0f, -2);
+        b->flip(&front);
+    }
+    draw(0, 0.0f, -4);
+    CHECK(reads[2] == 2);
+    draw(0, 0.0f, -3);
+    CHECK(reads[1] == 2);
+
+    /* With room to spare a target and a texture out of use stay. */
+    clear(8, COLOUR(8));
     _putenv("RECOMP_NV2A_D3D9_BUDGET_MB=512");
-    for (frame = 0; frame < 200; frame++) {
+    for (frame = 0; frame < 400; frame++) {
         clear(0, COLOUR(0));
         b->flip(&front);
     }
     CHECK(pixel(8, 10, 10) == COLOUR(8));
+    draw(0, 0.0f, -2);
+    draw(0, 0.0f, -3);
+    CHECK(reads[0] == 2 && reads[1] == 2);
 
     nv2a_d3d9_shutdown();
     printf("%s\n", failures ? "FAIL" : "PASS: a full card loses no draw it could make smaller");
