@@ -412,6 +412,24 @@ static struct {
     uint32_t   inline_buf[NV_MAX_INLINE];
 } s_gpu;
 
+/* The batch's indices while s_idx_narrow, and s_gpu.idx does not have them:
+ * ARRAY_ELEMENT16's as they came, for a back end that takes them so
+ * (Nv2aGpuBackend.narrow_indices). Everything else asks idx_widen first.
+ * While narrow, s_gpu.idx_lo and idx_hi are always known. */
+static uint16_t s_idx16[NV_MAX_INDICES];
+static int s_idx_narrow, s_takes_narrow;
+
+static void idx_widen(void)
+{
+    uint32_t i;
+
+    if (!s_idx_narrow)
+        return;
+    for (i = 0; i < s_gpu.idx_count; i++)
+        s_gpu.idx[i] = s_idx16[i];
+    s_idx_narrow = 0;
+}
+
 /* The last value written to every Kelvin method, as the GPU's register file
  * would hold it. State the executor does not model explicitly (lights,
  * material colours, cull and clip state handed to a back end) is read from
@@ -2035,6 +2053,7 @@ static void pl_op(uint32_t type, uint32_t a, uint32_t b, uint32_t c, volatile ui
 void nv2a_gpu_backend_register(const Nv2aGpuBackend *backend)
 {
     s_gpu_backend = pl_wrap(backend);
+    s_takes_narrow = backend && s_gpu_backend == backend && backend->narrow_indices;
 }
 
 const Nv2aGpuBackend *nv2a_gpu_backend_current(void)
@@ -5669,6 +5688,7 @@ static void gpu_draw_batch(void)
         const char *e = getenv("RECOMP_PB_ATTR_FAST");
         attr_fast = !(e && e[0] == '0');
     }
+    idx_widen();
     if (batch_uses_program())
         mode = NV2A_GPU_XF_PROGRAM;
     else if (batch_is_ffp())
@@ -5698,6 +5718,7 @@ static void gpu_draw_batch(void)
     memset(&d->xf, 0, sizeof d->xf);
     d->primitive    = s_gpu.prim;
     d->indices      = s_gpu.idx;
+    d->indices16    = NULL;
     d->index_count  = s_gpu.idx_count;
     d->first        = lo;
     d->vertex_count = hi - lo + 1;
@@ -5822,7 +5843,7 @@ static void gpu_draw_kept(void)
         mode = NV2A_GPU_XF_PROGRAM;
     else if (batch_is_ffp())
         mode = NV2A_GPU_XF_FIXED;
-    else if (batch_is_screen_space())
+    else if (idx_widen(), batch_is_screen_space())
         mode = NV2A_GPU_XF_SCREEN;
     else {
         s_gpu.batches_untransformed++;
@@ -5844,7 +5865,8 @@ static void gpu_draw_kept(void)
     contig_look();
     gen = state_gen_at_draw();
     d->primitive    = s_gpu.prim;
-    d->indices      = s_gpu.idx;
+    d->indices      = s_idx_narrow ? NULL : s_gpu.idx;
+    d->indices16    = s_idx_narrow ? s_idx16 : NULL;
     d->index_count  = s_gpu.idx_count;
     d->first        = lo;
     d->vertex_count = n;
@@ -5988,6 +6010,7 @@ static void raster_batch(void)
             gpu_draw_batch();
         return;
     }
+    idx_widen();
     if (batch_uses_program() || batch_is_ffp()) {
         raster_batch_program();
         return;
@@ -6150,6 +6173,8 @@ static void draw_primitive(void)
     if (exec_verbose() && (s_gpu.draws % 200) == 0)
         fprintf(stderr, "  [GPU] draw #%u\n", s_gpu.draws);
     s_gpu.verts += s_gpu.idx_count;
+    if (exec_verbose())                 /* it prints them */
+        idx_widen();
 
     /* How many batches carry coordinates at all, and what range they span.
      * A pipeline that decodes perfectly and draws nothing is indistinguishable
@@ -6159,7 +6184,7 @@ static void draw_primitive(void)
     if (!packets_on() || (s_gpu.draws & 63) == 1) {
         float p[4];
         s_gpu.looked++;
-        if (fetch_attr(&s_gpu.attr[0], s_gpu.idx[0], p)) {
+        if (fetch_attr(&s_gpu.attr[0], s_idx_narrow ? s_idx16[0] : s_gpu.idx[0], p)) {
             if (p[0] != 0.0f || p[1] != 0.0f || p[2] != 0.0f) {
                 s_gpu.nonzero_draws++;
                 if (p[0] < s_gpu.min_x) s_gpu.min_x = p[0];
@@ -6355,6 +6380,7 @@ static void draw_inline_array(void)
     for (i = 0; i < count; i++)
         s_gpu.idx[i] = i;
     s_gpu.idx_count = s_gpu.idx_known = count;
+    s_idx_narrow = 0;
     s_gpu.idx_lo = 0;
     s_gpu.idx_hi = count - 1;
 
@@ -6412,6 +6438,7 @@ static void draw_immediate(void)
     for (i = 0; i < s_gpu.imm_count && i < NV_MAX_INDICES; i++)
         s_gpu.idx[i] = i;
     s_gpu.idx_count = s_gpu.idx_known = i;
+    s_idx_narrow = 0;
     s_gpu.idx_lo = 0;
     s_gpu.idx_hi = i - 1;
     s_attr_stale = 0xFFFF;
@@ -6897,6 +6924,7 @@ int nv2a_pb_exec_run(uint32_t method, const uint32_t *p, uint32_t n)
     s_reg[method / 4] = p[n - 1];
     if (!s_gpu.prim)
         return 1;
+    idx_widen();
     if (bulk < 0) {
         const char *e = getenv("RECOMP_PB_BULK_COPY");
         bulk = !(e && e[0] == '0');
@@ -7475,6 +7503,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
 
         if (!s_gpu.prim)
             break;
+        idx_widen();
         for (i = 0; i < count && s_gpu.idx_count < NV_MAX_INDICES; i++)
             s_gpu.idx[s_gpu.idx_count++] = start + i;
         break;
@@ -7482,6 +7511,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
 
     case NV097_ARRAY_ELEMENT16:
         /* Two 16-bit indices per parameter word. */
+        idx_widen();
         if (s_gpu.prim && s_gpu.idx_count + 2 <= NV_MAX_INDICES) {
             s_gpu.idx[s_gpu.idx_count++] = (uint16_t)(param & 0xFFFF);
             s_gpu.idx[s_gpu.idx_count++] = (uint16_t)(param >> 16);
@@ -7489,6 +7519,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         break;
 
     case 0x1808:                            /* ARRAY_ELEMENT32: one index */
+        idx_widen();
         if (s_gpu.prim && s_gpu.idx_count < NV_MAX_INDICES)
             s_gpu.idx[s_gpu.idx_count++] = param;
         break;
@@ -8070,6 +8101,64 @@ static void unpack16_mmx(const uint32_t *p, uint32_t *d, uint32_t pairs, int16_t
         emms
     }
 }
+/* The same with the indices left in 16 bits. */
+static void copy16_mmx(const uint32_t *p, uint16_t *d, uint32_t pairs, int16_t least[4], int16_t most[4])
+{
+    __asm {
+        mov     esi, p
+        mov     edi, d
+        mov     ecx, pairs
+        pcmpeqw mm6, mm6
+        psrlw   mm6, 1
+        pxor    mm5, mm5
+        sub     ecx, 8
+        jb      rest
+    again:
+        prefetchnta [esi + 256]
+#define PK_FOUR(at) \
+        __asm movq      mm0, [esi + at] \
+        __asm movq      mm1, [esi + at + 8] \
+        __asm movq      mm2, [esi + at + 16] \
+        __asm movq      mm3, [esi + at + 24] \
+        __asm movq      [edi + at], mm0 \
+        __asm movq      [edi + at + 8], mm1 \
+        __asm movq      [edi + at + 16], mm2 \
+        __asm movq      [edi + at + 24], mm3 \
+        __asm pminsw    mm6, mm0 \
+        __asm pmaxsw    mm5, mm0 \
+        __asm pminsw    mm6, mm1 \
+        __asm pmaxsw    mm5, mm1 \
+        __asm pminsw    mm6, mm2 \
+        __asm pmaxsw    mm5, mm2 \
+        __asm pminsw    mm6, mm3 \
+        __asm pmaxsw    mm5, mm3
+        PK_FOUR(0)
+        PK_FOUR(32)
+#undef PK_FOUR
+        add     esi, 64
+        add     edi, 64
+        sub     ecx, 8
+        jae     again
+    rest:
+        add     ecx, 8
+        jz      done
+    pair:
+        movq    mm0, [esi]
+        add     esi, 8
+        pminsw  mm6, mm0
+        pmaxsw  mm5, mm0
+        movq    [edi], mm0
+        add     edi, 8
+        dec     ecx
+        jnz     pair
+    done:
+        mov     esi, least
+        mov     edi, most
+        movq    [esi], mm6
+        movq    [edi], mm5
+        emms
+    }
+}
 #elif defined(_M_X64) || defined(__SSE2__)
 #include <emmintrin.h>
 #define PK_SSE2 1
@@ -8086,19 +8175,34 @@ PK_FORCE void indices_added(uint32_t n, uint32_t lo, uint32_t hi)
     s_gpu.idx_count += n;
 }
 
+/* May more 16-bit indices go behind the batch's others in s_idx16? An empty
+ * batch starts there when the back end takes such lists. */
+PK_FORCE int batch_narrow(void)
+{
+    if (!s_gpu.idx_count)
+        s_idx_narrow = s_takes_narrow;
+    return s_idx_narrow;
+}
+
 static void append_indices16(const uint32_t *p, uint32_t n)
 {
     uint32_t *d = s_gpu.idx + s_gpu.idx_count;
+    uint16_t *d16 = NULL;               /* there instead */
     uint32_t i = 0, lo = 0xFFFFFFFFu, hi = 0, room = (NV_MAX_INDICES - s_gpu.idx_count) / 2;
 
     if (n > room)
         n = room;
     if (!n)
         return;
+    if (batch_narrow())
+        d16 = s_idx16 + s_gpu.idx_count;
 #if defined(PK_MMX)
     if (n >= 4) {
         int16_t a[4], b[4];
-        unpack16_mmx(p, d, n / 2, a, b);
+        if (d16)
+            copy16_mmx(p, d16, n / 2, a, b);
+        else
+            unpack16_mmx(p, d, n / 2, a, b);
         if (a[1] < a[0]) a[0] = a[1];
         if (a[3] < a[2]) a[2] = a[3];
         if (a[2] < a[0]) a[0] = a[2];
@@ -8121,6 +8225,10 @@ static void append_indices16(const uint32_t *p, uint32_t n)
             __m128i x = _mm_loadu_si128((const __m128i *)(const void *)(p + i)), s = _mm_xor_si128(x, flip);
             low = _mm_min_epi16(low, s);
             high = _mm_max_epi16(high, s);
+            if (d16) {
+                _mm_storeu_si128((__m128i *)(void *)(d16 + 2 * i), x);
+                continue;
+            }
             _mm_storeu_si128((__m128i *)(void *)(d + 2 * i), _mm_unpacklo_epi16(x, zero));
             _mm_storeu_si128((__m128i *)(void *)(d + 2 * i + 4), _mm_unpackhi_epi16(x, zero));
         }
@@ -8134,8 +8242,13 @@ static void append_indices16(const uint32_t *p, uint32_t n)
 #endif
     for (; i < n; i++) {
         uint32_t x = p[i] & 0xFFFFu, y = p[i] >> 16;
-        d[2 * i] = x;
-        d[2 * i + 1] = y;
+        if (d16) {
+            d16[2 * i] = (uint16_t)x;
+            d16[2 * i + 1] = (uint16_t)y;
+        } else {
+            d[2 * i] = x;
+            d[2 * i + 1] = y;
+        }
         if (x < lo) lo = x;
         if (y < lo) lo = y;
         if (x > hi) hi = x;
@@ -8155,8 +8268,15 @@ static void append_indices32(const uint32_t *p, uint32_t n)
     if (!n)
         return;
     if (n == 1) {
-        lo = hi = d[0] = p[0];
+        lo = hi = p[0];
+        if (lo <= 0xFFFFu && batch_narrow()) {
+            s_idx16[s_gpu.idx_count] = (uint16_t)lo;
+        } else {
+            idx_widen();
+            d[0] = lo;
+        }
     } else {
+        idx_widen();
         memcpy(d, p, (size_t)n * 4);
         nv2a_index_range(d, n, &lo, &hi);
     }
@@ -8173,8 +8293,15 @@ static void append_run(uint32_t first, uint32_t count)
         count = room;
     if (!count)
         return;
-    for (i = 0; i < count; i++)
-        d[i] = first + i;
+    if (first + count <= 0x10000u && batch_narrow()) {
+        uint16_t *d16 = s_idx16 + s_gpu.idx_count;
+        for (i = 0; i < count; i++)
+            d16[i] = (uint16_t)(first + i);
+    } else {
+        idx_widen();
+        for (i = 0; i < count; i++)
+            d[i] = first + i;
+    }
     indices_added(count, first, first + count - 1);
 }
 

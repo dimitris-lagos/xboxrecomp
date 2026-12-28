@@ -1098,6 +1098,57 @@ int main(int argc, char **argv)
         printf("%s: vertex program with all temps as vs_1_1 (registers by value)\n",
                ok ? "PASS" : "FAIL");
         s_fail |= !ok;
+
+        /* The same picture from 32- and from 16-bit indices, for every kind of
+         * batch, through the card's vertex shaders and through the CPU's. */
+        if (ok) {
+            static float place[12][3], colour[12][4];
+            static uint32_t wide_px[64 * 48], list[30];
+            static uint16_t list16[30];
+            uint32_t prim, on, seed = 5, bad = 0, empty = 0;
+            for (k = 0; k < 12; k++) {
+                place[k][0] = (float)((seed = seed * 1103515245u + 12345u) >> 16 & 63);
+                place[k][1] = (float)((seed = seed * 1103515245u + 12345u) >> 16) * (47.0f / 65535.0f);
+                colour[k][0] = (float)(k & 3) / 3.0f;
+                colour[k][1] = (float)(k >> 2) / 2.0f;
+                colour[k][2] = colour[k][3] = 1.0f;
+            }
+            for (k = 0; k < 30; k++) {
+                seed = seed * 1103515245u + 12345u;
+                list[k] = 40000 + (k < 12 ? k : (seed >> 16) % 12);
+                list16[k] = (uint16_t)list[k];
+            }
+            d.attr[0].data = (const uint8_t *)place; d.attr[0].span = sizeof place;
+            d.attr[3].type = 2; d.attr[3].size = 4; d.attr[3].stride = 16;
+            d.attr[3].data = (const uint8_t *)colour; d.attr[3].span = sizeof colour;
+            d.first = 40000;
+            d.vertex_count = 12;
+            for (on = 0; on < 2; on++) {
+                /* pre-transformed vertices are the CPU's */
+                d.xf.mode = on ? NV2A_GPU_XF_PROGRAM : NV2A_GPU_XF_SCREEN;
+                d.xf.color_attr = 3;
+                for (prim = 5; prim <= 10; prim++) {
+                    uint32_t lit = 0;
+                    d.primitive = prim;
+                    d.index_count = prim == 5 ? 29 : prim == 10 ? 7 : 30;
+                    d.indices = list; d.indices16 = NULL;
+                    b->clear(&surf, NULL, &clr);
+                    b->draw(&surf, &d);
+                    bad += nv2a_d3d9_read_surface(0x7000, 0, 0, 64, 48, wide_px) != 0;
+                    d.indices = NULL; d.indices16 = list16;
+                    b->clear(&surf, NULL, &clr);
+                    b->draw(&surf, &d);
+                    bad += nv2a_d3d9_read_surface(0x7000, 0, 0, 64, 48, px) != 0;
+                    bad += memcmp(px, wide_px, sizeof px) != 0;
+                    for (k = 0; k < 64 * 48; k++)
+                        lit += px[k] != 0xFF000000u;
+                    empty += lit < 100;
+                }
+            }
+            printf("%s: 16-bit indices draw what 32-bit ones do (%u differ, %u empty)\n",
+                   bad || empty ? "FAIL" : "PASS", bad, empty);
+            s_fail |= bad || empty;
+        }
     }
 
     /* ---- vertex programs: relative constant reads c[a0.x + n] ------------ */

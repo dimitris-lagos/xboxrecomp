@@ -89,4 +89,43 @@ static inline uint32_t nv2a_index_pack16(const uint32_t *list, uint32_t n, uint3
     return any;
 }
 
+/* packed[k] = list[k] - first, for a list whose lowest index is `first`. */
+static inline void nv2a_index_lower16(const uint16_t *list, uint32_t n, uint32_t first, uint16_t *packed)
+{
+    uint32_t k = 0;
+#if defined(NV2A_INDEX_PACK_SSE2)
+    const __m128i f = _mm_set1_epi16((short)first);
+    for (; k + 8 <= n; k += 8)
+        _mm_storeu_si128((__m128i *)(void *)(packed + k),
+                         _mm_sub_epi16(_mm_loadu_si128((const __m128i *)(const void *)(list + k)), f));
+#elif defined(NV2A_INDEX_PACK_MMX)
+    if (n >= 8) {
+        uint32_t eights = n / 8;
+        __asm {
+            mov     esi, list
+            mov     edi, packed
+            mov     ecx, eights
+            movd    mm7, first
+            punpcklwd mm7, mm7
+            punpckldq mm7, mm7
+        again:
+            movq    mm0, [esi]
+            movq    mm1, [esi + 8]
+            add     esi, 16
+            psubw   mm0, mm7
+            psubw   mm1, mm7
+            movq    [edi], mm0
+            movq    [edi + 8], mm1
+            add     edi, 16
+            dec     ecx
+            jnz     again
+            emms
+        }
+        k = eights * 8;
+    }
+#endif
+    for (; k < n; k++)
+        packed[k] = (uint16_t)(list[k] - first);
+}
+
 #endif

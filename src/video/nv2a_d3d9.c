@@ -2456,8 +2456,9 @@ static int ring_vb_put(const void *src, uint32_t bytes, uint32_t stride, uint32_
     return 1;
 }
 
-/* Copy an index list into the 16- or 32-bit ring; *start is its first index. */
-static int ring_ib_put(const void *src, uint32_t count, int wide, uint32_t *start)
+/* Copy an index list into the 16- or 32-bit ring; *start is its first index.
+ * `first` is taken off every 16-bit index. */
+static int ring_ib_put(const void *src, uint32_t count, int wide, uint32_t first, uint32_t *start)
 {
     IDirect3DIndexBuffer9 **ib = wide ? &s_ring_ib32 : &s_ring_ib16;
     uint32_t *posp = wide ? &s_ring_ib32_pos : &s_ring_ib16_pos;
@@ -2480,7 +2481,10 @@ static int ring_ib_put(const void *src, uint32_t count, int wide, uint32_t *star
     }
     if (FAILED(IDirect3DIndexBuffer9_Lock(*ib, pos, bytes, &dst, flags)))
         return 0;
-    memcpy(dst, src, bytes);
+    if (wide)
+        memcpy(dst, src, bytes);
+    else
+        nv2a_index_lower16((const uint16_t *)src, count, first, (uint16_t *)dst);
     IDirect3DIndexBuffer9_Unlock(*ib);
     *posp = pos + bytes;
     s_ring_bytes += bytes;
@@ -2596,9 +2600,10 @@ static int d3d9_vertices(const Nv2aGpuDraw *d, uint32_t inputs, uint64_t format,
 
 /* The batch's indices into the packed vertices (0 = d->first): as the title
  * has them for triangle lists and strips, the rest as a list. *tris: how many
- * triangles. Points and lines: 0 (not drawn in phase A). */
-static uint32_t d3d9_build_indices(const Nv2aGpuDraw *d, uint16_t **out16, uint32_t **out32,
-                                   D3DPRIMITIVETYPE *type, uint32_t *tris)
+ * triangles. *less: what is still to be taken off each of *out16. Points and
+ * lines: 0 (not drawn in phase A). */
+static uint32_t d3d9_build_indices(const Nv2aGpuDraw *d, const uint16_t **out16, uint32_t **out32,
+                                   uint32_t *less, D3DPRIMITIVETYPE *type, uint32_t *tris)
 {
     static uint32_t *idx;
     static uint16_t *idx16;
@@ -2606,7 +2611,17 @@ static uint32_t d3d9_build_indices(const Nv2aGpuDraw *d, uint16_t **out16, uint3
     const uint32_t *I = d->indices;
     uint32_t c = d->index_count, f = d->first, vc = d->vertex_count, k, m = 0;
     uint32_t need = 3 * c + 6;
+    const uint16_t *N = d->indices16;
 
+    *less = 0;
+    *out32 = NULL;
+    if (N && c >= 3 && (d->primitive == 5 || d->primitive == 6)) {
+        *type = d->primitive == 5 ? D3DPT_TRIANGLELIST : D3DPT_TRIANGLESTRIP;
+        *tris = d->primitive == 5 ? c / 3 : c - 2;
+        *out16 = N;
+        *less = f;
+        return d->primitive == 5 ? c / 3 * 3 : c;
+    }
     if (need > cap) {
         uint32_t *n32 = (uint32_t *)realloc(idx, need * sizeof(uint32_t));
         uint16_t *n16 = n32 ? (uint16_t *)realloc(idx16, need * sizeof(uint16_t)) : NULL;
@@ -2617,6 +2632,23 @@ static uint32_t d3d9_build_indices(const Nv2aGpuDraw *d, uint16_t **out16, uint3
         cap = need;
     }
     *type = D3DPT_TRIANGLELIST;
+    if (N) {                            /* all of them within the vertices */
+#define D9_TRI(a, b, e) (idx16[m] = N[a], idx16[m + 1] = N[b], idx16[m + 2] = N[e], m += 3)
+        switch (d->primitive) {
+        case 5: case 6: break;          /* fewer than three */
+        case 7: case 10: for (k = 1; k + 1 < c; k++) D9_TRI(0, k, k + 1); break;
+        case 8:  for (k = 0; k + 3 < c; k += 4) { D9_TRI(k, k + 1, k + 2); D9_TRI(k, k + 2, k + 3); }
+                 break;
+        case 9:  for (k = 0; k + 3 < c; k += 2) { D9_TRI(k, k + 1, k + 3); D9_TRI(k, k + 3, k + 2); }
+                 break;
+        default: s_skipped_prims++; return 0;
+        }
+#undef D9_TRI
+        *out16 = idx16;
+        *less = f;
+        *tris = m / 3;
+        return m;
+    }
     if ((d->primitive == 5 || d->primitive == 6) && c >= 3 && vc <= 65536) {
         uint32_t most;
         m = d->primitive == 5 ? c / 3 * 3 : c;
@@ -3230,6 +3262,30 @@ static const D3D9TargetEntry *d3d9_bind_stage(const Nv2aGpuDraw *d, uint32_t i,
     return src;
 }
 
+/* The draw with its indices in 32 bits, for the triangles made here. */
+static const Nv2aGpuDraw *d3d9_wide(const Nv2aGpuDraw *d)
+{
+    static Nv2aGpuDraw w;
+    static uint32_t *list, cap;
+    uint32_t k;
+
+    if (!d->indices16)
+        return d;
+    if (d->index_count > cap) {
+        uint32_t *n = (uint32_t *)realloc(list, d->index_count * sizeof *n);
+        if (!n)
+            return NULL;
+        list = n;
+        cap = d->index_count;
+    }
+    for (k = 0; k < d->index_count; k++)
+        list[k] = d->indices16[k];
+    w = *d;
+    w.indices = list;
+    w.indices16 = NULL;
+    return &w;
+}
+
 static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
 {
     if (s_need_reset) return;
@@ -3256,8 +3312,8 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
      * interpreter (pre-transformed vertices) otherwise. */
     D3D9VsEntry *vs = NULL;
     Nv2aGpuDraw ffp;
-    uint16_t *idx16 = NULL;
-    uint32_t *idx32 = NULL, vstride = 0, n = 0, prims = 0;
+    const uint16_t *idx16 = NULL;
+    uint32_t *idx32 = NULL, idx_less = 0, vstride = 0, n = 0, prims = 0;
     D3DPRIMITIVETYPE prim = D3DPT_TRIANGLELIST;
     const Nv2aCombiner *comb;           /* the combiners without their fog */
     int fog, vs_fog = 1, combiners = d->combiner_active && d->combiner != NULL;
@@ -3277,12 +3333,14 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
         && (vs = d3d9_vs_get(&ffp)) != NULL)
         d = &ffp;
     if (vs) {
-        n = d3d9_build_indices(d, &idx16, &idx32, &prim, &prims);
+        n = d3d9_build_indices(d, &idx16, &idx32, &idx_less, &prim, &prims);
         st.triangles = prims;
         s_vs_draws++;
     } else {
         if (d->xf.mode == NV2A_GPU_XF_PROGRAM)
             s_vs_cpu_draws++;
+        if ((d = d3d9_wide(d)) == NULL)
+            return;
         n = nv2a_d3d9_build_triangles(d, sx, sy, zmax, buf, buf_cap, &st);
     }
     
@@ -3554,7 +3612,7 @@ shaded:
             PROBE(PC_VB, have = d3d9_vertices(d, vs->info.inputs, format, &vb, &base, &vstride));
             if (have)
                 PROBE(PC_IB, have = ring_ib_put(idx16 ? (const void *)idx16 : (const void *)idx32, n,
-                                                idx16 == NULL, &istart));
+                                                idx16 == NULL, idx_less, &istart));
             if (!have)
                 return;
             if (s_probe == 1) {
@@ -4066,7 +4124,8 @@ void nv2a_d3d9_texture_reads(uint32_t reads[3])
 static const Nv2aGpuBackend s_vtbl = {
     nv2a_d3d9_clear_internal,
     nv2a_d3d9_draw_internal,
-    nv2a_d3d9_flip_internal
+    nv2a_d3d9_flip_internal,
+    1                                   /* narrow_indices */
 };
 
 int nv2a_d3d9_presenting(void)

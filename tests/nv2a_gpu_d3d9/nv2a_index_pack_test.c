@@ -28,6 +28,14 @@ int main(void)
                         any |= in[at + k] - first[f];
                         bad += out[at + k] != (uint16_t)(in[at + k] - first[f]);
                     }
+                    if (!wide) {            /* the same from a 16-bit list, turned over at 16 bits */
+                        uint16_t in16[80], low[80];
+                        for (k = 0; k < 80; k++)
+                            in16[k] = (uint16_t)in[k];
+                        memset(low, 0xEE, sizeof low);
+                        nv2a_index_lower16(in16 + at, n, first[f], low + at);
+                        bad += memcmp(low, out, sizeof low) != 0;
+                    }
                     bad += got != any || out[at + n] != 0xEEEE || (at && out[at - 1] != 0xEEEE);
                 }
     printf("nv2a_index_pack16: %u wrong\n", bad);

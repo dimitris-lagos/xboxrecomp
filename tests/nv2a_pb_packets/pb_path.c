@@ -11,6 +11,7 @@ static PbpHost h;
 static PbpEvent *s_ev;
 static uint32_t s_ev_n, s_ev_room, s_ack_n;
 static uint32_t s_latch_word;
+static uint32_t s_narrow_draws;         /* handed over with indices16 */
 
 /* ---- the runtime ---- */
 uint32_t g_xbox_contig_size = 64u << 20;
@@ -93,6 +94,14 @@ static uint32_t hash_executor(void)
     H(s, s_gpu.sc_x0); H(s, s_gpu.sc_y0); H(s, s_gpu.sc_x1); H(s, s_gpu.sc_y1);
     H(s, s_gpu.composite); H(s, s_gpu.composite_set);
     H(s, s_zminmax_seen); H(s, s_tex_reg); H(s, s_tex_set);
+#ifdef NV2A_GPU_NARROW_INDICES
+    if (s_idx_narrow) {
+        for (i = 0; i < s_gpu.idx_count; i++)
+            s = mix(s, s_idx16[i]);
+        if (s_gpu.idx_known != s_gpu.idx_count)
+            s++;                                /* promised to be known */
+    } else
+#endif
     s = hash(s, s_gpu.idx, s_gpu.idx_count * 4u);
     s = hash(s, s_gpu.inline_buf, (s_gpu.imm_count ? s_gpu.imm_count * s_gpu.imm_stride
                                                    : s_gpu.inline_count) * 4u);
@@ -182,6 +191,14 @@ static void rec_draw(const Nv2aGpuSurface *surf, const Nv2aGpuDraw *d)
     e = event_new(PBP_DRAW);
     e->part[PBP_SURFACE] = hash_surface(surf);
     s = mix(mix(mix(mix(1, d->primitive), d->index_count), d->first), d->vertex_count);
+#ifdef NV2A_GPU_NARROW_INDICES
+    if (d->indices16) {
+        for (i = 0; i < d->index_count; i++)
+            s = mix(s, d->indices16[i]);
+        s_narrow_draws++;
+        e->part[PBP_INDICES] = s;
+    } else
+#endif
     e->part[PBP_INDICES] = hash(s, d->indices, d->index_count * 4u);
     for (i = 0, s = 1; i < NV2A_GPU_ATTRS; i++) {
         const Nv2aGpuAttr *a = &d->attr[i];
@@ -237,7 +254,7 @@ static void rec_flip(const Nv2aGpuSurface *front)
     event_end(e);
 }
 
-static const Nv2aGpuBackend s_rec = { rec_clear, rec_draw, rec_flip };
+static Nv2aGpuBackend s_rec = { rec_clear, rec_draw, rec_flip };
 
 /* ---- the interface ---- */
 static void pbp_set(const PbpHost *host)
@@ -252,6 +269,9 @@ static void pbp_set(const PbpHost *host)
 static void pbp_init(const PbpHost *host)
 {
     pbp_set(host);
+#ifdef NV2A_GPU_NARROW_INDICES
+    s_rec.narrow_indices = !getenv("PBP_WIDE");
+#endif
     if (!h.cpu)
         nv2a_gpu_backend_register(&s_rec);
 }
@@ -267,10 +287,11 @@ static void pbp_segment(uint32_t from, uint32_t to) { nv2a_pb_scan_segment(from,
 static uint32_t pbp_events(const PbpEvent **list) { *list = s_ev; return s_ev_n; }
 static void pbp_forget(void) { s_ev_n = 0; }
 static uint32_t pbp_acks(void) { return s_ack_n; }
+static uint32_t pbp_narrow(void) { return s_narrow_draws; }
 
 __declspec(dllexport) const PbpApi *pbp_api(void)
 {
     static const PbpApi api = { pbp_init, pbp_set, nv2a_pb_exec_method, nv2a_pb_resync, pbp_walk,
-                                pbp_segment, pbp_events, pbp_forget, pbp_acks };
+                                pbp_segment, pbp_events, pbp_forget, pbp_acks, pbp_narrow };
     return &api;
 }

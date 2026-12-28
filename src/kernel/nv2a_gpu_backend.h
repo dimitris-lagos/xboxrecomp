@@ -177,6 +177,9 @@ typedef struct {
 typedef struct {
     uint32_t           primitive;       /* SET_BEGIN_END */
     const uint32_t    *indices;         /* vertex numbers, in draw order */
+    const uint16_t    *indices16;       /* or here, all of them, and `indices` is
+                                         * NULL: only to a back end with
+                                         * narrow_indices */
     uint32_t           index_count;
     uint32_t           first;           /* lowest vertex number used */
     uint32_t           vertex_count;    /* highest - lowest + 1 */
@@ -222,6 +225,10 @@ typedef struct {
      * largest one drawn since the last flip); front->scanout_va, when set, is
      * the framebuffer the title swapped to, which a back end presents. */
     void (*flip)(const Nv2aGpuSurface *front);
+    /* Set: draw() takes a batch whose indices fit 16 bits in indices16, as
+     * the title sent them. Not with the pipeline's submit thread. */
+    int narrow_indices;
+#define NV2A_GPU_NARROW_INDICES 1
 } Nv2aGpuBackend;
 
 /* Register (or, with NULL, remove) the GPU-level back end. Call before the
