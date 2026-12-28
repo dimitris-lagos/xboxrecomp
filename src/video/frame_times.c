@@ -73,9 +73,15 @@ static void ft_start(const char *path)
     CloseHandle(t);
 }
 
+static int ft_asked(const char *name)
+{
+    const char *e = getenv(name);
+    return e && *e && *e != '0';
+}
+
 void frame_times_flip(void)
 {
-    static int init;
+    static int init, timed;
     static unsigned frames;
     static LARGE_INTEGER freq, prev;
     LARGE_INTEGER now;
@@ -88,7 +94,10 @@ void frame_times_flip(void)
         QueryPerformanceFrequency(&freq);
         if (e && *e)
             ft_start(e);
+        timed = s_ft_file || ft_asked("RECOMP_SAMPLE") || ft_asked("RECOMP_THREAD_CPU");
     }
+    if (!timed)
+        return;                        /* nobody asks how long a frame took */
     QueryPerformanceCounter(&now);
     if (prev.QuadPart) {
         ms = (double)(now.QuadPart - prev.QuadPart) * 1000.0 / (double)freq.QuadPart;

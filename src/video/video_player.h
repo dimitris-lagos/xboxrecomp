@@ -63,8 +63,10 @@ void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch);
 /* Rows per displayed row: 2 for a 2x2 anti-aliased surface, else 1. */
 void xbox_FramebufferWindowSetAA(uint32_t sy);
 int  xbox_FramebufferDumpBmp(const char *path);
-/* Title bar: "<XBE title> | FPS: n | draws: n". The name is the certificate's
- * UTF-16 title (40 chars max); the stats come from each flip. */
+/* Title bar: "<XBE title>", and with the graphics log on (recomp_log.h)
+ * "<XBE title> | FPS: n | draws: n". The name is the certificate's UTF-16
+ * title (40 chars max); the stats come from each flip, and are dropped
+ * uncounted with the log off and in a build for Windows XP. */
 void xbox_FramebufferWindowSetTitle(const uint16_t *name, int max_chars);
 void xbox_FramebufferWindowFrameStats(uint32_t draws);
 

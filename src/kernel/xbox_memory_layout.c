@@ -23,6 +23,7 @@
 #include "nv2a_flip_hold.h"
 #include "../platform/host_thread_name.h"
 #include "platform/host_time.h"   /* xbox_HostNowNs */
+#include "platform/recomp_log.h"  /* recomp_log_on: who reads the timing */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2613,7 +2614,9 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                     && (put != last_put || (now_ms - last_put_ms) > 2000)) {
                 extern double g_nv2a_pb_busy_ms;
                 LARGE_INTEGER busy0, busy1, busyf;
-                QueryPerformanceCounter(&busy0);
+                const int timed = recomp_log_on(RECOMP_LOG_GRAPHICS);
+                if (timed)
+                    QueryPerformanceCounter(&busy0);
                 worked = 1;
                 /* Survey the segment the title just submitted, once. */
                 {
@@ -2692,10 +2695,12 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                         nv2a_pb_scan_report();
                     }
                 }
-                QueryPerformanceCounter(&busy1);
-                QueryPerformanceFrequency(&busyf);
-                g_nv2a_pb_busy_ms += (double)(busy1.QuadPart - busy0.QuadPart) * 1000.0
-                                     / (double)busyf.QuadPart;
+                if (timed) {
+                    QueryPerformanceCounter(&busy1);
+                    QueryPerformanceFrequency(&busyf);
+                    g_nv2a_pb_busy_ms += (double)(busy1.QuadPart - busy0.QuadPart) * 1000.0
+                                         / (double)busyf.QuadPart;
+                }
                 /* A flip this walk held has to be known before the title sees
                  * GET move and kicks off again. */
                 nv2a_flip_hold_tell();

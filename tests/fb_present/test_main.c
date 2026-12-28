@@ -205,6 +205,52 @@ static int test_concurrent_frames(void)
     return ok;
 }
 
+static void set_graphics_log(const char *on)
+{
+    _putenv_s("RECOMP_LOG", on);
+    _putenv_s("RECOMP_LOG_GRAPHICS", on);
+    recomp_log_reload();
+}
+
+/* Without the graphics log no flip is counted and the caption is the name
+ * alone, set once; with it the statistics follow the name. */
+static int test_title_statistics(void)
+{
+    static const uint16_t name[] = { 'A', ' ', 't', 'i', 't', 'l', 'e', 0 };
+    wchar_t tb[128];
+    HWND h = CreateWindowExW(0, L"STATIC", L"", WS_OVERLAPPEDWINDOW, 0, 0, 64, 64,
+                             NULL, NULL, GetModuleHandleW(NULL), NULL);
+    LONG flips = s_flips;
+    int ok;
+
+    if (!h)
+        return 0;
+    xbox_FramebufferWindowSetTitle(name, 40);
+    set_graphics_log("0");
+    xbox_FramebufferWindowFrameStats(123);
+    fb_update_title(h);
+    GetWindowTextW(h, tb, 128);
+    ok = s_flips == flips && s_frame_draws == 0 && !wcscmp(tb, L"A title");
+    SetWindowTextW(h, L"untouched");
+    fb_update_title(h);
+    GetWindowTextW(h, tb, 128);
+    ok = ok && !wcscmp(tb, L"untouched");
+
+    set_graphics_log("1");
+    xbox_FramebufferWindowFrameStats(123);
+    fb_update_title(h);
+    GetWindowTextW(h, tb, 128);
+    ok = ok && s_flips == flips + 1 && !wcsncmp(tb, L"A title | FPS: ", 15)
+         && wcsstr(tb, L"| draws: 123") != NULL;
+
+    set_graphics_log("0");
+    fb_update_title(h);
+    GetWindowTextW(h, tb, 128);
+    ok = ok && !wcscmp(tb, L"A title");
+    DestroyWindow(h);
+    return ok;
+}
+
 int main(void)
 {
     int ok;
@@ -228,6 +274,8 @@ int main(void)
         fprintf(stderr, "Presentation reader did not respect the snapshot lock\n");
     if (ok && !(ok = test_concurrent_frames()))
         fprintf(stderr, "Concurrent presentation produced a torn frame\n");
+    if (ok && !(ok = test_title_statistics()))
+        fprintf(stderr, "Title bar: statistics counted or shown with the graphics log off\n");
 
     InterlockedExchange(&s_fb_running, 0);
     CloseHandle(started);
