@@ -3236,8 +3236,12 @@ static void arrays_set(uint32_t want)
 /* Index buffers on the card for batches whose vertices are in one there: the
  * same model is drawn with the same indices frame after frame, and indices in
  * the caller's memory are copied by the driver at every draw. Keyed by their
- * rebased contents; made the second time a key is seen. RECOMP_NV2A_GL_IBO=0
- * disables the index buffers. RECOMP_NV2A_GL_IBO_RAW_CACHE=0 disables the
+ * rebased contents; made the second time a key is seen. Off on cards without
+ * fragment programs (GeForce3/4 Ti): measured on a GeForce4 Ti with driver
+ * 1.5.3, kept race frames took 58.9 ms from the caller's memory and 59.6 ms
+ * with the buffers: finding one needs the whole list compared, and the draw
+ * itself is no cheaper there. RECOMP_NV2A_GL_IBO=0 or 1 sets it.
+ * RECOMP_NV2A_GL_IBO_RAW_CACHE=0 disables the
  * memo of the original indices, retaining the rebased lookup. */
 #define IB_CACHE 4096u
 #define IB_RAW_CACHE (IB_CACHE * 4u)
@@ -3290,7 +3294,9 @@ static void ib_init(void)
 {
     if (s_ibo < 0) {
         const char *v = getenv("RECOMP_NV2A_GL_IBO");
-        s_ibo = !(v && *v == '0');
+        s_ibo = v && *v ? *v != '0'
+                : has_ext((const char *)glGetString(GL_EXTENSIONS), "GL_ARB_fragment_program");
+        fprintf(stderr, "  [NV2A-GL] index buffers: %s (RECOMP_NV2A_GL_IBO)\n", s_ibo ? "on" : "off");
         v = getenv("RECOMP_NV2A_GL_IBO_RAW_CACHE");
         s_ibo_raw = !(v && *v == '0');
         v = getenv("RECOMP_NV2A_GL_IBO_BIND_CACHE");
