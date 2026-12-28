@@ -312,6 +312,7 @@ static HWND nv2a_d3d9_create_hidden_window(void)
  * About 5 ms of an 86 ms race frame on an Athlon XP with a GeForce4 Ti.
  * RECOMP_NV2A_D3D9_RESEND=1: every call goes through (comparison). */
 #define BOUND_STAGES 8
+#define BOUND_PS_CONST 32
 static struct {
     IDirect3DBaseTexture9 *tex[BOUND_STAGES];
     DWORD samp[BOUND_STAGES][16], tss[BOUND_STAGES][40];
@@ -324,6 +325,8 @@ static struct {
     IDirect3DIndexBuffer9 *ib;
     DWORD fvf;
     UINT vb_offset, vb_stride;
+    float ps_c[BOUND_PS_CONST][4];
+    uint32_t ps_c_n;                    /* pixel constants the device holds: ps_c[0 .. n-1] */
     RECT scissor;
     uint8_t target_ok, vs_ok, ps_ok, decl_ok, fvf_ok, vb_ok, ib_ok, scissor_ok;
 } s_bound;
@@ -453,6 +456,41 @@ static void d3d9_set_indices(IDirect3DIndexBuffer9 *ib)
     s_bound.ib = ib;
 }
 
+/* The next run of registers in c[from..n) that differ from what the device
+ * holds (had[0..held)): its start in *lo, returns its end, or 0 when none is
+ * left. One equal register between two others goes along, as a call of its
+ * own costs as much. */
+static uint32_t d3d9_const_run(const float (*c)[4], const float (*had)[4], uint32_t held, uint32_t from,
+                               uint32_t n, uint32_t *lo)
+{
+    uint32_t i = from, hi;
+#define CONST_DIFFERS(k) (s_resend == 1 || (k) >= held || memcmp(c[k], had[k], 16))
+    while (i < n && !CONST_DIFFERS(i)) i++;
+    if (i >= n)
+        return 0;
+    *lo = i;
+    hi = i + 1;
+    while (hi < n && (CONST_DIFFERS(hi) || (hi + 1 < n && CONST_DIFFERS(hi + 1)))) hi++;
+#undef CONST_DIFFERS
+    return hi;
+}
+
+static void d3d9_set_ps_const(const float (*c)[4], uint32_t n)
+{
+    uint32_t lo, hi = 0;
+    if (n > BOUND_PS_CONST) {
+        IDirect3DDevice9_SetPixelShaderConstantF(s_device, 0, &c[0][0], n);
+        s_bound.ps_c_n = 0;
+        return;
+    }
+    while ((hi = d3d9_const_run(c, (const float (*)[4])s_bound.ps_c, s_bound.ps_c_n, hi, n, &lo)) != 0) {
+        IDirect3DDevice9_SetPixelShaderConstantF(s_device, lo, &c[lo][0], hi - lo);
+        memcpy(s_bound.ps_c[lo], c[lo], 16 * (hi - lo));
+    }
+    if (n > s_bound.ps_c_n)
+        s_bound.ps_c_n = n;
+}
+
 /* RECOMP_NV2A_D3D9_PROBE=1: where a frame's time goes. From the first frame of
  * 100000 indices on, every 40 flips another part is left out (the pixels, all
  * but one triangle a draw, the draws, new vertex constants) or all states are sent for every draw, and the time
@@ -461,7 +499,7 @@ static void d3d9_set_indices(IDirect3DIndexBuffer9 *ib)
 enum { PM_WHOLE, PM_WAIT, PM_NO_PIXELS, PM_ONE_TRIANGLE, PM_NO_DRAWS, PM_CONST_KEPT, PM_RESEND, PM_N };
 enum { PC_CARD, PC_DRAW, PC_VB, PC_IB, PC_PRESENT, PC_CLEAR, PC_COPY, PC_CONST, PC_TARGET, PC_SCENE, PC_PS, PC_N };
 static int s_probe = -1, s_probe_mode = -1;
-static IDirect3DQuery9 *s_probe_query;
+static IDirect3DQuery9 *s_done_query;
 static uint64_t s_probe_c[PC_N];
 static uint32_t s_probe_verts, s_probe_idx;
 
@@ -529,10 +567,10 @@ static void d3d9_probe_wait(void)
 {
     if (d3d9_probe_on() != 1 || s_probe_mode < PM_WAIT)
         return;
-    if (!s_probe_query && FAILED(IDirect3DDevice9_CreateQuery(s_device, D3DQUERYTYPE_EVENT, &s_probe_query)))
+    if (!s_done_query && FAILED(IDirect3DDevice9_CreateQuery(s_device, D3DQUERYTYPE_EVENT, &s_done_query)))
         return;
-    IDirect3DQuery9_Issue(s_probe_query, D3DISSUE_END);
-    PROBE(PC_CARD, while (IDirect3DQuery9_GetData(s_probe_query, NULL, 0, D3DGETDATA_FLUSH) == S_FALSE) {});
+    IDirect3DQuery9_Issue(s_done_query, D3DISSUE_END);
+    PROBE(PC_CARD, while (IDirect3DQuery9_GetData(s_done_query, NULL, 0, D3DGETDATA_FLUSH) == S_FALSE) {});
 }
 
 /* One scene a frame. Windows XP hands the drawing over to the driver at every
@@ -562,9 +600,9 @@ static int d3d9_reset(uint32_t w, uint32_t h)
         IDirect3DDevice9_SetDepthStencilSurface(s_device, NULL);
         d3d9_forget_bound();
     }
-    if (s_probe_query) {                    /* no Reset while a query lives */
-        IDirect3DQuery9_Release(s_probe_query);
-        s_probe_query = NULL;
+    if (s_done_query) {                    /* no Reset while a query lives */
+        IDirect3DQuery9_Release(s_done_query);
+        s_done_query = NULL;
     }
     uint32_t i;
     for (i = 0; i < s_num_targets; i++) {
@@ -2611,7 +2649,7 @@ static int d3d9_ps2x_begin(const Nv2aGpuDraw *d, const Nv2aCombiner *rc, const D
     nv2a_rcfp_locals(rc, (const float (*)[2])scale, key.has_v1,
                      d->regs ? d->regs[0x02A8 / 4] : 0u, p0, p1, loc);
     d3d9_set_ps(e->ps);
-    IDirect3DDevice9_SetPixelShaderConstantF(s_device, 0, &loc[0][0], NV2A_RCFP_LOCALS);
+    d3d9_set_ps_const((const float (*)[4])loc, NV2A_RCFP_LOCALS);
     s_ps2_draws++;
     return 1;
 }
@@ -2879,7 +2917,7 @@ static void d3d9_ps1x_pass(const D3D9Ps1State *e, uint32_t k, const Nv2aGpuDraw 
 
     d3d9_set_ps(e->prog->ps[k]);
     if (p->nconst)
-        IDirect3DDevice9_SetPixelShaderConstantF(s_device, 0, &e->c[k][0][0], p->nconst);
+        d3d9_set_ps_const((const float (*)[4])e->c[k], p->nconst);
     nv2a_d3d9_set_render_state(D3DRS_FOGENABLE, fog ? TRUE : FALSE);
     if (fog) {
         uint32_t c = e->fog_color;              /* R in bits 0-7 */
@@ -3344,11 +3382,10 @@ shaded:
             }
             d3d9_set_decl(decl);
             d3d9_set_vs(vs->vs);
-            {   /* only from the first that changed to the last */
-                uint32_t lo = 0, hi = nconst;
-                while (lo < hi && lo < s_vs_sent && !memcmp(cb[lo], s_vs_c[lo], 16)) lo++;
-                while (hi > lo && hi <= s_vs_sent && !memcmp(cb[hi - 1], s_vs_c[hi - 1], 16)) hi--;
-                if (hi > lo && (s_probe_mode != PM_CONST_KEPT || !s_vs_sent)) {
+            if (s_probe_mode != PM_CONST_KEPT || !s_vs_sent) {
+                uint32_t lo, hi = 0;
+                while ((hi = d3d9_const_run((const float (*)[4])cb, (const float (*)[4])s_vs_c, s_vs_sent, hi,
+                                            nconst, &lo)) != 0) {
                     PROBE(PC_CONST, IDirect3DDevice9_SetVertexShaderConstantF(s_device, lo, &cb[lo][0], hi - lo));
                     memcpy(s_vs_c[lo], cb[lo], 16 * (hi - lo));
                 }
@@ -3406,9 +3443,9 @@ static uint32_t s_each_n;
 static uint64_t each_wait(void)
 {
     LARGE_INTEGER t;
-    if (s_probe_query || SUCCEEDED(IDirect3DDevice9_CreateQuery(s_device, D3DQUERYTYPE_EVENT, &s_probe_query))) {
-        IDirect3DQuery9_Issue(s_probe_query, D3DISSUE_END);
-        while (IDirect3DQuery9_GetData(s_probe_query, NULL, 0, D3DGETDATA_FLUSH) == S_FALSE) {}
+    if (s_done_query || SUCCEEDED(IDirect3DDevice9_CreateQuery(s_device, D3DQUERYTYPE_EVENT, &s_done_query))) {
+        IDirect3DQuery9_Issue(s_done_query, D3DISSUE_END);
+        while (IDirect3DQuery9_GetData(s_done_query, NULL, 0, D3DGETDATA_FLUSH) == S_FALSE) {}
     }
     QueryPerformanceCounter(&t);
     return (uint64_t)t.QuadPart;
@@ -3523,6 +3560,28 @@ void nv2a_d3d9_frame_rect(uint32_t w, uint32_t h, uint32_t cw, uint32_t ch, int3
     out[3] = out[1] + (int32_t)fh;
 }
 
+/* The copy to the window waits for the card inside the driver, and an old
+ * driver waits by spinning: 5 ms a frame on a GeForce4 under Windows XP. With
+ * one processor that time is the title's, so the thread sleeps until the card
+ * is done. RECOMP_NV2A_D3D9_YIELD=0: never, 1: with any number of processors. */
+static void d3d9_yield_to_card(void)
+{
+    static int on = -1;
+    int i;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_NV2A_D3D9_YIELD");
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        on = e ? e[0] == '1' : si.dwNumberOfProcessors == 1;
+    }
+    if (!on || (!s_done_query
+                && FAILED(IDirect3DDevice9_CreateQuery(s_device, D3DQUERYTYPE_EVENT, &s_done_query))))
+        return;
+    IDirect3DQuery9_Issue(s_done_query, D3DISSUE_END);
+    for (i = 0; i < 50 && IDirect3DQuery9_GetData(s_done_query, NULL, 0, D3DGETDATA_FLUSH) == S_FALSE; i++)
+        Sleep(1);
+}
+
 static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
 {
     frame_cap_wait();
@@ -3620,6 +3679,7 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
     if (s_device) {
         HWND dest = (s_window && s_window != s_hidden_window) ? s_window : NULL;
         HRESULT hr;
+        d3d9_yield_to_card();
         PROBE(PC_PRESENT, hr = IDirect3DDevice9_Present(s_device, NULL, NULL, dest, NULL));
         d3d9_probe_flip();
         d3d9_each_flip();
@@ -4036,7 +4096,7 @@ static int pst_run(int ps2, int n, uint32_t seed, int verbose, int tol, int *unt
             static const float one[4][2] = { { 1, 1 }, { 1, 1 }, { 1, 1 }, { 1, 1 } };
             float loc[NV2A_RCFP_LOCALS][4];
             nv2a_rcfp_locals(&rc, one, 1, 0u, 0.0f, 0.0f, loc);
-            IDirect3DDevice9_SetPixelShaderConstantF(s_device, 0, &loc[0][0], NV2A_RCFP_LOCALS);
+            d3d9_set_ps_const((const float (*)[4])loc, NV2A_RCFP_LOCALS);
         }
         d3d9_scene_end();
         IDirect3DDevice9_BeginScene(s_device);
@@ -4046,7 +4106,7 @@ static int pst_run(int ps2, int n, uint32_t seed, int verbose, int tol, int *unt
                 memset(c, 0, sizeof c);
                 nv2a_ps11_constants(&g, &prog.pass[p], c);
                 d3d9_set_ps(ps[p]);
-                IDirect3DDevice9_SetPixelShaderConstantF(s_device, 0, &c[0][0], 8);
+                d3d9_set_ps_const((const float (*)[4])c, 8);
             }
             if (p) {
                 nv2a_d3d9_set_render_state(D3DRS_ALPHABLENDENABLE, TRUE);
