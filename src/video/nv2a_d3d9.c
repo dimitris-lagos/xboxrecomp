@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include "nv2a_index_pack.h"
 #include "nv2a_d3d9.h"
 #include "frame_times.h"
 #include "nv2a_combiner.h"   /* nv2a_rc_eval: stage 0 from the title's combiners */
@@ -142,7 +143,7 @@ static uint32_t s_partial_colour_masks = 0;
 
 /* ... */
 
-static uint32_t s_vb_dropped;               /* meshes released for others, since the start */
+static uint32_t s_pool_turns, s_pool_early; /* pool chunks begun, and begun while the card may read them */
 static uint32_t s_surfaces_made;            /* targets and depth surfaces, since the start */
 static uint32_t s_draw_count = 0;
 static uint32_t s_triangles = 0;
@@ -591,6 +592,49 @@ static void d3d9_scene_end(void)
     s_in_scene = 0;
 }
 
+/* RECOMP_NV2A_D3D9_EXCLUSIVE=<width>x<height>[@<Hz>]: the screen is the
+ * title's own and Present swaps pages. In a window Present copies the frame,
+ * and the driver of a GeForce4 spends processor time on it. */
+static int s_exclusive_refused;
+static int d3d9_exclusive(uint32_t *w, uint32_t *h, uint32_t *hz)
+{
+    static int on = -1;
+    static unsigned mw, mh, mhz;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_NV2A_D3D9_EXCLUSIVE");
+        on = e && sscanf(e, "%ux%u@%u", &mw, &mh, &mhz) >= 2 && mw && mh;
+    }
+    if (!on || s_exclusive_refused)
+        return 0;
+    *w = mw;
+    *h = mh;
+    *hz = mhz;
+    return 1;
+}
+
+static void d3d9_present_params(D3DPRESENT_PARAMETERS *pp, uint32_t w, uint32_t h, int exclusive)
+{
+    uint32_t hz = 0;
+    memset(pp, 0, sizeof *pp);
+    pp->Windowed = !(exclusive && d3d9_exclusive(&w, &h, &hz));
+    pp->SwapEffect = D3DSWAPEFFECT_DISCARD;
+    pp->BackBufferFormat = D3DFMT_X8R8G8B8;
+    pp->BackBufferWidth = w;
+    pp->BackBufferHeight = h;
+    pp->BackBufferCount = 1;
+    pp->FullScreen_RefreshRateInHz = hz;
+    pp->PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
+    pp->hDeviceWindow = s_window ? s_window : s_hidden_window;
+}
+
+/* The size the back buffer has for a window of w x h. */
+static void d3d9_back_size(uint32_t *w, uint32_t *h)
+{
+    uint32_t hz;
+    if (s_window && s_window != s_hidden_window)
+        d3d9_exclusive(w, h, &hz);
+}
+
 static int d3d9_reset(uint32_t w, uint32_t h)
 {
     d3d9_scene_end();
@@ -620,16 +664,16 @@ static int d3d9_reset(uint32_t w, uint32_t h)
     d3d9_forget_bound();
 
     D3DPRESENT_PARAMETERS pp;
-    memset(&pp, 0, sizeof(pp));
-    pp.Windowed = TRUE;
-    pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
-    pp.BackBufferFormat = D3DFMT_X8R8G8B8;
-    pp.BackBufferWidth = w;
-    pp.BackBufferHeight = h;
-    pp.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
-    pp.hDeviceWindow = s_window ? s_window : s_hidden_window;
+    d3d9_back_size(&w, &h);
+    d3d9_present_params(&pp, w, h, s_window && s_window != s_hidden_window);
 
     HRESULT hr = IDirect3DDevice9_Reset(s_device, &pp);
+    if (!pp.Windowed) {
+        fprintf(stderr, "  [NV2A-D3D9] full screen %ux%u: %s (0x%08X)\n", w, h,
+                SUCCEEDED(hr) ? "ok" : "failed", (unsigned)hr);
+        if (FAILED(hr) && hr != D3DERR_DEVICELOST)      /* no such mode: the window from now on */
+            s_exclusive_refused = 1;
+    }
     if (SUCCEEDED(hr)) {
         s_bb_w = w;
         s_bb_h = h;
@@ -666,14 +710,7 @@ int nv2a_d3d9_init(void *hwnd)
     }
 
     D3DPRESENT_PARAMETERS pp;
-    memset(&pp, 0, sizeof(pp));
-    pp.Windowed = TRUE;
-    pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
-    pp.BackBufferFormat = D3DFMT_X8R8G8B8;
-    pp.BackBufferWidth = 64;
-    pp.BackBufferHeight = 64;
-    pp.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
-    pp.hDeviceWindow = s_window ? s_window : s_hidden_window;
+    d3d9_present_params(&pp, 64, 64, 0);
 
     /* Vertex shaders on the GPU when it runs vs_1_1 (GeForce3/4 do): with
      * software vertex processing the D3D9 runtime emulates every shader on
@@ -774,6 +811,10 @@ void nv2a_d3d9_shutdown(void)
     d3d9_vs_release_all();
     d3d9_vb_release_all();
     d3d9_ps_release_all();
+    if (s_done_query) {
+        IDirect3DQuery9_Release(s_done_query);
+        s_done_query = NULL;
+    }
 
     if (s_device) {
         IDirect3DDevice9_Release(s_device);
@@ -1834,6 +1875,8 @@ static uint32_t d3d9_vs_flags(const Nv2aGpuDraw *d)
 static D3D9VsEntry *d3d9_vs_lookup(const Nv2aGpuDraw *d)
 {
     static uint32_t tok[NV2A_VS11_MAX_TOKENS];
+    static uint8_t s_vs_at[VS_CACHE];           /* below 256 each: an entry's number */
+    uint8_t *at;
     uint32_t h, i, victim = 0, flags;
     uint64_t oldest = ~0ull;
     D3D9VsEntry *e;
@@ -1848,10 +1891,19 @@ static D3D9VsEntry *d3d9_vs_lookup(const Nv2aGpuDraw *d)
     if (!h)
         return NULL;
     flags = d3d9_vs_flags(d);
+    /* where a program with this hash was found last: the walk over the
+     * entries reads a line of memory for each */
+    at = &s_vs_at[(h ^ h >> 8 ^ h >> 16 ^ flags) % VS_CACHE];
+#define VS_IS(e) (((e)->vs || (e)->failed) && (e)->hash == h && (e)->start == d->xf.program_start && (e)->flags == flags)
+    e = &s_vs[*at];
+    if (VS_IS(e)) {
+        e->last_use = ++s_vs_clock;
+        return e->failed ? NULL : e;
+    }
     for (i = 0; i < VS_CACHE; i++) {
         e = &s_vs[i];
-        if ((e->vs || e->failed) && e->hash == h && e->start == d->xf.program_start
-            && e->flags == flags) {
+        if (VS_IS(e)) {
+            *at = (uint8_t)i;
             e->last_use = ++s_vs_clock;
             return e->failed ? NULL : e;
         }
@@ -1863,6 +1915,8 @@ static D3D9VsEntry *d3d9_vs_lookup(const Nv2aGpuDraw *d)
             victim = i;
         }
     }
+#undef VS_IS
+    *at = (uint8_t)victim;
     e = &s_vs[victim];
     if (e->vs)
         IDirect3DVertexShader9_Release(e->vs);
@@ -2151,7 +2205,8 @@ static uint8_t *d3d9_pack_inputs(const Nv2aGpuDraw *d, uint64_t format, uint32_t
  *
  * The inputs a shader reads are packed once and kept in a managed
  * vertex buffer per guest range (the attributes' addresses, formats, strides
- * and the vertex count), and packed again only when guest_dirty says the
+ * and the vertex count; on old cards a place in the mesh pool instead of a
+ * buffer of its own), and packed again only when guest_dirty says the
  * title wrote one of the pages behind them: a track's meshes go up once, not
  * every frame. Ranges guest_dirty cannot watch (inline data, constants) and
  * all index lists go through two dynamic ring buffers. */
@@ -2159,7 +2214,8 @@ typedef struct {
     uint64_t key;
     uint32_t nverts, stride, inputs, nwatch;
     IDirect3DVertexBuffer9 *vb;
-    uint32_t held;                      /* its bytes in AGP memory, 0: managed */
+    uint32_t pooled;                    /* 0: a managed buffer of its own, else its pool chunk + 1 */
+    uint32_t turn, base;                /* pooled: the chunk's turn it belongs to, its first vertex */
     const void *data[16];
     size_t bytes[16];
     uint64_t sig[16];
@@ -2180,19 +2236,26 @@ static uint32_t s_ring_vb_pos, s_ring_ib16_pos, s_ring_ib32_pos;
 static uint32_t s_vs_sent;              /* vertex constants the device holds: s_vs_c[0 .. n-1] */
 static float s_vs_c[96][4];
 
-/* Where the index ring lies. A card without ps_2_0 (GeForce3/4) has no unit
+/* A card without ps_2_0: GeForce3/4 and older. */
+static int d3d9_old_card(void)
+{
+    static int old = -1;
+    D3DCAPS9 caps;
+    if (old < 0 && s_device && SUCCEEDED(IDirect3DDevice9_GetDeviceCaps(s_device, &caps)))
+        old = caps.PixelShaderVersion < D3DPS_VERSION(2, 0);
+    return old > 0;
+}
+
+/* Where the index ring lies. An old card has no unit
  * that fetches indices: its driver reads them with the CPU, which crawls in
  * the uncached memory of the default pool.
  * RECOMP_NV2A_D3D9_IB=system or default overrides. */
 static D3DPOOL d3d9_index_pool(void)
 {
     const char *e = getenv("RECOMP_NV2A_D3D9_IB");
-    D3DCAPS9 caps;
     if (e && e[0])
         return e[0] == 's' ? D3DPOOL_SYSTEMMEM : D3DPOOL_DEFAULT;
-    if (FAILED(IDirect3DDevice9_GetDeviceCaps(s_device, &caps)))
-        return D3DPOOL_DEFAULT;
-    return caps.PixelShaderVersion < D3DPS_VERSION(2, 0) ? D3DPOOL_SYSTEMMEM : D3DPOOL_DEFAULT;
+    return d3d9_old_card() ? D3DPOOL_SYSTEMMEM : D3DPOOL_DEFAULT;
 }
 
 /* The dynamic rings live in D3DPOOL_DEFAULT: released before a reset. */
@@ -2209,72 +2272,145 @@ static void d3d9_rings_release(void)
     s_ring_vb_pos = s_ring_ib16_pos = s_ring_ib32_pos = 0;
 }
 
-/* Where the kept meshes live: managed by Direct3D, or with
- * RECOMP_NV2A_D3D9_AGP_MB=<limit> in AGP memory, the least used released
- * first. Off: on an Athlon XP with a GeForce4 the race began faster with 32 MB
- * (19.6 fps) and then fell to 10.3 on average, against 13.2 managed. */
-static uint32_t s_vb_bytes_held;
+/* The mesh pool. A course sends hundreds of new meshes in ten seconds; with a
+ * managed buffer for each, the driver of a GeForce4 took 4 to 15 ms to make
+ * one whenever the card had memory free. So on old cards the meshes share a
+ * few large buffers made once, filled from the first to the last and then
+ * from the first again. A chunk is given up (its meshes are packed again when
+ * drawn) one chunk before it is written, so that the card is done with it and
+ * the write waits for nothing.
+ * RECOMP_NV2A_D3D9_POOL_MB=<size>: with any card, 0: managed buffers. */
+#define POOL_CHUNK_BYTES (2u << 20)
+#define POOL_CHUNKS 64
+#define POOL_CHUNKS_LEAST 4
+#define POOL_QUIET_FRAMES 3             /* flips after which the card has read what was drawn before */
+static struct {
+    IDirect3DVertexBuffer9 *vb;
+    uint32_t turn;                      /* counts up when its meshes are given up; never 0 in use */
+    uint32_t given_up;                  /* s_frame_no then */
+    int written;                        /* since it was made */
+} s_pool[POOL_CHUNKS];
+static uint32_t s_pool_n, s_pool_at, s_pool_pos;
+static int s_pool_state;                /* 0: not made yet, 1: in use, -1: none */
 
-static uint32_t d3d9_vb_limit(void)
+static uint32_t d3d9_pool_want(void)
 {
-    static int mb = -1;
-    if (mb < 0) {
-        const char *e = getenv("RECOMP_NV2A_D3D9_AGP_MB");
-        mb = e ? atoi(e) : 0;
-        if (mb < 0 || mb > 1024)
-            mb = 0;
+    const char *e = getenv("RECOMP_NV2A_D3D9_POOL_MB");
+    int mb = e && e[0] ? atoi(e) : d3d9_old_card() ? 32 : 0;
+    uint32_t n = mb > 0 ? (uint32_t)mb / (POOL_CHUNK_BYTES >> 20) : 0;
+    if (n && n < POOL_CHUNKS_LEAST) n = POOL_CHUNKS_LEAST;
+    return n < POOL_CHUNKS ? n : POOL_CHUNKS;
+}
+
+/* Chunk k holds nothing any more. */
+static void d3d9_pool_give_up(uint32_t k)
+{
+    s_pool[k].turn++;
+    s_pool[k].given_up = s_frame_no;
+}
+
+static void d3d9_pool_release(void)
+{
+    uint32_t k;
+    for (k = 0; k < s_pool_n; k++) {
+        IDirect3DVertexBuffer9_Release(s_pool[k].vb);
+        s_pool[k].vb = NULL;
+        s_pool[k].written = 0;
+        d3d9_pool_give_up(k);
     }
-    return (uint32_t)mb << 20;
+    s_pool_n = s_pool_at = s_pool_pos = 0;
+    s_pool_state = 0;
+}
+
+static void d3d9_pool_make(void)
+{
+    const uint32_t want = d3d9_pool_want();
+    while (s_pool_n < want
+           && SUCCEEDED(IDirect3DDevice9_CreateVertexBuffer(s_device, POOL_CHUNK_BYTES,
+                                                            D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY, 0,
+                                                            D3DPOOL_DEFAULT, &s_pool[s_pool_n].vb, NULL))) {
+        s_pool[s_pool_n].turn++;
+        s_pool_n++;
+    }
+    if (s_pool_n < POOL_CHUNKS_LEAST)
+        d3d9_pool_release();
+    s_pool_state = s_pool_n ? 1 : -1;
+    if (want)
+        fprintf(stderr, "  [NV2A-D3D9] mesh pool: %u of %u MB\n", s_pool_n * (POOL_CHUNK_BYTES >> 20),
+                want * (POOL_CHUNK_BYTES >> 20));
+}
+
+/* Copy a mesh into the pool, at a multiple of its stride. 0: it does not fit
+ * or there is no pool. */
+static int d3d9_pool_put(D3D9VbEntry *e, const void *src, uint32_t bytes, uint32_t stride)
+{
+    uint32_t pos;
+    DWORD flags = D3DLOCK_NOOVERWRITE;
+    void *dst;
+    if (!s_pool_state)
+        d3d9_pool_make();
+    if (s_pool_state < 0 || !bytes || bytes > POOL_CHUNK_BYTES)
+        return 0;
+    pos = (s_pool_pos + stride - 1) / stride * stride;
+    if (pos + bytes > POOL_CHUNK_BYTES) {
+        const uint32_t k = s_pool_at = (s_pool_at + 1) % s_pool_n;
+        pos = 0;
+        s_pool_turns++;
+        if (s_pool[k].written && s_frame_no - s_pool[k].given_up < POOL_QUIET_FRAMES) {
+            flags = D3DLOCK_DISCARD;    /* the card may still read it: let the driver swap it */
+            s_pool_early++;
+        }
+        d3d9_pool_give_up((k + 1) % s_pool_n);
+    }
+    if (FAILED(IDirect3DVertexBuffer9_Lock(s_pool[s_pool_at].vb, pos, bytes, &dst, flags)))
+        return 0;
+    memcpy(dst, src, bytes);
+    IDirect3DVertexBuffer9_Unlock(s_pool[s_pool_at].vb);
+    s_pool_pos = pos + bytes;
+    s_pool[s_pool_at].written = 1;
+    e->vb = s_pool[s_pool_at].vb;
+    e->pooled = s_pool_at + 1;
+    e->turn = s_pool[s_pool_at].turn;
+    e->base = pos / stride;
+    return 1;
 }
 
 static void d3d9_vb_drop(D3D9VbEntry *e)
 {
-    if (!e->vb)
-        return;
-    IDirect3DVertexBuffer9_Release(e->vb);
+    if (e->vb && !e->pooled)
+        IDirect3DVertexBuffer9_Release(e->vb);
     e->vb = NULL;
-    s_vb_bytes_held -= e->held;
-    e->held = 0;
+    e->pooled = e->turn = e->base = 0;
 }
 
-/* Release the least used meshes until no more than `most` bytes are held. */
-static void d3d9_vb_trim(uint32_t most)
+/* Does the entry hold a mesh? One whose pool chunk was given up is dropped. */
+static int d3d9_vb_holds(D3D9VbEntry *e)
 {
-    while (s_vb_bytes_held > most) {
-        uint32_t i, k = VB_CACHE;
-        for (i = 0; i < VB_CACHE; i++)
-            if (s_vbc[i].vb && s_vbc[i].held && (k == VB_CACHE || s_vbc[i].last_use < s_vbc[k].last_use))
-                k = i;
-        if (k == VB_CACHE)
-            return;
-        d3d9_vb_drop(&s_vbc[k]);
-        s_vb_dropped++;
-    }
+    if (e->vb && e->pooled && s_pool[e->pooled - 1].turn != e->turn)
+        d3d9_vb_drop(e);
+    return e->vb != NULL;
 }
 
-static int d3d9_vb_make(D3D9VbEntry *e, uint32_t bytes)
+/* Put a packed mesh where it stays: the pool, else a managed buffer. */
+static int d3d9_vb_keep(D3D9VbEntry *e, const void *src, uint32_t bytes, uint32_t stride, int same_size)
 {
-    const uint32_t limit = d3d9_vb_limit();
-    if (limit && bytes <= limit / 4) {
-        int tries;
-        if (s_vb_bytes_held + bytes > limit)
-            d3d9_vb_trim(limit - limit / 8 - bytes);
-        for (tries = 0; tries < 2; tries++) {
-            if (SUCCEEDED(IDirect3DDevice9_CreateVertexBuffer(s_device, bytes, D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY,
-                                                              0, D3DPOOL_DEFAULT, &e->vb, NULL))) {
-                e->held = bytes;
-                s_vb_bytes_held += bytes;
-                return 1;
-            }
-            d3d9_vb_trim(s_vb_bytes_held / 2);
+    void *dst;
+    if (e->pooled || !same_size)
+        d3d9_vb_drop(e);
+    if (!e->vb) {
+        if (d3d9_pool_put(e, src, bytes, stride))
+            return 1;
+        if (FAILED(IDirect3DDevice9_CreateVertexBuffer(s_device, bytes, D3DUSAGE_WRITEONLY, 0,
+                                                       D3DPOOL_MANAGED, &e->vb, NULL))) {
+            e->vb = NULL;
+            return 0;
         }
     }
-    e->held = 0;
-    if (SUCCEEDED(IDirect3DDevice9_CreateVertexBuffer(s_device, bytes, D3DUSAGE_WRITEONLY, 0,
-                                                      D3DPOOL_MANAGED, &e->vb, NULL)))
-        return 1;
-    e->vb = NULL;
-    return 0;
+    if (FAILED(IDirect3DVertexBuffer9_Lock(e->vb, 0, bytes, &dst, 0)))
+        return 0;
+    memcpy(dst, src, bytes);
+    IDirect3DVertexBuffer9_Unlock(e->vb);
+    return 1;
 }
 
 static void d3d9_vb_release_all(void)
@@ -2284,7 +2420,8 @@ static void d3d9_vb_release_all(void)
         d3d9_vb_drop(&s_vbc[i]);
         memset(&s_vbc[i], 0, sizeof s_vbc[i]);
     }
-    d3d9_rings_release();
+    d3d9_rings_release();               /* unbinds the stream: before the pool goes */
+    d3d9_pool_release();
 }
 
 /* Copy `bytes` into the vertex ring at a multiple of `stride`; the vertex
@@ -2353,8 +2490,8 @@ static int ring_ib_put(const void *src, uint32_t count, int wide, uint32_t *star
 
 /* The vertex buffer holding this draw's shader inputs, packed: a cached one
  * when the guest has not written its ranges since, else packed now. On
- * return *vb and *base say where (a cached buffer: base 0; the ring: the
- * vertex number), *stride the bytes per vertex. 0 on failure. */
+ * return *vb and *base say where (a buffer of its own: base 0; the pool and
+ * the ring: the vertex number), *stride the bytes per vertex. 0 on failure. */
 static int d3d9_vertices(const Nv2aGpuDraw *d, uint32_t inputs, uint64_t format, IDirect3DVertexBuffer9 **vb,
                          uint32_t *base, uint32_t *stride)
 {
@@ -2385,7 +2522,7 @@ static int d3d9_vertices(const Nv2aGpuDraw *d, uint32_t inputs, uint64_t format,
         for (probe = 0; probe < VB_PROBE; probe++) {
             uint32_t i = (uint32_t)(key + probe) & (VB_CACHE - 1);
             e = &s_vbc[i];
-            if (e->vb && e->key == key && e->nverts == d->vertex_count && e->inputs == inputs) {
+            if (d3d9_vb_holds(e) && e->key == key && e->nverts == d->vertex_count && e->inputs == inputs) {
                 uint32_t w;
                 for (w = 0; w < e->nwatch; w++)
                     if (guest_dirty_changed(e->data[w], e->bytes[w], e->sig[w]))
@@ -2394,7 +2531,7 @@ static int d3d9_vertices(const Nv2aGpuDraw *d, uint32_t inputs, uint64_t format,
                     e->last_use = ++s_vb_clock;
                     s_vb_hits++;
                     *vb = e->vb;
-                    *base = 0;
+                    *base = e->base;
                     *stride = e->stride;
                     return 1;
                 }
@@ -2440,17 +2577,9 @@ static int d3d9_vertices(const Nv2aGpuDraw *d, uint32_t inputs, uint64_t format,
         return 1;
     }
     {
-        void *dst;
-        if (e->vb && (e->nverts != d->vertex_count || e->stride != *stride
-                      || e->inputs != inputs)) {
-            d3d9_vb_drop(e);
-        }
-        if (!e->vb && !d3d9_vb_make(e, bytes))
+        if (!d3d9_vb_keep(e, packed, bytes, *stride,
+                          e->nverts == d->vertex_count && e->stride == *stride && e->inputs == inputs))
             return 0;
-        if (FAILED(IDirect3DVertexBuffer9_Lock(e->vb, 0, bytes, &dst, e->held ? D3DLOCK_DISCARD : 0)))
-            return 0;
-        memcpy(dst, packed, bytes);
-        IDirect3DVertexBuffer9_Unlock(e->vb);
         e->key = key;
         e->nverts = d->vertex_count;
         e->stride = *stride;
@@ -2460,7 +2589,7 @@ static int d3d9_vertices(const Nv2aGpuDraw *d, uint32_t inputs, uint64_t format,
         s_vb_uploads++;
         s_vb_upload_bytes += bytes;
         *vb = e->vb;
-        *base = 0;
+        *base = e->base;
     }
     return 1;
 }
@@ -2489,13 +2618,9 @@ static uint32_t d3d9_build_indices(const Nv2aGpuDraw *d, uint16_t **out16, uint3
     }
     *type = D3DPT_TRIANGLELIST;
     if ((d->primitive == 5 || d->primitive == 6) && c >= 3 && vc <= 65536) {
-        uint32_t most = 0;
+        uint32_t most;
         m = d->primitive == 5 ? c / 3 * 3 : c;
-        for (k = 0; k < m; k++) {
-            uint32_t v = I[k] - f;
-            most |= v;
-            idx16[k] = (uint16_t)v;
-        }
+        most = nv2a_index_pack16(I, m, f, idx16);
         if (most >= vc)                         /* perhaps one outside: look at each */
             for (most = k = 0; k < m; k++)
                 if (I[k] - f > most) most = I[k] - f;
@@ -3627,16 +3752,18 @@ void nv2a_d3d9_frame_rect(uint32_t w, uint32_t h, uint32_t cw, uint32_t ch, int3
 /* The copy to the window waits for the card inside the driver, and an old
  * driver waits by spinning: 5 ms a frame on a GeForce4 under Windows XP. With
  * one processor that time is the title's, so the thread sleeps until the card
- * is done. RECOMP_NV2A_D3D9_YIELD=0: never, 1: with any number of processors. */
+ * is done. With the screen its own Present swaps pages and waits for nothing:
+ * no sleep. RECOMP_NV2A_D3D9_YIELD=0: never, 1: always. */
 static void d3d9_yield_to_card(void)
 {
     static int on = -1;
     int i;
     if (on < 0) {
         const char *e = getenv("RECOMP_NV2A_D3D9_YIELD");
+        uint32_t w, h, hz;
         SYSTEM_INFO si;
         GetSystemInfo(&si);
-        on = e ? e[0] == '1' : si.dwNumberOfProcessors == 1;
+        on = e ? e[0] == '1' : si.dwNumberOfProcessors == 1 && !d3d9_exclusive(&w, &h, &hz);
     }
     if (!on || (!s_done_query
                 && FAILED(IDirect3DDevice9_CreateQuery(s_device, D3DQUERYTYPE_EVENT, &s_done_query))))
@@ -3655,7 +3782,17 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
 
     /* Adopt a window handed from the other thread before touching D3D9. */
     if (s_window_req && s_window_req != s_window) {
-        s_window = s_window_req;
+        HWND to = s_window_req;
+        uint32_t w, h, hz;
+        /* Full screen gives the keyboard to the window the device was made
+         * with: make it again with the title's. */
+        if (d3d9_exclusive(&w, &h, &hz)) {
+            nv2a_d3d9_shutdown();
+            s_window_req = to;
+            if (nv2a_d3d9_init(to) != 0)
+                return;
+        }
+        s_window = to;
     }
 
     if (!front) return;
@@ -3675,6 +3812,7 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
         GetClientRect(s_window, &rect);
         uint32_t w = rect.right - rect.left;
         uint32_t h = rect.bottom - rect.top;
+        d3d9_back_size(&w, &h);
         if (w > 0 && h > 0 && (w != s_bb_w || h != s_bb_h)) {
             if (d3d9_reset(w, h) != 0) return;
         }
@@ -3741,10 +3879,12 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
     }
 
     if (s_device) {
+        uint32_t ew, eh, ehz;
         HWND dest = (s_window && s_window != s_hidden_window) ? s_window : NULL;
         HRESULT hr;
         d3d9_yield_to_card();
-        PROBE(PC_PRESENT, hr = IDirect3DDevice9_Present(s_device, NULL, NULL, dest, NULL));
+        PROBE(PC_PRESENT, hr = IDirect3DDevice9_Present(s_device, NULL, NULL,
+                                                            d3d9_exclusive(&ew, &eh, &ehz) ? NULL : dest, NULL));
         d3d9_probe_flip();
         d3d9_each_flip();
         if (hr == D3DERR_DEVICELOST) {
@@ -3767,14 +3907,15 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
                 "reused, %u packed (%llu KB), %u through the ring; ring %llu KB; combiners: %u "
                 "draws as ps_2_x (%u shaders made, %u refused), %u as ps_1_x (%u passes), %u on stage 0, "
                 "%u shaders made, %u refused; %u surfaces made since the start; "
-                "meshes held %u KB, %u dropped\n",
+                "mesh pool %u MB, %u chunks begun, %u early\n",
                 s_flip_count, s_clear_count, s_partial_colour_masks,
                 s_draw_count, s_triangles, s_behind_eye, s_skipped_prims, s_skipped_lit,
                 s_skipped_no_interp, s_bad_attr, s_num_targets, s_vs_draws, s_vs_cpu_draws,
                 s_vs_made, s_vs_refused, s_vb_hits, s_vb_uploads,
                 (unsigned long long)(s_vb_upload_bytes >> 10), s_vb_ring_draws,
                 (unsigned long long)(s_ring_bytes >> 10), s_ps2_draws, s_ps2_made, s_ps2_refused,
-                s_ps_draws, s_ps_passes, s_ps_ffp_draws, s_ps_made, s_ps_refused, s_surfaces_made, s_vb_bytes_held >> 10, s_vb_dropped);
+                s_ps_draws, s_ps_passes, s_ps_ffp_draws, s_ps_made, s_ps_refused, s_surfaces_made,
+                s_pool_n * (POOL_CHUNK_BYTES >> 20), s_pool_turns, s_pool_early);
         fprintf(stderr, "  [NV2A-D3D9]   states: unknown enums %u, approximated blend factors %u, "
                 "W-buffer draws %u, clamped-depth draws %u, culled whole %u, sent %u, "
                 "skipped %u; textures: %u textured draws, %u decodes (%llu KB), %u failures, "

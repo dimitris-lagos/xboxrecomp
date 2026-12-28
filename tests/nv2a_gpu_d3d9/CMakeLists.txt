@@ -64,3 +64,8 @@ target_link_libraries(nv2a-d3d9-texcache-test PRIVATE d3d9 user32 gdi32)
 add_test(NAME nv2a-d3d9-texcache COMMAND nv2a-d3d9-texcache-test)
 add_test(NAME nv2a-d3d9-no-volumes COMMAND nv2a-d3d9-texcache-test no-volumes)
 set_tests_properties(nv2a-d3d9-texcache nv2a-d3d9-no-volumes PROPERTIES SKIP_RETURN_CODE 77)
+
+# Index lists into 16 bits, four or eight at a time.
+add_executable(nv2a-index-pack-test nv2a_index_pack_test.c)
+target_include_directories(nv2a-index-pack-test PRIVATE ${S}/video)
+add_test(NAME nv2a-index-pack COMMAND nv2a-index-pack-test)
