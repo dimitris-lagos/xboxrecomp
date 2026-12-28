@@ -3588,6 +3588,7 @@ static GlVp *vp_get(const Nv2aGpuDraw *d);
  * skips the target, the render state, the textures and the combiners.
  * What does not fit (several arrays of different strides, an array the title
  * writes all the time) is drawn from memory as before.
+ * Off on cards without fragment programs, where it is slower (lean_on).
  * RECOMP_NV2A_GL_LEAN=0: none of this (comparison), as with any of the
  * diagnosis switches that follow draws one by one. RECOMP_NV2A_GL_MULTI=0:
  * the queue's draws go one call each. */
@@ -4164,7 +4165,11 @@ static int lean_on(void)
     const char *e = getenv("RECOMP_NV2A_GL_LEAN");
     uint32_t i;
 
-    s_lean = !(e && *e == '0') && s_vbo && s_vp;
+    /* Cards without fragment programs (GeForce3/4 Ti) keep a buffer a mesh:
+     * measured on a GeForce4 Ti with driver 1.5.3, the same race frames took
+     * 71 ms of draw calls from shared buffers and 28-32 ms without. */
+    s_lean = (e && *e ? *e != '0' : has_ext((const char *)glGetString(GL_EXTENSIONS), "GL_ARB_fragment_program"))
+             && s_vbo && s_vp;
     for (i = 0; i < sizeof follow / sizeof *follow; i++)
         if ((e = getenv(follow[i])) != NULL && *e && *e != '0')
             s_lean = 0;
