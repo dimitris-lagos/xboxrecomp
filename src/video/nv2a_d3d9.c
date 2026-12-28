@@ -142,6 +142,7 @@ static uint32_t s_partial_colour_masks = 0;
 
 /* ... */
 
+static uint32_t s_vb_dropped;               /* meshes released for others, since the start */
 static uint32_t s_surfaces_made;            /* targets and depth surfaces, since the start */
 static uint32_t s_draw_count = 0;
 static uint32_t s_triangles = 0;
@@ -611,7 +612,7 @@ static int d3d9_reset(uint32_t w, uint32_t h)
     s_num_targets = 0;
 
     d3d9_cubes_release();
-    d3d9_rings_release();
+    d3d9_vb_release_all();              /* and the rings */
     if (!s_device) return -1;
 
     memset(s_cached_state, 0xFF, sizeof(s_cached_state));
@@ -2158,6 +2159,7 @@ typedef struct {
     uint64_t key;
     uint32_t nverts, stride, inputs, nwatch;
     IDirect3DVertexBuffer9 *vb;
+    uint32_t held;                      /* its bytes in AGP memory, 0: managed */
     const void *data[16];
     size_t bytes[16];
     uint64_t sig[16];
@@ -2207,12 +2209,86 @@ static void d3d9_rings_release(void)
     s_ring_vb_pos = s_ring_ib16_pos = s_ring_ib32_pos = 0;
 }
 
+/* Where the kept meshes live. Managed ones share the card's memory with the
+ * textures, and Direct3D moves both in and out when they do not fit: on a
+ * GeForce4 with 64 MB one part of a course took 100 ms of kernel time a frame.
+ * Such cards keep them in AGP memory, which the card reads by itself, up to a
+ * limit; the least used go first. RECOMP_NV2A_D3D9_AGP_MB: the limit, 0 =
+ * managed. */
+static uint32_t s_vb_bytes_held;
+
+static uint32_t d3d9_vb_limit(void)
+{
+    static int mb = -1;
+    if (mb < 0) {
+        const char *e = getenv("RECOMP_NV2A_D3D9_AGP_MB");
+        D3DCAPS9 caps;
+        if (e)
+            mb = atoi(e);
+        else
+            mb = SUCCEEDED(IDirect3DDevice9_GetDeviceCaps(s_device, &caps))
+               && caps.PixelShaderVersion < D3DPS_VERSION(2, 0) ? 32 : 0;
+        if (mb < 0 || mb > 1024)
+            mb = 0;
+    }
+    return (uint32_t)mb << 20;
+}
+
+static void d3d9_vb_drop(D3D9VbEntry *e)
+{
+    if (!e->vb)
+        return;
+    IDirect3DVertexBuffer9_Release(e->vb);
+    e->vb = NULL;
+    s_vb_bytes_held -= e->held;
+    e->held = 0;
+}
+
+/* Release the least used meshes until no more than `most` bytes are held. */
+static void d3d9_vb_trim(uint32_t most)
+{
+    while (s_vb_bytes_held > most) {
+        uint32_t i, k = VB_CACHE;
+        for (i = 0; i < VB_CACHE; i++)
+            if (s_vbc[i].vb && s_vbc[i].held && (k == VB_CACHE || s_vbc[i].last_use < s_vbc[k].last_use))
+                k = i;
+        if (k == VB_CACHE)
+            return;
+        d3d9_vb_drop(&s_vbc[k]);
+        s_vb_dropped++;
+    }
+}
+
+static int d3d9_vb_make(D3D9VbEntry *e, uint32_t bytes)
+{
+    const uint32_t limit = d3d9_vb_limit();
+    if (limit && bytes <= limit / 4) {
+        int tries;
+        if (s_vb_bytes_held + bytes > limit)
+            d3d9_vb_trim(limit - limit / 8 - bytes);
+        for (tries = 0; tries < 2; tries++) {
+            if (SUCCEEDED(IDirect3DDevice9_CreateVertexBuffer(s_device, bytes, D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY,
+                                                              0, D3DPOOL_DEFAULT, &e->vb, NULL))) {
+                e->held = bytes;
+                s_vb_bytes_held += bytes;
+                return 1;
+            }
+            d3d9_vb_trim(s_vb_bytes_held / 2);
+        }
+    }
+    e->held = 0;
+    if (SUCCEEDED(IDirect3DDevice9_CreateVertexBuffer(s_device, bytes, D3DUSAGE_WRITEONLY, 0,
+                                                      D3DPOOL_MANAGED, &e->vb, NULL)))
+        return 1;
+    e->vb = NULL;
+    return 0;
+}
+
 static void d3d9_vb_release_all(void)
 {
     uint32_t i;
     for (i = 0; i < VB_CACHE; i++) {
-        if (s_vbc[i].vb)
-            IDirect3DVertexBuffer9_Release(s_vbc[i].vb);
+        d3d9_vb_drop(&s_vbc[i]);
         memset(&s_vbc[i], 0, sizeof s_vbc[i]);
     }
     d3d9_rings_release();
@@ -2374,16 +2450,11 @@ static int d3d9_vertices(const Nv2aGpuDraw *d, uint32_t inputs, uint64_t format,
         void *dst;
         if (e->vb && (e->nverts != d->vertex_count || e->stride != *stride
                       || e->inputs != inputs)) {
-            IDirect3DVertexBuffer9_Release(e->vb);
-            e->vb = NULL;
+            d3d9_vb_drop(e);
         }
-        if (!e->vb
-            && FAILED(IDirect3DDevice9_CreateVertexBuffer(s_device, bytes, D3DUSAGE_WRITEONLY, 0,
-                                                          D3DPOOL_MANAGED, &e->vb, NULL))) {
-            e->vb = NULL;
+        if (!e->vb && !d3d9_vb_make(e, bytes))
             return 0;
-        }
-        if (FAILED(IDirect3DVertexBuffer9_Lock(e->vb, 0, bytes, &dst, 0)))
+        if (FAILED(IDirect3DVertexBuffer9_Lock(e->vb, 0, bytes, &dst, e->held ? D3DLOCK_DISCARD : 0)))
             return 0;
         memcpy(dst, packed, bytes);
         IDirect3DVertexBuffer9_Unlock(e->vb);
@@ -3702,14 +3773,15 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
                 "on the GPU, %u on the CPU, %u shaders made, %u refused; vertex buffers: %u "
                 "reused, %u packed (%llu KB), %u through the ring; ring %llu KB; combiners: %u "
                 "draws as ps_2_x (%u shaders made, %u refused), %u as ps_1_x (%u passes), %u on stage 0, "
-                "%u shaders made, %u refused; %u surfaces made since the start\n",
+                "%u shaders made, %u refused; %u surfaces made since the start; "
+                "meshes held %u KB, %u dropped\n",
                 s_flip_count, s_clear_count, s_partial_colour_masks,
                 s_draw_count, s_triangles, s_behind_eye, s_skipped_prims, s_skipped_lit,
                 s_skipped_no_interp, s_bad_attr, s_num_targets, s_vs_draws, s_vs_cpu_draws,
                 s_vs_made, s_vs_refused, s_vb_hits, s_vb_uploads,
                 (unsigned long long)(s_vb_upload_bytes >> 10), s_vb_ring_draws,
                 (unsigned long long)(s_ring_bytes >> 10), s_ps2_draws, s_ps2_made, s_ps2_refused,
-                s_ps_draws, s_ps_passes, s_ps_ffp_draws, s_ps_made, s_ps_refused, s_surfaces_made);
+                s_ps_draws, s_ps_passes, s_ps_ffp_draws, s_ps_made, s_ps_refused, s_surfaces_made, s_vb_bytes_held >> 10, s_vb_dropped);
         fprintf(stderr, "  [NV2A-D3D9]   states: unknown enums %u, approximated blend factors %u, "
                 "W-buffer draws %u, clamped-depth draws %u, culled whole %u, sent %u, "
                 "skipped %u; textures: %u textured draws, %u decodes (%llu KB), %u failures, "
