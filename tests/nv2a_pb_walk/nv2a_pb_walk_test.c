@@ -105,6 +105,9 @@ int nv2a_pb_exec_fast_word(uint32_t method, uint32_t param)
 uint32_t nv2a_pb_exec_fast_run(uint32_t method, uint32_t step,
                               const uint32_t *p, uint32_t n)
 { (void)method; (void)step; (void)p; (void)n; return 0; }
+/* Nor any whole commands at once: this test is about the walk's own steps. */
+uint32_t nv2a_pb_exec_packets(const uint32_t *p, uint32_t avail)
+{ (void)p; (void)avail; return 0; }
 
 int main(void)
 {
