@@ -86,3 +86,16 @@ add_test(NAME nv2a-d3d9-overlay COMMAND nv2a-d3d9-overlay-test)
 add_test(NAME nv2a-d3d9-overlay-cpu COMMAND nv2a-d3d9-overlay-test)
 set_tests_properties(nv2a-d3d9-overlay-cpu PROPERTIES ENVIRONMENT "RECOMP_NV2A_D3D9_YUY2=0")
 set_tests_properties(nv2a-d3d9-overlay nv2a-d3d9-overlay-cpu PROPERTIES SKIP_RETURN_CODE 77)
+
+# A card without room for the targets, and a mesh pool that has to give way.
+get_target_property(BACK_END nv2a-gpu-d3d9-test SOURCES)
+list(REMOVE_ITEM BACK_END nv2a_gpu_d3d9_test.c)
+add_executable(nv2a-d3d9-room-test nv2a_d3d9_room_test.c ${BACK_END})
+target_include_directories(nv2a-d3d9-room-test PRIVATE ${S}/kernel ${S} ${S}/video)
+target_compile_definitions(nv2a-d3d9-room-test PRIVATE _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(nv2a-d3d9-room-test PRIVATE d3d9 user32 gdi32)
+add_test(NAME nv2a-d3d9-room COMMAND nv2a-d3d9-room-test)
+add_test(NAME nv2a-gpu-d3d9-scenes-short COMMAND nv2a-gpu-d3d9-scenes)
+set_tests_properties(nv2a-gpu-d3d9-scenes-short PROPERTIES
+    ENVIRONMENT "RECOMP_NV2A_D3D9_BUDGET_MB=16;RECOMP_NV2A_D3D9_POOL_MB=16")
+set_tests_properties(nv2a-d3d9-room nv2a-gpu-d3d9-scenes-short PROPERTIES SKIP_RETURN_CODE 77)

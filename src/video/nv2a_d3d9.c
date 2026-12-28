@@ -45,6 +45,7 @@ static Nv2aResScale s_res = { 1.0f, 1.0f, 2048 };
 
 #define MAX_TARGETS 32
 #define NO_DEPTH_YET 0xFFFFFFFFu        /* zeta_format before the first depth surface */
+#define NO_TARGET 0xFFFFFFFFu           /* color_va of a slot that holds no target */
 
 typedef struct {
     uint32_t color_va;
@@ -55,6 +56,8 @@ typedef struct {
     uint32_t zeta_format;               /* of depth_stencil */
     uint64_t last_used;                 /* moves with every draw and clear into it */
     uint32_t drawn_frame;               /* s_frame_no of the last one */
+    uint32_t seen_frame;                /* ... or when last sampled or shown */
+    int guest_size;                     /* the card had no room for the internal resolution */
     IDirect3DSurface9 *render_target;   /* level 0 of rt_texture */
     IDirect3DTexture9 *rt_texture;      /* the target as a texture: draws that
                                          * sample this surface read it here */
@@ -85,7 +88,8 @@ static uint32_t s_last_draw_va = 0;
 static D3D9TargetEntry s_targets[MAX_TARGETS];
 static uint32_t s_num_targets = 0;
 
-/* Release a target's colour texture, its surface and its depth surface. */
+/* Release a target's colour texture, its surface and its depth surface; the
+ * slot holds none until a new one is made in it. */
 static void d3d9_forget_setup(void);
 static void target_release(D3D9TargetEntry *e)
 {
@@ -104,7 +108,10 @@ static void target_release(D3D9TargetEntry *e)
         e->depth = NULL;
     }
     e->zeta_format = NO_DEPTH_YET;
+    e->color_va = NO_TARGET;
 }
+
+static HRESULT d3d9_budget(uint32_t bytes);
 
 /* The colour surface as level 0 of a render-target texture, so a later draw
  * can sample what was drawn here: titles draw a scene into one surface and
@@ -116,9 +123,11 @@ static HRESULT target_create_color(IDirect3DDevice9 *dev, D3D9TargetEntry *e,
     HRESULT hr;
     e->aax = aax;
     e->aay = aay;
-    e->tw = nv2a_res_len(&s_res, w, s_res.x, aax);
-    e->th = nv2a_res_len(&s_res, h, s_res.y, aay);
-    hr = IDirect3DDevice9_CreateTexture(dev, e->tw, e->th, 1, D3DUSAGE_RENDERTARGET,
+    e->tw = e->guest_size ? w : nv2a_res_len(&s_res, w, s_res.x, aax);
+    e->th = e->guest_size ? h : nv2a_res_len(&s_res, h, s_res.y, aay);
+    hr = d3d9_budget(e->tw * e->th * 4);
+    if (SUCCEEDED(hr))
+        hr = IDirect3DDevice9_CreateTexture(dev, e->tw, e->th, 1, D3DUSAGE_RENDERTARGET,
                                                 D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT,
                                                 &e->rt_texture, NULL);
     if (FAILED(hr)) {
@@ -914,6 +923,149 @@ void nv2a_d3d9_set_window(void *hwnd)
     s_window_req = (HWND)hwnd;
 }
 
+/* ---- When the card's memory is full --------------------------------------
+ * Targets are the only things that must lie in the card's own memory, and at
+ * 1280x1024 a dozen of them with their depth fill a 64 MB card. One that could
+ * not be made used to lose every draw into it without a word. Now the card gets
+ * back what nobody looks at, then most of the mesh pool, and what still does
+ * not fit is drawn at the guest's own size. */
+#define TARGET_IDLE_FRAMES 150          /* longer than CUBE_FACE_FRAMES */
+static int s_want_room;                 /* the driver refused a texture or a draw */
+static int d3d9_pool_shrink(uint32_t bytes);
+static uint32_t d3d9_pool_bytes(void);
+
+static uint32_t d3d9_target_bytes(void)
+{
+    uint32_t i, sum = 0;
+    for (i = 0; i < s_num_targets; i++)
+        if (s_targets[i].rt_texture)
+            sum += s_targets[i].tw * s_targets[i].th * (s_targets[i].depth_stencil ? 8 : 4);
+    return sum;
+}
+
+/* RECOMP_NV2A_D3D9_BUDGET_MB=<size>: as on a card with that much for targets
+ * and the mesh pool (for tests: a large card never runs out). */
+static HRESULT d3d9_budget(uint32_t bytes)
+{
+    const char *e = getenv("RECOMP_NV2A_D3D9_BUDGET_MB");
+    const uint64_t mb = e && e[0] ? strtoul(e, NULL, 10) : 0;
+    return mb && (uint64_t)d3d9_target_bytes() + d3d9_pool_bytes() + bytes > mb << 20
+           ? D3DERR_OUTOFVIDEOMEMORY : D3D_OK;
+}
+
+static int d3d9_is_full(HRESULT hr)
+{
+    return hr == D3DERR_OUTOFVIDEOMEMORY || hr == E_OUTOFMEMORY;
+}
+
+/* Did `hr` fail? Then the log says what, and what memory there was. */
+static int d3d9_short(const char *what, uint32_t w, uint32_t h, HRESULT hr)
+{
+    static uint32_t told;
+    MEMORYSTATUSEX m;
+    if (SUCCEEDED(hr))
+        return 0;
+    if (hr == D3DERR_OUTOFVIDEOMEMORY)  /* the process's own is not the targets' to give */
+        s_want_room = 1;
+    if (hr == D3DERR_DEVICELOST || told++ >= 60)
+        return 1;
+    memset(&m, 0, sizeof m);
+    m.dwLength = sizeof m;
+    GlobalMemoryStatusEx(&m);
+    fprintf(stderr, "  [NV2A-D3D9] frame %u: %s of %ux%u failed (0x%08X); targets hold %u KB, the mesh pool "
+            "%u KB; free: %u MB for the card, %u MB of addresses\n", s_frame_no, what, w, h, (unsigned)hr,
+            d3d9_target_bytes() >> 10, d3d9_pool_bytes() >> 10,
+            IDirect3DDevice9_GetAvailableTextureMem(s_device) >> 20, (unsigned)(m.ullAvailVirtual >> 20));
+    return 1;
+}
+
+/* What the device has bound stays in memory, released or not. */
+static void d3d9_unbind_targets(void)
+{
+    IDirect3DSurface9 *back;
+    DWORD i;
+    d3d9_forget_setup();
+    for (i = 0; i < BOUND_STAGES; i++)
+        d3d9_set_texture(i, NULL);
+    if (SUCCEEDED(IDirect3DDevice9_GetBackBuffer(s_device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &back))) {
+        d3d9_set_target(back, NULL);
+        IDirect3DSurface9_Release(back);
+    }
+}
+
+/* Free about `bytes` of the card, between draws. 0: nothing is left to give. */
+static int d3d9_make_room(uint32_t bytes)
+{
+    const uint32_t held = d3d9_target_bytes();
+    uint32_t i, n = 0;
+    d3d9_unbind_targets();
+    for (i = 0; i < s_num_targets; i++)
+        if (s_targets[i].render_target && s_frame_no - s_targets[i].seen_frame > TARGET_IDLE_FRAMES) {
+            target_release(&s_targets[i]);
+            n++;
+        }
+    if (n)
+        fprintf(stderr, "  [NV2A-D3D9] frame %u: %u targets out of use released, %u KB\n", s_frame_no, n,
+                (held - d3d9_target_bytes()) >> 10);
+    else if (!d3d9_pool_shrink(bytes))
+        return 0;
+    IDirect3DDevice9_EvictManagedResources(s_device);
+    return 1;
+}
+
+/* Target `e` at the guest's size, with what was drawn in it. Its depth goes
+ * first, so that both fit for a moment; the next draw makes another. 0: it has
+ * that size, or not even that fits (then it has no texture). */
+static int target_to_guest_size(D3D9TargetEntry *e)
+{
+    D3D9TargetEntry n;
+    HRESULT hr;
+    if (e->tw == e->width && e->th == e->height)
+        return 0;
+    d3d9_unbind_targets();
+    if (e->depth_stencil)
+        IDirect3DSurface9_Release(e->depth_stencil);
+    e->depth_stencil = e->depth = NULL;
+    e->zeta_format = NO_DEPTH_YET;
+    n = *e;
+    n.guest_size = 1;
+    n.rt_texture = NULL;
+    n.render_target = NULL;
+    hr = target_create_color(s_device, &n, e->width, e->height, e->aax, e->aay);
+    if (SUCCEEDED(hr))
+        d3d9_short("a copy into a smaller target", e->width, e->height,
+                   IDirect3DDevice9_StretchRect(s_device, e->render_target, NULL, n.render_target, NULL,
+                                                D3DTEXF_LINEAR));
+    target_release(e);
+    if (FAILED(hr))
+        hr = target_create_color(s_device, &n, n.width, n.height, n.aax, n.aay);
+    if (d3d9_short("a smaller target", n.width, n.height, hr))
+        return 0;
+    *e = n;
+    s_surfaces_made++;
+    fprintf(stderr, "  [NV2A-D3D9] frame %u: no room, 0x%08X is drawn at %ux%u\n", s_frame_no, e->color_va,
+            e->width, e->height);
+    return 1;
+}
+
+/* When all else is given: of the targets but `keep` still larger than the
+ * guest's, the one longest without a draw gets the guest's size. 0: none is. */
+static int target_shrink_other(const D3D9TargetEntry *keep)
+{
+    D3D9TargetEntry *e = NULL;
+    uint32_t i;
+    for (i = 0; i < s_num_targets; i++) {
+        D3D9TargetEntry *t = &s_targets[i];
+        if (t != keep && t->render_target && (t->tw != t->width || t->th != t->height)
+            && (!e || t->last_used < e->last_used))
+            e = t;
+    }
+    if (!e)
+        return 0;
+    target_to_guest_size(e);
+    return 1;
+}
+
 /* The depth surface that goes with target `e` for guest surface `s`. A title
  * draws into one colour surface now with depth and now without; the colour
  * texture stays, and the depth surface is made again only for another format.
@@ -930,28 +1082,57 @@ static void target_depth(D3D9TargetEntry *e, const Nv2aGpuSurface *s)
             IDirect3DSurface9_Release(e->depth_stencil);
             e->depth_stencil = NULL;
         }
-        hr = IDirect3DDevice9_CreateDepthStencilSurface(s_device, e->tw, e->th, zfmt, D3DMULTISAMPLE_NONE,
-                                                        0, TRUE, &e->depth_stencil, NULL);
-        s_surfaces_made++;
-        if (FAILED(hr)) {
+        for (;;) {
+            const uint32_t bytes = e->tw * e->th * 4;
+            hr = d3d9_budget(bytes);
+            if (SUCCEEDED(hr))
+                hr = IDirect3DDevice9_CreateDepthStencilSurface(s_device, e->tw, e->th, zfmt,
+                                                                D3DMULTISAMPLE_NONE, 0, TRUE,
+                                                                &e->depth_stencil, NULL);
+            if (!d3d9_short("a depth surface", e->tw, e->th, hr))
+                break;
             e->depth_stencil = NULL;
-            if (!s_depth_warned) {
-                s_depth_warned = 1;
-                fprintf(stderr, "  [NV2A-D3D9] depth surface %ux%u failed (0x%08X): drawing without depth\n",
-                        e->tw, e->th, (unsigned int)hr);
-            }
+            if (!d3d9_is_full(hr) || !(d3d9_make_room(bytes) || target_to_guest_size(e) || !e->render_target
+                                       || target_shrink_other(e)))
+                break;
+            if (!e->render_target)
+                return;
+        }
+        s_surfaces_made++;
+        if (FAILED(hr) && !s_depth_warned) {
+            s_depth_warned = 1;
+            fprintf(stderr, "  [NV2A-D3D9] depth surface %ux%u failed (0x%08X): drawing without depth\n",
+                    e->tw, e->th, (unsigned int)hr);
         }
         e->zeta_format = s->zeta_format;
     }
     e->depth = s->zeta_va != 0 ? e->depth_stencil : NULL;
 }
 
+/* A slot for a new target: a free one, else the one longest without a draw. */
+static D3D9TargetEntry *target_slot(void)
+{
+    D3D9TargetEntry *e = &s_targets[0];
+    uint32_t i;
+    for (i = 0; i < s_num_targets; i++) {
+        if (!s_targets[i].render_target)
+            return &s_targets[i];
+        if (s_targets[i].last_used < e->last_used)
+            e = &s_targets[i];
+    }
+    if (s_num_targets < MAX_TARGETS)
+        return &s_targets[s_num_targets++];
+    target_release(e);
+    return e;
+}
+
 static D3D9TargetEntry *nv2a_d3d9_get_or_create_target(const Nv2aGpuSurface *s)
 {
-    uint32_t i;
-    uint32_t lru_idx = 0;
-    uint64_t oldest_use = (uint64_t)-1;
+    static uint32_t refused_va = NO_TARGET, refused_frame;
+    uint32_t i, w = s->width ? s->width : 64, h = s->height ? s->height : 64;
     uint32_t aax = s->aa_sx ? s->aa_sx : 1, aay = s->aa_sy ? s->aa_sy : 1;
+    D3D9TargetEntry *e = NULL;
+    HRESULT hr;
 
     if (s_need_reset) {
         return NULL;
@@ -961,70 +1142,69 @@ static D3D9TargetEntry *nv2a_d3d9_get_or_create_target(const Nv2aGpuSurface *s)
             return NULL;
         }
     }
+    if (s_want_room) {                  /* for the textures and draws refused since */
+        static uint32_t last = ~0u;
+        if (last != s_frame_no && !d3d9_make_room(4u << 20))
+            target_shrink_other(NULL);
+        last = s_frame_no;
+        s_want_room = 0;
+    }
 
     for (i = 0; i < s_num_targets; i++) {
         if (s_targets[i].color_va == s->color_va) {
+            e = &s_targets[i];
             /* Used with less anti-aliasing than it was made for, it needs more
              * of the internal resolution: made again once, for the least seen. */
-            if (aax > s_targets[i].aax) aax = s_targets[i].aax;
-            if (aay > s_targets[i].aay) aay = s_targets[i].aay;
-            if (s_targets[i].width < s->width || s_targets[i].height < s->height ||
-                nv2a_res_len(&s_res, s_targets[i].width, s_res.x, aax) > s_targets[i].tw ||
-                nv2a_res_len(&s_res, s_targets[i].height, s_res.y, aay) > s_targets[i].th) {
+            if (aax > e->aax) aax = e->aax;
+            if (aay > e->aay) aay = e->aay;
+            if (e->width < s->width || e->height < s->height ||
+                (!e->guest_size && (nv2a_res_len(&s_res, e->width, s_res.x, aax) > e->tw ||
+                                    nv2a_res_len(&s_res, e->height, s_res.y, aay) > e->th))) {
                 /* Recreated larger: old pixels are lost (acceptable in part 1). */
-                target_release(&s_targets[i]);
-                
-                uint32_t w = s->width > s_targets[i].width ? s->width : s_targets[i].width;
-                uint32_t h = s->height > s_targets[i].height ? s->height : s_targets[i].height;
-                if (w == 0) w = 1;
-                if (h == 0) h = 1;
-
-                HRESULT hr = target_create_color(s_device, &s_targets[i], w, h, aax, aay);
-                if (FAILED(hr)) return NULL;
-
-                s_surfaces_made++;
-                s_targets[i].width = w;
-                s_targets[i].height = h;
+                if (w < e->width) w = e->width;
+                if (h < e->height) h = e->height;
+                target_release(e);
+                e = NULL;
             }
-            target_depth(&s_targets[i], s);
-            s_access_counter++;
-            s_targets[i].last_used = s_access_counter;
-            s_targets[i].drawn_frame = s_frame_no;
-            return &s_targets[i];
+            break;
         }
     }
 
-    if (s_num_targets < MAX_TARGETS) {
-        i = s_num_targets++;
-    } else {
-        for (i = 0; i < MAX_TARGETS; i++) {
-            if (s_targets[i].last_used < oldest_use) {
-                oldest_use = s_targets[i].last_used;
-                lru_idx = i;
+    if (!e) {
+        if (refused_va == s->color_va && refused_frame == s_frame_no)
+            return NULL;                /* not again for each draw of a frame */
+        e = target_slot();
+        memset(e, 0, sizeof *e);
+        e->color_va = NO_TARGET;
+        e->zeta_format = NO_DEPTH_YET;
+        for (;;) {
+            hr = target_create_color(s_device, e, w, h, aax, aay);
+            if (!d3d9_short("a target", e->tw, e->th, hr))
+                break;
+            if (d3d9_is_full(hr) && d3d9_make_room(e->tw * e->th * 4))
+                continue;
+            if (d3d9_is_full(hr) && e->tw == w && e->th == h && target_shrink_other(e))
+                continue;
+            if (hr == D3DERR_DEVICELOST || (e->tw == w && e->th == h)) {
+                refused_va = s->color_va;
+                refused_frame = s_frame_no;
+                return NULL;
             }
+            e->guest_size = 1;
+            fprintf(stderr, "  [NV2A-D3D9] frame %u: no room, 0x%08X is drawn at %ux%u\n", s_frame_no,
+                    s->color_va, w, h);
         }
-        i = lru_idx;
-        target_release(&s_targets[i]);
+        s_surfaces_made++;
+        e->color_va = s->color_va;
+        e->width = w;
+        e->height = h;
     }
-
-    uint32_t w = s->width ? s->width : 64;
-    uint32_t h = s->height ? s->height : 64;
-
-    HRESULT hr = target_create_color(s_device, &s_targets[i], w, h, aax, aay);
-    if (FAILED(hr)) return NULL;
-
-    s_surfaces_made++;
-    s_targets[i].depth_stencil = NULL;
-    s_targets[i].zeta_format = NO_DEPTH_YET;
-    s_targets[i].color_va = s->color_va;
-    s_targets[i].width = w;
-    s_targets[i].height = h;
-    target_depth(&s_targets[i], s);
-    s_access_counter++;
-    s_targets[i].last_used = s_access_counter;
-    s_targets[i].drawn_frame = s_frame_no;
-
-    return &s_targets[i];
+    e->seen_frame = s_frame_no;         /* before room is made for its depth */
+    target_depth(e, s);
+    s_want_room = 0;                    /* made already */
+    e->last_used = ++s_access_counter;
+    e->drawn_frame = s_frame_no;
+    return e;
 }
 
 /* A 2D DXT image goes to the card as stored: no decoding on the CPU, and a
@@ -1049,8 +1229,9 @@ static int texcache_fill_dxt(D3D9TexCacheEntry *e, const Nv2aGpuTexture *tex)
         e->texture = NULL;
     }
     if (!e->texture) {
-        if (FAILED(IDirect3DDevice9_CreateTexture(s_device, tex->width, tex->height, 1, 0, fmt[f],
-                                                  D3DPOOL_MANAGED, &t2, NULL)))
+        if (d3d9_short("a DXT texture", tex->width, tex->height,
+                       IDirect3DDevice9_CreateTexture(s_device, tex->width, tex->height, 1, 0, fmt[f],
+                                                      D3DPOOL_MANAGED, &t2, NULL)))
             return 0;
         e->texture = (IDirect3DBaseTexture9 *)t2;
         e->kind = 3;
@@ -1115,9 +1296,10 @@ static int texcache_fill(D3D9TexCacheEntry *e, const Nv2aGpuTexture *tex)
             }
             if (e->texture) {
                 cube = (IDirect3DCubeTexture9 *)e->texture;
-            } else if (FAILED(IDirect3DDevice9_CreateCubeTexture(s_device, tex->width, 1, 0,
-                                                                 D3DFMT_A8R8G8B8, D3DPOOL_MANAGED,
-                                                                 &cube, NULL))) {
+            } else if (d3d9_short("a cube map", tex->width, tex->height,
+                                  IDirect3DDevice9_CreateCubeTexture(s_device, tex->width, 1, 0,
+                                                                     D3DFMT_A8R8G8B8, D3DPOOL_MANAGED,
+                                                                     &cube, NULL))) {
                 return 0;
             }
             for (f = 0; f < 6; f++) {
@@ -1164,12 +1346,13 @@ static int texcache_fill(D3D9TexCacheEntry *e, const Nv2aGpuTexture *tex)
                     }
                     if (e->texture) {
                         vol = (IDirect3DVolumeTexture9 *)e->texture;
-                    } else if (FAILED(IDirect3DDevice9_CreateVolumeTexture(s_device,
-                                                                          tex->width, tex->height,
-                                                                          tex->depth, 1, 0,
-                                                                          D3DFMT_A8R8G8B8,
-                                                                          D3DPOOL_MANAGED, &vol,
-                                                                          NULL))) {
+                    } else if (d3d9_short("a volume texture", tex->width, tex->height,
+                                          IDirect3DDevice9_CreateVolumeTexture(s_device,
+                                                                               tex->width, tex->height,
+                                                                               tex->depth, 1, 0,
+                                                                               D3DFMT_A8R8G8B8,
+                                                                               D3DPOOL_MANAGED, &vol,
+                                                                               NULL))) {
                         return 0;
                     }
                     {
@@ -1215,7 +1398,7 @@ static int texcache_fill(D3D9TexCacheEntry *e, const Nv2aGpuTexture *tex)
         if (!e->texture) {
             hr = IDirect3DDevice9_CreateTexture(s_device, tex->width, tex->height, 1, 0,
                                                 D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &t2, NULL);
-            if (FAILED(hr))
+            if (d3d9_short("a texture", tex->width, tex->height, hr))
                 return 0;
             e->texture = (IDirect3DBaseTexture9 *)t2;
         } else {
@@ -1410,6 +1593,7 @@ static IDirect3DBaseTexture9 *d3d9_cube_from_targets(const Nv2aGpuTexture *tx,
             if (s_targets[k].color_va == tx->offset + f * stride && s_targets[k].render_target
                 && s_targets[k].width == tx->width && s_targets[k].height == tx->height
                 && s_frame_no - s_targets[k].drawn_frame <= CUBE_FACE_FRAMES) {
+                s_targets[k].seen_frame = s_frame_no;
                 face[f] = &s_targets[k];
                 any = 1;
             }
@@ -1429,9 +1613,10 @@ static IDirect3DBaseTexture9 *d3d9_cube_from_targets(const Nv2aGpuTexture *tx,
         if (c->tex)
             IDirect3DCubeTexture9_Release(c->tex);
         memset(c, 0, sizeof *c);
-        if (FAILED(IDirect3DDevice9_CreateCubeTexture(s_device, tx->width, 1, D3DUSAGE_RENDERTARGET,
-                                                      D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &c->tex,
-                                                      NULL))) {
+        if (d3d9_short("a drawn cube map", tx->width, tx->width,
+                       IDirect3DDevice9_CreateCubeTexture(s_device, tx->width, 1, D3DUSAGE_RENDERTARGET,
+                                                          D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &c->tex,
+                                                          NULL))) {
             c->tex = NULL;
             return NULL;
         }
@@ -2452,6 +2637,7 @@ static void d3d9_pool_make(void)
 {
     const uint32_t want = d3d9_pool_want();
     while (s_pool_n < want
+           && SUCCEEDED(d3d9_budget(POOL_CHUNK_BYTES))
            && SUCCEEDED(IDirect3DDevice9_CreateVertexBuffer(s_device, POOL_CHUNK_BYTES,
                                                             D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY, 0,
                                                             D3DPOOL_DEFAULT, &s_pool[s_pool_n].vb, NULL))) {
@@ -2464,6 +2650,36 @@ static void d3d9_pool_make(void)
     if (want)
         fprintf(stderr, "  [NV2A-D3D9] mesh pool: %u of %u MB\n", s_pool_n * (POOL_CHUNK_BYTES >> 20),
                 want * (POOL_CHUNK_BYTES >> 20));
+}
+
+/* Give the card back `bytes` of the pool, but keep the least of it. The next
+ * mesh starts the first chunk again. 0: nothing to give. */
+static int d3d9_pool_shrink(uint32_t bytes)
+{
+    const uint32_t had = s_pool_n;
+    uint32_t n = (bytes + POOL_CHUNK_BYTES - 1) / POOL_CHUNK_BYTES;
+    if (s_pool_state <= 0 || s_pool_n <= POOL_CHUNKS_LEAST)
+        return 0;
+    d3d9_forget_setup();
+    d3d9_set_stream(NULL, 0, 0);
+    for (; n && s_pool_n > POOL_CHUNKS_LEAST; n--) {
+        const uint32_t k = --s_pool_n;
+        IDirect3DVertexBuffer9_Release(s_pool[k].vb);
+        s_pool[k].vb = NULL;
+        s_pool[k].written = 0;
+        d3d9_pool_give_up(k);
+    }
+    s_pool_at = s_pool_n - 1;
+    s_pool_pos = POOL_CHUNK_BYTES;
+    d3d9_pool_give_up(0);
+    fprintf(stderr, "  [NV2A-D3D9] mesh pool: %u MB of %u given back to the card\n",
+            (had - s_pool_n) * (POOL_CHUNK_BYTES >> 20), had * (POOL_CHUNK_BYTES >> 20));
+    return 1;
+}
+
+static uint32_t d3d9_pool_bytes(void)
+{
+    return s_pool_n * POOL_CHUNK_BYTES;
 }
 
 /* Copy a mesh into the pool, at a multiple of its stride. 0: it does not fit
@@ -2526,8 +2742,9 @@ static int d3d9_vb_keep(D3D9VbEntry *e, const void *src, uint32_t bytes, uint32_
     if (!e->vb) {
         if (d3d9_pool_put(e, src, bytes, stride))
             return 1;
-        if (FAILED(IDirect3DDevice9_CreateVertexBuffer(s_device, bytes, D3DUSAGE_WRITEONLY, 0,
-                                                       D3DPOOL_MANAGED, &e->vb, NULL))) {
+        if (d3d9_short("a mesh of its own", bytes, 1,
+                       IDirect3DDevice9_CreateVertexBuffer(s_device, bytes, D3DUSAGE_WRITEONLY, 0,
+                                                           D3DPOOL_MANAGED, &e->vb, NULL))) {
             e->vb = NULL;
             return 0;
         }
@@ -2561,9 +2778,10 @@ static int ring_vb_put(const void *src, uint32_t bytes, uint32_t stride, uint32_
     if (bytes > RING_VB_BYTES)
         return 0;
     if (!s_ring_vb
-        && FAILED(IDirect3DDevice9_CreateVertexBuffer(s_device, RING_VB_BYTES,
-                                                      D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY, 0,
-                                                      D3DPOOL_DEFAULT, &s_ring_vb, NULL))) {
+        && d3d9_short("the vertex ring", RING_VB_BYTES, 1,
+                      IDirect3DDevice9_CreateVertexBuffer(s_device, RING_VB_BYTES,
+                                                          D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY, 0,
+                                                          D3DPOOL_DEFAULT, &s_ring_vb, NULL))) {
         s_ring_vb = NULL;
         return 0;
     }
@@ -2594,10 +2812,11 @@ static int ring_ib_put(const void *src, uint32_t count, int wide, uint32_t first
     if (bytes > RING_IB_BYTES)
         return 0;
     if (!*ib
-        && FAILED(IDirect3DDevice9_CreateIndexBuffer(s_device, RING_IB_BYTES,
-                                                     D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY,
-                                                     wide ? D3DFMT_INDEX32 : D3DFMT_INDEX16,
-                                                     d3d9_index_pool(), ib, NULL))) {
+        && d3d9_short("an index ring", RING_IB_BYTES, 1,
+                      IDirect3DDevice9_CreateIndexBuffer(s_device, RING_IB_BYTES,
+                                                         D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY,
+                                                         wide ? D3DFMT_INDEX32 : D3DFMT_INDEX16,
+                                                         d3d9_index_pool(), ib, NULL))) {
         *ib = NULL;
         return 0;
     }
@@ -2628,8 +2847,10 @@ static int d3d9_list_at(const Nv2aGpuDraw *d, uint32_t *start)
         DWORD flags = D3DLOCK_NOOVERWRITE;
         void *dst;
         if (!s_list_ib
-            && FAILED(IDirect3DDevice9_CreateIndexBuffer(s_device, LIST_IB_BYTES, D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY,
-                                                         D3DFMT_INDEX16, d3d9_index_pool(), &s_list_ib, NULL))) {
+            && d3d9_short("the index lists", LIST_IB_BYTES, 1,
+                          IDirect3DDevice9_CreateIndexBuffer(s_device, LIST_IB_BYTES,
+                                                             D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY, D3DFMT_INDEX16,
+                                                             d3d9_index_pool(), &s_list_ib, NULL))) {
             s_list_ib = NULL;
             return 0;
         }
@@ -3400,6 +3621,7 @@ static const D3D9TargetEntry *d3d9_bind_stage(const Nv2aGpuDraw *d, uint32_t i,
                 if (&s_targets[k] != t) {
                     tex = (IDirect3DBaseTexture9 *)s_targets[k].rt_texture;
                     src = &s_targets[k];
+                    s_targets[k].seen_frame = s_frame_no;
                 }
                 break;
             }
@@ -3675,6 +3897,7 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
         for (k = d->tex[0].cube ? s_num_targets : 0; k < s_num_targets; k++)
             if (s_targets[k].color_va == d->tex[0].offset && s_targets[k].rt_texture) {
                 src_rt = &s_targets[k];
+                s_targets[k].seen_frame = s_frame_no;
                 break;
             }
         if (tex0) {
@@ -3903,8 +4126,11 @@ constants_known:
                     s_ps_passes++;              /* the shader and its fog stand */
                 else if (ps1)
                     PROBE(PC_PS, d3d9_ps1x_pass(ps1, i, d));
-                PROBE(PC_DRAW, IDirect3DDevice9_DrawIndexedPrimitive(s_device, prim, (INT)base, 0,
-                                                                    d->vertex_count, istart, prims));
+                HRESULT hr;
+                PROBE(PC_DRAW, hr = IDirect3DDevice9_DrawIndexedPrimitive(s_device, prim, (INT)base, 0,
+                                                                         d->vertex_count, istart, prims));
+                if (FAILED(hr))
+                    d3d9_short("a draw", d->vertex_count, prims, hr);
             }
         }
         return;
@@ -3933,8 +4159,9 @@ constants_known:
         for (i = 0; i < (ps1 ? ps1->prog->prog.passes : 1u); i++) {
             if (ps1)
                 d3d9_ps1x_pass(ps1, i, d);
-            IDirect3DDevice9_DrawPrimitiveUP(s_device, D3DPT_TRIANGLELIST, n / 3, buf,
-                                             sizeof(Nv2aD3d9Vtx));
+            d3d9_short("a draw", n, n / 3,
+                       IDirect3DDevice9_DrawPrimitiveUP(s_device, D3DPT_TRIANGLELIST, n / 3, buf,
+                                                        sizeof(Nv2aD3d9Vtx)));
             s_bound.vb_ok = 0;                  /* it unbinds stream 0 */
         }
     }
@@ -4186,6 +4413,8 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
             if (s_targets[i].render_target)
                 d3d9_dump_target(&s_targets[i], s_frame_no);
 
+    if (t)
+        t->seen_frame = s_frame_no;
     d3d9_scene_end();
     d3d9_probe_wait();
     const int movie = s_device && nv2a_d3d9_overlay_update(s_device);
@@ -4248,7 +4477,7 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
                 "reused, %u packed (%llu KB), %u through the ring; ring %llu KB; combiners: %u "
                 "draws as ps_2_x (%u shaders made, %u refused), %u as ps_1_x (%u passes), %u on stage 0, "
                 "%u shaders made, %u refused; %u surfaces made since the start; "
-                "mesh pool %u MB, %u chunks begun, %u early\n",
+                "mesh pool %u MB, %u chunks begun, %u early; targets hold %u KB, %u MB free for the card\n",
                 s_flip_count, s_clear_count, s_partial_colour_masks,
                 s_draw_count, s_triangles, s_behind_eye, s_skipped_prims, s_skipped_lit,
                 s_skipped_no_interp, s_bad_attr, s_num_targets, s_vs_draws, s_vs_cpu_draws,
@@ -4256,7 +4485,8 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
                 (unsigned long long)(s_vb_upload_bytes >> 10), s_vb_ring_draws,
                 (unsigned long long)(s_ring_bytes >> 10), s_ps2_draws, s_ps2_made, s_ps2_refused,
                 s_ps_draws, s_ps_passes, s_ps_ffp_draws, s_ps_made, s_ps_refused, s_surfaces_made,
-                s_pool_n * (POOL_CHUNK_BYTES >> 20), s_pool_turns, s_pool_early);
+                s_pool_n * (POOL_CHUNK_BYTES >> 20), s_pool_turns, s_pool_early, d3d9_target_bytes() >> 10,
+                s_device ? IDirect3DDevice9_GetAvailableTextureMem(s_device) >> 20 : 0u);
         fprintf(stderr, "  [NV2A-D3D9]   states: unknown enums %u, approximated blend factors %u, "
                 "W-buffer draws %u, clamped-depth draws %u, culled whole %u, sent %u, "
                 "skipped %u; textures: %u textured draws, %u decodes (%llu KB), %u failures, "
