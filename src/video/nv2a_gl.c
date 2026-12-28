@@ -40,6 +40,7 @@
 #include "nv2a_gl.h"
 #include "frame_times.h"
 #include "platform/host_time.h"
+#include "platform/recomp_log.h"     /* recomp_log_on: who reads the timing */
 #include "nv2a_d3d9_verts.h"     /* the CPU vertex path (API independent) */
 #include "nv2a_combiner.h"       /* nv2a_rc_eval: stage 0 from the combiners */
 #include "nv2a_ffp_vsh.h"       /* the fixed-function unit as one of them */
@@ -942,7 +943,9 @@ static int target_create(GlTarget *t, uint32_t w, uint32_t h, uint32_t aax, uint
 /* Where the back end's time goes, by kind of call (the [NV2A-GL] cost
  * line every 10 s): QPC ticks and counts. A driver call that enters the
  * kernel (a context switch, a pbuffer bind, an upload, a read back) costs
- * far more on an old card's driver than a draw that stays in user mode. */
+ * far more on an old card's driver than a draw that stays in user mode.
+ * Without the graphics log nobody reads that line, so no clock is read
+ * either: decided at the first call, for the run. */
 enum { GLC_DRAW, GLC_MAKECURRENT, GLC_BIND, GLC_RELEASE, GLC_UPLOAD, GLC_READBACK, GLC_SWAP, GLC_FBO,
        GLC_CLEAR, GLC_CUBE, GLC_ALL_DRAW, GLC_ALL_FLIP, /* the last two hold the others inside them */
        GLC_COUNT };
@@ -956,12 +959,20 @@ static uint32_t s_ov_frames;            /* (defined with the overlay below) */
 
 static int s_glc_tick_clock = -1;
 static double s_glc_frequency;
+static int s_glc_off;
 
 static uint64_t glc_now(void)
 {
     LARGE_INTEGER t;
+    if (s_glc_off)
+        return 0;
     if (s_glc_tick_clock < 0) {
         const char *e = getenv("RECOMP_NV2A_GL_FAST_CLOCK");
+        if (!recomp_log_on(RECOMP_LOG_GRAPHICS)) {
+            s_glc_off = 1;
+            s_glc_frequency = 1.0;      /* the reports divide by it */
+            return 0;
+        }
         s_glc_tick_clock = !(e && *e == '0') && xbox_HostClockUsesTick();
         if (s_glc_tick_clock) {
             s_glc_frequency = 1000000000.0;
@@ -982,7 +993,7 @@ static uint64_t glc_now(void)
 static uint64_t glc_cpu(void)
 {
     FILETIME c, e, k, u;
-    if (!GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u))
+    if (s_glc_off || !GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u))
         return 0;
     return ((uint64_t)k.dwHighDateTime << 32 | k.dwLowDateTime)
          + ((uint64_t)u.dwHighDateTime << 32 | u.dwLowDateTime);
@@ -5069,7 +5080,7 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     if (!nv2a_gpu_surface_scissor(s, clip) && s->clip_w)
         return;                         /* the window clip leaves nothing */
     cube_make_pending();
-    s_part_on = !(s_draws & 15);
+    s_part_on = !(s_draws & 15) && !s_glc_off;
     if (s_part_on)
         s_part_t = glc_now();
     if ((t = target_get(s)) == NULL)
@@ -5740,7 +5751,7 @@ int nv2a_gl_read_surface(uint32_t color_va, uint32_t x, uint32_t y, uint32_t w, 
         s_glc_ticks[GLC_READBACK] += elapsed;
         s_glc_cpu[GLC_READBACK] += glc_cpu() - glc_c0_;
         s_glc_n[GLC_READBACK]++;
-        if ((double)elapsed >= s_glc_frequency * 0.1)
+        if (!s_glc_off && (double)elapsed >= s_glc_frequency * 0.1)
             fprintf(stderr, "  [NV2A-GL] slow readback %ux%u from %08X: %.1f ms at flip %u\n",
                     w, h, color_va, (double)elapsed * 1000.0 / s_glc_frequency, s_frame_no);
     }

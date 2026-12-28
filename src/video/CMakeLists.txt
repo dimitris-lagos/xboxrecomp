@@ -11,6 +11,10 @@ target_include_directories(xbox_video PUBLIC
 # xbox_input: the windows record keys in its key table (keyboard.c).
 # xbox_nv2a: the window scans out the PVIDEO overlay (nv2a_mmio_hook.c).
 target_link_libraries(xbox_video PUBLIC xbox_input xbox_nv2a)
+if(XBOXRECOMP_XP_TARGET)
+    # No frame rate and draws in the title bar (fb_present.c).
+    target_compile_definitions(xbox_video PRIVATE XBOXRECOMP_XP_TARGET=1)
+endif()
 if(TARGET xbox_d3d8)
     target_link_libraries(xbox_video PUBLIC xbox_d3d8)
 endif()

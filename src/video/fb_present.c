@@ -29,6 +29,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 /* Which keys are down, for the pad stand-in in src/input: this window
  * records them in the shared key table (src/input/keyboard.c).
  *
@@ -49,6 +50,7 @@
 #include "pvideo_scanout.h"
 #include "../nv2a/nv2a_mmio_hook.h"
 #include "../platform/host_thread_name.h"
+#include "../platform/recomp_log.h"    /* recomp_log_on: who reads the frame statistics */
 
 /* The contiguous window's size (kernel.h): 64 MB, 128 MB with a devkit's RAM. */
 extern uint32_t g_xbox_contig_size;
@@ -271,12 +273,25 @@ void xbox_FramebufferWindowPresentPixels(const uint32_t *argb, uint32_t width,
     InterlockedExchange(&s_present_idx, next);
 }
 
-/* Title bar, the way ps3recomp's window shows it. Written by the flip,
- * read once a second by the window thread; a torn read shows one stale
- * number for a second, which nobody can tell apart from a real one. */
+/* Title bar: the title's name, and with the graphics log on the frame rate
+ * and the draws of a frame after it, the way ps3recomp's window shows them.
+ * With the log off nothing is counted, and a build for Windows XP
+ * (XBOXRECOMP_XP_TARGET) never does: its one processor has better things to
+ * do. Written by the flip, read once a second by the window thread; a torn
+ * read shows one stale number for a second, which nobody can tell apart from
+ * a real one. */
 static wchar_t       s_title[48] = L"Xbox Recomp";
 static volatile LONG s_flips;
 static volatile LONG s_frame_draws;
+
+static int fb_stats_on(void)
+{
+#ifdef XBOXRECOMP_XP_TARGET
+    return 0;
+#else
+    return recomp_log_on(RECOMP_LOG_GRAPHICS);
+#endif
+}
 
 void xbox_FramebufferWindowSetTitle(const uint16_t *name, int max_chars)
 {
@@ -289,8 +304,42 @@ void xbox_FramebufferWindowSetTitle(const uint16_t *name, int max_chars)
 
 void xbox_FramebufferWindowFrameStats(uint32_t draws)
 {
+    if (!fb_stats_on())
+        return;
     InterlockedIncrement(&s_flips);
     InterlockedExchange(&s_frame_draws, (LONG)draws);
+}
+
+/* Window thread, every turn of its loop. The name alone is set only when it
+ * is another one: each SetWindowText makes Windows draw the caption. */
+static void fb_update_title(HWND hwnd)
+{
+    static wchar_t shown[48];
+    static DWORD t0;
+    static LONG f0;
+    wchar_t tb[128];
+
+    if (fb_stats_on()) {
+        DWORD now = GetTickCount();
+        LONG f = s_flips;
+        if (now - t0 < 1000)
+            return;
+        _snwprintf(tb, 127, L"%ls | FPS: %.1f | draws: %ld", s_title,
+                   t0 ? (f - f0) * 1000.0 / (now - t0) : 0.0, (long)s_frame_draws);
+        tb[127] = 0;
+        SetWindowTextW(hwnd, tb);
+        t0 = now;
+        f0 = f;
+        shown[0] = 0;
+        return;
+    }
+    if (!wcscmp(shown, s_title))
+        return;
+    /* A copy first: the loader may be writing the name. */
+    memcpy(tb, s_title, sizeof s_title);
+    tb[47] = 0;
+    SetWindowTextW(hwnd, tb);
+    memcpy(shown, tb, sizeof shown);
 }
 
 /* Alt+Enter / F11: borderless fullscreen on the window's monitor, and back.
@@ -719,21 +768,7 @@ static DWORD WINAPI fb_thread(LPVOID unused)
                 xbox_FramebufferDumpBmp(dump);
             }
         }
-        {
-            static DWORD t0;
-            static LONG f0;
-            DWORD now = GetTickCount();
-            if (now - t0 >= 1000) {
-                LONG f = s_flips;
-                wchar_t tb[128];
-                _snwprintf(tb, 127, L"%ls | FPS: %.1f | draws: %ld", s_title,
-                           t0 ? (f - f0) * 1000.0 / (now - t0) : 0.0,
-                           (long)s_frame_draws);
-                tb[127] = 0;
-                SetWindowTextW(hwnd, tb);
-                t0 = now; f0 = f;
-            }
-        }
+        fb_update_title(hwnd);
         if (!paced)
             Sleep(16);                  /* D3D11's Present waited for vsync */
     }
