@@ -42,6 +42,7 @@ static int d3d9_ps2x_on(void);
 static Nv2aResScale s_res = { 1.0f, 1.0f, 2048 };
 
 #define MAX_TARGETS 32
+#define NO_DEPTH_YET 0xFFFFFFFFu        /* zeta_format before the first depth surface */
 
 typedef struct {
     uint32_t color_va;
@@ -49,14 +50,14 @@ typedef struct {
     uint32_t height;
     uint32_t tw, th;                    /* the texture: width, height at the internal resolution */
     uint32_t aax, aay;                  /* the title's anti-aliasing that allows for */
-    uint32_t zeta_va;
-    uint32_t zeta_format;
+    uint32_t zeta_format;               /* of depth_stencil */
     uint64_t last_used;                 /* moves with every draw and clear into it */
     uint32_t drawn_frame;               /* s_frame_no of the last one */
     IDirect3DSurface9 *render_target;   /* level 0 of rt_texture */
     IDirect3DTexture9 *rt_texture;      /* the target as a texture: draws that
                                          * sample this surface read it here */
-    IDirect3DSurface9 *depth_stencil;
+    IDirect3DSurface9 *depth_stencil;   /* kept while the title draws without depth */
+    IDirect3DSurface9 *depth;           /* depth_stencil, or NULL when the surface in use has none */
 } D3D9TargetEntry;
 
 static IDirect3D9 *s_d3d = NULL;
@@ -96,7 +97,9 @@ static void target_release(D3D9TargetEntry *e)
     if (e->depth_stencil) {
         IDirect3DSurface9_Release(e->depth_stencil);
         e->depth_stencil = NULL;
+        e->depth = NULL;
     }
+    e->zeta_format = NO_DEPTH_YET;
 }
 
 /* The colour surface as level 0 of a render-target texture, so a later draw
@@ -139,6 +142,7 @@ static uint32_t s_partial_colour_masks = 0;
 
 /* ... */
 
+static uint32_t s_surfaces_made;            /* targets and depth surfaces, since the start */
 static uint32_t s_draw_count = 0;
 static uint32_t s_triangles = 0;
 static uint32_t s_behind_eye = 0;
@@ -304,12 +308,157 @@ static HWND nv2a_d3d9_create_hidden_window(void)
                            WS_POPUP, 0, 0, 64, 64, NULL, NULL, hinst, NULL);
 }
 
+/* ---- What the device holds: only what changes goes to it -----------------
+ * About 5 ms of an 86 ms race frame on an Athlon XP with a GeForce4 Ti.
+ * RECOMP_NV2A_D3D9_RESEND=1: every call goes through (comparison). */
+#define BOUND_STAGES 8
+static struct {
+    IDirect3DBaseTexture9 *tex[BOUND_STAGES];
+    DWORD samp[BOUND_STAGES][16], tss[BOUND_STAGES][40];
+    uint8_t tex_ok[BOUND_STAGES], samp_ok[BOUND_STAGES][16], tss_ok[BOUND_STAGES][40];
+    IDirect3DSurface9 *rt, *ds;
+    IDirect3DVertexShader9 *vs;
+    IDirect3DPixelShader9 *ps;
+    IDirect3DVertexDeclaration9 *decl;
+    IDirect3DVertexBuffer9 *vb;
+    IDirect3DIndexBuffer9 *ib;
+    DWORD fvf;
+    UINT vb_offset, vb_stride;
+    RECT scissor;
+    uint8_t target_ok, vs_ok, ps_ok, decl_ok, fvf_ok, vb_ok, ib_ok, scissor_ok;
+} s_bound;
+static int s_resend = -1;
+
+static void nv2a_d3d9_set_render_state(D3DRENDERSTATETYPE type, DWORD value);
+
+static void d3d9_forget_bound(void)
+{
+    memset(&s_bound, 0, sizeof s_bound);
+}
+
+static int d3d9_same(int same)
+{
+    if (s_resend < 0) {
+        const char *e = getenv("RECOMP_NV2A_D3D9_RESEND");
+        s_resend = e && e[0] == '1';
+    }
+    return same && !s_resend;
+}
+
+static void d3d9_set_target(IDirect3DSurface9 *rt, IDirect3DSurface9 *ds)
+{
+    if (d3d9_same(s_bound.target_ok && s_bound.rt == rt && s_bound.ds == ds))
+        return;
+    s_bound.scissor_ok = 0;                 /* a new target takes its own size as the scissor */
+    s_bound.target_ok = SUCCEEDED(IDirect3DDevice9_SetRenderTarget(s_device, 0, rt))
+                      & SUCCEEDED(IDirect3DDevice9_SetDepthStencilSurface(s_device, ds));
+    s_bound.rt = rt;
+    s_bound.ds = ds;
+}
+
+/* NULL: the whole target. */
+static void d3d9_set_scissor(const RECT *rc)
+{
+    if (rc && !d3d9_same(s_bound.scissor_ok && !memcmp(rc, &s_bound.scissor, sizeof *rc))) {
+        s_bound.scissor_ok = SUCCEEDED(IDirect3DDevice9_SetScissorRect(s_device, rc));
+        s_bound.scissor = *rc;
+    }
+    nv2a_d3d9_set_render_state(D3DRS_SCISSORTESTENABLE, rc != NULL);
+}
+
+static void d3d9_set_texture(DWORD i, IDirect3DBaseTexture9 *tex)
+{
+    if (i < BOUND_STAGES && d3d9_same(s_bound.tex_ok[i] && s_bound.tex[i] == tex))
+        return;
+    if (SUCCEEDED(IDirect3DDevice9_SetTexture(s_device, i, tex)) && i < BOUND_STAGES) {
+        s_bound.tex[i] = tex;
+        s_bound.tex_ok[i] = 1;
+    }
+}
+
+static void d3d9_set_sampler(DWORD i, D3DSAMPLERSTATETYPE type, DWORD value)
+{
+    const int kept = i < BOUND_STAGES && (unsigned)type < 16;
+    if (kept && d3d9_same(s_bound.samp_ok[i][type] && s_bound.samp[i][type] == value))
+        return;
+    IDirect3DDevice9_SetSamplerState(s_device, i, type, value);
+    if (kept) {
+        s_bound.samp[i][type] = value;
+        s_bound.samp_ok[i][type] = 1;
+    }
+}
+
+static void d3d9_set_stage(DWORD i, D3DTEXTURESTAGESTATETYPE type, DWORD value)
+{
+    const int kept = i < BOUND_STAGES && (unsigned)type < 40;
+    if (kept && d3d9_same(s_bound.tss_ok[i][type] && s_bound.tss[i][type] == value))
+        return;
+    IDirect3DDevice9_SetTextureStageState(s_device, i, type, value);
+    if (kept) {
+        s_bound.tss[i][type] = value;
+        s_bound.tss_ok[i][type] = 1;
+    }
+}
+
+static void d3d9_set_vs(IDirect3DVertexShader9 *vs)
+{
+    if (d3d9_same(s_bound.vs_ok && s_bound.vs == vs))
+        return;
+    s_bound.vs_ok = SUCCEEDED(IDirect3DDevice9_SetVertexShader(s_device, vs));
+    s_bound.vs = vs;
+}
+
+static void d3d9_set_ps(IDirect3DPixelShader9 *ps)
+{
+    if (d3d9_same(s_bound.ps_ok && s_bound.ps == ps))
+        return;
+    s_bound.ps_ok = SUCCEEDED(IDirect3DDevice9_SetPixelShader(s_device, ps));
+    s_bound.ps = ps;
+}
+
+/* A declaration and a vertex format replace each other. */
+static void d3d9_set_decl(IDirect3DVertexDeclaration9 *decl)
+{
+    if (d3d9_same(s_bound.decl_ok && s_bound.decl == decl))
+        return;
+    s_bound.decl_ok = SUCCEEDED(IDirect3DDevice9_SetVertexDeclaration(s_device, decl));
+    s_bound.decl = decl;
+    s_bound.fvf_ok = 0;
+}
+
+static void d3d9_set_fvf(DWORD fvf)
+{
+    if (d3d9_same(s_bound.fvf_ok && s_bound.fvf == fvf))
+        return;
+    s_bound.fvf_ok = SUCCEEDED(IDirect3DDevice9_SetFVF(s_device, fvf));
+    s_bound.fvf = fvf;
+    s_bound.decl_ok = 0;
+}
+
+static void d3d9_set_stream(IDirect3DVertexBuffer9 *vb, UINT offset, UINT stride)
+{
+    if (d3d9_same(s_bound.vb_ok && s_bound.vb == vb && s_bound.vb_offset == offset && s_bound.vb_stride == stride))
+        return;
+    s_bound.vb_ok = SUCCEEDED(IDirect3DDevice9_SetStreamSource(s_device, 0, vb, offset, stride));
+    s_bound.vb = vb;
+    s_bound.vb_offset = offset;
+    s_bound.vb_stride = stride;
+}
+
+static void d3d9_set_indices(IDirect3DIndexBuffer9 *ib)
+{
+    if (d3d9_same(s_bound.ib_ok && s_bound.ib == ib))
+        return;
+    s_bound.ib_ok = SUCCEEDED(IDirect3DDevice9_SetIndices(s_device, ib));
+    s_bound.ib = ib;
+}
+
 /* RECOMP_NV2A_D3D9_PROBE=1: where a frame's time goes. From the first frame of
  * 100000 indices on, every 40 flips another part is left out (the pixels, all
- * but one triangle a draw, the draws, new vertex constants), and the time
+ * but one triangle a draw, the draws, new vertex constants) or all states are sent for every draw, and the time
  * inside the calls is printed for each; `card` waits at the end of a frame for
  * the card to finish it. A diagnostic: the picture is wrong while it runs. */
-enum { PM_WHOLE, PM_WAIT, PM_NO_PIXELS, PM_ONE_TRIANGLE, PM_NO_DRAWS, PM_CONST_KEPT, PM_N };
+enum { PM_WHOLE, PM_WAIT, PM_NO_PIXELS, PM_ONE_TRIANGLE, PM_NO_DRAWS, PM_CONST_KEPT, PM_RESEND, PM_N };
 enum { PC_CARD, PC_DRAW, PC_VB, PC_IB, PC_PRESENT, PC_CLEAR, PC_COPY, PC_CONST, PC_TARGET, PC_SCENE, PC_PS, PC_N };
 static int s_probe = -1, s_probe_mode = -1;
 static IDirect3DQuery9 *s_probe_query;
@@ -320,7 +469,7 @@ static int d3d9_probe_on(void)
 {
     if (s_probe < 0) {
         const char *e = getenv("RECOMP_NV2A_D3D9_PROBE");
-        s_probe = e && e[0] == '1';
+        s_probe = e ? atoi(e) : 0;
     }
     return s_probe;
 }
@@ -340,12 +489,12 @@ static int d3d9_probe_on(void)
 static void d3d9_probe_flip(void)
 {
     static const char *const mode[PM_N] = { "whole", "whole, waited for", "no pixels", "one triangle a draw",
-                                            "no draws", "old constants" };
+                                            "no draws", "old constants", "all sent again" };
     static LARGE_INTEGER from, freq;
     static uint32_t flips;
     LARGE_INTEGER now;
     double k;
-    if (!d3d9_probe_on())
+    if (d3d9_probe_on() != 1)
         return;
     if (s_probe_mode < 0) {
         const int heavy = s_probe_idx > 100000;
@@ -371,13 +520,14 @@ static void d3d9_probe_flip(void)
     memset(s_probe_c, 0, sizeof s_probe_c);
     s_probe_verts = s_probe_idx = 0;
     s_probe_mode = (s_probe_mode + 1) % PM_N;
+    s_resend = s_probe_mode == PM_RESEND;
     from = now;
 }
 
 /* The card's own time still left when all calls of the frame are made. */
 static void d3d9_probe_wait(void)
 {
-    if (!d3d9_probe_on() || s_probe_mode < PM_WAIT)
+    if (d3d9_probe_on() != 1 || s_probe_mode < PM_WAIT)
         return;
     if (!s_probe_query && FAILED(IDirect3DDevice9_CreateQuery(s_device, D3DQUERYTYPE_EVENT, &s_probe_query)))
         return;
@@ -410,6 +560,11 @@ static int d3d9_reset(uint32_t w, uint32_t h)
 
     if (s_device) {
         IDirect3DDevice9_SetDepthStencilSurface(s_device, NULL);
+        d3d9_forget_bound();
+    }
+    if (s_probe_query) {                    /* no Reset while a query lives */
+        IDirect3DQuery9_Release(s_probe_query);
+        s_probe_query = NULL;
     }
     uint32_t i;
     for (i = 0; i < s_num_targets; i++) {
@@ -423,6 +578,7 @@ static int d3d9_reset(uint32_t w, uint32_t h)
 
     memset(s_cached_state, 0xFF, sizeof(s_cached_state));
     memset(s_cached_valid, 0, sizeof(s_cached_valid));
+    d3d9_forget_bound();
 
     D3DPRESENT_PARAMETERS pp;
     memset(&pp, 0, sizeof(pp));
@@ -531,6 +687,7 @@ int nv2a_d3d9_init(void *hwnd)
     /* A new device starts from D3D9's defaults, not from what the cache
      * remembers of an earlier one. */
     memset(s_cached_valid, 0, sizeof(s_cached_valid));
+    d3d9_forget_bound();
     memset(s_texcache, 0, sizeof(s_texcache));
     s_texcache_entries = 0;
     const char *e = getenv("RECOMP_NV2A_D3D9_TEXCACHE");
@@ -601,6 +758,37 @@ void nv2a_d3d9_set_window(void *hwnd)
     s_window_req = (HWND)hwnd;
 }
 
+/* The depth surface that goes with target `e` for guest surface `s`. A title
+ * draws into one colour surface now with depth and now without; the colour
+ * texture stays, and the depth surface is made again only for another format.
+ * Making surfaces is dear: on a GeForce4 under Windows XP two targets made
+ * again in each frame took half of the frame. */
+static void target_depth(D3D9TargetEntry *e, const Nv2aGpuSurface *s)
+{
+    if (s->zeta_va != 0 && e->zeta_format != s->zeta_format) {
+        D3DFORMAT zfmt = (s->zeta_format == 1) ? D3DFMT_D16 : D3DFMT_D24S8;
+        HRESULT hr;
+        if (e->depth_stencil) {
+            d3d9_set_target(e->render_target, NULL);
+            IDirect3DSurface9_Release(e->depth_stencil);
+            e->depth_stencil = NULL;
+        }
+        hr = IDirect3DDevice9_CreateDepthStencilSurface(s_device, e->tw, e->th, zfmt, D3DMULTISAMPLE_NONE,
+                                                        0, TRUE, &e->depth_stencil, NULL);
+        s_surfaces_made++;
+        if (FAILED(hr)) {
+            e->depth_stencil = NULL;
+            if (!s_depth_warned) {
+                s_depth_warned = 1;
+                fprintf(stderr, "  [NV2A-D3D9] depth surface %ux%u failed (0x%08X): drawing without depth\n",
+                        e->tw, e->th, (unsigned int)hr);
+            }
+        }
+        e->zeta_format = s->zeta_format;
+    }
+    e->depth = s->zeta_va != 0 ? e->depth_stencil : NULL;
+}
+
 static D3D9TargetEntry *nv2a_d3d9_get_or_create_target(const Nv2aGpuSurface *s)
 {
     uint32_t i;
@@ -625,8 +813,7 @@ static D3D9TargetEntry *nv2a_d3d9_get_or_create_target(const Nv2aGpuSurface *s)
             if (aay > s_targets[i].aay) aay = s_targets[i].aay;
             if (s_targets[i].width < s->width || s_targets[i].height < s->height ||
                 nv2a_res_len(&s_res, s_targets[i].width, s_res.x, aax) > s_targets[i].tw ||
-                nv2a_res_len(&s_res, s_targets[i].height, s_res.y, aay) > s_targets[i].th ||
-                s_targets[i].zeta_va != s->zeta_va || s_targets[i].zeta_format != s->zeta_format) {
+                nv2a_res_len(&s_res, s_targets[i].height, s_res.y, aay) > s_targets[i].th) {
                 /* Recreated larger: old pixels are lost (acceptable in part 1). */
                 target_release(&s_targets[i]);
                 
@@ -638,29 +825,11 @@ static D3D9TargetEntry *nv2a_d3d9_get_or_create_target(const Nv2aGpuSurface *s)
                 HRESULT hr = target_create_color(s_device, &s_targets[i], w, h, aax, aay);
                 if (FAILED(hr)) return NULL;
 
-                if (s->zeta_va != 0) {
-                    D3DFORMAT zfmt = (s->zeta_format == 1) ? D3DFMT_D16 : D3DFMT_D24S8;
-                    HRESULT zhr = IDirect3DDevice9_CreateDepthStencilSurface(s_device, s_targets[i].tw,
-                                                                 s_targets[i].th,
-                                                                 zfmt,
-                                                                 D3DMULTISAMPLE_NONE, 0,
-                                                                 TRUE,
-                                                                 &s_targets[i].depth_stencil, NULL);
-                    if (FAILED(zhr)) {
-                        s_targets[i].depth_stencil = NULL;
-                        if (!s_depth_warned) {
-                            s_depth_warned = 1;
-                            fprintf(stderr, "  [NV2A-D3D9] depth surface %ux%u failed (0x%08X): drawing without depth\n",
-                                    w, h, (unsigned int)zhr);
-                        }
-                    }
-                }
-
+                s_surfaces_made++;
                 s_targets[i].width = w;
                 s_targets[i].height = h;
-                s_targets[i].zeta_va = s->zeta_va;
-                s_targets[i].zeta_format = s->zeta_format;
             }
+            target_depth(&s_targets[i], s);
             s_access_counter++;
             s_targets[i].last_used = s_access_counter;
             s_targets[i].drawn_frame = s_frame_no;
@@ -687,30 +856,13 @@ static D3D9TargetEntry *nv2a_d3d9_get_or_create_target(const Nv2aGpuSurface *s)
     HRESULT hr = target_create_color(s_device, &s_targets[i], w, h, aax, aay);
     if (FAILED(hr)) return NULL;
 
+    s_surfaces_made++;
     s_targets[i].depth_stencil = NULL;
-    if (s->zeta_va != 0) {
-        D3DFORMAT zfmt = (s->zeta_format == 1) ? D3DFMT_D16 : D3DFMT_D24S8;
-        HRESULT zhr = IDirect3DDevice9_CreateDepthStencilSurface(s_device, s_targets[i].tw,
-                                                                 s_targets[i].th,
-                                                                 zfmt,
-                                                                 D3DMULTISAMPLE_NONE, 0,
-                                                                 TRUE,
-                                                                 &s_targets[i].depth_stencil, NULL);
-        if (FAILED(zhr)) {
-            s_targets[i].depth_stencil = NULL;
-            if (!s_depth_warned) {
-                s_depth_warned = 1;
-                fprintf(stderr, "  [NV2A-D3D9] depth surface %ux%u failed (0x%08X): drawing without depth\n",
-                        w, h, (unsigned int)zhr);
-            }
-        }
-    }
-
+    s_targets[i].zeta_format = NO_DEPTH_YET;
     s_targets[i].color_va = s->color_va;
     s_targets[i].width = w;
     s_targets[i].height = h;
-    s_targets[i].zeta_va = s->zeta_va;
-    s_targets[i].zeta_format = s->zeta_format;
+    target_depth(&s_targets[i], s);
     s_access_counter++;
     s_targets[i].last_used = s_access_counter;
     s_targets[i].drawn_frame = s_frame_no;
@@ -1177,18 +1329,18 @@ static void nv2a_d3d9_clear_internal(const Nv2aGpuSurface *s, const Nv2aRenderSt
     D3D9TargetEntry *t = nv2a_d3d9_get_or_create_target(s);
     if (!t || !t->render_target) return;
 
-    IDirect3DDevice9_SetRenderTarget(s_device, 0, t->render_target);
-    IDirect3DDevice9_SetDepthStencilSurface(s_device, t->depth_stencil);
+    d3d9_set_target(t->render_target, t->depth);
+    d3d9_set_scissor(NULL);
 
     DWORD flags = 0;
     /* D3DCLEAR_STENCIL is invalid on a depth format without stencil (D16) */
     if ((c->flags & 0xF0) != 0) {
         flags |= D3DCLEAR_TARGET;
     }
-    if ((c->flags & 0x1) != 0 && t->depth_stencil != NULL) {
+    if ((c->flags & 0x1) != 0 && t->depth != NULL) {
         flags |= D3DCLEAR_ZBUFFER;
     }
-    if ((c->flags & 0x2) != 0 && t->depth_stencil != NULL && t->zeta_format == 2) {
+    if ((c->flags & 0x2) != 0 && t->depth != NULL && t->zeta_format == 2) {
         flags |= D3DCLEAR_STENCIL;
     }
 
@@ -1565,12 +1717,12 @@ static void d3d9_stage0_ops(const Nv2aGpuDraw *d, const Nv2aCombiner *rc, int te
 #undef D3D9_OPS
         nv2a_d3d9_set_render_state(D3DRS_TEXTUREFACTOR, tfactor);
     }
-    IDirect3DDevice9_SetTextureStageState(s_device, 0, D3DTSS_COLOROP, cop);
-    IDirect3DDevice9_SetTextureStageState(s_device, 0, D3DTSS_COLORARG1, carg1);
-    IDirect3DDevice9_SetTextureStageState(s_device, 0, D3DTSS_COLORARG2, carg2);
-    IDirect3DDevice9_SetTextureStageState(s_device, 0, D3DTSS_ALPHAOP, aop);
-    IDirect3DDevice9_SetTextureStageState(s_device, 0, D3DTSS_ALPHAARG1, aarg1);
-    IDirect3DDevice9_SetTextureStageState(s_device, 0, D3DTSS_ALPHAARG2, aarg2);
+    d3d9_set_stage(0, D3DTSS_COLOROP, cop);
+    d3d9_set_stage(0, D3DTSS_COLORARG1, carg1);
+    d3d9_set_stage(0, D3DTSS_COLORARG2, carg2);
+    d3d9_set_stage(0, D3DTSS_ALPHAOP, aop);
+    d3d9_set_stage(0, D3DTSS_ALPHAARG1, aarg1);
+    d3d9_set_stage(0, D3DTSS_ALPHAARG2, aarg2);
 }
 
 /* NV2A texture address modes (1 wrap, 2 mirror, 3 clamp, 4 border) to D3D9's;
@@ -2007,8 +2159,8 @@ static D3DPOOL d3d9_index_pool(void)
 static void d3d9_rings_release(void)
 {
     if (s_device) {                             /* they stay bound from draw to draw */
-        IDirect3DDevice9_SetStreamSource(s_device, 0, NULL, 0, 0);
-        IDirect3DDevice9_SetIndices(s_device, NULL);
+        d3d9_set_stream(NULL, 0, 0);
+        d3d9_set_indices(NULL);
     }
     s_vs_sent = 0;
     if (s_ring_vb) { IDirect3DVertexBuffer9_Release(s_ring_vb); s_ring_vb = NULL; }
@@ -2458,7 +2610,7 @@ static int d3d9_ps2x_begin(const Nv2aGpuDraw *d, const Nv2aCombiner *rc, const D
     }
     nv2a_rcfp_locals(rc, (const float (*)[2])scale, key.has_v1,
                      d->regs ? d->regs[0x02A8 / 4] : 0u, p0, p1, loc);
-    IDirect3DDevice9_SetPixelShader(s_device, e->ps);
+    d3d9_set_ps(e->ps);
     IDirect3DDevice9_SetPixelShaderConstantF(s_device, 0, &loc[0][0], NV2A_RCFP_LOCALS);
     s_ps2_draws++;
     return 1;
@@ -2678,7 +2830,7 @@ static void d3d9_project(uint32_t i, int on)
 {
     if (s_projected[i] == on)
         return;
-    IDirect3DDevice9_SetTextureStageState(s_device, i, D3DTSS_TEXTURETRANSFORMFLAGS,
+    d3d9_set_stage(i, D3DTSS_TEXTURETRANSFORMFLAGS,
                                           on ? D3DTTFF_COUNT4 | D3DTTFF_PROJECTED : D3DTTFF_DISABLE);
     s_projected[i] = on;
 }
@@ -2703,7 +2855,7 @@ static const D3D9Ps1State *d3d9_ps1x_begin(const Nv2aGpuDraw *d, const D3D9Targe
             continue;
         src = d3d9_bind_stage(d, i, t, &kind);
         if (kind == NV2A_RCFP_NONE)     /* reads 0; a stage without a texture would read 1 */
-            IDirect3DDevice9_SetTexture(s_device, i, d3d9_flat_texture(&s_zero_tex, 0u));
+            d3d9_set_texture(i, d3d9_flat_texture(&s_zero_tex, 0u));
         d3d9_project(i, vs && kind != NV2A_RCFP_NONE && kind != NV2A_RCFP_CUBE);
         if (!tx->normalized && tx->width && tx->height) {
             scale[i][0] = 1.0f / (float)(src ? src->width : tx->width);
@@ -2725,7 +2877,7 @@ static void d3d9_ps1x_pass(const D3D9Ps1State *e, uint32_t k, const Nv2aGpuDraw 
     int fog = p->fogged && (e->flags & NV2A_PS11_FOG);
     uint32_t i;
 
-    IDirect3DDevice9_SetPixelShader(s_device, e->prog->ps[k]);
+    d3d9_set_ps(e->prog->ps[k]);
     if (p->nconst)
         IDirect3DDevice9_SetPixelShaderConstantF(s_device, 0, &e->c[k][0][0], p->nconst);
     nv2a_d3d9_set_render_state(D3DRS_FOGENABLE, fog ? TRUE : FALSE);
@@ -2812,7 +2964,7 @@ static const D3D9TargetEntry *d3d9_bind_stage(const Nv2aGpuDraw *d, uint32_t i,
         if (k == s_num_targets)
             tex = nv2a_d3d9_texcache_get(tx);
     }
-    IDirect3DDevice9_SetTexture(s_device, i, (IDirect3DBaseTexture9 *)tex);
+    d3d9_set_texture(i, (IDirect3DBaseTexture9 *)tex);
     *kind = NV2A_RCFP_NONE;
     if (!tex)
         return NULL;
@@ -2827,27 +2979,27 @@ static const D3D9TargetEntry *d3d9_bind_stage(const Nv2aGpuDraw *d, uint32_t i,
     else if (tx->depth > 1) s_texcache_volume_as_2d++;
     mag = (tx->filter >> 24) & 0xF;
     min = (tx->filter >> 16) & 0xFF;
-    IDirect3DDevice9_SetTextureStageState(s_device, i, D3DTSS_TEXCOORDINDEX, i);
+    d3d9_set_stage(i, D3DTSS_TEXCOORDINDEX, i);
     if (tex == (IDirect3DBaseTexture9 *)s_lit_tex) {
         /* lit outside the shadow map too: its border is a depth, no colour */
-        IDirect3DDevice9_SetSamplerState(s_device, i, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-        IDirect3DDevice9_SetSamplerState(s_device, i, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-        IDirect3DDevice9_SetSamplerState(s_device, i, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
-        IDirect3DDevice9_SetSamplerState(s_device, i, D3DSAMP_MINFILTER, D3DTEXF_POINT);
-        IDirect3DDevice9_SetSamplerState(s_device, i, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+        d3d9_set_sampler(i, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+        d3d9_set_sampler(i, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+        d3d9_set_sampler(i, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+        d3d9_set_sampler(i, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+        d3d9_set_sampler(i, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
         return NULL;
     }
-    IDirect3DDevice9_SetSamplerState(s_device, i, D3DSAMP_ADDRESSU, d3d9_address(tx->addr_u));
-    IDirect3DDevice9_SetSamplerState(s_device, i, D3DSAMP_ADDRESSV, d3d9_address(tx->addr_v));
-    IDirect3DDevice9_SetSamplerState(s_device, i, D3DSAMP_ADDRESSW, d3d9_address(tx->addr_p));
+    d3d9_set_sampler(i, D3DSAMP_ADDRESSU, d3d9_address(tx->addr_u));
+    d3d9_set_sampler(i, D3DSAMP_ADDRESSV, d3d9_address(tx->addr_v));
+    d3d9_set_sampler(i, D3DSAMP_ADDRESSW, d3d9_address(tx->addr_p));
     if (tx->addr_u == 4 || tx->addr_v == 4 || tx->addr_p == 4)
-        IDirect3DDevice9_SetSamplerState(s_device, i, D3DSAMP_BORDERCOLOR, tx->border_color);
-    IDirect3DDevice9_SetSamplerState(s_device, i, D3DSAMP_MAGFILTER,
+        d3d9_set_sampler(i, D3DSAMP_BORDERCOLOR, tx->border_color);
+    d3d9_set_sampler(i, D3DSAMP_MAGFILTER,
                                      (mag == 2 || mag == 4) ? D3DTEXF_LINEAR : D3DTEXF_POINT);
-    IDirect3DDevice9_SetSamplerState(s_device, i, D3DSAMP_MINFILTER,
+    d3d9_set_sampler(i, D3DSAMP_MINFILTER,
                                      (min == 2 || min == 4 || min == 6) ? D3DTEXF_LINEAR
                                                                         : D3DTEXF_POINT);
-    IDirect3DDevice9_SetSamplerState(s_device, i, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+    d3d9_set_sampler(i, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
     return src;
 }
 
@@ -2889,7 +3041,7 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     float ps1_scale[4][4] = { { 1, 1, 1, 1 }, { 1, 1, 1, 1 }, { 1, 1, 1, 1 }, { 1, 1, 1, 1 } };
     float fog_mad[4] = { 0.0f, 1.0f, 0.0f, 0.0f };     /* oFog * x + y */
     memset(&st, 0, sizeof st);
-    s_draw_wnear = d3d9_wdepth_near(d->state, t->depth_stencil != NULL, zmax);
+    s_draw_wnear = d3d9_wdepth_near(d->state, t->depth != NULL, zmax);
     if (d->xf.mode == NV2A_GPU_XF_PROGRAM && d->xf.program)
         vs = d3d9_vs_get(d);
     /* The fixed-function unit as a program of ours, so that lighting, the
@@ -2921,8 +3073,7 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     if (d->state && d->state->z_perspective) s_wbuffer_draws++;
     if (d->state && d->state->depth_clip == 0) s_depth_clamp_draws++;
 
-    PROBE(PC_TARGET, IDirect3DDevice9_SetRenderTarget(s_device, 0, t->render_target);
-                     IDirect3DDevice9_SetDepthStencilSurface(s_device, t->depth_stencil));
+    PROBE(PC_TARGET, d3d9_set_target(t->render_target, t->depth));
     /* The surface and window clips: a title draws a small view (a track map,
      * a mirror) whose geometry reaches past it. */
     if (s->clip_w) {
@@ -2932,19 +3083,21 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
             return;
         SetRect(&rc, (int)nv2a_res_at(clip[0], t->tw, t->width), (int)nv2a_res_at(clip[1], t->th, t->height),
                 (int)nv2a_res_at(clip[2], t->tw, t->width), (int)nv2a_res_at(clip[3], t->th, t->height));
-        IDirect3DDevice9_SetScissorRect(s_device, &rc);
-        IDirect3DDevice9_SetRenderState(s_device, D3DRS_SCISSORTESTENABLE, TRUE);
+        d3d9_set_scissor(rc.left <= 0 && rc.top <= 0 && rc.right >= (LONG)t->tw && rc.bottom >= (LONG)t->th
+                         ? NULL : &rc);
+    } else {
+        d3d9_set_scissor(NULL);
     }
     if (!vs) {
-        IDirect3DDevice9_SetVertexShader(s_device, NULL);
-        IDirect3DDevice9_SetFVF(s_device, D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR
+        d3d9_set_vs(NULL);
+        d3d9_set_fvf(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR
                                            | D3DFVF_TEX1);
     }
 
     /* Lighting, FVF, and stage-0 diffuse are set here per phase-A contract;
      * the remaining fixed-function states come from the title's render state. */
-    IDirect3DDevice9_SetRenderState(s_device, D3DRS_LIGHTING, FALSE);
-    int proceed = d3d9_apply_state(d->state, t->depth_stencil != NULL, zmax,
+    nv2a_d3d9_set_render_state(D3DRS_LIGHTING, FALSE);
+    int proceed = d3d9_apply_state(d->state, t->depth != NULL, zmax,
                                    max((float)t->tw / (float)t->width, (float)t->th / (float)t->height),
                                    s_draw_wnear);
     if (!proceed) return;   /* both-face cull: skip entirely */
@@ -3051,22 +3204,22 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
                 buf[i].v *= inv_h;
             }
         }
-        IDirect3DDevice9_SetTexture(s_device, 0, (IDirect3DBaseTexture9 *)tex0);
+        d3d9_set_texture(0, (IDirect3DBaseTexture9 *)tex0);
         d3d9_stage0_ops(d, comb, 1);
-        IDirect3DDevice9_SetTextureStageState(s_device, 0, D3DTSS_TEXCOORDINDEX, 0);
-        IDirect3DDevice9_SetSamplerState(s_device, 0, D3DSAMP_ADDRESSU, d3d9_address(tx->addr_u));
-        IDirect3DDevice9_SetSamplerState(s_device, 0, D3DSAMP_ADDRESSV, d3d9_address(tx->addr_v));
-        IDirect3DDevice9_SetSamplerState(s_device, 0, D3DSAMP_ADDRESSW, d3d9_address(tx->addr_p));
+        d3d9_set_stage(0, D3DTSS_TEXCOORDINDEX, 0);
+        d3d9_set_sampler(0, D3DSAMP_ADDRESSU, d3d9_address(tx->addr_u));
+        d3d9_set_sampler(0, D3DSAMP_ADDRESSV, d3d9_address(tx->addr_v));
+        d3d9_set_sampler(0, D3DSAMP_ADDRESSW, d3d9_address(tx->addr_p));
         if (tx->addr_u == 4 || tx->addr_v == 4 || tx->addr_p == 4)
-            IDirect3DDevice9_SetSamplerState(s_device, 0, D3DSAMP_BORDERCOLOR, tx->border_color);
+            d3d9_set_sampler(0, D3DSAMP_BORDERCOLOR, tx->border_color);
         /* MIN 1/2 sample level 0 only, 3/4 the nearest level, 5/6 blend two;
          * odd is a nearest texel, even a tent. One level is uploaded. */
-        IDirect3DDevice9_SetSamplerState(s_device, 0, D3DSAMP_MAGFILTER,
+        d3d9_set_sampler(0, D3DSAMP_MAGFILTER,
                                          (mag == 2 || mag == 4) ? D3DTEXF_LINEAR : D3DTEXF_POINT);
-        IDirect3DDevice9_SetSamplerState(s_device, 0, D3DSAMP_MINFILTER,
+        d3d9_set_sampler(0, D3DSAMP_MINFILTER,
                                          (min == 2 || min == 4 || min == 6) ? D3DTEXF_LINEAR
                                                                             : D3DTEXF_POINT);
-        IDirect3DDevice9_SetSamplerState(s_device, 0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+        d3d9_set_sampler(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
         if (tx->levels > 1) s_texcache_mips_not_uploaded++;
 
         /* real cube maps apart from the 2D-of-face-0 fallback */
@@ -3075,12 +3228,12 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
         else if (tx->cube) s_texcache_cube_as_2d++;
         else if (tx->depth > 1) s_texcache_volume_as_2d++;
     } else {
-        IDirect3DDevice9_SetTexture(s_device, 0, NULL);
+        d3d9_set_texture(0, NULL);
         d3d9_stage0_ops(d, comb, 0);
     }
 
     if (!(!vs && combiners && d3d9_ps2x_on() && d3d9_ps2x_begin(d, comb, t, 0, 0, tex_scale))) {
-        IDirect3DDevice9_SetPixelShader(s_device, NULL);
+        d3d9_set_ps(NULL);
         if (d->combiner_active) {
             /* RECOMP_NV2A_D3D9_PS_MARK=1: combiner draws left on the
              * stage-0 stand-in come out magenta (diagnosis); =2 only
@@ -3092,12 +3245,12 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
             }
             s_ps_ffp_draws++;
             if (mark == 1 || (mark == 2 && t->width > 640)) {
-                IDirect3DDevice9_SetRenderState(s_device, D3DRS_TEXTUREFACTOR, 0xFFFF00FFu);
-                IDirect3DDevice9_SetTextureStageState(s_device, 0, D3DTSS_COLOROP,
+                nv2a_d3d9_set_render_state(D3DRS_TEXTUREFACTOR, 0xFFFF00FFu);
+                d3d9_set_stage(0, D3DTSS_COLOROP,
                                                       D3DTOP_SELECTARG1);
-                IDirect3DDevice9_SetTextureStageState(s_device, 0, D3DTSS_COLORARG1,
+                d3d9_set_stage(0, D3DTSS_COLORARG1,
                                                       D3DTA_TFACTOR);
-                IDirect3DDevice9_SetTextureStageState(s_device, 1, D3DTSS_COLOROP,
+                d3d9_set_stage(1, D3DTSS_COLOROP,
                                                       D3DTOP_DISABLE);
             }
         }
@@ -3177,21 +3330,20 @@ shaded:
                                                 idx16 == NULL, &istart));
             if (!have)
                 return;
-            if (s_probe > 0) {
+            if (s_probe == 1) {
                 s_probe_verts += d->vertex_count;
                 s_probe_idx += n;
                 if (s_probe_mode == PM_NO_PIXELS) {
                     RECT one = { 0, 0, 1, 1 };
-                    IDirect3DDevice9_SetScissorRect(s_device, &one);
-                    IDirect3DDevice9_SetRenderState(s_device, D3DRS_SCISSORTESTENABLE, TRUE);
+                    d3d9_set_scissor(&one);
                 } else if (s_probe_mode == PM_ONE_TRIANGLE) {
                     prims = 1;
                 } else if (s_probe_mode == PM_NO_DRAWS) {
                     return;
                 }
             }
-            IDirect3DDevice9_SetVertexDeclaration(s_device, decl);
-            IDirect3DDevice9_SetVertexShader(s_device, vs->vs);
+            d3d9_set_decl(decl);
+            d3d9_set_vs(vs->vs);
             {   /* only from the first that changed to the last */
                 uint32_t lo = 0, hi = nconst;
                 while (lo < hi && lo < s_vs_sent && !memcmp(cb[lo], s_vs_c[lo], 16)) lo++;
@@ -3202,8 +3354,8 @@ shaded:
                 }
                 if (nconst > s_vs_sent) s_vs_sent = nconst;
             }
-            IDirect3DDevice9_SetStreamSource(s_device, 0, vb, 0, vstride);
-            IDirect3DDevice9_SetIndices(s_device, idx16 ? s_ring_ib16 : s_ring_ib32);
+            d3d9_set_stream(vb, 0, vstride);
+            d3d9_set_indices(idx16 ? s_ring_ib16 : s_ring_ib32);
             d3d9_scene_begin();
             for (i = 0; i < (ps1 ? ps1->prog->prog.passes : 1u); i++) {
                 if (ps1)
@@ -3240,15 +3392,72 @@ shaded:
                 d3d9_ps1x_pass(ps1, i, d);
             IDirect3DDevice9_DrawPrimitiveUP(s_device, D3DPT_TRIANGLELIST, n / 3, buf,
                                              sizeof(Nv2aD3d9Vtx));
+            s_bound.vb_ok = 0;                  /* it unbinds stream 0 */
         }
     }
 }
 
+/* RECOMP_NV2A_D3D9_PROBE=2: each draw alone. The driver gets it at once and the
+ * card is waited for; every 20 flips the dearest draws of a frame. */
+#define EACH_MAX 4096
+static struct { uint64_t cpu, card; uint32_t target, count, prim; } s_each[EACH_MAX];
+static uint32_t s_each_n;
+
+static uint64_t each_wait(void)
+{
+    LARGE_INTEGER t;
+    if (s_probe_query || SUCCEEDED(IDirect3DDevice9_CreateQuery(s_device, D3DQUERYTYPE_EVENT, &s_probe_query))) {
+        IDirect3DQuery9_Issue(s_probe_query, D3DISSUE_END);
+        while (IDirect3DQuery9_GetData(s_probe_query, NULL, 0, D3DGETDATA_FLUSH) == S_FALSE) {}
+    }
+    QueryPerformanceCounter(&t);
+    return (uint64_t)t.QuadPart;
+}
+
+static void d3d9_each_flip(void)
+{
+    static uint32_t flips;
+    LARGE_INTEGER f;
+    uint64_t cpu = 0, card = 0;
+    uint32_t i, k, n = s_each_n < EACH_MAX ? s_each_n : EACH_MAX;
+    s_each_n = 0;
+    if (s_probe != 2 || ++flips % 20)
+        return;
+    QueryPerformanceFrequency(&f);
+    for (i = 0; i < n; i++)
+        cpu += s_each[i].cpu, card += s_each[i].card;
+    fprintf(stderr, "  [D3D9-EACH] %u draws, in 20 frames: calls %.1f ms, driver and card %.1f ms\n", n,
+            1e3 * (double)cpu / (double)f.QuadPart, 1e3 * (double)card / (double)f.QuadPart);
+    for (k = 0; k < 30; k++) {
+        uint32_t best = 0;
+        for (i = 1; i < n; i++)
+            if (s_each[i].cpu + s_each[i].card > s_each[best].cpu + s_each[best].card)
+                best = i;
+        fprintf(stderr, "  [D3D9-EACH] draw %4u to %08X prim %u indices %5u: calls %.3f, driver and card %.3f ms\n",
+                best, s_each[best].target, s_each[best].prim, s_each[best].count,
+                1e3 * (double)s_each[best].cpu / (double)f.QuadPart / 20.0,
+                1e3 * (double)s_each[best].card / (double)f.QuadPart / 20.0);
+        s_each[best].cpu = s_each[best].card = 0;
+    }
+    memset(s_each, 0, sizeof s_each);
+}
+
 static void nv2a_d3d9_draw_internal(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
 {
+    if (d3d9_probe_on() == 2 && s_device && s_each_n < EACH_MAX) {
+        LARGE_INTEGER a, b;
+        const uint32_t i = s_each_n++;
+        QueryPerformanceCounter(&a);
+        draw_in_clip(s, d);
+        QueryPerformanceCounter(&b);
+        s_each[i].cpu += (uint64_t)(b.QuadPart - a.QuadPart);
+        s_each[i].card += each_wait() - (uint64_t)b.QuadPart;
+        s_each[i].target = s->color_va;
+        s_each[i].count = d->index_count;
+        s_each[i].prim = d->primitive;
+        return;
+    }
     draw_in_clip(s, d);
-    if (s_device)
-        IDirect3DDevice9_SetRenderState(s_device, D3DRS_SCISSORTESTENABLE, FALSE);
 }
 
 /* RECOMP_NV2A_D3D9_DUMP=<folder>: the target a flip shows, written as
@@ -3413,6 +3622,7 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
         HRESULT hr;
         PROBE(PC_PRESENT, hr = IDirect3DDevice9_Present(s_device, NULL, NULL, dest, NULL));
         d3d9_probe_flip();
+        d3d9_each_flip();
         if (hr == D3DERR_DEVICELOST) {
             s_need_reset = 1;
         } else if (hr == D3DERR_DEVICENOTRESET) {
@@ -3432,14 +3642,14 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
                 "on the GPU, %u on the CPU, %u shaders made, %u refused; vertex buffers: %u "
                 "reused, %u packed (%llu KB), %u through the ring; ring %llu KB; combiners: %u "
                 "draws as ps_2_x (%u shaders made, %u refused), %u as ps_1_x (%u passes), %u on stage 0, "
-                "%u shaders made, %u refused\n",
+                "%u shaders made, %u refused; %u surfaces made since the start\n",
                 s_flip_count, s_clear_count, s_partial_colour_masks,
                 s_draw_count, s_triangles, s_behind_eye, s_skipped_prims, s_skipped_lit,
                 s_skipped_no_interp, s_bad_attr, s_num_targets, s_vs_draws, s_vs_cpu_draws,
                 s_vs_made, s_vs_refused, s_vb_hits, s_vb_uploads,
                 (unsigned long long)(s_vb_upload_bytes >> 10), s_vb_ring_draws,
                 (unsigned long long)(s_ring_bytes >> 10), s_ps2_draws, s_ps2_made, s_ps2_refused,
-                s_ps_draws, s_ps_passes, s_ps_ffp_draws, s_ps_made, s_ps_refused);
+                s_ps_draws, s_ps_passes, s_ps_ffp_draws, s_ps_made, s_ps_refused, s_surfaces_made);
         fprintf(stderr, "  [NV2A-D3D9]   states: unknown enums %u, approximated blend factors %u, "
                 "W-buffer draws %u, clamped-depth draws %u, culled whole %u, sent %u, "
                 "skipped %u; textures: %u textured draws, %u decodes (%llu KB), %u failures, "
@@ -3801,10 +4011,10 @@ static int pst_run(int ps2, int n, uint32_t seed, int verbose, int tol, int *unt
             q[i].c0 = c0; q[i].c1 = c1;
             for (j = 0; j < 4; j++) { q[i].uv[j][0] = 0.5f; q[i].uv[j][1] = 0.5f; }
         }
-        IDirect3DDevice9_SetRenderTarget(s_device, 0, t->render_target);
-        IDirect3DDevice9_SetDepthStencilSurface(s_device, NULL);
-        IDirect3DDevice9_SetVertexShader(s_device, NULL);
-        IDirect3DDevice9_SetFVF(s_device, D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | D3DFVF_TEX4);
+        d3d9_set_target(t->render_target, NULL);
+        d3d9_set_scissor(NULL);
+        d3d9_set_vs(NULL);
+        d3d9_set_fvf(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | D3DFVF_TEX4);
         nv2a_d3d9_set_render_state(D3DRS_ZENABLE, FALSE);
         nv2a_d3d9_set_render_state(D3DRS_ALPHABLENDENABLE, FALSE);
         nv2a_d3d9_set_render_state(D3DRS_ALPHATESTENABLE, FALSE);
@@ -3815,13 +4025,13 @@ static int pst_run(int ps2, int n, uint32_t seed, int verbose, int tol, int *unt
         nv2a_d3d9_set_render_state(D3DRS_SPECULARENABLE, FALSE);
         for (i = 0; i < 4; i++) {
             d3d9_project((uint32_t)i, 0);
-            IDirect3DDevice9_SetTexture(s_device, (DWORD)i, (IDirect3DBaseTexture9 *)tex[i]);
-            IDirect3DDevice9_SetTextureStageState(s_device, (DWORD)i, D3DTSS_TEXCOORDINDEX, (DWORD)i);
-            IDirect3DDevice9_SetSamplerState(s_device, (DWORD)i, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
-            IDirect3DDevice9_SetSamplerState(s_device, (DWORD)i, D3DSAMP_MINFILTER, D3DTEXF_POINT);
-            IDirect3DDevice9_SetSamplerState(s_device, (DWORD)i, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+            d3d9_set_texture((DWORD)i, (IDirect3DBaseTexture9 *)tex[i]);
+            d3d9_set_stage((DWORD)i, D3DTSS_TEXCOORDINDEX, (DWORD)i);
+            d3d9_set_sampler((DWORD)i, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+            d3d9_set_sampler((DWORD)i, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+            d3d9_set_sampler((DWORD)i, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
         }
-        IDirect3DDevice9_SetPixelShader(s_device, ps[0]);
+        d3d9_set_ps(ps[0]);
         if (ps2) {
             static const float one[4][2] = { { 1, 1 }, { 1, 1 }, { 1, 1 }, { 1, 1 } };
             float loc[NV2A_RCFP_LOCALS][4];
@@ -3835,7 +4045,7 @@ static int pst_run(int ps2, int n, uint32_t seed, int verbose, int tol, int *unt
                 float c[8][4];
                 memset(c, 0, sizeof c);
                 nv2a_ps11_constants(&g, &prog.pass[p], c);
-                IDirect3DDevice9_SetPixelShader(s_device, ps[p]);
+                d3d9_set_ps(ps[p]);
                 IDirect3DDevice9_SetPixelShaderConstantF(s_device, 0, &c[0][0], 8);
             }
             if (p) {
@@ -3846,9 +4056,10 @@ static int pst_run(int ps2, int n, uint32_t seed, int verbose, int tol, int *unt
                 nv2a_d3d9_set_render_state(D3DRS_COLORWRITEENABLE, 7);
             }
             IDirect3DDevice9_DrawPrimitiveUP(s_device, D3DPT_TRIANGLELIST, 2, q, sizeof q[0]);
+            s_bound.vb_ok = 0;                  /* it unbinds stream 0 */
         }
         IDirect3DDevice9_EndScene(s_device);
-        IDirect3DDevice9_SetPixelShader(s_device, NULL);
+        d3d9_set_ps(NULL);
         for (p = 0; p < passes; p++)
             IDirect3DPixelShader9_Release(ps[p]);
         if (nv2a_d3d9_read_surface(surf.color_va, 1, 1, 1, 1, &px) != 0)
@@ -3881,7 +4092,7 @@ static int pst_run(int ps2, int n, uint32_t seed, int verbose, int tol, int *unt
         }
     }
     for (i = 0; i < 4; i++) {
-        IDirect3DDevice9_SetTexture(s_device, (DWORD)i, NULL);
+        d3d9_set_texture((DWORD)i, NULL);
         if (tex[i])
             IDirect3DTexture9_Release(tex[i]);
     }

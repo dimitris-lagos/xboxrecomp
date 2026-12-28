@@ -322,6 +322,35 @@ int main(int argc, char **argv)
         free(px);
     }
 
+    /* 1b: the depth surface changes under a colour surface: none, another
+     * place, another format, none again. What was drawn stays each time. */
+    {
+        static const struct { uint32_t va, format; } z[] = { { 0, 0 }, { 0x3000, 2 }, { 0x3000, 1 }, { 0, 0 } };
+        uint32_t *px = malloc((size_t)64 * 48 * 4);
+        int ok = px != NULL;
+        uint32_t k;
+        Nv2aGpuSurface whole = make_surface(0x5000, 0x2000, 2, 64, 48);
+        Nv2aGpuClear all = make_clear(0xF0, 0xFF336699, 0, 0, 64, 48);
+
+        b->clear(&whole, NULL, &all);
+        for (k = 0; ok && k < sizeof z / sizeof z[0]; k++) {
+            Nv2aGpuSurface s = make_surface(0x5000, z[k].va, z[k].format, 64, 48);
+            Nv2aGpuClear c = make_clear(0xF0, 0xFF000010 + k, k, 0, k + 1, 1);
+            b->clear(&s, NULL, &c);
+            ok = nv2a_d3d9_read_surface(0x5000, 0, 0, 64, 48, px) == 0;
+            for (i = 0; ok && i < 64 * 48; i++) {
+                const uint32_t want = i <= k ? 0xFF000010 + i : 0xFF336699;
+                if (px[i] != want) {
+                    printf("depth change %u: first mismatch at %u: 0x%08X, expected 0x%08X\n", k, i, px[i], want);
+                    ok = 0;
+                }
+            }
+        }
+        printf("%s: a colour surface keeps its pixels when its depth surface changes\n", ok ? "PASS" : "FAIL");
+        s_fail |= !ok;
+        free(px);
+    }
+
     /* 2: rectangle clear (8,8)-(24,16) to 0xFFFF0000. */
     {
         uint32_t *px = malloc((size_t)64 * 48 * 4);
