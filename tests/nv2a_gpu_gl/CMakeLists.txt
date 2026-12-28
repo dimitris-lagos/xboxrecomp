@@ -36,6 +36,17 @@ set_tests_properties(nv2a-gpu-gl-first-slice PROPERTIES SKIP_RETURN_CODE 77
 add_test(NAME nv2a-gpu-gl-first-slice-nv COMMAND nv2a-gpu-gl-test)
 set_tests_properties(nv2a-gpu-gl-first-slice-nv PROPERTIES SKIP_RETURN_CODE 77
                      ENVIRONMENT "RECOMP_NV2A_GL_VOLUME=0;RECOMP_NV2A_GL_NVRC=emu")
+# Normalised shorts scaled by the vertex program, as on a GeForce3/4.
+add_test(NAME nv2a-gpu-gl-shorts COMMAND nv2a-gpu-gl-test)
+set_tests_properties(nv2a-gpu-gl-shorts PROPERTIES SKIP_RETURN_CODE 77
+                     ENVIRONMENT "RECOMP_NV2A_GL_NORM_SHORTS=1")
+add_test(NAME nv2a-gpu-gl-shorts-nv COMMAND nv2a-gpu-gl-test)
+set_tests_properties(nv2a-gpu-gl-shorts-nv PROPERTIES SKIP_RETURN_CODE 77
+                     ENVIRONMENT "RECOMP_NV2A_GL_NORM_SHORTS=1;RECOMP_NV2A_GL_NVRC=emu")
+# ... and as that card runs it, without the shared buffers.
+add_test(NAME nv2a-gpu-gl-shorts-nv-own COMMAND nv2a-gpu-gl-test)
+set_tests_properties(nv2a-gpu-gl-shorts-nv-own PROPERTIES SKIP_RETURN_CODE 77
+                     ENVIRONMENT "RECOMP_NV2A_GL_LEAN=0;RECOMP_NV2A_GL_NORM_SHORTS=1;RECOMP_NV2A_GL_NVRC=emu")
 
 # The D3D11 test's scenes, through the executor, against its CPU path.
 set(S ../../src)
@@ -62,3 +73,6 @@ set_tests_properties(nv2a-gpu-gl-scenes-first-slice PROPERTIES SKIP_RETURN_CODE 
 add_test(NAME nv2a-gpu-gl-scenes-first-slice-nv COMMAND nv2a-gpu-gl-scenes)
 set_tests_properties(nv2a-gpu-gl-scenes-first-slice-nv PROPERTIES SKIP_RETURN_CODE 77
                      ENVIRONMENT "RECOMP_NV2A_GL_VOLUME=0;RECOMP_NV2A_GL_NVRC=emu")
+add_test(NAME nv2a-gpu-gl-scenes-shorts-nv COMMAND nv2a-gpu-gl-scenes)
+set_tests_properties(nv2a-gpu-gl-scenes-shorts-nv PROPERTIES SKIP_RETURN_CODE 77
+                     ENVIRONMENT "RECOMP_NV2A_GL_NORM_SHORTS=1;RECOMP_NV2A_GL_NVRC=emu")

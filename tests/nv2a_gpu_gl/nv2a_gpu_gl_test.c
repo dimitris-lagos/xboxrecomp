@@ -1990,6 +1990,93 @@ int main(int argc, char **argv)
             check("batches kept whole, drawn over frames and written in between", good == 24);
         }
         {
+            /* The colour from normalised shorts of 2, 3 and 4 components (what
+             * the array lacks is 0, and 1 for w), and from plain shorts of the
+             * same program at the same place; from memory and from a buffer on
+             * the card, written before the last draw. Then with a program that
+             * uses all twelve temporaries. */
+            static const struct { uint32_t type, size; int16_t v[4]; uint32_t want; } k[] = {
+                { 1, 2, { 32767, 19660, 32767, 0 }, 0xFFFF9900u },
+                { 1, 3, { -32767, 19660, 32767, 0 }, 0xFF0099FFu },
+                { 1, 4, { 19660, 32767, -19660, 13107 }, 0x6699FF00u },
+                { 5, 4, { 1, 0, 1, 1 }, 0xFFFF00FFu },
+                { 1, 4, { 1, 0, 1, 32767 }, 0xFF000000u },
+                { 5, 3, { 0, 1, 0, 0 }, 0xFF00FF00u },
+                { 1, 3, { 32767, 0, 19660, 0 }, 0xFFFF0099u },
+            };
+            static struct { float p[3]; int16_t c[4]; } vtx[4];
+            static uint32_t full[NV2A_GPU_PROGRAM_SLOTS][4];
+            uint32_t v, n, pass, whole, bad = 0;
+            memset(full, 0, sizeof full);
+            memcpy(full[0], prog[0], sizeof full[0]);
+            for (n = 0; n < 13; n++) {          /* R0 = v3; R1 = R0; ... oD0 = R11 */
+                uint32_t *ins = full[1 + n];
+                set_field(ins, 1, 21, 4, 1);
+                set_field(ins, 2, 26, 2, n ? 1 : 2);
+                if (n)
+                    set_field(ins, 2, 28, 4, n - 1);
+                else
+                    set_field(ins, 1, 9, 4, 3);
+                set_field(ins, 1, 0, 8, 0x1B);
+                set_field(ins, 3, 3, 8, n == 12 ? 3 : 0xFF);
+                if (n == 12) {
+                    set_field(ins, 3, 12, 4, 0xF);
+                    set_field(ins, 3, 11, 1, 1);
+                    set_field(ins, 3, 0, 1, 1);
+                } else {
+                    set_field(ins, 3, 20, 4, n);
+                    set_field(ins, 3, 24, 4, 0xF);
+                }
+            }
+            quad(&d, pos, NULL, 10, 10, 50, 40, white);
+            d.state = &rs;
+            d.attr[0].stride = d.attr[3].stride = sizeof vtx[0];
+            d.attr[0].data = (const uint8_t *)vtx;
+            d.attr[3].data = (const uint8_t *)vtx[0].c;
+            d.attr[0].span = sizeof vtx - 8;
+            d.attr[3].span = sizeof vtx - 12;
+            d.xf.mode = NV2A_GPU_XF_PROGRAM;
+            d.xf.program_start = 0;
+            d.xf.constants = (const float (*)[4])consts;
+            for (whole = 0; whole < 4; whole++)
+                for (n = 0; n < sizeof k / sizeof k[0]; n++)
+                    for (pass = 0; pass < 5; pass++) {  /* 0 from memory, 4 the next array written over it */
+                        const uint32_t at = pass == 4 ? (n + 1) % (sizeof k / sizeof k[0]) : n;
+                        uint32_t got, bit;
+                        int near_it = 1;
+                        for (v = 0; v < 4; v++) {
+                            memcpy(vtx[v].p, pos + 3 * v, 12);
+                            memcpy(vtx[v].c, k[at].v, 8);
+                        }
+                        if (pass == 1 || pass == 4)
+                            s_writes++;
+                        s_tracked = pass != 0;
+                        d.attr[0].guest_va = pass ? 0x1000 : 0;
+                        d.attr[3].guest_va = pass ? 0x100C : 0;
+                        d.attr[3].type = k[at].type;
+                        d.attr[3].size = k[at].size;
+                        d.xf.program = (const uint32_t (*)[4])(whole & 1 ? full : prog);
+                        d.xf.program_gen = whole & 2 ? 9000u + whole : 0;  /* known: shared buffers */
+                        b->clear(&s2, NULL, &c);
+                        b->draw(&s2, &d);
+                        nv2a_gl_read_surface(0x9000, 0, 0, 64, 48, px);
+                        got = px[25 * 64 + 30];
+                        for (bit = 0; bit < 32; bit += 8) {
+                            int e = (int)(got >> bit & 0xFF) - (int)(k[at].want >> bit & 0xFF);
+                            near_it &= e >= -1 && e <= 1;
+                        }
+                        if (!near_it || px[5 * 64 + 5] != 0xFF000000u) {
+                            printf("  %s, numbered %u, array %u, pass %u: 0x%08X, expected 0x%08X\n",
+                                   whole & 1 ? "all temporaries" : "two moves", whole >> 1, at, pass, got,
+                                   k[at].want);
+                            bad++;
+                        }
+                    }
+            s_tracked = 0;
+            d.attr[0].guest_va = d.attr[3].guest_va = 0;
+            check("shorts of 2, 3 and 4 components, normalised and not", !bad);
+        }
+        {
             /* A program that writes only oPos.xy: w stays 0, drawn at w = 1. */
             set_field(prog[0], 3, 12, 4, 0xC);
             quad(&d, pos, NULL, 10, 10, 50, 40, red);

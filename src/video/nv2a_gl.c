@@ -2329,6 +2329,7 @@ typedef struct {
     int failed;
     uint64_t last_use;
     uint32_t bgra;                /* bit i: input v[i] is D3DCOLOR without BGRA ext; x<->z swapped */
+    uint32_t shorts, norm;        /* norm_inputs() it was made for, and those of them it scales itself */
     uint32_t wdepth;              /* NV2A_VS11_GL_WDEPTH or 0 */
     int alt;                      /* RECOMP_NV2A_GL_ALT variant (2, 3) or 0 */
     uint32_t scaled;              /* bit i: oT[i] (1-3) scaled by c[c_tex + i] */
@@ -2391,6 +2392,9 @@ static void vp_dst(char *b, size_t n, uint32_t t)
     }
 }
 
+/* Inputs a program under way reads scaled, from a temporary: its number + 1. */
+static uint8_t s_norm_temp[16];
+
 static void vp_src(char *b, size_t n, uint32_t t, int scalar, uint32_t bgra)
 {
     static const char sw[] = "xyzw";
@@ -2398,6 +2402,8 @@ static void vp_src(char *b, size_t n, uint32_t t, int scalar, uint32_t bgra)
     size_t l;
     char r[40];
     vp_reg(r, sizeof r, t);
+    if (tok_regtype(t) == 1 && (t & 0x7FF) < 16 && s_norm_temp[t & 0x7FF])
+        snprintf(r, sizeof r, "R%u", s_norm_temp[t & 0x7FF] - 1u);
     snprintf(b, n, "%s%s", ((t >> 24) & 0xF) == 1 ? "-" : "", r);
     l = strlen(b);
     /* When reading an input register and the draw's bgra mask has its bit set,
@@ -2421,9 +2427,10 @@ static void vp_src(char *b, size_t n, uint32_t t, int scalar, uint32_t bgra)
 
 /* !!ARBvp1.0 text for a vs_1_1 token stream; 0 when it holds something
  * this does not know. `bgra`: bit i set means input v[i] arrives with x and
- * z swapped (D3DCOLOR read without GL_EXT/ARB_vertex_array_bgra). */
+ * z swapped (D3DCOLOR read without GL_EXT/ARB_vertex_array_bgra). `norm`
+ * (norm_inputs): inputs that arrive as whole numbers and are scaled here. */
 static int vp_text(const uint32_t *tok, uint32_t ntok, uint32_t nconst, char *out, size_t cap,
-                   uint32_t bgra, uint32_t scaled)
+                   uint32_t bgra, uint32_t scaled, uint32_t norm)
 {
     size_t len = 0;
     uint32_t i = 1, temps = 0, k, c_tex = nconst - 1;
@@ -2435,6 +2442,19 @@ static int vp_text(const uint32_t *tok, uint32_t ntok, uint32_t nconst, char *ou
     for (k = 1; k < ntok; k++)
         if ((tok[k] & 0x80000000u) && tok_regtype(tok[k]) == 0)
             temps |= 1u << (tok[k] & 0xF);
+    memset(s_norm_temp, 0, sizeof s_norm_temp);
+    if (norm && nconst + (scaled ? 3u : 0u) + 2u > 96)
+        return 0;
+    for (k = 0; k < 16; k++)
+        if (norm & (1u << k)) {
+            uint32_t r;
+            for (r = 0; r < 12 && (temps & (1u << r)); r++)
+                ;
+            if (r == 12)
+                return 0;
+            temps |= 1u << r;
+            s_norm_temp[k] = (uint8_t)(r + 1);
+        }
     /* a scaled coordinate written by anything but a MOV (which becomes a MUL)
      * waits for the end in a temporary the program leaves free */
     if (scaled) {
@@ -2470,6 +2490,12 @@ static int vp_text(const uint32_t *tok, uint32_t ntok, uint32_t nconst, char *ou
             arl = 1;
     if (arl)
         PUT("ADDRESS A0;\n");
+    if (norm)                                   /* a component the array lacks is 0, w 1: w only of four */
+        PUT("PARAM norm = { %.10g, %.10g, %.10g, 1 };\n", 1.0 / 32767.0, 1.0 / 32767.0, 1.0 / 32767.0);
+    for (k = 0; k < 16; k++)
+        if (norm & (1u << k))
+            PUT("MUL R%u, vertex.attrib[%u], norm%s;\n", s_norm_temp[k] - 1u, k,
+                norm & (0x10000u << k) ? ".x" : "");
     /* outputs the program may not write: oD1 (0, 0, 0, 1), oFog 0 */
     PUT("MOV result.color.secondary, outdef;\nMOV result.fogcoord, outdef.x;\n");
     /* texture coordinates the program leaves unwritten are (0, 0, 0, 1), as
@@ -2547,14 +2573,15 @@ static int vp_text(const uint32_t *tok, uint32_t ntok, uint32_t nconst, char *ou
 }
 
 static uint32_t bgra_inputs(const Nv2aGpuDraw *d);
+static uint32_t norm_inputs(const Nv2aGpuDraw *d);
 static float s_draw_wnear;                  /* wdepth_near() of the draw in hand */
 
 static GlVp *vp_lookup(const Nv2aGpuDraw *d, uint32_t wdepth, uint32_t scaled)
 {
     static uint32_t tok[NV2A_VS11_MAX_TOKENS];
     static char text[48 * 1024];
-    uint32_t h, i, victim = 0, bgra;
-    int alt;
+    uint32_t h, i, victim = 0, bgra, shorts;
+    int alt, made;
     uint64_t oldest = ~0ull;
     GlVp *e;
 
@@ -2577,13 +2604,14 @@ static GlVp *vp_lookup(const Nv2aGpuDraw *d, uint32_t wdepth, uint32_t scaled)
     if (!h)
         return NULL;
     bgra = bgra_inputs(d);
+    shorts = norm_inputs(d);
     alt = h == (uint32_t)s_alt_vp && (s_alt == 2 || s_alt == 3) ? s_alt : 0;
     for (i = 0; i < s_vp_used; i++) {
         if (s_vp_hash[i] != h)
             continue;
         e = &s_vpc[i];
         if ((e->prog || e->failed) && e->start == d->xf.program_start
-            && e->bgra == bgra && e->alt == alt && e->wdepth == wdepth && e->scaled == scaled) {
+            && e->bgra == bgra && e->shorts == shorts && e->alt == alt && e->wdepth == wdepth && e->scaled == scaled) {
             e->last_use = ++s_vp_clock;
             return e->failed ? NULL : e;
         }
@@ -2609,12 +2637,20 @@ static GlVp *vp_lookup(const Nv2aGpuDraw *d, uint32_t wdepth, uint32_t scaled)
     e->hash = h;
     e->start = d->xf.program_start;
     e->bgra = bgra;
+    e->shorts = shorts;
     e->alt = alt;
     e->wdepth = wdepth;
     e->last_use = ++s_vp_clock;
-    if (!nv2a_vs11_translate_ex(d->xf.program, NV2A_GPU_PROGRAM_SLOTS, d->xf.program_start, tok,
-                                NV2A_VS11_MAX_TOKENS, &e->info, NV2A_VS11_GL_DEPTH | wdepth)
-        || !vp_text(tok, e->info.ntok, e->info.c_tex + 1, text, sizeof text, bgra, scaled)) {
+    made = nv2a_vs11_translate_ex(d->xf.program, NV2A_GPU_PROGRAM_SLOTS, d->xf.program_start, tok,
+                                  NV2A_VS11_MAX_TOKENS, &e->info, NV2A_VS11_GL_DEPTH | wdepth);
+    if (made) {
+        uint32_t used = shorts & (e->info.inputs | e->info.inputs << 16);
+        made = vp_text(tok, e->info.ntok, e->info.c_tex + 1, text, sizeof text, bgra, scaled, used);
+        e->norm = made ? used : 0;
+        if (!made && used)                      /* no room for the scaling: the driver does it */
+            made = vp_text(tok, e->info.ntok, e->info.c_tex + 1, text, sizeof text, bgra, scaled, 0);
+    }
+    if (!made) {
         e->failed = 1;
         if (s_vp_refused++ < 16)
             fprintf(stderr, "  [NV2A-GL] vertex program %08X %s: %s\n", h,
@@ -2764,18 +2800,20 @@ static float *pack_inputs(const Nv2aGpuDraw *d, uint32_t mask)
  * the program's slots). */
 static GlVp *vp_get(const Nv2aGpuDraw *d)
 {
-    static uint32_t gen, pgen, start, last_bgra;
+    static uint32_t gen, pgen, start, last_bgra, last_shorts;
     static GlVp *last;
     static int last_alt = -1;
     static uint32_t last_wd, last_scaled;
     uint32_t wd = s_draw_wnear > 0.0f ? NV2A_VS11_GL_WDEPTH : 0, bgra;
 
     if (d->xf.program_gen) {                    /* the program itself, and how its inputs are read */
+        const uint32_t shorts = norm_inputs(d);
         bgra = bgra_inputs(d);
         if (last_alt == s_alt && d->xf.program_gen == pgen && d->xf.program_start == start
-            && bgra == last_bgra && wd == last_wd && s_scaled == last_scaled)
+            && bgra == last_bgra && shorts == last_shorts && wd == last_wd && s_scaled == last_scaled)
             return last;
         last_bgra = bgra;
+        last_shorts = shorts;
     } else if (d->state_gen && d->state_gen == gen && !pgen && s_alt == last_alt && wd == last_wd
                && s_scaled == last_scaled) {
         return last;
@@ -2848,6 +2886,38 @@ static uint32_t bgra_inputs(const Nv2aGpuDraw *d)
     return m;
 }
 
+/* Bit i: attribute i is normalised shorts, read in place as whole numbers and
+ * scaled by the program; bit 16 + i: all four components of it. The driver of
+ * the GeForce3/4 Ti (1.5.3) gives the card shorts only when they are not to be
+ * normalised. One array that is makes it write out every vertex of the draw,
+ * index for index, though all of them lie in the card's memory: a third of the
+ * draws of a race. The card in turn is slow to read an odd number of shorts or
+ * ones off a multiple of four bytes, so a buffer holds them laid out anew
+ * (vb_odd_shorts). A kept frame there: 58.9 ms by the driver, 55.9 this way,
+ * 101 without the new layout. A program with no temporary left to scale in
+ * gets floats. RECOMP_NV2A_GL_NORM_SHORTS=1 or 0: always or never (default: on
+ * cards without fragment programs). */
+static int s_norm_on = -1;
+static uint32_t norm_inputs(const Nv2aGpuDraw *d)
+{
+    uint32_t n, i, m = 0;
+
+    if (s_norm_on < 0) {
+        const char *e = getenv("RECOMP_NV2A_GL_NORM_SHORTS");
+        s_norm_on = e && *e ? *e != '0'
+                    : !has_ext((const char *)glGetString(GL_EXTENSIONS), "GL_ARB_fragment_program");
+        fprintf(stderr, "  [NV2A-GL] normalised shorts scaled by the %s (RECOMP_NV2A_GL_NORM_SHORTS)\n",
+                s_norm_on ? "vertex program" : "driver");
+    }
+    if (!s_norm_on)
+        return 0;
+    n = native_inputs(d, 0xFFFFu);
+    for (i = 0; i < 16; i++)
+        if ((n & (1u << i)) && d->attr[i].type == 1)
+            m |= (d->attr[i].size == 4 ? 0x10001u : 1u) << i;
+    return m;
+}
+
 /* ---- vertices in the card's memory ----------------------------------------
  *
  * A title's meshes do not change, yet every draw handed the driver pointers
@@ -2869,6 +2939,7 @@ typedef struct {
     const uint8_t *data[16];            /* each input's array, */
     uint32_t fmt[16];                   /* its format and stride */
     uint32_t at[16];                    /* where each input's array starts */
+    uint32_t stride, even;              /* not 0: read in place, but laid out anew; of these shorts one more */
     const uint8_t *lo[16];
     uint32_t len[16];
     uint64_t sig[16];
@@ -2932,11 +3003,39 @@ static int vb_room(uint32_t need)
     return s_vb_total + need <= s_vb_limit;
 }
 
+/* Shorts the card is slow to read as the title has them: an odd number of
+ * them, or not on a multiple of four bytes. */
+static int vb_odd_shorts(const Nv2aGpuDraw *d, uint32_t native)
+{
+    uint32_t i;
+    if (!s_norm_on)
+        return 0;
+    for (i = 0; i < 16; i++) {
+        const Nv2aGpuAttr *at = &d->attr[i];
+        if ((native & (1u << i)) && (at->type == 1 || at->type == 5)
+            && ((at->size & 1) || ((uintptr_t)at->data & 3) || (at->stride & 3)))
+            return 1;
+    }
+    return 0;
+}
+
 static int vb_fill(GlVb *e, const Nv2aGpuDraw *d)
 {
     static uint8_t *tmp;
     static uint32_t cap;
     uint32_t i, k, g, total = 0, base[16];
+
+    e->stride = e->even = 0;
+    if (vb_odd_shorts(d, e->native))
+        for (i = 0; i < 16; i++) {
+            const Nv2aGpuAttr *at = &d->attr[i];
+            if (!(e->native & (1u << i)))
+                continue;
+            e->at[i] = e->stride;
+            e->stride += (nv2a_gpu_attr_bytes(at->type, at->size) + 3u) & ~3u;
+            if ((at->type == 1 || at->type == 5) && (at->size & 1))
+                e->even |= 1u << i;
+        }
 
     /* the blocks of guest memory: arrays of one stride, less than it apart */
     e->nrange = 0;
@@ -2966,13 +3065,14 @@ static int vb_fill(GlVb *e, const Nv2aGpuDraw *d)
                 && d->attr[i].data < e->lo[g] + e->len[g])
                 used = 1;
         base[g] = total;
-        if (used)
+        if (used && !e->stride)
             total += (e->len[g] + 15u) & ~15u;
         else
             base[g] = ~0u;                      /* only decoded inputs: the bytes stay out */
     }
+    total += (e->stride * e->count + 15u) & ~15u;
     for (i = 0; i < 16; i++) {
-        if (!(e->inputs & (1u << i)))
+        if (!(e->inputs & (1u << i)) || (e->stride && (e->native & (1u << i))))
             continue;
         if (e->native & (1u << i)) {
             for (g = 0; base[g] == ~0u || d->attr[i].data < e->lo[g]
@@ -3004,6 +3104,19 @@ static int vb_fill(GlVb *e, const Nv2aGpuDraw *d)
     for (g = 0; g < e->nrange; g++)
         if (base[g] != ~0u)
             memcpy(tmp + base[g], e->lo[g], e->len[g]);
+    for (i = 0; e->stride && i < 16; i++)
+        if (e->native & (1u << i)) {
+            const Nv2aGpuAttr *at = &d->attr[i];
+            const uint32_t bytes = nv2a_gpu_attr_bytes(at->type, at->size);
+            for (k = 0; k < e->count; k++) {
+                uint8_t *to = tmp + e->at[i] + e->stride * k;
+                memcpy(to, at->data + (size_t)at->stride * k, bytes);
+                if (e->even & (1u << i)) {      /* the one more: y 0, w 1 */
+                    const int16_t more = at->size == 3;
+                    memcpy(to + bytes, &more, 2);
+                }
+            }
+        }
     for (i = 0; i < 16; i++)
         if ((e->inputs & ~e->native) & (1u << i))
             for (k = 0; k < e->count; k++)
@@ -3461,8 +3574,9 @@ static int draw_vp(const Nv2aGpuDraw *d, const Nv2aGpuSurface *s, const GlTarget
     if (!n)
         return 1;                               /* nothing drawn either way */
     native = native_inputs(d, vp->info.inputs);
-    if (bgra_inputs(d) != vp->bgra)
-        return 0;                               /* colours swapped differently: CPU path */
+    native &= ~(vp->shorts & ~vp->norm);        /* shorts it has no room to scale: decoded, not the driver's */
+    if (bgra_inputs(d) != vp->bgra || norm_inputs(d) != vp->shorts)
+        return 0;                               /* read differently: CPU path */
     for (i = 0, konst = 0; i < 16; i++)
         if ((vp->info.inputs & (1u << i)) && !d->attr[i].data)
             konst |= 1u << i;
@@ -3521,8 +3635,10 @@ static int draw_vp(const Nv2aGpuDraw *d, const Nv2aGpuSurface *s, const GlTarget
                  * (0, 0, 0, 1) as the NV2A does */
                 ty = at->type == 2 ? GL_FLOAT
                      : at->type == 4 || at->type == 0 ? GL_UNSIGNED_BYTE : GL_SHORT;
-                array_at(i, at->type == 0 && s_attr_bgra ? GL_BGRA : (GLint)at->size, ty,
-                         at->type == 0 || at->type == 1 || at->type == 4, (GLsizei)at->stride,
+                array_at(i, at->type == 0 && s_attr_bgra ? GL_BGRA
+                            : (GLint)at->size + (vb && (vb->even & (1u << i))), ty,
+                         at->type == 0 || at->type == 4 || (at->type == 1 && !(vp->norm & (1u << i))),
+                         (GLsizei)(vb && vb->stride ? vb->stride : at->stride),
                          vb ? (const uint8_t *)0 + vb->at[i] : at->data);
                 arrays |= 1u << i;
             } else if (konst & (1u << i)) {
@@ -4301,7 +4417,7 @@ static GlVp *vp_known(const Nv2aGpuDraw *d, uint32_t wdepth, uint64_t h)
             if ((d->attr[bit].data && d->attr[bit].type == 0) != (int)(e->bgra >> bit & 1))
                 break;                          /* (a constant one comes in order) */
         }
-        if (bits)
+        if (bits || (s_norm_on != 0 && norm_inputs(d) != e->shorts))
             continue;
         e->last_use = ++s_vp_clock;
         return e;
@@ -4349,6 +4465,10 @@ static int layout_make(const Nv2aGpuDraw *d, GlVp *vp, uintptr_t *at, int *guest
     unsigned long bit;
 
     memset(l, 0, sizeof *l);
+    if (s_norm_on != 0 && norm_inputs(d) != vp->shorts) {
+        s_vp_other = 1;                         /* shorts read differently */
+        return 0;
+    }
     for (bits = inputs; bits; bits &= bits - 1) {
         const Nv2aGpuAttr *a;
         _BitScanForward(&bit, bits);
@@ -4413,7 +4533,7 @@ static int layout_make(const Nv2aGpuDraw *d, GlVp *vp, uintptr_t *at, int *guest
         l->in[l->n].size = a->size;
         l->in[l->n].off = (uint32_t)off;
         l->in[l->n++].bytes = size[bit];
-        l->key[bit] = 1u | a->type << 1 | a->size << 4 | (uint32_t)off << 8;
+        l->key[bit] = 1u | (vp->norm & (1u << bit) ? 5u : a->type) << 1 | a->size << 4 | (uint32_t)off << 8;
     }
     if (packed) {
         i = packed - 1;
