@@ -13,6 +13,7 @@
 
 #include "kernel.h"
 #include "kernel_missing.h"
+#include "cache_keep.h"
 #include "xbox_memory_layout.h"   /* RECOMP_TLS, g_fs_base */
 #include "recomp_profile.h"
 #include <stdio.h>
@@ -1301,6 +1302,7 @@ VOID __stdcall xbox_HalReturnToFirmware(ULONG Routine)
     /* stderr too: the kernel log file is rewritten on every run, so a title
      * that ends itself otherwise leaves no trace in the run's own log. */
     fprintf(stderr, "[EXIT] HalReturnToFirmware routine=%u\n", (unsigned)Routine);
+    xbox_cache_leave();
     recomp_log_flush();
     ExitProcess(0);
 }
@@ -1309,6 +1311,7 @@ VOID __stdcall xbox_HalInitiateShutdown(void)
 {
     xbox_log(XBOX_LOG_INFO, XBOX_LOG_HAL, "HalInitiateShutdown (exiting)");
     fprintf(stderr, "[EXIT] HalInitiateShutdown\n");
+    xbox_cache_leave();
     recomp_log_flush();
     ExitProcess(0);
 }

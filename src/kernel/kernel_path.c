@@ -15,6 +15,7 @@
 
 #include "kernel.h"
 #include "kernel_trace.h"
+#include "cache_keep.h"
 #include "platform/host_time.h"
 #include <stdio.h>
 #include <string.h>
@@ -439,14 +440,29 @@ static WCHAR s_game_dir[MAX_PATH];
 static WCHAR s_save_dir[MAX_PATH];
 static WCHAR s_user_dir[MAX_PATH];   /* UDATA/TDATA/TitleCache root: s_save_dir or RECOMP_SAVE_DIR */
 static WCHAR s_cache_dir[MAX_PATH];  /* Partition3-5 root: s_save_dir\Cache or RECOMP_CACHE_DIR */
-static BOOL  s_cache_volatile = FALSE;
+static BOOL  s_cache_volatile = FALSE;    /* emptied at this start */
+static BOOL  s_cache_keep = FALSE;        /* RECOMP_CACHE_KEEP: kept while whole (cache_keep.h) */
+static char  s_cache_tag[MAX_PATH + 64];
 static BOOL  s_initialized = FALSE;
 
 #define XBOX_DISK_IMAGE_NAME   L"Partition0.img"
 
 int xbox_cache_volatile(void)
 {
-    return s_cache_volatile;
+    return s_cache_volatile || s_cache_keep;
+}
+
+int xbox_cache_kept(void)
+{
+    return s_cache_keep;
+}
+
+void xbox_cache_leave(void)
+{
+    if (s_cache_keep)
+        fprintf(stderr, "  [CACHE] %s\n",
+                cache_keep_write(s_cache_dir, s_cache_tag, getenv("RECOMP_CACHE_SCRATCH"))
+                    ? "whole: the next start keeps it" : "the next start empties it");
 }
 
 /* A host path the rules put under the cache root. The file layer asks before
@@ -822,6 +838,23 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
             swprintf_s(s_cache_dir, MAX_PATH, L"%s\\Cache", s_save_dir);
         }
         s_cache_volatile = vol && vol[0] && strcmp(vol, "0") != 0;
+        vol = getenv("RECOMP_CACHE_KEEP");
+        if (vol && vol[0] && strcmp(vol, "0") != 0) {
+            /* What the copies come from: the title's folder and program. */
+            WIN32_FILE_ATTRIBUTE_DATA xbe;
+            WCHAR p[MAX_PATH];
+            char dir8[MAX_PATH];
+            memset(&xbe, 0, sizeof xbe);
+            if (_snwprintf_s(p, MAX_PATH, _TRUNCATE, L"%s\\default.xbe", s_game_dir) > 0)
+                GetFileAttributesExW(p, GetFileExInfoStandard, &xbe);
+            if (!WideCharToMultiByte(CP_UTF8, 0, s_game_dir, -1, dir8, sizeof dir8, NULL, NULL))
+                dir8[0] = 0;
+            snprintf(s_cache_tag, sizeof s_cache_tag, "%s %lu %08lX%08lX", dir8, xbe.nFileSizeLow,
+                     xbe.ftLastWriteTime.dwHighDateTime, xbe.ftLastWriteTime.dwLowDateTime);
+            s_cache_keep = TRUE;
+            s_cache_volatile = !cache_keep_take(s_cache_dir, s_cache_tag, getenv("RECOMP_CACHE_SCRATCH"));
+            fprintf(stderr, "  [CACHE] %s\n", s_cache_volatile ? "starts empty" : "kept from the last run");
+        }
     }
 
     /* Create the save-side directories. T:/U:/Z: map into subdirectories of
@@ -862,6 +895,7 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
                              "below a drive root, outside the saves); the cache "
                              "is kept", dir);
                     s_cache_volatile = FALSE;
+                    s_cache_keep = FALSE;
                 }
             }
             SHCreateDirectoryExW(NULL, dir, NULL);
@@ -1083,6 +1117,11 @@ static BOOL s_initialized = FALSE;
 int xbox_cache_volatile(void)
 {
     return s_cache_volatile;
+}
+
+int xbox_cache_kept(void)          /* RECOMP_CACHE_KEEP: Win32 only */
+{
+    return 0;
 }
 
 /* As the Win32 one: a host path under the cache root. */
