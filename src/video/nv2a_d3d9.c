@@ -2209,12 +2209,10 @@ static void d3d9_rings_release(void)
     s_ring_vb_pos = s_ring_ib16_pos = s_ring_ib32_pos = 0;
 }
 
-/* Where the kept meshes live. Managed ones share the card's memory with the
- * textures, and Direct3D moves both in and out when they do not fit: on a
- * GeForce4 with 64 MB one part of a course took 100 ms of kernel time a frame.
- * Such cards keep them in AGP memory, which the card reads by itself, up to a
- * limit; the least used go first. RECOMP_NV2A_D3D9_AGP_MB: the limit, 0 =
- * managed. */
+/* Where the kept meshes live: managed by Direct3D, or with
+ * RECOMP_NV2A_D3D9_AGP_MB=<limit> in AGP memory, the least used released
+ * first. Off: on an Athlon XP with a GeForce4 the race began faster with 32 MB
+ * (19.6 fps) and then fell to 10.3 on average, against 13.2 managed. */
 static uint32_t s_vb_bytes_held;
 
 static uint32_t d3d9_vb_limit(void)
@@ -2222,12 +2220,7 @@ static uint32_t d3d9_vb_limit(void)
     static int mb = -1;
     if (mb < 0) {
         const char *e = getenv("RECOMP_NV2A_D3D9_AGP_MB");
-        D3DCAPS9 caps;
-        if (e)
-            mb = atoi(e);
-        else
-            mb = SUCCEEDED(IDirect3DDevice9_GetDeviceCaps(s_device, &caps))
-               && caps.PixelShaderVersion < D3DPS_VERSION(2, 0) ? 32 : 0;
+        mb = e ? atoi(e) : 0;
         if (mb < 0 || mb > 1024)
             mb = 0;
     }
