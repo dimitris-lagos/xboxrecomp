@@ -386,6 +386,170 @@ int guest_dirty_changed(const void *p, size_t n, uint64_t sig)
     return (uint32_t)sig != s_writes && (!s_wrote_at || s_wrote_at - (uintptr_t)p < n);
 }
 uint32_t guest_dirty_epoch(void) { return s_writes; }
+
+/* A long random run over frames of meshes in a few shared arrays: parts of an
+ * array that grow with time, index lists that come back, arrays written in
+ * between, packed normals, D3DCOLOR and constant colours, inline quads among
+ * them, and many draws in a row that change nothing. `gens` 0: no numbers, so
+ * each draw takes the path of one buffer a mesh; 1: the executor's numbers,
+ * and they come from the shared buffers. Both must come to the same pictures. */
+#define ARRAY_FRAMES 90
+static void array_run(const Nv2aGpuBackend *b, int gens, uint32_t *out)
+{
+    enum { ARRAYS = 6, VERTS = 1200, LISTS = 4 };
+    static uint32_t prog[4][NV2A_GPU_PROGRAM_SLOTS][4];
+    static float consts[NV2A_GPU_CONSTANTS][4];
+    static uint8_t mem[ARRAYS][VERTS * 28];
+    static uint32_t list[LISTS][64];
+    static const uint32_t in_of[4] = { 2, 3, 7, 3 };
+    const Nv2aGpuSurface s[2] = { surface(0x21000, 0, 64, 48), surface(0x25000, 0, 64, 48) };
+    Nv2aGpuClear c = clear_of(0xF0, 0xFF202020u, 0, 0, 64, 48);
+    Nv2aRenderState rs;
+    uint32_t st = 4242u, f, n, k, a, i, rg = 100, pg = 100, cg = 100, pi = 0, at = 0, from = 0, used = 80, li = 0;
+    float pos[12];
+
+    memset(prog, 0, sizeof prog);
+    memset(consts, 0, sizeof consts);
+    memset(&rs, 0, sizeof rs);
+    rs.color_mask = 0x01010101u;
+    rs.depth_func = rs.alpha_func = rs.stencil_func = 0x207;
+    rs.blend_src = rs.blend_dst = 1;
+    rs.cull_face = 0x405;
+    rs.front_face = 0x900;
+    for (k = 0; k < 4; k++) {                           /* 0: v2, 1 and 3: v3, 2: c[7] */
+        set_field(prog[k][0], 1, 21, 4, 1);             /* MOV oPos, v0 */
+        set_field(prog[k][0], 2, 26, 2, 2);
+        set_field(prog[k][0], 1, 0, 8, 0x1B);
+        set_field(prog[k][0], 3, 12, 4, 0xF);
+        set_field(prog[k][0], 3, 11, 1, 1);
+        set_field(prog[k][1], 1, 21, 4, 1);             /* MOV oD0 */
+        set_field(prog[k][1], 2, 26, 2, k == 2 ? 3 : 2);
+        set_field(prog[k][1], 1, k == 2 ? 13 : 9, k == 2 ? 8 : 4, in_of[k]);
+        set_field(prog[k][1], 1, 0, 8, 0x1B);
+        set_field(prog[k][1], 3, 12, 4, 0xF);
+        set_field(prog[k][1], 3, 11, 1, 1);
+        set_field(prog[k][1], 3, 3, 8, 3);
+        set_field(prog[k][1], 3, 0, 1, 1);
+    }
+    for (a = 0; a < ARRAYS; a++)
+        for (i = 0; i < VERTS; i++) {
+            const uint32_t stride = a < 4 ? 20 : 28;
+            float p[3];
+            uint32_t w[2];
+            p[0] = (float)(xs(&st) % 64); p[1] = (float)(xs(&st) % 48); p[2] = 5000.0f;
+            w[0] = xs(&st) << 4; w[1] = xs(&st) | 0xFF000000u;
+            memcpy(mem[a] + i * stride, p, 12);
+            memcpy(mem[a] + i * stride + 12, w, 8);
+        }
+    for (k = 0; k < LISTS; k++)
+        for (i = 0; i < 64; i++)
+            list[k][i] = xs(&st) % 40;
+    s_tracked = 1;
+    s_writes++;                                         /* the arrays, just filled */
+    s_wrote_at = 0;
+    a = 0;
+    for (f = 0; f < ARRAY_FRAMES; f++) {
+        b->clear(&s[0], NULL, &c);
+        b->clear(&s[1], NULL, &c);
+        if (f % 2 && used <= VERTS - 25)
+            used += 25;                                 /* more of the arrays comes into use */
+        for (n = 0; n < 50; n++) {
+            static uint32_t idx[64];
+            const uint32_t op = xs(&st) % 32;           /* 9 and up: only another list */
+            uint32_t stride, lo = 64, hi = 0;
+            const uint32_t twin = xs(&st) % 4 == 0;
+            Nv2aGpuDraw d;
+            if (op == 0) { rs.blend_enable ^= 1; rg++; }
+            if (op == 1) { at ^= 1; }
+            if (op == 2 || op == 3) { pi = xs(&st) & 3; pg++; }
+            if (op == 4) { for (k = 0; k < 3; k++) consts[7][k] = (float)(xs(&st) & 0xFF) / 255.0f; consts[7][3] = 1; cg++; }
+            if (op == 5) cg++;                          /* sent again, the same */
+            if (op < 9) {
+                a = xs(&st) % ARRAYS;
+                li = xs(&st) % LISTS;
+            } else {
+                li ^= xs(&st) & 2;                      /* of the same primitive */
+            }
+            stride = a < 4 ? 20 : 28;
+            if (op == 6 && f % 7 == 6) {                /* a write into one array */
+                for (i = 0; i < 40; i += 5) {
+                    float x = (float)(xs(&st) % 64);
+                    memcpy(mem[a] + i * stride, &x, 4);
+                }
+                s_writes++;
+                s_wrote_at = 0;
+            }
+            if (op < 7) {                               /* near its start, or where it grows */
+                from = xs(&st) % 4 * 10;
+                if (from < 20)
+                    from = 0;
+                else
+                    from = used - 40 - from;
+            }
+            memset(&d, 0, sizeof d);
+            if (op == 7 || op == 8) {
+                float x = (float)(xs(&st) % 50), y = (float)(xs(&st) % 40), col[4] = { 0.25f, 0.5f, 1.0f, 1.0f };
+                quad(&d, pos, NULL, x, y, x + 9.0f, y + 7.0f, col);
+                d.attr[2] = d.attr[3];
+            } else {
+                d.primitive = li & 1 ? 5 : 6;
+                d.index_count = li & 1 ? 30 + li % 3 * 3 : 40 + li;
+                for (i = 0; i < d.index_count; i++) {
+                    if (list[li][i] < lo) lo = list[li][i];
+                    if (list[li][i] > hi) hi = list[li][i];
+                }
+                for (i = 0; i < d.index_count; i++)
+                    idx[i] = from + list[li][i];
+                if (twin)                               /* one index apart, which only a full compare sees */
+                    idx[1] = from + lo + (list[li][1] - lo + 7) % (hi - lo + 1);
+                d.indices = idx;
+                d.first = from + lo;
+                d.vertex_count = hi - lo + 1;
+                d.attr[0].type = 2; d.attr[0].size = 3;
+                d.attr[2].type = 6; d.attr[2].size = 1;
+                if (pi == 3) {                          /* the colour a constant, not swapped */
+                    d.attr[3].current[0] = 1.0f; d.attr[3].current[3] = 1.0f;
+                } else {
+                    d.attr[3].type = 0; d.attr[3].size = 4;
+                }
+                for (k = 0; k < 4; k++)
+                    if (k != 1 && !(k == 3 && pi == 3)) {
+                        d.attr[k].stride = stride;
+                        d.attr[k].data = mem[a] + d.first * stride + (k == 2 ? 12 : k == 3 ? 16 : 0);
+                        d.attr[k].span = (uint32_t)(mem[a] + VERTS * stride - d.attr[k].data);
+                        d.attr[k].guest_va = 0x00400000u + a * 0x10000u + d.first * stride + (k ? 4 + 4 * k : 0);
+                    }
+            }
+            d.state = &rs;
+            d.xf.mode = NV2A_GPU_XF_PROGRAM;
+            d.xf.program = (const uint32_t (*)[4])prog[pi];
+            d.xf.constants = (const float (*)[4])consts;
+            {
+                static Nv2aCombiner rc;                 /* the diffuse colour as it is */
+                rc.control = 1 | 0x11000u;
+                rc.color_icw[0] = 0x04200000u; rc.color_ocw[0] = 0x00000C00u;
+                rc.alpha_icw[0] = 0x14300000u; rc.alpha_ocw[0] = 0x00000C00u;
+                rc.final0 = 0x0000000Cu; rc.final1 = 0x00001C80u;
+                d.combiner = &rc;
+                d.combiner_active = 1;
+            }
+            if (gens) {
+                d.regs_gen = rg;
+                d.xf.program_gen = pg;
+                d.state_gen = rg + pg + cg;
+                d.xf.constants_gen = cg;
+                d.xf.constants_gen_ok = 1;
+            }
+            b->draw(&s[at], &d);
+        }
+        nv2a_gl_read_surface(0x21000, 0, 0, 64, 48, out);
+        nv2a_gl_read_surface(0x25000, 0, 0, 64, 48, out + 64 * 48);
+        out += 2 * 64 * 48;
+        b->flip(&s[0]);
+    }
+    s_tracked = 0;
+}
+
 bool nv2a_hook_pvideo_snapshot(uint32_t regs[0x1000 / 4]) { (void)regs; return false; }
 void nv2a_hook_pvideo_consume(unsigned bank) { (void)bank; }
 
@@ -2049,6 +2213,20 @@ int main(int argc, char **argv)
         }
         printf("  %u of %u pixels differ, %u plain\n", differ, k, plain);
         check("state left out between draws gives the same pictures", differ == 0 && plain < k / 4 * 3);
+    }
+
+    {
+        static uint32_t one[ARRAY_FRAMES * 2 * 64 * 48], two[ARRAY_FRAMES * 2 * 64 * 48];
+        uint32_t k, differ = 0, plain = 0;
+        array_run(b, 0, one);
+        array_run(b, 1, two);
+        for (k = 0; k < ARRAY_FRAMES * 2 * 64 * 48; k++) {
+            differ += one[k] != two[k];
+            plain += one[k] == one[0];
+        }
+        printf("  %u of %u pixels differ, %u plain\n", differ, k, plain);
+        check("meshes from shared buffers, and draws joined, give the same pictures",
+              differ == 0 && plain < k / 4 * 3);
     }
 
     {
