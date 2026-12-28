@@ -68,7 +68,7 @@ static inline int64_t qemu_clock_get_ms(int type) {
 
 #ifndef qemu_cond_timedwait
 static inline void qemu_cond_timedwait(QemuCond *c, QemuMutex *m, int ms) {
-    SleepConditionVariableCS(&c->cv, &m->cs, (DWORD)ms);
+    host_cv_sleep(&c->cv, &m->cs, (DWORD)ms);
 }
 #endif
 

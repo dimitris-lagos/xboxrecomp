@@ -21,6 +21,7 @@
 /* The QEMU shim uses Win32-style threading primitives. On Windows this comes
  * from <windows.h>; on POSIX it comes from win32_compat (via xbox_winnt.h). */
 #include "platform/xbox_winnt.h"
+#include "platform/host_cv.h"
 
 /* ============================================================
  * Basic QEMU types
@@ -119,7 +120,7 @@ typedef struct QemuMutex {
 } QemuMutex;
 
 typedef struct QemuCond {
-    CONDITION_VARIABLE cv;
+    HostCv cv;
 } QemuCond;
 
 typedef struct QemuThread {
@@ -140,19 +141,19 @@ static inline void qemu_mutex_unlock(QemuMutex *m) {
 }
 
 static inline void qemu_cond_init(QemuCond *c) {
-    InitializeConditionVariable(&c->cv);
+    host_cv_init(&c->cv);
 }
 static inline void qemu_cond_destroy(QemuCond *c) {
-    (void)c; /* no-op on Win32 */
+    host_cv_destroy(&c->cv);
 }
 static inline void qemu_cond_signal(QemuCond *c) {
-    WakeConditionVariable(&c->cv);
+    host_cv_wake_one(&c->cv);
 }
 static inline void qemu_cond_broadcast(QemuCond *c) {
-    WakeAllConditionVariable(&c->cv);
+    host_cv_wake_all(&c->cv);
 }
 static inline void qemu_cond_wait(QemuCond *c, QemuMutex *m) {
-    SleepConditionVariableCS(&c->cv, &m->cs, INFINITE);
+    host_cv_sleep(&c->cv, &m->cs, INFINITE);
 }
 
 /* ============================================================

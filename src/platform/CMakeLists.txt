@@ -68,12 +68,21 @@ foreach(lib recomp_exit_hook recomp_snapshot_hook host_time host_sampler)
     target_link_libraries(${lib} PRIVATE recomp_log)
 endforeach()
 
+# host_cv.h: the condition variables the thunk object of an XP build provides
+# can hang a waker of a timed wait; events do not. An option of its own so
+# that the events can be tested on any Windows.
+option(XBOXRECOMP_HOST_CV_EVENTS "Condition variables made of events (host_cv.h)"
+       ${XBOXRECOMP_XP_TARGET})
+
 if(WIN32)
     add_library(platform INTERFACE)
     target_link_libraries(platform INTERFACE host_time host_sampler)
     target_include_directories(platform INTERFACE ${XBOXRECOMP_SRC_DIR})
     target_link_libraries(platform INTERFACE recomp_exit_hook recomp_snapshot_hook recomp_log)
     target_compile_options(platform INTERFACE ${RECOMP_LOG_GATE_OPT})
+    if(XBOXRECOMP_HOST_CV_EVENTS)
+        target_compile_definitions(platform INTERFACE HOST_CV_EVENTS=1)
+    endif()
 else()
     add_library(platform STATIC win32_compat.c)
     target_include_directories(platform PUBLIC

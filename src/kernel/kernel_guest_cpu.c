@@ -86,6 +86,7 @@
  * (ms) prints each turn held at least that long and where it ended.
  */
 #include "kernel.h"
+#include "platform/host_cv.h"
 #include "platform/host_time.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -153,7 +154,7 @@ static int spin_edge(uint32_t va)
                                                  * can take a thread off its CPU for tens of ms. */
 
 static CRITICAL_SECTION s_lock;
-static CONDITION_VARIABLE s_cv;
+static HostCv s_cv;
 static INIT_ONCE s_once = INIT_ONCE_STATIC_INIT;
 static int s_on;
 static uint64_t s_trace_ns;                 /* RECOMP_GUEST_CPU_TRACE; 0 = off */
@@ -191,7 +192,7 @@ static struct thread_state {
 } s_state[GC_STATES];
 static int s_nplaced;                       /* entries with placed set */
 static int s_nsusp;                         /* entries with a suspend count */
-static CONDITION_VARIABLE s_resume_cv;
+static HostCv s_resume_cv;
 
 static XBOX_THREAD_LOCAL int t_guest;       /* this host thread runs a guest thread */
 static XBOX_THREAD_LOCAL int t_held;        /* and holds the guest CPU */
@@ -263,8 +264,8 @@ static BOOL CALLBACK guest_cpu_init(PINIT_ONCE o, PVOID p, PVOID *c)
 {
     (void)o; (void)p; (void)c;
     InitializeCriticalSection(&s_lock);
-    InitializeConditionVariable(&s_cv);
-    InitializeConditionVariable(&s_resume_cv);
+    host_cv_init(&s_cv);
+    host_cv_init(&s_resume_cv);
     guest_cpu_config();
     return TRUE;
 }
@@ -384,7 +385,7 @@ static void suspended_wait(DWORD tid, int takes)
     if (s)
         s->parked = takes;
     while (is_suspended(tid))
-        SleepConditionVariableCS(&s_resume_cv, &s_lock, INFINITE);
+        host_cv_sleep(&s_resume_cv, &s_lock, INFINITE);
     if (s)
         s->parked = 0;
 }
@@ -460,7 +461,7 @@ static void place_drop(struct thread_state *s)
     if (!s_waiting)
         s_granted = 0;
     else if (s_free)
-        WakeAllConditionVariable(&s_cv);
+        host_cv_wake_all(&s_cv);
 }
 
 /* Under s_lock: drop the places of threads whose call blocked after all. */
@@ -525,7 +526,7 @@ static void grant_first(void)
     InterlockedExchange(&s_owner_tid, 0);
     if (s_waiting) {
         s_granted = 1;
-        WakeAllConditionVariable(&s_cv);
+        host_cv_wake_all(&s_cv);
     }
 }
 
@@ -563,13 +564,13 @@ again:
             t0 = xbox_HostNowNs();
         /* Not for this thread, but for one that sleeps until its poll. */
         if (s_first != &me && open_to(s_first->prio))
-            WakeAllConditionVariable(&s_cv);
+            host_cv_wake_all(&s_cv);
         if (!s_free && (me.prio > s_holder_prio || (barge && me.prio == s_holder_prio)))
             preempt_set(PREEMPT_QUANTUM);
         else if (s_nspin && me.prio == s_holder_prio && !preempt_get())
             preempt_set(PREEMPT_SPIN);
         while (!(s_first == &me && open_to(me.prio))) {
-            SleepConditionVariableCS(&s_cv, &s_lock, GUEST_CPU_POLL_MS);
+            host_cv_sleep(&s_cv, &s_lock, GUEST_CPU_POLL_MS);
             /* Ask the holder to hand over at its next loop back edge
              * (RECOMP_BACK_EDGE) or kernel call: a woken thread at once,
              * a queued one past the quantum (the console's timer tick),
@@ -595,7 +596,7 @@ again:
             /* Suspended while it queued: the turn goes to the next one. */
             if (s_waiting) {
                 s_granted = 1;
-                WakeAllConditionVariable(&s_cv);
+                host_cv_wake_all(&s_cv);
             }
             goto again;
         }
@@ -698,7 +699,7 @@ static void guest_cpu_soft_release(int kind, uint32_t where, int wake, int reser
     t_soft_acquires = s_acquires;
     InterlockedExchange(&s_owner_tid, 0);
     if (wake && s_waiting)
-        WakeAllConditionVariable(&s_cv);
+        host_cv_wake_all(&s_cv);
     LeaveCriticalSection(&s_lock);
 }
 
@@ -938,7 +939,7 @@ void xbox_GuestCpuBlocked(void)
     if (s_holder_tid == GetCurrentThreadId())
         s_reserved = 0;                 /* this call's, not another thread's */
     if (s_free && s_waiting)
-        WakeAllConditionVariable(&s_cv);
+        host_cv_wake_all(&s_cv);
     LeaveCriticalSection(&s_lock);
 }
 
@@ -1031,7 +1032,7 @@ DWORD xbox_GuestCpuResumeThread(DWORD tid)
         prev = s->suspended--;
         if (!s->suspended) {
             s_nsusp--;
-            WakeAllConditionVariable(&s_resume_cv);
+            host_cv_wake_all(&s_resume_cv);
             /* Ready from here on, as on the console, whenever the host wakes
              * it: a higher thread gets the CPU before this call returns
              * (xbox_GuestCpuAcquire hands over to the first of the queue).
@@ -1088,7 +1089,7 @@ void xbox_GuestCpuSetPriority(DWORD tid, LONG increment)
             place_add(s, s->away_ns);
         }
         if (s_first && open_to(s_first->prio))
-            WakeAllConditionVariable(&s_cv);
+            host_cv_wake_all(&s_cv);
     }
     LeaveCriticalSection(&s_lock);
 }
