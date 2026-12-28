@@ -44,6 +44,7 @@
 #include "nv2a_d3d9.h"      /* same for the D3D9 fixed-function path */
 #include "nv2a_gl.h"        /* and the OpenGL back end */
 #include "../nv2a_vk/host/nv2a_vk_host.h"
+#include "../kernel/cache_keep.h"
 #include "recomp_exit_hook.h"   /* src/platform */
 #include "recomp_snapshot_hook.h"   /* src/platform: F12 */
 #include <stdbool.h>
@@ -402,6 +403,7 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         InterlockedExchange(&s_fb_running, 0);
         if (!getenv("RECOMP_CLOSE_KEEPS_RUNNING")) {
             fprintf(stderr, "  [FBWIN] window closed: exiting\n");
+            xbox_cache_leave();
             recomp_exit_hook_run("window");
             fflush(stdout);
             fflush(stderr);
@@ -477,6 +479,17 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_KILLFOCUS:
         xbox_InputKeysClear();
         return 0;
+
+    /* The caption and the borders are still the window's in full screen, and
+     * GDI would draw them into the page on show. */
+    case WM_NCPAINT:
+        if (nv2a_d3d9_fullscreen())
+            return 0;
+        break;
+    case WM_NCACTIVATE:
+        if (nv2a_d3d9_fullscreen())
+            return TRUE;
+        break;
     }
     return DefWindowProcA(h, m, w, l);
 }
@@ -768,7 +781,9 @@ static DWORD WINAPI fb_thread(LPVOID unused)
                 xbox_FramebufferDumpBmp(dump);
             }
         }
-        fb_update_title(hwnd);
+        /* Not in full screen: a new title draws the caption over the picture. */
+        if (!nv2a_d3d9_fullscreen())
+            fb_update_title(hwnd);
         if (!paced)
             Sleep(16);                  /* D3D11's Present waited for vsync */
     }

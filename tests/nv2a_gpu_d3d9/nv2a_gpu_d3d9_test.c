@@ -322,6 +322,35 @@ int main(int argc, char **argv)
         free(px);
     }
 
+    /* 1b: the depth surface changes under a colour surface: none, another
+     * place, another format, none again. What was drawn stays each time. */
+    {
+        static const struct { uint32_t va, format; } z[] = { { 0, 0 }, { 0x3000, 2 }, { 0x3000, 1 }, { 0, 0 } };
+        uint32_t *px = malloc((size_t)64 * 48 * 4);
+        int ok = px != NULL;
+        uint32_t k;
+        Nv2aGpuSurface whole = make_surface(0x5000, 0x2000, 2, 64, 48);
+        Nv2aGpuClear all = make_clear(0xF0, 0xFF336699, 0, 0, 64, 48);
+
+        b->clear(&whole, NULL, &all);
+        for (k = 0; ok && k < sizeof z / sizeof z[0]; k++) {
+            Nv2aGpuSurface s = make_surface(0x5000, z[k].va, z[k].format, 64, 48);
+            Nv2aGpuClear c = make_clear(0xF0, 0xFF000010 + k, k, 0, k + 1, 1);
+            b->clear(&s, NULL, &c);
+            ok = nv2a_d3d9_read_surface(0x5000, 0, 0, 64, 48, px) == 0;
+            for (i = 0; ok && i < 64 * 48; i++) {
+                const uint32_t want = i <= k ? 0xFF000010 + i : 0xFF336699;
+                if (px[i] != want) {
+                    printf("depth change %u: first mismatch at %u: 0x%08X, expected 0x%08X\n", k, i, px[i], want);
+                    ok = 0;
+                }
+            }
+        }
+        printf("%s: a colour surface keeps its pixels when its depth surface changes\n", ok ? "PASS" : "FAIL");
+        s_fail |= !ok;
+        free(px);
+    }
+
     /* 2: rectangle clear (8,8)-(24,16) to 0xFFFF0000. */
     {
         uint32_t *px = malloc((size_t)64 * 48 * 4);
@@ -903,6 +932,83 @@ int main(int argc, char **argv)
         printf("%s: vertex program as vs_1_1 (GPU) and through the interpreter (CPU)\n",
                ok ? "PASS" : "FAIL");
         s_fail |= !ok;
+
+        /* Every format an array can have, packed as small as the title has it:
+         * the colour the shader reads is what nv2a_gpu_attr_decode() says, with
+         * the position a float or a short, for an array and for one value. */
+        {
+            static const uint8_t bytes[2][16] = {
+                { 0x33, 0x66, 0x99, 0xCC, 0x11, 0x44, 0x22, 0x55, 0, 0, 0, 0, 0, 0, 0, 0 },
+                { 0 } };
+            static const float floats[4] = { 0.25f, 0.5f, 0.75f, 0.4f };
+            static const int16_t shorts[4] = { 1, 0, 1, 1 };
+            static const int16_t sverts[16] = { 10,10,0,1,  50,10,0,1,  50,40,0,1,  10,40,0,1 };
+            static const uint32_t types[7] = { 0, 1, 2, 4, 5, 6, 99 };
+            uint32_t ti, size, bad = 0, tried = 0, k, at_short;
+            for (ti = 0; ti < 7; ti++)
+                for (size = 1; size <= 4; size++)
+                    for (at_short = 0; at_short < 2; at_short++) {
+                        Nv2aGpuAttr attr[NV2A_GPU_ATTRS];
+                        uint8_t data[4 * 20];
+                        float want[4];
+                        const uint32_t type = types[ti];
+                        const uint8_t *one = type == 2 ? (const uint8_t *)floats
+                                           : type == 5 ? (const uint8_t *)shorts : bytes[0];
+                        int differs = 0;
+                        for (k = 0; k < 4; k++)
+                            memcpy(data + 20 * k, one, 16);
+                        memset(attr, 0, sizeof attr);
+                        attr[0].type = at_short ? 5 : 2;
+                        attr[0].size = at_short ? 1 + size : 3;
+                        if (attr[0].size > 4) attr[0].size = 4;
+                        attr[0].stride = at_short ? 8 : 12;
+                        attr[0].data = at_short ? (const uint8_t *)sverts : (const uint8_t *)verts;
+                        attr[0].span = at_short ? sizeof sverts : sizeof verts;
+                        if (type == 99) {                       /* no array: one value */
+                            memcpy(want, floats, 16);
+                            want[size - 1] = 51.0f / 255.0f;
+                            if (at_short)                       /* bytes exactly */
+                                for (k = 0; k < 4; k++)
+                                    want[k] = (float)(51 * k) / 255.0f;
+                            memcpy(attr[3].current, want, 16);
+                        } else {
+                            attr[3].type = type; attr[3].size = type == 0 ? 4 : size;
+                            attr[3].stride = 20; attr[3].data = data; attr[3].span = sizeof data;
+                            nv2a_gpu_attr_decode(attr[3].type, attr[3].size, one, want);
+                        }
+                        memset(&rs, 0, sizeof rs);
+                        rs.color_mask = 0x01010101u;
+                        memset(&d, 0, sizeof d);
+                        d.primitive = 8;
+                        d.indices = idx; d.index_count = 4; d.vertex_count = 4;
+                        memcpy(d.attr, attr, sizeof attr);
+                        d.xf.mode = NV2A_GPU_XF_PROGRAM;
+                        d.xf.program = (const uint32_t (*)[4])prog;
+                        d.xf.constants = (const float (*)[4])consts;
+                        d.state = &rs;
+                        b->clear(&surf, NULL, &clr);
+                        b->draw(&surf, &d);
+                        tried++;
+                        if (nv2a_d3d9_read_surface(0x7000, 0, 0, 64, 48, px) != 0)
+                            differs = 1;
+                        for (k = 0; k < 4 && !differs; k++) {
+                            const float w = want[k] < 0.0f ? 0.0f : want[k] > 1.0f ? 1.0f : want[k];
+                            const int is = (int)(px[25 * 64 + 30] >> (k == 3 ? 24 : 16 - 8 * k)) & 255;
+                            const int off = is - (int)(w * 255.0f + 0.5f);
+                            differs = off < -1 || off > 1;
+                        }
+                        if (px[5 * 64 + 5] != 0xFF000000u)
+                            differs = 1;
+                        if (differs) {
+                            bad++;
+                            printf("vertex format type %u size %u position %s: 0x%08X, expected "
+                                   "%.3f %.3f %.3f %.3f\n", type, size, at_short ? "short" : "float",
+                                   px[25 * 64 + 30], want[0], want[1], want[2], want[3]);
+                        }
+                    }
+            printf("%s: %u vertex formats as the title stores them\n", bad ? "FAIL" : "PASS", tried);
+            s_fail |= bad != 0;
+        }
     }
 
     /* ---- vertex programs: values, not temps, take vs_1_1 registers --------
@@ -992,6 +1098,57 @@ int main(int argc, char **argv)
         printf("%s: vertex program with all temps as vs_1_1 (registers by value)\n",
                ok ? "PASS" : "FAIL");
         s_fail |= !ok;
+
+        /* The same picture from 32- and from 16-bit indices, for every kind of
+         * batch, through the card's vertex shaders and through the CPU's. */
+        if (ok) {
+            static float place[12][3], colour[12][4];
+            static uint32_t wide_px[64 * 48], list[30];
+            static uint16_t list16[30];
+            uint32_t prim, on, seed = 5, bad = 0, empty = 0;
+            for (k = 0; k < 12; k++) {
+                place[k][0] = (float)((seed = seed * 1103515245u + 12345u) >> 16 & 63);
+                place[k][1] = (float)((seed = seed * 1103515245u + 12345u) >> 16) * (47.0f / 65535.0f);
+                colour[k][0] = (float)(k & 3) / 3.0f;
+                colour[k][1] = (float)(k >> 2) / 2.0f;
+                colour[k][2] = colour[k][3] = 1.0f;
+            }
+            for (k = 0; k < 30; k++) {
+                seed = seed * 1103515245u + 12345u;
+                list[k] = 40000 + (k < 12 ? k : (seed >> 16) % 12);
+                list16[k] = (uint16_t)list[k];
+            }
+            d.attr[0].data = (const uint8_t *)place; d.attr[0].span = sizeof place;
+            d.attr[3].type = 2; d.attr[3].size = 4; d.attr[3].stride = 16;
+            d.attr[3].data = (const uint8_t *)colour; d.attr[3].span = sizeof colour;
+            d.first = 40000;
+            d.vertex_count = 12;
+            for (on = 0; on < 2; on++) {
+                /* pre-transformed vertices are the CPU's */
+                d.xf.mode = on ? NV2A_GPU_XF_PROGRAM : NV2A_GPU_XF_SCREEN;
+                d.xf.color_attr = 3;
+                for (prim = 5; prim <= 10; prim++) {
+                    uint32_t lit = 0;
+                    d.primitive = prim;
+                    d.index_count = prim == 5 ? 29 : prim == 10 ? 7 : 30;
+                    d.indices = list; d.indices16 = NULL;
+                    b->clear(&surf, NULL, &clr);
+                    b->draw(&surf, &d);
+                    bad += nv2a_d3d9_read_surface(0x7000, 0, 0, 64, 48, wide_px) != 0;
+                    d.indices = NULL; d.indices16 = list16;
+                    b->clear(&surf, NULL, &clr);
+                    b->draw(&surf, &d);
+                    bad += nv2a_d3d9_read_surface(0x7000, 0, 0, 64, 48, px) != 0;
+                    bad += memcmp(px, wide_px, sizeof px) != 0;
+                    for (k = 0; k < 64 * 48; k++)
+                        lit += px[k] != 0xFF000000u;
+                    empty += lit < 100;
+                }
+            }
+            printf("%s: 16-bit indices draw what 32-bit ones do (%u differ, %u empty)\n",
+                   bad || empty ? "FAIL" : "PASS", bad, empty);
+            s_fail |= bad || empty;
+        }
     }
 
     /* ---- vertex programs: relative constant reads c[a0.x + n] ------------ */

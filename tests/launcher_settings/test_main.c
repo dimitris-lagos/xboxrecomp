@@ -103,7 +103,7 @@ static void api_list(void)
     char v[64];
 
 #if defined(XBOXRECOMP_NV2A_GL) && defined(XBOXRECOMP_NV2A_D3D9)
-    const char *with = "d3d11 gl d3d9 ", *without = "gl d3d9 ";
+    const char *with = "d3d11 d3d9 gl ", *without = "d3d9 gl ";
 #elif defined(XBOXRECOMP_NV2A_GL)
     const char *with = "d3d11 gl ", *without = "gl ";
 #elif defined(XBOXRECOMP_NV2A_D3D9)
@@ -122,11 +122,11 @@ static void api_list(void)
 #endif
     CHECK(!strcmp(apis(1, 1), v));
 
-    /* The Low PC preset asks for OpenGL and keeps the choice without it. */
+    /* The Low PC preset asks for Direct3D 9 and keeps the choice without it. */
     s_set[S_API].sel = 0;
     select_low_pc();
-#if defined(XBOXRECOMP_NV2A_GL)
-    CHECK(!strcmp(s_set[S_API].values[s_set[S_API].sel], "gl"));
+#if defined(XBOXRECOMP_NV2A_D3D9)
+    CHECK(!strcmp(s_set[S_API].values[s_set[S_API].sel], "d3d9"));
 #else
     CHECK(!strcmp(s_set[S_API].values[s_set[S_API].sel], "d3d11"));
 #endif
@@ -233,13 +233,13 @@ static void hidden_backends(void)
 #if defined(XBOXRECOMP_NV2A_D3D9)
     CHECK(!strcmp(apis(0, 0), "d3d9 "));
     CHECK(recomp_launcher_hide_backend("d3d9"));
-    CHECK(!strcmp(apis(0, 0), "gl d3d9 "));
+    CHECK(!strcmp(apis(0, 0), "d3d9 gl "));
 #else
     CHECK(!strcmp(apis(0, 0), "gl "));
 #endif
     fill_backends(1, 1);
     s_set[S_API].sel = 0;
-    select_low_pc();                        /* asks for OpenGL: keeps the choice */
+    select_low_pc();                        /* asks for Direct3D 9: keeps the choice */
     CHECK(!strcmp(s_set[S_API].values[s_set[S_API].sel], "d3d11"));
 #else
     CHECK(!recomp_launcher_hide_backend("gl"));

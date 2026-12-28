@@ -40,6 +40,17 @@ extern "C" {
  * game code reads from addresses like 0x20 and 0x28 (Xbox kernel structures). */
 #define XBOX_MAP_START          0x00000000
 
+#if defined(RECOMP_IDENTITY_LAYOUT)
+/* Identity layout (CMake XBOXRECOMP_IDENTITY_LAYOUT): guest address = host
+ * address. The executable's image owns host 0x10000..XBOX_IDENTITY_TOP
+ * (src/kernel/identity_window.c); guest RAM is its start, the guest pool
+ * (guest_vmem) runs from the end of RAM to XBOX_IDENTITY_POOL_TOP, and the
+ * main TIB sits above that (XBOX_TIB_MAIN). There are no RAM mirrors: image
+ * memory cannot be mapped twice. */
+#define XBOX_IDENTITY_TOP       0x10000000u
+#define XBOX_IDENTITY_POOL_TOP  0x0FFF0000u
+#endif
+
 /* Xbox physical memory. 64 MB is the retail default; debug/beta builds ship for
  * 128 MB devkits and allocate accordingly (Halo's cachebeta pre-allocates ~57 MB
  * plus its debug arrays, which only fits on a devkit). Runtime-overridable via
@@ -290,17 +301,31 @@ void xbox_MemoryLayoutShutdown(void);
 BOOL xbox_IsXboxAddress(uintptr_t address);
 
 /**
- * Get the base pointer for direct memory access.
- * Returns NULL if memory layout is not initialized.
+ * Get the base pointer for direct memory access: the host address of guest
+ * address 0. NULL before the layout is up -- and also after it in the
+ * identity layout, where guest 0 is host 0; ask xbox_MemoryLayoutReady
+ * whether guest memory exists.
  */
 void *xbox_GetMemoryBase(void);
 
 /**
  * Get the offset from Xbox VA to actual mapped address.
  * actual_address = xbox_va + offset
- * Returns 0 if memory is mapped at original Xbox addresses (ideal case).
+ * Returns 0 if memory is mapped at original Xbox addresses (ideal case), the
+ * identity layout included: 0 does not mean "not mapped yet".
  */
 ptrdiff_t xbox_GetMemoryOffset(void);
+
+/* 1 once xbox_MemoryLayoutInit has mapped guest memory. The test to use
+ * instead of a null base or a zero offset, both of which are the identity
+ * layout's real values. */
+int xbox_MemoryLayoutReady(void);
+
+/* The first four bytes of the XBE header as loaded ("XBEH" = 0x48454258),
+ * or 0 when none was. In the identity layout the guest's copy at
+ * XBOX_BASE_ADDRESS starts with the executable's "MZ" instead, which the
+ * host loader needs there. */
+uint32_t xbox_XbeHeaderMagic(void);
 /* Bytes of guest address space mapped, for bounds-checking a guest pointer
  * that came out of guest memory rather than from this side. */
 size_t xbox_GetMappedSize(void);
@@ -491,7 +516,16 @@ extern uint32_t g_xbox_stack_size;
  * XBOX_TIB_MAIN is where the first thread's TIB is built; every spawned
  * thread gets its own from xbox_AllocThreadTib() and points g_fs_base at
  * it. */
+#if defined(RECOMP_IDENTITY_LAYOUT)
+/* Identity layout: guest 0x4000 is host 0x4000, inside the low 64 KB that
+ * Windows never maps. The main TIB takes the top 64 KB of the identity
+ * window instead: memory of our own image, above RAM and the guest pool
+ * (XBOX_IDENTITY_POOL_TOP), below anything the host places. Page zero and
+ * the rest of the low 64 KB then fault on any host. */
+#define XBOX_TIB_MAIN       0x0FFF0000u
+#else
 #define XBOX_TIB_MAIN       0x00004000
+#endif
 extern RECOMP_TLS uint32_t g_fs_base;
 #define XBOX_FS_BASE        g_fs_base
 

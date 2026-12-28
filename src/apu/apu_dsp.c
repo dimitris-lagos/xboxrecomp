@@ -330,7 +330,7 @@ static void dsp_boot_pass(MCPXAPUState *d)
     uint32_t rst;
     int left;
 
-    if (!xbox_GetMemoryOffset())
+    if (!xbox_MemoryLayoutReady())
         return;
     rst = mcpx_apu_dsp_gprst() >= 0 ? (uint32_t)mcpx_apu_dsp_gprst()
           : *(volatile uint32_t *)dsp_boot_window(&s_gp_boot, NV_PAPU_GPRST);

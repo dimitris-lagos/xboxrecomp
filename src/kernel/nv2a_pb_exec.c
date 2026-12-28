@@ -55,6 +55,7 @@
 #include "nv2a_backend.h"
 #include "nv2a_gpu_backend.h"
 #include "nv2a_index_range.h"
+#include "nv2a_index_lists.h"
 #if defined(_WIN32)
 #include <windows.h>
 #define NV_TLS __declspec(thread)
@@ -304,13 +305,10 @@ typedef struct {
 static struct {
     VertexAttr attr[NV_VERTEX_ATTRS];
     uint32_t   prim;                    /* SET_BEGIN_END parameter, 0 = ended */
-    uint32_t   idx[NV_MAX_INDICES];     /* DRAW_ARRAYS starts are 24-bit */
-    uint32_t   idx_count;
-    /* INLINE_ARRAY payload: vertices written straight into the pushbuffer
-     * instead of into a buffer the title points at. Same vertex format, a
-     * different place to read them from. */
-    uint32_t   inline_buf[NV_MAX_INLINE];
-    uint32_t   inline_count;
+    uint32_t   idx_count, inline_count;     /* of idx and inline_buf, below */
+    /* The lowest and highest of the first idx_known indices: good for the
+     * batch while idx_known is idx_count (append_indices16). */
+    uint32_t   idx_known, idx_lo, idx_hi;
     /* Current values of the immediate-mode attributes, and how many complete
      * vertices they have produced in this batch. */
     /* Immediate mode: every attribute's current value, as the SET_VERTEX
@@ -323,7 +321,7 @@ static struct {
     int        imm_drawing;             /* draw_immediate's batch is handed over */
     uint32_t   imm_count;
     int        inline_active;
-    uint32_t   draws, verts, nonzero_draws;
+    uint32_t   draws, verts, nonzero_draws, looked;
     float      min_x, max_x, min_y, max_y;
     uint32_t color_offset, color_base, pitch, format;
     /* The surface the last batch actually drew into. A double-buffered title
@@ -371,6 +369,7 @@ static struct {
     Nv2aCombiner rc;
     int      rc_seen;
     uint32_t clip_plane_mode;           /* SET_SHADER_CLIP_PLANE_MODE */
+    uint32_t unread;                    /* where pk_store puts what only s_reg is read for */
     uint32_t alpha_test, alpha_func, alpha_ref;
     uint32_t fog_enable, fog_mode, fog_color;
     float    fog_param[2];
@@ -407,7 +406,35 @@ static struct {
     float    composite[16];
     int      composite_set;
     uint32_t batches_ffp;
+    /* The big arrays last, so that the rest shares few cache lines. */
+    uint32_t   idx[NV_MAX_INDICES];     /* DRAW_ARRAYS starts are 24-bit */
+    /* INLINE_ARRAY payload: vertices written straight into the pushbuffer
+     * instead of into a buffer the title points at. Same vertex format, a
+     * different place to read them from. */
+    uint32_t   inline_buf[NV_MAX_INLINE];
 } s_gpu;
+
+/* The batch's indices while s_idx_narrow, and s_gpu.idx does not have them:
+ * ARRAY_ELEMENT16's as they came, for a back end that takes them so
+ * (Nv2aGpuBackend.narrow_indices). Everything else asks idx_widen first.
+ * While narrow, s_gpu.idx_lo and idx_hi are always known.
+ * They are at s_idx16_at: s_idx16, or a kept list, whose name s_idx_list then
+ * is (nv2a_index_lists.h). */
+static uint16_t s_idx16[NV_MAX_INDICES];
+static const uint16_t *s_idx16_at = s_idx16;
+static uint32_t s_idx_list;
+static int s_idx_narrow, s_takes_narrow, s_takes_lists;
+
+static void idx_widen(void)
+{
+    uint32_t i;
+
+    if (!s_idx_narrow)
+        return;
+    for (i = 0; i < s_gpu.idx_count; i++)
+        s_gpu.idx[i] = s_idx16_at[i];
+    s_idx_narrow = 0;
+}
 
 /* The last value written to every Kelvin method, as the GPU's register file
  * would hold it. State the executor does not model explicitly (lights,
@@ -421,17 +448,46 @@ static int s_zminmax_seen;
  * submit thread keeps its own copy of the file up to date from them. Marked
  * wherever s_reg_gen is raised, the writes a draw's register snapshot
  * followed. */
-static uint8_t s_reg_dirty[0x2000 / 4];
 static uint16_t s_reg_dirty_list[0x2000 / 4];
 static uint32_t s_reg_ndirty;
 
+/* One byte a register, for the three things a write asks about it: whether it
+ * is on the list of changes since the last draw (s_dirty), on that of the last
+ * draw record (above), and whether the executor's own state holds what the
+ * register does, so that writing the same value again changes nothing. */
+enum { RM_STATE = 1, RM_RECORD = 2, RM_DECODED = 4 };
+static uint8_t s_mark[0x2000 / 4];
+static uint16_t s_dirty[0x2000 / 4];
+static uint32_t s_ndirty;
+
+static inline void reg_mark(uint32_t k, uint32_t bits)
+{
+    uint32_t m = s_mark[k];
+
+    bits &= ~m;
+    if (!bits)
+        return;
+    s_mark[k] = (uint8_t)(m | bits);
+    if (bits & RM_STATE)
+        s_dirty[s_ndirty++] = (uint16_t)k;
+    if (bits & RM_RECORD)
+        s_reg_dirty_list[s_reg_ndirty++] = (uint16_t)k;
+}
+
+/* All of 0x0B00-0x0BFF is on the record's list (the bulk copies there mark
+ * the whole range, once a record). */
+static int s_xf_marked;
+
 static void reg_changed(uint32_t k)
 {
-    if (!s_reg_dirty[k]) {
-        s_reg_dirty[k] = 1;
-        s_reg_dirty_list[s_reg_ndirty++] = (uint16_t)k;
-    }
+    reg_mark(k, RM_RECORD);
 }
+
+/* What the description of the next draw (gpu_draw_kept) has to make again:
+ * stages and attributes by bit, attributes whose current value alone changed,
+ * any array's address, the render state, the surface. */
+static uint32_t s_tex_stale = 0xF, s_attr_stale = 0xFFFF, s_attr_value = 0xFFFF;
+static int s_attr_moved = 1, s_rs_stale = 1, s_surf_stale = 1;
 
 /* Raised at a draw when a register holds another value than at the draw
  * before, except the methods that only carry a batch's geometry or move a
@@ -447,16 +503,11 @@ static uint32_t s_state_gen = 1;
 /* Registers written with a new value since the last draw, and what each held
  * at that draw: a title that switches a state for one draw and back before
  * the next (cull, a texture stage) leaves the draws after it equal. */
-static uint16_t s_dirty[0x800];
-static uint8_t s_dirty_on[0x800];
-static uint32_t s_ndirty, s_reg_drawn[0x800];
+static uint32_t s_reg_drawn[0x800];
 
 static void state_dirty(uint32_t k)
 {
-    if (!s_dirty_on[k]) {
-        s_dirty_on[k] = 1;
-        s_dirty[s_ndirty++] = (uint16_t)k;
-    }
+    reg_mark(k, RM_STATE);
 }
 
 static uint32_t state_gen_at_draw(void)
@@ -468,7 +519,7 @@ static uint32_t state_gen_at_draw(void)
             s_reg_drawn[k] = s_reg[k];
             changed = 1;
         }
-        s_dirty_on[k] = 0;
+        s_mark[k] &= (uint8_t)~RM_STATE;
     }
     s_ndirty = 0;
     if (changed)
@@ -601,7 +652,13 @@ static uint8_t  s_tex_set[(NV_TEX_LAST - NV_TEX_FIRST) / 4 + 1];
  * and every place that used to test only for swizzled needs the pair. */
 static int tex_size_from_format(uint32_t fmt)
 {
-    return d3d8_format_is_swizzled(fmt) || d3d8_format_dxt_block_bytes(fmt);
+    static uint8_t known[256];          /* 1 no, 2 yes: asked several times a texture change */
+
+    if (fmt > 0xFF)
+        return d3d8_format_is_swizzled(fmt) || d3d8_format_dxt_block_bytes(fmt);
+    if (!known[fmt])
+        known[fmt] = d3d8_format_is_swizzled(fmt) || d3d8_format_dxt_block_bytes(fmt) ? 2 : 1;
+    return known[fmt] - 1;
 }
 
 static void tex_update_valid(Texture *t)
@@ -647,18 +704,34 @@ static void dump_texture_bmp(uint32_t seq);
 
 static void note_texture_use(void)
 {
+    /* The entry the last call counted, or NULL when the full table had none
+     * for it: entries stay where they are. */
+    static uint32_t last_offset, last_color = ~0u;
+    static PbTexUse *last;
     int i;
 
     if (!s_gpu.texs[0].valid)
         return;
+    if (s_gpu.texs[0].offset == last_offset && s_gpu.texs[0].color == last_color) {
+        if (last)
+            last->batches++;
+        return;
+    }
+    last_color = ~0u;
     {
         /* Not in the full table, the last time too: the search would go
          * through all of it for nearly every draw of a race. */
         static uint32_t miss[256][2];
         uint32_t *m = miss[(s_gpu.texs[0].offset >> 7) & 255];
-        if (s_tex_use_count == PB_EXEC_MAX_TEXTURES) {
-            if (m[0] == s_gpu.texs[0].offset && m[1] == s_gpu.texs[0].color + 1u)
+        i = s_tex_use_at[(s_gpu.texs[0].offset >> 7) & 255];
+        if (s_tex_use_count == PB_EXEC_MAX_TEXTURES && (s_tex_use[i].offset != s_gpu.texs[0].offset
+                || s_tex_use[i].color != s_gpu.texs[0].color)) {
+            if (m[0] == s_gpu.texs[0].offset && m[1] == s_gpu.texs[0].color + 1u) {
+                last = NULL;
+                last_offset = s_gpu.texs[0].offset;
+                last_color = s_gpu.texs[0].color;
                 return;
+            }
             for (i = 0; i < s_tex_use_count; i++)
                 if (s_tex_use[i].offset == s_gpu.texs[0].offset
                         && s_tex_use[i].color == s_gpu.texs[0].color)
@@ -706,6 +779,11 @@ static void note_texture_use(void)
                 if (every > 0 && ++binds % (unsigned)every == 0
                     && seq < TEX_DUMP_SEQ_MAX)
                     dump_texture_bmp(TEX_DUMP_SEQ_BASE + seq++);
+                if (every <= 0) {       /* else each use has to come by here */
+                    last = &s_tex_use[i];
+                    last_offset = s_gpu.texs[0].offset;
+                    last_color = s_gpu.texs[0].color;
+                }
             }
             return;
         }
@@ -996,9 +1074,16 @@ static void window_clip_update(void)
  * replace both. */
 static void window_clip_write(uint32_t *range, uint32_t slot, uint32_t param, int sent)
 {
-    for (; slot < 8; slot++)
-        range[slot] = param;
+    uint32_t i, other = (uint32_t)(sent & ~s_gpu.win_sent);
+
+    for (i = slot; i < 8; i++) {
+        other |= range[i] ^ param;
+        range[i] = param;
+    }
+    if (!other)
+        return;                         /* as it was */
     s_gpu.win_sent |= sent;
+    s_surf_stale = 1;
     window_clip_update();
 }
 
@@ -1373,9 +1458,10 @@ static void pl_draw_refs(const Nv2aGpuDraw *d, uint32_t nreg, uint32_t *q, PlSna
             uint32_t j = s_reg_dirty_list[k];
             q[2 * k] = j;
             q[2 * k + 1] = s_reg[j];
-            s_reg_dirty[j] = 0;
+            s_mark[j] &= (uint8_t)~RM_RECORD;
         }
         s_reg_ndirty = 0;
+        s_xf_marked = 0;
         if (pl_reg_delta() == 2) {
             *vregs = pl_snap(&s_pl_regs, d->regs, sizeof s_reg, s_pl_regs_gen != s_reg_gen);
             s_pl_regs_gen = s_reg_gen;
@@ -2023,7 +2109,13 @@ static void pl_op(uint32_t type, uint32_t a, uint32_t b, uint32_t c, volatile ui
 
 void nv2a_gpu_backend_register(const Nv2aGpuBackend *backend)
 {
+    const char *e = getenv("RECOMP_NV2A_INDICES16");    /* 0: 32 bits always */
+
     s_gpu_backend = pl_wrap(backend);
+    s_takes_narrow = backend && s_gpu_backend == backend && backend->narrow_indices && !(e && *e == '0');
+    s_takes_lists = s_takes_narrow && backend->index_lists;
+    if (backend && backend->narrow_indices)
+        fprintf(stderr, "[PB] index lists: %s (RECOMP_NV2A_INDICES16)\n", s_takes_narrow ? "16 bits where they fit" : "32 bits");
 }
 
 const Nv2aGpuBackend *nv2a_gpu_backend_current(void)
@@ -4274,28 +4366,30 @@ static uint32_t tex_face_stride(const Texture *t)
 /* The same without the face alignment: the bytes of all of t's levels. With
  * levels 1 it is the step from one mip level to the next. */
 static uint32_t tex_face_stride_raw_calc(const Texture *t);
-/* The last answer per thread: a draw asks the same few textures' sizes again
+/* The last answers per thread: a draw asks the same few textures' sizes again
  * and again (2.7% of the executor in a busy scene). RECOMP_TEX_STRIDE_MEMO=0
  * computes every time. */
 static uint32_t tex_face_stride_raw(const Texture *t)
 {
-    static __declspec(thread) uint32_t key[6], val, have;
+    static __declspec(thread) struct { uint32_t key[6], val, have; } memo[16], *e;
     static int on = -1;
     uint32_t k[6];
     if (on < 0) {
-        const char *e = getenv("RECOMP_TEX_STRIDE_MEMO");
-        on = !(e && e[0] == '0');
+        const char *v = getenv("RECOMP_TEX_STRIDE_MEMO");
+        on = !(v && v[0] == '0');
     }
     if (!on)
         return tex_face_stride_raw_calc(t);
     k[0] = t->width; k[1] = t->height; k[2] = t->levels; k[3] = t->color;
     k[4] = t->depth; k[5] = t->pitch;
-    if (have && !memcmp(k, key, sizeof k))
-        return val;
-    memcpy(key, k, sizeof k);
-    val = tex_face_stride_raw_calc(t);
-    have = 1;
-    return val;
+    e = &memo[((k[0] >> 5) ^ (k[1] >> 6) ^ k[2] ^ (k[3] << 2)) & 15u];
+    if (e->have && !((k[0] ^ e->key[0]) | (k[1] ^ e->key[1]) | (k[2] ^ e->key[2])
+                     | (k[3] ^ e->key[3]) | (k[4] ^ e->key[4]) | (k[5] ^ e->key[5])))
+        return e->val;
+    memcpy(e->key, k, sizeof k);
+    e->val = tex_face_stride_raw_calc(t);
+    e->have = 1;
+    return e->val;
 }
 
 static uint32_t tex_face_stride_raw_calc(const Texture *t)
@@ -5585,7 +5679,7 @@ static void gpu_texture(int st, Nv2aGpuTexture *o)
     const Texture *t = &s_gpu.texs[st];
     uint32_t base = NV_TEX_FIRST + (uint32_t)st * 0x40;
 
-    memset(o, 0, sizeof *o);
+    o->bytes        = 0;            /* the only field not set for every stage below */
     o->offset       = t->offset;
     o->width        = t->width;
     o->height       = t->height;
@@ -5689,6 +5783,7 @@ static void gpu_draw_batch(void)
         const char *e = getenv("RECOMP_PB_ATTR_FAST");
         attr_fast = !(e && e[0] == '0');
     }
+    idx_widen();
     if (batch_uses_program())
         mode = NV2A_GPU_XF_PROGRAM;
     else if (batch_is_ffp())
@@ -5718,6 +5813,8 @@ static void gpu_draw_batch(void)
     memset(&d->xf, 0, sizeof d->xf);
     d->primitive    = s_gpu.prim;
     d->indices      = s_gpu.idx;
+    d->indices16    = NULL;
+    d->index_list   = 0;
     d->index_count  = s_gpu.idx_count;
     d->first        = lo;
     d->vertex_count = hi - lo + 1;
@@ -5777,6 +5874,225 @@ static void gpu_draw_batch(void)
     note_drawn();
 }
 
+/* RECOMP_PB_PACKETS=0: every word through nv2a_pb_exec_method and its short
+ * paths, and every draw described from nothing (gpu_draw_batch). Also without
+ * the register generations, which the kept description is built on. */
+static int packets_on(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *e = getenv("RECOMP_PB_PACKETS"), *g = getenv("RECOMP_NV2A_REGS_GEN");
+        on = !(e && e[0] == '0') && !(g && g[0] == '0');
+    }
+    return on;
+}
+
+/* How much contiguous memory is handed out, as last looked at. An offset
+ * decoded with less of it may mean another address now (dma_resolve). */
+static uint32_t s_contig_bytes;
+
+static void contig_look(void)
+{
+    extern uint32_t xbox_ContiguousAllocatedBytes(void);
+    uint32_t now = xbox_ContiguousAllocatedBytes(), i;
+
+    if (now == s_contig_bytes)
+        return;
+    s_contig_bytes = now;
+    for (i = 0; i < NV_VERTEX_ATTRS; i++)
+        s_mark[NV097_SET_VERTEX_DATA_ARRAY_OFFSET / 4 + i] &= (uint8_t)~RM_DECODED;
+    for (i = 0; i < 4; i++) {
+        s_mark[(NV097_SET_TEXTURE_OFFSET + i * 0x40) / 4] &= (uint8_t)~RM_DECODED;
+        s_mark[(NV097_SET_TEXTURE_PALETTE + i * 0x40) / 4] &= (uint8_t)~RM_DECODED;
+    }
+    s_rs_stale = s_surf_stale = 1;
+}
+
+static inline uint32_t lowest_bit(uint32_t m)       /* m is not 0 */
+{
+#if defined(_MSC_VER)
+    unsigned long i;
+    _BitScanForward(&i, m);
+    return i;
+#else
+    return (uint32_t)__builtin_ctz(m);
+#endif
+}
+
+/* gpu_draw_batch with the last description kept: only what the title changed
+ * since is described again, and the arrays' places, which follow the lowest
+ * index. The same numbers reach the back end. */
+static void gpu_draw_kept(void)
+{
+    static Nv2aRenderState rs;
+    static Nv2aGpuSurface surf;
+    static uint32_t tex_gen;            /* the registers d->tex was filled from */
+    static uint32_t arrays, array_n, array_first, array_verts;
+    static struct { uint32_t attr, bytes; } array[NV_VERTEX_ATTRS];
+    static const float absent[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    static int noted;                   /* note_drawn has seen this surface */
+    Nv2aGpuDraw *d = &s_gdraw;
+    const float *c59;
+    uint32_t i, m, lo, hi, n, mode, gen;
+
+    if (batch_uses_program())
+        mode = NV2A_GPU_XF_PROGRAM;
+    else if (batch_is_ffp())
+        mode = NV2A_GPU_XF_FIXED;
+    else if (idx_widen(), batch_is_screen_space())
+        mode = NV2A_GPU_XF_SCREEN;
+    else {
+        s_gpu.batches_untransformed++;
+        return;
+    }
+    if (!s_gpu.color_offset || !s_gpu.pitch || !s_gpu.clip_w || !s_gpu.clip_h)
+        return;
+
+    if (s_gpu.idx_known == s_gpu.idx_count) {
+        lo = s_gpu.idx_lo;
+        hi = s_gpu.idx_hi;
+    } else {
+        nv2a_index_range(s_gpu.idx, s_gpu.idx_count, &lo, &hi);
+    }
+    if (hi - lo >= NV_GPU_MAX_SPAN)
+        return;
+    n = hi - lo + 1;
+
+    contig_look();
+    gen = state_gen_at_draw();
+    d->primitive    = s_gpu.prim;
+    d->indices      = s_idx_narrow ? NULL : s_gpu.idx;
+    d->indices16    = s_idx_narrow ? s_idx16_at : NULL;
+    d->index_list   = s_idx_narrow ? s_idx_list : 0;
+    d->index_count  = s_gpu.idx_count;
+    d->first        = lo;
+    d->vertex_count = n;
+
+    m = s_attr_stale | (s_attr_value & ~arrays);
+    if (m) {
+        uint32_t layout = s_attr_stale;
+        for (; m; m &= m - 1) {
+            i = lowest_bit(m);
+            const VertexAttr *at = &s_gpu.attr[i];
+            const float *v = at->size && at->stride ? absent : s_gpu.imm_attr[i];
+            Nv2aGpuAttr *o = &d->attr[i];
+            /* as gpu_attr; the arrays' places come below */
+            if (layout >> i & 1) {
+                o->type = at->type;
+                o->size = at->size;
+                o->stride = at->stride;
+                o->data = NULL;
+                o->span = o->guest_va = 0;
+            }
+            o->current[0] = v[0];
+            o->current[1] = v[1];
+            o->current[2] = v[2];
+            o->current[3] = v[3];
+        }
+        if (layout) {
+            for (i = array_n = arrays = 0; i < NV_VERTEX_ATTRS; i++) {
+                const VertexAttr *at = &s_gpu.attr[i];
+                if (!at->size || !at->stride)
+                    continue;
+                arrays |= 1u << i;
+                array[array_n].attr = i;
+                array[array_n++].bytes = nv2a_gpu_attr_bytes(at->type, at->size);
+            }
+            s_attr_moved = 1;
+        }
+    }
+    s_attr_stale = s_attr_value = 0;
+    if (s_attr_moved || lo != array_first || n != array_verts) {
+        const uint8_t *window = pb_host(XBOX_CONTIG_BASE);
+        for (i = 0; i < array_n; i++) {
+            uint32_t a = array[i].attr, off = s_gpu.attr[a].offset, stride = s_gpu.attr[a].stride;
+            uint32_t at = off - XBOX_CONTIG_BASE + lo * stride, len = (n - 1) * stride + array[i].bytes;
+            /* An array in the contiguous window, as nearly all are. The rest,
+             * and one that ends outside it, as before. A first vertex below
+             * 2^20 keeps the sums in 32 bits. */
+            if (off >= XBOX_CONTIG_BASE && lo < NV_GPU_MAX_SPAN && !s_gpu.inline_active
+                    && at < XBOX_CONTIG_SIZE && len <= XBOX_CONTIG_SIZE - at) {
+                d->attr[a].data     = window + at;
+                d->attr[a].span     = len;
+                d->attr[a].guest_va = XBOX_CONTIG_BASE + at;
+            } else {
+                gpu_attr(a, lo, n, &d->attr[a], 1);
+            }
+        }
+        if (s_attr_moved) {             /* which attributes these are follows formats and offsets */
+            d->xf.color_attr    = (uint32_t)(color_attr() - s_gpu.attr);
+            d->xf.texcoord_attr = (uint32_t)(texcoord_attr() - s_gpu.attr);
+            s_attr_moved = 0;
+        }
+        array_first = lo;
+        array_verts = n;
+    }
+    /* Without a readable position nothing can be drawn (gpu_draw_batch). */
+    if (mode != NV2A_GPU_XF_PROGRAM && !d->attr[0].data)
+        return;
+
+    d->xf.mode          = mode;
+    d->xf.program       = nv2a_vsh_program_memory();
+    d->xf.program_start = nv2a_vsh_start_slot();
+    d->xf.constants     = nv2a_vsh_constants();
+    d->xf.program_writes_constants = nv2a_vsh_cxt_write();
+    d->xf.constants_gen = nv2a_vsh_constant_generation();
+    d->xf.constants_gen_ok = 1;
+    d->xf.program_gen   = nv2a_vsh_program_generation() + 1u;
+    d->xf.composite     = s_gpu.composite;
+    c59 = d->xf.constants[59];
+    d->xf.viewport_offset[0] = c59[0];
+    d->xf.viewport_offset[1] = c59[1];
+    d->xf.viewport_offset[2] = c59[2];
+    d->xf.viewport_offset[3] = c59[3];
+    d->xf.lighting      = mode == NV2A_GPU_XF_FIXED && s_reg[0x0314 / 4]
+                       && s_gpu.attr[2].size;
+    d->xf.flip_normals  = (uint32_t)ffp_flip_normals();
+
+    if (gen != tex_gen) {
+        for (m = s_tex_stale; m; m &= m - 1) {
+            i = lowest_bit(m);
+            gpu_texture((int)i, &d->tex[i]);
+        }
+        s_tex_stale = 0;
+        tex_gen = gen;
+    }
+    d->textured = d->tex[0].valid
+               && (mode == NV2A_GPU_XF_PROGRAM || d->attr[d->xf.texcoord_attr].data
+                   || (mode == NV2A_GPU_XF_FIXED && texgen_stage0()));
+    d->combiner        = &s_gpu.rc;
+    d->combiner_active = (uint32_t)s_gpu.rc_seen;
+    if (s_rs_stale) {
+        current_render_state(&rs);
+        s_rs_stale = 0;
+    }
+    d->state = &rs;
+    d->regs  = s_reg;
+    d->state_gen = gen + nv2a_vsh_generation();
+    if (!d->state_gen)
+        d->state_gen = 1;               /* 0 means unknown to a back end */
+    d->regs_gen = gen;
+
+    if (mode == NV2A_GPU_XF_PROGRAM) {
+        s_gpu.batches_program++;
+        s_gpu.verts_program += s_gpu.idx_count;
+    } else if (mode == NV2A_GPU_XF_FIXED) {
+        s_gpu.batches_ffp++;
+    }
+    if (d->tex[0].valid)
+        note_texture_use();
+    if (s_surf_stale) {
+        gpu_current_surface(&surf);
+        s_surf_stale = noted = 0;
+    }
+    s_gpu_backend->draw(&surf, d);
+    if (!noted || s_gpu.drawn_stale) {
+        note_drawn();
+        noted = 1;
+    }
+}
+
 static void raster_batch(void)
 {
     uint32_t i;
@@ -5786,9 +6102,13 @@ static void raster_batch(void)
     if (s_gpu.idx_count < 3)
         return;
     if (s_gpu_backend && s_gpu_backend->draw) {   /* the GPU does the rest */
-        gpu_draw_batch();
+        if (packets_on())
+            gpu_draw_kept();
+        else
+            gpu_draw_batch();
         return;
     }
+    idx_widen();
     if (batch_uses_program() || batch_is_ffp()) {
         raster_batch_program();
         return;
@@ -5951,13 +6271,18 @@ static void draw_primitive(void)
     if (exec_verbose() && (s_gpu.draws % 200) == 0)
         fprintf(stderr, "  [GPU] draw #%u\n", s_gpu.draws);
     s_gpu.verts += s_gpu.idx_count;
+    if (exec_verbose())                 /* it prints them */
+        idx_widen();
 
     /* How many batches carry coordinates at all, and what range they span.
      * A pipeline that decodes perfectly and draws nothing is indistinguishable
-     * from one that never ran, unless the vertices themselves are measured. */
-    {
+     * from one that never ran, unless the vertices themselves are measured.
+     * With the packet path one draw in 64: nothing else reads the vertices
+     * here, and they are a cache miss a draw. */
+    if (!packets_on() || (s_gpu.draws & 63) == 1) {
         float p[4];
-        if (fetch_attr(&s_gpu.attr[0], s_gpu.idx[0], p)) {
+        s_gpu.looked++;
+        if (fetch_attr(&s_gpu.attr[0], s_idx_narrow ? s_idx16_at[0] : s_gpu.idx[0], p)) {
             if (p[0] != 0.0f || p[1] != 0.0f || p[2] != 0.0f) {
                 s_gpu.nonzero_draws++;
                 if (p[0] < s_gpu.min_x) s_gpu.min_x = p[0];
@@ -6152,14 +6477,19 @@ static void draw_inline_array(void)
 
     for (i = 0; i < count; i++)
         s_gpu.idx[i] = i;
-    s_gpu.idx_count = count;
+    s_gpu.idx_count = s_gpu.idx_known = count;
+    s_idx_narrow = 0;
+    s_gpu.idx_lo = 0;
+    s_gpu.idx_hi = count - 1;
 
+    s_attr_stale = 0xFFFF;
     s_gpu.inline_active = 1;
     draw_primitive();
     s_gpu.inline_active = 0;
 
 out:
     memcpy(s_gpu.attr, saved, sizeof saved);
+    s_attr_stale = 0xFFFF;
     s_gpu.idx_count = 0;
 }
 
@@ -6205,7 +6535,11 @@ static void draw_immediate(void)
 
     for (i = 0; i < s_gpu.imm_count && i < NV_MAX_INDICES; i++)
         s_gpu.idx[i] = i;
-    s_gpu.idx_count = i;
+    s_gpu.idx_count = s_gpu.idx_known = i;
+    s_idx_narrow = 0;
+    s_gpu.idx_lo = 0;
+    s_gpu.idx_hi = i - 1;
+    s_attr_stale = 0xFFFF;
 
     /* fetch_attr bounds-checks against inline_count dwords. */
     s_gpu.inline_count = s_gpu.imm_count * s_gpu.imm_stride;
@@ -6216,6 +6550,7 @@ static void draw_immediate(void)
     s_gpu.inline_active = 0;
 
     memcpy(s_gpu.attr, saved, sizeof saved);
+    s_attr_stale = 0xFFFF;
     s_gpu.idx_count = 0;
     s_gpu.inline_count = 0;
 }
@@ -6300,11 +6635,12 @@ static void imm_widen(uint32_t attr)
 }
 
 /* Before attribute `attr`'s value changes. */
-static void imm_written(uint32_t attr)
+static inline void imm_written(uint32_t attr)
 {
     if (s_gpu.imm_count && !(s_gpu.imm_lay >> attr & 1))
         imm_widen(attr);
     s_gpu.imm_used |= (uint16_t)(1u << attr);
+    s_attr_value |= 1u << attr;
 }
 
 /* The immediate-mode writes. Returns 1 if `method` was one of them.
@@ -6479,6 +6815,12 @@ static void tex_stage_method(uint32_t method, uint32_t param)
     uint32_t reg = NV_TEX_FIRST + ((method - NV_TEX_FIRST) & 0x3F);
     Texture *t = &s_gpu.texs[stage];
 
+    s_tex_stale |= 1u << stage;
+    /* These two set the same size: after one, the other is not what counts. */
+    if (reg == NV097_SET_TEXTURE_FORMAT)
+        s_mark[(method + NV097_SET_TEXTURE_IMAGE_RECT - NV097_SET_TEXTURE_FORMAT) / 4] &= (uint8_t)~RM_DECODED;
+    else if (reg == NV097_SET_TEXTURE_IMAGE_RECT)
+        s_mark[(method - NV097_SET_TEXTURE_IMAGE_RECT + NV097_SET_TEXTURE_FORMAT) / 4] &= (uint8_t)~RM_DECODED;
     switch (reg) {
     case NV097_SET_TEXTURE_OFFSET:
         /* A DMA-object offset like a surface's: physical, reached through
@@ -6631,6 +6973,7 @@ static void flip_hold_report(void)
 }
 
 static int s_exec_inited;
+static void append_list(uint32_t name);
 
 /* SET_TRANSFORM_CONSTANT(i), 0x0B80..0x0BFC on the 3D subchannel, without
  * the general dispatch. A title that skins or animates on the GPU uploads
@@ -6680,6 +7023,7 @@ int nv2a_pb_exec_run(uint32_t method, const uint32_t *p, uint32_t n)
     s_reg[method / 4] = p[n - 1];
     if (!s_gpu.prim)
         return 1;
+    idx_widen();
     if (bulk < 0) {
         const char *e = getenv("RECOMP_PB_BULK_COPY");
         bulk = !(e && e[0] == '0');
@@ -6801,6 +7145,7 @@ static inline void fw_apply(uint32_t method, uint32_t k, uint32_t c, uint32_t pa
         break;
     case FW_AOFF:
         s_gpu.attr[(method - NV097_SET_VERTEX_DATA_ARRAY_OFFSET) / 4].offset = dma_resolve(param);
+        s_attr_moved = 1;
         break;
     default: {                                 /* FW_AFMT */
         VertexAttr *a = &s_gpu.attr[(method - NV097_SET_VERTEX_DATA_ARRAY_FORMAT) / 4];
@@ -6809,6 +7154,7 @@ static inline void fw_apply(uint32_t method, uint32_t k, uint32_t c, uint32_t pa
         if (a->size == 7)                      /* SIZE_3W */
             a->size = 3;
         a->stride = (param >> 8) & 0xFF;
+        s_attr_stale |= 1u << (method - NV097_SET_VERTEX_DATA_ARRAY_FORMAT) / 4;
         break;
     }
     }
@@ -6951,7 +7297,18 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         s_gpu.min_x = s_gpu.min_y = 1e30f;
         s_gpu.max_x = s_gpu.max_y = -1e30f;
     }
+    if (subch == 0 && method == NV2A_INDEX_LIST_METHOD) {   /* no register of the class */
+        append_list(param);
+        return;
+    }
+    s_rs_stale = s_surf_stale = 1;
     if (subch == 0) {                      /* the 3D class's register file */
+        if (method >= 0x2000u) {
+            /* Past the class: the write lands in the register of the low bits
+             * and is decoded as nothing. */
+            s_mark[(method & 0x1FFCu) / 4] &= (uint8_t)~RM_DECODED;
+            s_tex_stale = 0xF;
+        }
         if (g_nv2a_pb_same_stats && !((method & 0x1FFCu) >= 0x1500u && (method & 0x1FFCu) < 0x1B00u)) {
             /* RECOMP_NV2A_D3D11_STATS: state methods that write what the
              * register already holds (the STATS line lists the most
@@ -7207,7 +7564,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
     case NV097_SET_BEGIN_END:
         if (param) {
             s_gpu.prim = param;
-            s_gpu.idx_count = 0;
+            s_gpu.idx_count = s_gpu.idx_known = 0;
             s_gpu.inline_count = 0;
             s_gpu.imm_count = 0;
             s_gpu.imm_used = 0;
@@ -7249,6 +7606,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
 
         if (!s_gpu.prim)
             break;
+        idx_widen();
         for (i = 0; i < count && s_gpu.idx_count < NV_MAX_INDICES; i++)
             s_gpu.idx[s_gpu.idx_count++] = start + i;
         break;
@@ -7256,6 +7614,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
 
     case NV097_ARRAY_ELEMENT16:
         /* Two 16-bit indices per parameter word. */
+        idx_widen();
         if (s_gpu.prim && s_gpu.idx_count + 2 <= NV_MAX_INDICES) {
             s_gpu.idx[s_gpu.idx_count++] = (uint16_t)(param & 0xFFFF);
             s_gpu.idx[s_gpu.idx_count++] = (uint16_t)(param >> 16);
@@ -7263,6 +7622,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         break;
 
     case 0x1808:                            /* ARRAY_ELEMENT32: one index */
+        idx_widen();
         if (s_gpu.prim && s_gpu.idx_count < NV_MAX_INDICES)
             s_gpu.idx[s_gpu.idx_count++] = param;
         break;
@@ -7565,6 +7925,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
              * the window when it names contiguous memory. */
             s_gpu.attr[(method - NV097_SET_VERTEX_DATA_ARRAY_OFFSET) / 4].offset =
                 dma_resolve(param);
+            s_attr_moved = 1;
         } else if (method >= NV097_SET_VERTEX_DATA_ARRAY_FORMAT
                 && method < NV097_SET_VERTEX_DATA_ARRAY_FORMAT + NV_VERTEX_ATTRS * 4) {
             VertexAttr *a = &s_gpu.attr[(method - NV097_SET_VERTEX_DATA_ARRAY_FORMAT) / 4];
@@ -7573,11 +7934,772 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             if (a->size == 7)                   /* SIZE_3W */
                 a->size = 3;
             a->stride = (param >> 8)  & 0xFF;
+            s_attr_stale |= 1u << (method - NV097_SET_VERTEX_DATA_ARRAY_FORMAT) / 4;
         } else if (!imm_vertex_method(method, param)) {
             note_unhandled(method, param);
         }
         break;
     }
+}
+
+/* ---- Whole commands -------------------------------------------------------
+ *
+ * The walk used to hand each command over by itself, and most commands word by
+ * word: a look at GET, the kickoff's answer, up to four calls to find who takes
+ * the word, and the marks. A race makes 26 commands a draw, nearly all of them
+ * one or two words for a register that nothing but the next draw reads.
+ *
+ * nv2a_pb_exec_packets takes as many commands as follow each other whole and
+ * are of that kind, by one table look-up a command. It leaves alone, and
+ * returns before, everything that the title can see or that ends a frame
+ * (software methods, flips, semaphore releases, reports, clears), another
+ * class's methods, a command PUT has cut, and calls and jumps: the walk
+ * publishes GET and does those the old way. */
+enum {
+    PK_SLOW,                /* not here */
+    PK_NOP,                 /* NO_OPERATION: here while it has no value */
+    PK_OLD,                 /* rare: nv2a_pb_exec_method, without leaving */
+    PK_STORE,               /* one word of s_gpu, s_pk_at */
+    PK_STORE_RC,            /* the same, one the render state has not in it */
+    PK_ONCE,                /* rare: skipped when it changes nothing, else the old way */
+    PK_NOTE,                /* the register file and the count of methods without a decoder */
+    PK_TEXTURE, PK_WINDOW, PK_ARRAY_AT, PK_ARRAY_FORMAT, PK_VERTEX, PK_VSH, PK_BEGIN_END,
+    PK_LIST,                /* an index list by name (nv2a_index_lists.h) */
+    /* those whose command may repeat the one method */
+    PK_PROGRAM, PK_CONSTANT, PK_INDEX16, PK_INDEX32, PK_ARRAYS, PK_INLINE
+};
+static uint8_t s_pk_class[0x2000 / 4];
+static uint8_t s_pk_run[0x2000 / 4];    /* registers of the same class from here on */
+static uint8_t s_pk_known[0x2000 / 4];  /* registers from here on before a PK_SLOW or PK_NOP */
+static uint8_t s_pk_marks[0x2000 / 4];  /* the lists a change goes on */
+static uint16_t s_pk_at[0x2000 / 4];
+
+/* Words a call takes at most: the title reads GET, which stays where the call
+ * began. D3D patches the ring from 0x2000 bytes past GET on, so what GET is
+ * behind has to stay well below that. (One command alone may be longer, as
+ * ever.) It is also how long a kickoff waits for its answer. */
+#define PK_WORDS 512u
+
+static void pk_store(uint32_t method, const void *field, uint32_t cls)
+{
+    s_pk_class[method / 4] = (uint8_t)cls;
+    s_pk_at[method / 4] = (uint16_t)((const uint8_t *)field - (const uint8_t *)&s_gpu);
+}
+
+static void pk_init(void)
+{
+    static const uint16_t slow[][2] = {
+        { 0x0120, 0x0140 }, { 0x17D0, 0x17D4 }, { 0x1800, 0x1820 }, { 0x1D70, 0x1D74 },
+        { NV097_CLEAR_SURFACE, NV097_CLEAR_SURFACE + 4 } };
+    uint32_t m, i;
+    int k;
+
+    memset(s_pk_class, PK_NOTE, sizeof s_pk_class);
+    for (i = 0; i < sizeof slow / sizeof slow[0]; i++)
+        for (m = slow[i][0]; m < slow[i][1]; m += 4)
+            s_pk_class[m / 4] = PK_SLOW;
+    s_pk_class[NV097_NO_OPERATION / 4] = PK_NOP;
+    s_pk_class[NV097_SET_WINDOW_CLIP_TYPE / 4] = s_pk_class[0x17C8 / 4] = s_pk_class[0x1D8C / 4]
+        = s_pk_class[NV097_SET_COLOR_CLEAR_VALUE / 4] = PK_OLD;
+    for (m = NV097_SET_SURFACE_CLIP_HORIZONTAL; m <= 0x0214; m += 4)
+        s_pk_class[m / 4] = PK_ONCE;
+    for (m = NV097_SET_WINDOW_CLIP_HORIZONTAL; m < NV097_SET_WINDOW_CLIP_VERTICAL + 0x20; m += 4)
+        s_pk_class[m / 4] = PK_WINDOW;
+    for (m = 0x0B00; m < 0x0B80; m += 4)
+        s_pk_class[m / 4] = PK_PROGRAM;
+    for (; m < 0x0C00; m += 4)
+        s_pk_class[m / 4] = PK_CONSTANT;
+    for (m = 0x1500; m < 0x1700; m += 4)
+        s_pk_class[m / 4] = PK_VERTEX;
+    for (m = 0x1880; m < 0x1B00; m += 4)
+        s_pk_class[m / 4] = PK_VERTEX;
+    for (i = 0; i < NV_VERTEX_ATTRS; i++) {
+        s_pk_class[NV097_SET_VERTEX_DATA_ARRAY_OFFSET / 4 + i] = PK_ARRAY_AT;
+        s_pk_class[NV097_SET_VERTEX_DATA_ARRAY_FORMAT / 4 + i] = PK_ARRAY_FORMAT;
+    }
+    for (m = NV_TEX_FIRST; m <= NV_TEX_LAST; m += 4)
+        s_pk_class[m / 4] = PK_TEXTURE;
+    for (i = 0; i < 4; i++)                     /* fog plane, viewport, eye: constants */
+        s_pk_class[0x09D0 / 4 + i] = s_pk_class[0x0A20 / 4 + i] = s_pk_class[0x0A50 / 4 + i]
+            = s_pk_class[0x0AF0 / 4 + i] = PK_VSH;
+    for (m = 0x1E98; m <= 0x1EA4; m += 4)
+        s_pk_class[m / 4] = PK_VSH;
+    s_pk_class[NV097_SET_BEGIN_END / 4] = PK_BEGIN_END;
+    s_pk_class[NV097_ARRAY_ELEMENT16 / 4] = PK_INDEX16;
+    s_pk_class[0x1808 / 4] = PK_INDEX32;
+    s_pk_class[NV097_DRAW_ARRAYS / 4] = PK_ARRAYS;
+    s_pk_class[NV097_INLINE_ARRAY / 4] = PK_INLINE;
+    s_pk_class[NV2A_INDEX_LIST_METHOD / 4] = PK_LIST;
+
+    for (i = 0; i < 8; i++) {
+        pk_store(0x0260 + 4 * i, &s_gpu.rc.alpha_icw[i], PK_STORE_RC);
+        pk_store(0x0A60 + 4 * i, &s_gpu.rc.factor0[i], PK_STORE_RC);
+        pk_store(0x0A80 + 4 * i, &s_gpu.rc.factor1[i], PK_STORE_RC);
+        pk_store(0x0AA0 + 4 * i, &s_gpu.rc.alpha_ocw[i], PK_STORE_RC);
+        pk_store(0x0AC0 + 4 * i, &s_gpu.rc.color_icw[i], PK_STORE_RC);
+        pk_store(0x1E40 + 4 * i, &s_gpu.rc.color_ocw[i], PK_STORE_RC);
+    }
+    pk_store(0x0288, &s_gpu.rc.final0, PK_STORE_RC);
+    pk_store(0x028C, &s_gpu.rc.final1, PK_STORE_RC);
+    pk_store(0x1E20, &s_gpu.rc.final_c0, PK_STORE_RC);
+    pk_store(0x1E24, &s_gpu.rc.final_c1, PK_STORE_RC);
+    pk_store(0x1E60, &s_gpu.rc.control, PK_STORE_RC);
+    pk_store(0x1E70, &s_gpu.rc.stage_program, PK_STORE_RC);
+    pk_store(0x17F8, &s_gpu.clip_plane_mode, PK_STORE_RC);
+    pk_store(0x02A4, &s_gpu.fog_enable, PK_STORE_RC);
+    pk_store(0x02A8, &s_gpu.fog_color, PK_STORE_RC);
+    pk_store(0x029C, &s_gpu.fog_mode, PK_STORE_RC);
+    pk_store(0x09C0, &s_gpu.fog_param[0], PK_STORE_RC);
+    pk_store(0x09C4, &s_gpu.fog_param[1], PK_STORE_RC);
+    pk_store(0x17CC, &s_gpu.zpass_enable, PK_STORE_RC);
+    pk_store(0x1D98, &s_gpu.clear_rect_h, PK_STORE_RC);
+    pk_store(0x1D9C, &s_gpu.clear_rect_v, PK_STORE_RC);
+    pk_store(0x1E94, &s_gpu.xf_mode, PK_STORE_RC);
+    for (i = 0; i < 16; i++)
+        pk_store(0x0680 + 4 * i, &s_gpu.composite[i], PK_STORE_RC);
+    pk_store(0x0300, &s_gpu.alpha_test, PK_STORE);
+    pk_store(0x033C, &s_gpu.alpha_func, PK_STORE);
+    pk_store(0x0340, &s_gpu.alpha_ref, PK_STORE);
+    pk_store(NV097_SET_BLEND_ENABLE, &s_gpu.blend_enable, PK_STORE);
+    pk_store(NV097_SET_BLEND_FUNC_SFACTOR, &s_gpu.blend_sfactor, PK_STORE);
+    pk_store(NV097_SET_BLEND_FUNC_DFACTOR, &s_gpu.blend_dfactor, PK_STORE);
+    pk_store(NV097_SET_BLEND_COLOR, &s_gpu.blend_color, PK_STORE);
+    pk_store(NV097_SET_BLEND_EQUATION, &s_gpu.blend_equation, PK_STORE);
+    pk_store(0x0358, &s_gpu.color_mask, PK_STORE);
+    pk_store(0x030C, &s_gpu.depth_test, PK_STORE);
+    pk_store(0x0354, &s_gpu.depth_func, PK_STORE);
+    pk_store(0x035C, &s_gpu.depth_mask, PK_STORE);
+    /* read from the register file alone (current_render_state), not counted */
+    pk_store(0x0338, &s_gpu.unread, PK_STORE);
+    pk_store(0x0384, &s_gpu.unread, PK_STORE);
+    pk_store(0x0388, &s_gpu.unread, PK_STORE);
+
+    for (k = 0x2000 / 4 - 1; k >= 0; k--) {
+        uint32_t next = k + 1 < 0x2000 / 4 ? s_pk_known[k + 1] : 0;
+        uint32_t same = next && s_pk_class[k + 1] == s_pk_class[k] ? s_pk_run[k + 1] : 0;
+        s_pk_run[k] = (uint8_t)(same < 255 ? same + 1 : 255);
+        s_pk_known[k] = (uint8_t)(s_pk_class[k] <= PK_NOP ? 0 : next < 255 ? next + 1 : 255);
+        s_pk_marks[k] = (uint8_t)(RM_RECORD | (state_method((uint32_t)k * 4) ? RM_STATE : 0));
+    }
+}
+
+#if defined(_MSC_VER)
+#define PK_FORCE static __forceinline
+#else
+#define PK_FORCE static inline
+#endif
+
+PK_FORCE void pk_reg(uint32_t k, uint32_t v)
+{
+    if (s_reg[k] != v) {
+        uint32_t on = s_mark[k], marks = s_pk_marks[k] & ~on;
+        s_reg[k] = v;
+        s_reg_gen++;
+        if (marks) {
+            s_mark[k] = (uint8_t)(on | marks);
+            if (marks & RM_STATE)
+                s_dirty[s_ndirty++] = (uint16_t)k;
+            if (marks & RM_RECORD)
+                s_reg_dirty_list[s_reg_ndirty++] = (uint16_t)k;
+        }
+    }
+}
+
+/* Program and constant words into the register file: all of them marked at
+ * once, as nearly every record has some. */
+static void pk_upload_regs(uint32_t k, uint32_t same, const uint32_t *p, uint32_t n)
+{
+    uint32_t i;
+
+    if (!s_xf_marked) {
+        for (i = 0x0B00 / 4; i < 0x0C00 / 4; i++)
+            reg_changed(i);
+        s_xf_marked = 1;
+    }
+    s_reg_gen++;
+    if (same) {                         /* one method for all */
+        s_reg[k] = p[n - 1];
+        return;
+    }
+    for (i = 0; i + 4 <= n; i += 4) {
+        uint32_t *d = &s_reg[k + i], a = p[i], b = p[i + 1];
+        d[0] = a;
+        d[1] = b;
+        a = p[i + 2];
+        b = p[i + 3];
+        d[2] = a;
+        d[3] = b;
+    }
+    for (; i < n; i++)
+        s_reg[k + i] = p[i];
+}
+
+/* ARRAY_ELEMENT16's pairs behind the batch's indices, with the lowest and the
+ * highest kept as they pass: asking for them afterwards read the list again. */
+#if defined(_MSC_VER) && defined(_M_IX86) && defined(_M_IX86_FP) && _M_IX86_FP >= 1
+#define PK_MMX 1
+/* `pairs` times 4 indices, at least one. In assembler: from the intrinsics the
+ * compiler makes half as many instructions again, storing the values it still
+ * needs. Signed is what SSE1 compares: an index with the top bit leaves a
+ * least one below 0. */
+static void unpack16_mmx(const uint32_t *p, uint32_t *d, uint32_t pairs, int16_t least[4], int16_t most[4])
+{
+    __asm {
+        mov     esi, p
+        mov     edi, d
+        mov     ecx, pairs
+        pxor    mm7, mm7
+        pcmpeqw mm6, mm6
+        psrlw   mm6, 1
+        pxor    mm5, mm5
+        sub     ecx, 8
+        jb      rest
+    again:
+        prefetchnta [esi + 256]
+#define PK_TWO(from, to) \
+        __asm movq      mm0, [esi + from] \
+        __asm movq      mm2, [esi + from + 8] \
+        __asm movq      mm1, mm0 \
+        __asm movq      mm3, mm2 \
+        __asm pminsw    mm6, mm0 \
+        __asm pmaxsw    mm5, mm0 \
+        __asm punpcklwd mm0, mm7 \
+        __asm punpckhwd mm1, mm7 \
+        __asm pminsw    mm6, mm2 \
+        __asm pmaxsw    mm5, mm2 \
+        __asm punpcklwd mm2, mm7 \
+        __asm punpckhwd mm3, mm7 \
+        __asm movq      [edi + to], mm0 \
+        __asm movq      [edi + to + 8], mm1 \
+        __asm movq      [edi + to + 16], mm2 \
+        __asm movq      [edi + to + 24], mm3
+        PK_TWO(0, 0)
+        PK_TWO(16, 32)
+        PK_TWO(32, 64)
+        PK_TWO(48, 96)
+#undef PK_TWO
+        add     esi, 64
+        add     edi, 128
+        sub     ecx, 8
+        jae     again
+    rest:
+        add     ecx, 8
+        jz      done
+    pair:
+        movq    mm0, [esi]
+        add     esi, 8
+        movq    mm1, mm0
+        pminsw  mm6, mm0
+        pmaxsw  mm5, mm0
+        punpcklwd mm0, mm7
+        punpckhwd mm1, mm7
+        movq    [edi], mm0
+        movq    [edi + 8], mm1
+        add     edi, 16
+        dec     ecx
+        jnz     pair
+    done:
+        mov     esi, least
+        mov     edi, most
+        movq    [esi], mm6
+        movq    [edi], mm5
+        emms
+    }
+}
+/* The same with the indices left in 16 bits. */
+static void copy16_mmx(const uint32_t *p, uint16_t *d, uint32_t pairs, int16_t least[4], int16_t most[4])
+{
+    __asm {
+        mov     esi, p
+        mov     edi, d
+        mov     ecx, pairs
+        pcmpeqw mm6, mm6
+        psrlw   mm6, 1
+        pxor    mm5, mm5
+        sub     ecx, 8
+        jb      rest
+    again:
+        prefetchnta [esi + 256]
+#define PK_FOUR(at) \
+        __asm movq      mm0, [esi + at] \
+        __asm movq      mm1, [esi + at + 8] \
+        __asm movq      mm2, [esi + at + 16] \
+        __asm movq      mm3, [esi + at + 24] \
+        __asm movq      [edi + at], mm0 \
+        __asm movq      [edi + at + 8], mm1 \
+        __asm movq      [edi + at + 16], mm2 \
+        __asm movq      [edi + at + 24], mm3 \
+        __asm pminsw    mm6, mm0 \
+        __asm pmaxsw    mm5, mm0 \
+        __asm pminsw    mm6, mm1 \
+        __asm pmaxsw    mm5, mm1 \
+        __asm pminsw    mm6, mm2 \
+        __asm pmaxsw    mm5, mm2 \
+        __asm pminsw    mm6, mm3 \
+        __asm pmaxsw    mm5, mm3
+        PK_FOUR(0)
+        PK_FOUR(32)
+#undef PK_FOUR
+        add     esi, 64
+        add     edi, 64
+        sub     ecx, 8
+        jae     again
+    rest:
+        add     ecx, 8
+        jz      done
+    pair:
+        movq    mm0, [esi]
+        add     esi, 8
+        pminsw  mm6, mm0
+        pmaxsw  mm5, mm0
+        movq    [edi], mm0
+        add     edi, 8
+        dec     ecx
+        jnz     pair
+    done:
+        mov     esi, least
+        mov     edi, most
+        movq    [esi], mm6
+        movq    [edi], mm5
+        emms
+    }
+}
+#elif defined(_M_X64) || defined(__SSE2__)
+#include <emmintrin.h>
+#define PK_SSE2 1
+#endif
+
+/* The lowest and highest of n indices just put behind the batch's others. */
+PK_FORCE void indices_added(uint32_t n, uint32_t lo, uint32_t hi)
+{
+    if (s_gpu.idx_known == s_gpu.idx_count) {
+        if (!s_gpu.idx_count || lo < s_gpu.idx_lo) s_gpu.idx_lo = lo;
+        if (!s_gpu.idx_count || hi > s_gpu.idx_hi) s_gpu.idx_hi = hi;
+        s_gpu.idx_known += n;
+    }
+    s_gpu.idx_count += n;
+}
+
+/* May more 16-bit indices go behind the batch's others in s_idx16? An empty
+ * batch starts there when the back end takes such lists; a kept list in their
+ * place is copied there first. */
+PK_FORCE int batch_narrow(void)
+{
+    if (!s_gpu.idx_count)
+        s_idx_narrow = s_takes_narrow;
+    else if (s_idx_narrow && s_idx_list)
+        memcpy(s_idx16, s_idx16_at, (size_t)s_gpu.idx_count * 2);
+    s_idx16_at = s_idx16;
+    s_idx_list = 0;
+    return s_idx_narrow;
+}
+
+static void append_indices16(const uint32_t *p, uint32_t n)
+{
+    uint32_t *d = s_gpu.idx + s_gpu.idx_count;
+    uint16_t *d16 = NULL;               /* there instead */
+    uint32_t i = 0, lo = 0xFFFFFFFFu, hi = 0, room = (NV_MAX_INDICES - s_gpu.idx_count) / 2;
+
+    if (n > room)
+        n = room;
+    if (!n)
+        return;
+    if (batch_narrow())
+        d16 = s_idx16 + s_gpu.idx_count;
+#if defined(PK_MMX)
+    if (n >= 4) {
+        int16_t a[4], b[4];
+        if (d16)
+            copy16_mmx(p, d16, n / 2, a, b);
+        else
+            unpack16_mmx(p, d, n / 2, a, b);
+        if (a[1] < a[0]) a[0] = a[1];
+        if (a[3] < a[2]) a[2] = a[3];
+        if (a[2] < a[0]) a[0] = a[2];
+        if (b[1] > b[0]) b[0] = b[1];
+        if (b[3] > b[2]) b[2] = b[3];
+        if (b[2] > b[0]) b[0] = b[2];
+        if (a[0] >= 0) {
+            i = n & ~1u;
+            lo = (uint32_t)a[0];
+            hi = (uint32_t)b[0];
+        }                               /* else all of them below, one by one */
+    }
+#elif defined(PK_SSE2)
+    if (n >= 4) {
+        const __m128i zero = _mm_setzero_si128(), flip = _mm_set1_epi16((short)0x8000);
+        __m128i low = _mm_set1_epi16(0x7FFF), high = flip;
+        uint16_t a[8], b[8];
+        uint32_t k;
+        for (; i + 4 <= n; i += 4) {
+            __m128i x = _mm_loadu_si128((const __m128i *)(const void *)(p + i)), s = _mm_xor_si128(x, flip);
+            low = _mm_min_epi16(low, s);
+            high = _mm_max_epi16(high, s);
+            if (d16) {
+                _mm_storeu_si128((__m128i *)(void *)(d16 + 2 * i), x);
+                continue;
+            }
+            _mm_storeu_si128((__m128i *)(void *)(d + 2 * i), _mm_unpacklo_epi16(x, zero));
+            _mm_storeu_si128((__m128i *)(void *)(d + 2 * i + 4), _mm_unpackhi_epi16(x, zero));
+        }
+        _mm_storeu_si128((__m128i *)(void *)a, _mm_xor_si128(low, flip));
+        _mm_storeu_si128((__m128i *)(void *)b, _mm_xor_si128(high, flip));
+        for (k = 0; k < 8; k++) {
+            if (a[k] < lo) lo = a[k];
+            if (b[k] > hi) hi = b[k];
+        }
+    }
+#endif
+    for (; i < n; i++) {
+        uint32_t x = p[i] & 0xFFFFu, y = p[i] >> 16;
+        if (d16) {
+            d16[2 * i] = (uint16_t)x;
+            d16[2 * i + 1] = (uint16_t)y;
+        } else {
+            d[2 * i] = x;
+            d[2 * i + 1] = y;
+        }
+        if (x < lo) lo = x;
+        if (y < lo) lo = y;
+        if (x > hi) hi = x;
+        if (y > hi) hi = y;
+    }
+    indices_added(2 * n, lo, hi);
+}
+
+/* ARRAY_ELEMENT32: D3D sends the last index of an odd number by it. */
+static void append_indices32(const uint32_t *p, uint32_t n)
+{
+    uint32_t *d = s_gpu.idx + s_gpu.idx_count;
+    uint32_t lo, hi, room = NV_MAX_INDICES - s_gpu.idx_count;
+
+    if (n > room)
+        n = room;
+    if (!n)
+        return;
+    if (n == 1) {
+        lo = hi = p[0];
+        if (lo <= 0xFFFFu && batch_narrow()) {
+            s_idx16[s_gpu.idx_count] = (uint16_t)lo;
+        } else {
+            idx_widen();
+            d[0] = lo;
+        }
+    } else {
+        idx_widen();
+        memcpy(d, p, (size_t)n * 4);
+        nv2a_index_range(d, n, &lo, &hi);
+    }
+    indices_added(n, lo, hi);
+}
+
+/* DRAW_ARRAYS: `count` indices from `first` on. */
+static void append_run(uint32_t first, uint32_t count)
+{
+    uint32_t *d = s_gpu.idx + s_gpu.idx_count;
+    uint32_t i, room = NV_MAX_INDICES - s_gpu.idx_count;
+
+    if (count > room)
+        count = room;
+    if (!count)
+        return;
+    if (first + count <= 0x10000u && batch_narrow()) {
+        uint16_t *d16 = s_idx16 + s_gpu.idx_count;
+        for (i = 0; i < count; i++)
+            d16[i] = (uint16_t)(first + i);
+    } else {
+        idx_widen();
+        for (i = 0; i < count; i++)
+            d[i] = first + i;
+    }
+    indices_added(count, first, first + count - 1);
+}
+
+/* NV2A_INDEX_LIST_METHOD: the indices of the list `name`, as if the title had
+ * sent them here. The batch reads the list itself while it is all it has; the
+ * list is given back when the next one comes. */
+static int (*s_list_get)(uint32_t name, Nv2aIndexList *out);
+
+int nv2a_pb_exec_index_lists(int (*get)(uint32_t name, Nv2aIndexList *out))
+{
+    s_list_get = get;
+    return s_takes_lists && s_exec_inited && packets_on();
+}
+
+static void append_list(uint32_t name)
+{
+    static volatile uint32_t *held;
+    Nv2aIndexList l;
+
+    if (!s_list_get || !s_list_get(name, &l))
+        return;
+    if (s_idx_narrow && s_idx_list && s_gpu.idx_count)
+        batch_narrow();                         /* the batch lies in the one before */
+    if (held)
+        ++*held;
+    held = l.done;
+    if (!s_gpu.prim)
+        return;
+    if (!s_gpu.idx_count && s_takes_lists && packets_on()) {
+        s_idx_narrow = 1;
+        s_idx16_at = l.indices;
+        s_idx_list = name;
+        s_gpu.idx_lo = l.lo;
+        s_gpu.idx_hi = l.hi;
+        s_gpu.idx_known = s_gpu.idx_count = l.count;
+        return;
+    }
+    append_indices16((const uint32_t *)(const void *)l.indices, l.count / 2);
+    if (l.count & 1u) {
+        uint32_t last = l.indices[l.count - 1];
+        append_indices32(&last, 1);
+    }
+}
+
+/* One word for register k, of class c. The class is a constant where this is
+ * inlined, but for the walk's own switch. */
+PK_FORCE void pk_word(uint32_t c, uint32_t k, uint32_t v)
+{
+    switch (c) {
+    case PK_STORE:
+    case PK_STORE_RC:
+        if (s_reg[k] == v && (s_mark[k] & RM_DECODED))
+            break;
+        if (!(s_mark[k] & RM_DECODED)) {        /* the first: it may set more than the word */
+            nv2a_pb_exec_method(0, k * 4, v);
+            s_mark[k] |= RM_DECODED;
+            break;
+        }
+        pk_reg(k, v);
+        *(uint32_t *)((uint8_t *)&s_gpu + s_pk_at[k]) = v;
+        if (c == PK_STORE)
+            s_rs_stale = 1;
+        break;
+    case PK_OLD:
+        nv2a_pb_exec_method(0, k * 4, v);
+        break;
+    case PK_ONCE:
+        if (s_reg[k] != v || !(s_mark[k] & RM_DECODED)) {
+            nv2a_pb_exec_method(0, k * 4, v);
+            s_mark[k] |= RM_DECODED;
+        }
+        break;
+    case PK_NOTE:
+        if (!(s_mark[k] & RM_DECODED)) {        /* the first depth range control counts */
+            nv2a_pb_exec_method(0, k * 4, v);
+            s_mark[k] |= RM_DECODED;
+            break;
+        }
+        if (s_reg[k] != v) {
+            pk_reg(k, v);
+            s_rs_stale = 1;
+        }
+        note_unhandled(k * 4, v);
+        break;
+    case PK_TEXTURE:
+        if (s_reg[k] != v || !(s_mark[k] & RM_DECODED)) {
+            pk_reg(k, v);
+            tex_stage_method(k * 4, v);
+            s_mark[k] |= RM_DECODED;
+        }
+        break;
+    case PK_WINDOW:
+        pk_reg(k, v);
+        if (k < NV097_SET_WINDOW_CLIP_VERTICAL / 4)
+            window_clip_write(s_gpu.win_h, k & 7, v, 1);
+        else
+            window_clip_write(s_gpu.win_v, k & 7, v, 2);
+        break;
+    case PK_ARRAY_AT:
+        if (s_reg[k] != v || !(s_mark[k] & RM_DECODED)) {
+            pk_reg(k, v);
+            s_gpu.attr[k - NV097_SET_VERTEX_DATA_ARRAY_OFFSET / 4].offset =
+                v < s_contig_bytes ? XBOX_CONTIG_BASE + v : dma_resolve(v);
+            s_attr_moved = 1;
+            s_mark[k] |= RM_DECODED;
+        }
+        break;
+    case PK_ARRAY_FORMAT:
+        if (s_reg[k] != v || !(s_mark[k] & RM_DECODED)) {
+            uint32_t i = k - NV097_SET_VERTEX_DATA_ARRAY_FORMAT / 4, size = (v >> 4) & 0x0F;
+            pk_reg(k, v);
+            s_gpu.attr[i].type = v & 0x0F;
+            s_gpu.attr[i].size = size == 7 ? 3 : size;      /* SIZE_3W */
+            s_gpu.attr[i].stride = (v >> 8) & 0xFF;
+            s_attr_stale |= 1u << i;
+            s_mark[k] |= RM_DECODED;
+        }
+        break;
+    case PK_VERTEX:
+        pk_reg(k, v);
+        if (!imm_vertex_method(k * 4, v))
+            note_unhandled(k * 4, v);
+        break;
+    case PK_VSH:
+        pk_reg(k, v);
+        if (k == 0x1E9C / 4)
+            nv2a_vsh_set_load_slot(v);
+        else if (k == 0x1EA4 / 4)
+            nv2a_vsh_set_constant_load(v);
+        else if (k == 0x1EA0 / 4)
+            nv2a_vsh_set_start_slot(v);
+        else if (k == 0x1E98 / 4)
+            nv2a_vsh_set_cxt_write(v);
+        else
+            nv2a_vsh_constant_component(k < 0x0A20 / 4 ? 57 : k < 0x0A50 / 4 ? 59
+                                        : k < 0x0AF0 / 4 ? 56 : 58, k & 3, v);
+        break;
+    case PK_LIST:
+        append_list(v);
+        break;
+    default:                                    /* PK_BEGIN_END */
+        s_reg[k] = v;
+        if (v) {
+            s_gpu.prim = v;
+            s_gpu.idx_count = s_gpu.idx_known = 0;
+            s_gpu.inline_count = 0;
+            s_gpu.imm_count = 0;
+            s_gpu.imm_used = 0;
+            break;
+        }
+        if (s_gpu.imm_count)
+            draw_immediate();
+        else if (s_gpu.inline_count)
+            draw_inline_array();
+        else
+            draw_primitive();
+        s_gpu.prim = 0;
+        s_gpu.inline_count = 0;
+        s_gpu.imm_count = 0;
+        break;
+    }
+}
+
+/* The n (at least one) words p for register k and, unless header w says one
+ * method, those after it, which are all of k's class. */
+static void pk_words(uint32_t w, uint32_t k, const uint32_t *p, uint32_t n)
+{
+    const uint32_t *end = p + n;
+
+#define PK_EACH(cls) case cls: do pk_word(cls, k++, *p++); while (p < end); break
+    switch (s_pk_class[k]) {
+    PK_EACH(PK_STORE);
+    PK_EACH(PK_STORE_RC);
+    PK_EACH(PK_OLD);
+    PK_EACH(PK_ONCE);
+    PK_EACH(PK_NOTE);
+    PK_EACH(PK_TEXTURE);
+    PK_EACH(PK_WINDOW);
+    PK_EACH(PK_ARRAY_AT);
+    PK_EACH(PK_ARRAY_FORMAT);
+    PK_EACH(PK_VSH);
+    PK_EACH(PK_BEGIN_END);
+    PK_EACH(PK_LIST);
+#undef PK_EACH
+    case PK_VERTEX:
+        if (n > 1 && imm_compact() && imm_whole(k * 4, p, n))
+            break;
+        do pk_word(PK_VERTEX, k++, *p++); while (p < end);
+        break;
+    case PK_PROGRAM:
+        pk_upload_regs(k, w & 0x40000000u, p, n);
+        nv2a_vsh_program_words(p, n);
+        break;
+    case PK_CONSTANT:
+        pk_upload_regs(k, w & 0x40000000u, p, n);
+        nv2a_vsh_constant_words(p, n);
+        break;
+    case PK_INDEX16:
+        s_reg[k] = p[n - 1];
+        if (s_gpu.prim)
+            append_indices16(p, n);
+        break;
+    case PK_INDEX32:
+        s_reg[k] = p[n - 1];
+        if (s_gpu.prim)
+            append_indices32(p, n);
+        break;
+    case PK_ARRAYS:
+        s_reg[k] = p[n - 1];
+        if (s_gpu.prim)
+            for (; p < end; p++)
+                append_run(*p & 0x00FFFFFFu, (*p >> 24) + 1u);
+        break;
+    default:                                    /* PK_INLINE */
+        s_reg[k] = p[n - 1];
+        if (s_gpu.prim) {
+            uint32_t room = NV_MAX_INLINE - s_gpu.inline_count;
+            if (n > room)
+                n = room;
+            memcpy(s_gpu.inline_buf + s_gpu.inline_count, p, (size_t)n * 4);
+            s_gpu.inline_count += n;
+        }
+        break;
+    }
+}
+
+/* Executes the commands at p that are whole within `avail` words, up to the
+ * first one that is not for here (see above). Returns the words they took;
+ * 0: the first is not, nothing done. */
+uint32_t nv2a_pb_exec_packets(const uint32_t *p, uint32_t avail)
+{
+    static int ready;
+    const uint32_t *start = p, *stop = p + (avail < PK_WORDS ? avail : PK_WORDS);
+
+    if (!packets_on() || !s_exec_inited || s_capture || s_ftrace == 2
+            || g_nv2a_pb_same_stats > 0 || exec_verbose())
+        return 0;
+    if (!ready) {
+        pk_init();
+        ready = 1;
+    }
+    contig_look();
+    while (p < stop) {
+        uint32_t w = *p, k = (w >> 2) & 0x7FFu, c = s_pk_class[k], n;
+        const uint32_t *next;
+
+        if (w & 0xA003E003u)                    /* not a method of the 3D class */
+            break;
+        n = w >> 18;
+        if (n == 1 && c < PK_PROGRAM) {         /* most commands: one register */
+            uint32_t v;
+            if (p + 2 > stop)
+                break;
+            v = p[1];                           /* once: the title may change a PK_NOP */
+            if (c <= PK_NOP) {
+                if (c == PK_SLOW || v)
+                    break;
+                pk_reg(k, 0);
+                if (!nv2a_pb_exec_flip_pacing())
+                    note_unhandled(NV097_NO_OPERATION, 0);
+            } else {
+                pk_word(c, k, v);
+            }
+            p += 2;
+            continue;
+        }
+        n &= 0x7FFu;
+        next = p + 1 + n;
+        if (next > stop && (p != start || n >= avail))
+            break;                              /* PUT has cut it, or it is for the next call */
+        if (w & 0x40000000u) {
+            if (n && c < PK_PROGRAM)
+                break;
+        } else if (n > s_pk_known[k]) {
+            break;
+        } else {
+            while (n > s_pk_run[k]) {           /* over into other classes */
+                uint32_t run = s_pk_run[k];
+                pk_words(w, k, next - n, run);
+                k += run;
+                n -= run;
+            }
+        }
+        if (n)
+            pk_words(w, k, next - n, n);
+        p = next;
+    }
+    return (uint32_t)(p - start);
 }
 
 /* Find where the title actually wrote its quad.
@@ -7764,9 +8886,9 @@ void nv2a_pb_exec_report(void)
             s_gpu.color_offset, s_gpu.pitch, s_gpu.clip_w, s_gpu.clip_h,
             s_gpu.clip_x, s_gpu.clip_y, s_gpu.clears,
             s_gpu.unhandled_total, s_unhandled_count);
-    fprintf(stderr, "[GPU] draws %u (%u with coordinates), %u indices;"
+    fprintf(stderr, "[GPU] draws %u (%u of %u looked at with coordinates), %u indices;"
                     " x %.1f..%.1f  y %.1f..%.1f\n",
-            s_gpu.draws, s_gpu.nonzero_draws, s_gpu.verts,
+            s_gpu.draws, s_gpu.nonzero_draws, s_gpu.looked, s_gpu.verts,
             s_gpu.min_x, s_gpu.max_x, s_gpu.min_y, s_gpu.max_y);
     /* One picture per report rather than per clear: a title clears hundreds of
      * times a second and nobody wants that many files. */

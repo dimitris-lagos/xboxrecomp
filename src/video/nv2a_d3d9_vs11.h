@@ -43,6 +43,7 @@ typedef struct {
     uint32_t    cmap_n;        /* constants c[0 .. cmap_n-1] are NV2A constants */
     uint8_t     cmap[96];      /* D3D9 c[i] <- NV2A c[cmap[i]] */
     uint32_t    c_conv, c_tex; /* the translator's own constants */
+    uint32_t    c_fog;         /* with NV2A_VS11_PS1X, and the scales after it */
     uint32_t    instructions;  /* arithmetic instructions emitted */
     uint32_t    length;        /* NV2A slots translated */
     uint32_t    hash;          /* of those slots and the start slot */
@@ -69,13 +70,26 @@ uint32_t nv2a_vs11_translate(const uint32_t (*program)[4], uint32_t slots,
  * program's z is ignored; the depth is 1 - n / w, with n a near distance of
  * the caller's choice and a polygon offset b given in units of w:
  *   oPos.z = w - 2 n + 2 n b / max(w, n)
- * from c[c_conv].z = -2 n, c[c_conv].w = 2 n b, c[c_conv + 1].z = n. */
+ * from c[c_conv].z = -2 n, c[c_conv].w = 2 n b, c[c_conv + 1].z = n. For
+ * Direct3D 9's clip volume (z in [0, w]) the first two are -n and n b. */
 #define NV2A_VS11_GL_WDEPTH 2u
 /* NV2A_VS11_PS2X: for a pixel shader of nv2a_d3d9_ps2x.h. oT4.x carries what
  * the program writes to oFog (0 when it does not), and the colours and
  * texture coordinates it leaves out, whole or in part, start as the NV2A's
- * (0, 0, 0, 1). Needs c[c_conv + 1].zw = (0, 0) and c[c_tex].w = 1. */
+ * (0, 0, 0, 1). Needs c[c_conv + 1].w = 0 and c[c_tex].w = 1. */
 #define NV2A_VS11_PS2X 4u
+/* NV2A_VS11_PS1X: for a pixel shader of nv2a_d3d9_ps11.h, behind which
+ * Direct3D 9 does the fog. oFog is what the program writes there (0 when it
+ * does not) * c[c_fog].x + c[c_fog].y: the weight of the pixel shader's
+ * colour. The other outputs start as with NV2A_VS11_PS2X, and need the same
+ * two constants. NV2A_VS11_SCALE(i), i 1 to 3: oT<i> times
+ * c[c_fog + 1 + n] for the n-th such stage, as c_tex does for oT0. */
+#define NV2A_VS11_PS1X 8u
+#define NV2A_VS11_SCALE(i) (8u << (i))
+/* NV2A_VS11_WCLAMP, with NV2A_VS11_GL_WDEPTH: a vertex nearer than n gets the
+ * depth 0, for a clip volume that cuts it off there (the NV2A clamps depth
+ * with SET_ZMIN_MAX_CONTROL's clamp: full-screen rectangles at w = 1). */
+#define NV2A_VS11_WCLAMP 128u
 uint32_t nv2a_vs11_translate_ex(const uint32_t (*program)[4], uint32_t slots,
                                 uint32_t start, uint32_t *tok, uint32_t cap,
                                 Nv2aVs11Info *info, uint32_t flags);

@@ -568,8 +568,7 @@ static int gp_create(MCPXAPUState *d)
 {
     Dsp56kConfig cfg;
     Dsp56kBus bus;
-    uint8_t *base = (uint8_t *)xbox_GetMemoryOffset();
-    if (!base)
+    if (!xbox_MemoryLayoutReady())    /* not a null base: the identity layout's is 0 */
         return 0;
     s_gp.apu = d;
     s_gp.window = (uint8_t *)XBOX_HOST_ADDR(GP_WINDOW);
@@ -842,15 +841,13 @@ int mcpx_apu_gp_running(void)
 int mcpx_apu_gp_released(void)
 {
     const uint32_t *pmem;
-    uint8_t *base;
     int i;
 
     if (!gp_enabled())
         return 0;
     if (s_gp.running)
         return 1;
-    base = (uint8_t *)xbox_GetMemoryOffset();
-    if (!base)
+    if (!xbox_MemoryLayoutReady())
         return 0;
     pmem = (const uint32_t *)XBOX_HOST_ADDR(GP_WINDOW + NV_PAPU_GPPMEM);
     for (i = 0; i < 8; i++)

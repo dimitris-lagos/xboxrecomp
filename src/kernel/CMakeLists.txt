@@ -6,6 +6,7 @@ cmake_minimum_required(VERSION 3.20)
 
 set(KERNEL_SOURCES
     kernel_path.c
+    cache_keep.c
     kernel_pool.c
     kernel_rtl.c
     kernel_memory.c
@@ -31,6 +32,7 @@ set(KERNEL_SOURCES
     recomp_debug_window.c
     guest_vmem.c
     guest_dirty.c
+    nv2a_index_lists.c
     icall_feedback.c
     recomp_trace.c
     recomp_profile.c

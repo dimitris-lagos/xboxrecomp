@@ -52,6 +52,11 @@
 
 static void *g_memory_base = NULL;
 static size_t g_memory_size = 0;
+/* Guest memory is mapped. Not g_memory_base != NULL: in the identity layout
+ * (RECOMP_IDENTITY_LAYOUT) guest address 0 is host address 0. */
+static int g_memory_ready = 0;
+/* The XBE header's first four bytes as loaded (xbox_XbeHeaderMagic). */
+static uint32_t g_xbe_magic = 0;
 static ptrdiff_t g_memory_offset = 0;  /* actual_base - XBOX_BASE_ADDRESS */
 
 /* Actual mapped RAM for this run; see the header. Default retail 64 MB. */
@@ -327,6 +332,13 @@ static int layout_num_mirrors(size_t ram_size)
     uint64_t top = (uint64_t)XBOX_TOTAL_RAM * (1u + XBOX_NUM_MIRRORS);
     uint64_t n;
 
+#if defined(RECOMP_IDENTITY_LAYOUT)
+    /* RAM is image memory, which cannot be mapped a second time; above it
+     * lies the guest pool, not a mirror. */
+    (void)ram_size; (void)top; (void)n;
+    return 0;
+#endif
+
 #if defined(RECOMP_ADDR_MASK)
     /* Folded addresses: every mirror below the contiguous window, so that a
      * guest_vmem page placed in one is the same bytes folded or not. */
@@ -361,7 +373,13 @@ static void *layout_map_view(HANDLE mapping, size_t size, void *addr)
  * (always on a 64-bit host; on a 32-bit host the top Xbox windows wrap). */
 static int layout_va_fits(uint32_t va, size_t size)
 {
-#if UINTPTR_MAX == 0xFFFFFFFFu
+#if defined(RECOMP_IDENTITY_LAYOUT)
+    /* Only the contiguous window sits at its own address. The tiled
+     * aperture and the device apertures are placed as on every 32-bit host
+     * (folded, or anywhere), also where a 4 GB WOW64 user space would have
+     * room for them: the PC then runs what Windows XP, with 3 GB, runs. */
+    return (uint64_t)va + size <= (uint64_t)XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE_MAX;
+#elif UINTPTR_MAX == 0xFFFFFFFFu
     return (uint64_t)va + (uint64_t)size + (uint64_t)(uintptr_t)g_memory_offset <= (uint64_t)UINTPTR_MAX + 1;
 #else
     (void)va; (void)size;
@@ -1481,8 +1499,14 @@ static int fence_readable(uint32_t va, uint32_t bytes)
      * just "not null": the device pointer is zero until the title creates the
      * device, and this thread polls from before that. Rejecting only 0 let
      * dev + get_ptr_off through as 0x34 and faulted on the very first tick. */
+#if defined(RECOMP_IDENTITY_LAYOUT)
+    /* Nothing below the image is mapped, and the main TIB is above RAM. */
+    if (!g_memory_ready || va < XBOX_BASE_ADDRESS)
+        return 0;
+#else
     if (g_memory_base == NULL || va < XBOX_FS_BASE)
         return 0;
+#endif
     /* The contiguous window is mapped separately and sits far above the main
      * range, so a size check against g_memory_size rejects it. The fence a
      * title waits on is exactly the kind of block that lives there --
@@ -3063,7 +3087,8 @@ static unsigned  s_watchdog_secs;
 static int peek_readable(uint32_t va)
 {
     struct { const void *mapped; uint32_t base; uint64_t size; } win[] = {
-        { g_memory_base,   XBOX_BASE_ADDRESS, (uint64_t)g_memory_size },
+        { g_memory_ready ? (const void *)&g_memory_ready : NULL,
+                           XBOX_BASE_ADDRESS, (uint64_t)g_memory_size },
         { g_contig_memory, XBOX_CONTIG_BASE,  XBOX_CONTIG_SIZE },
         { g_nv2a_memory,   XBOX_NV2A_BASE,    XBOX_NV2A_SIZE },
         { g_mcpx_memory,   XBOX_MCPX_BASE,    XBOX_MCPX_SIZE },
@@ -3476,7 +3501,7 @@ void xbox_WatchInit(void)
     const char *q;
     char *endp;
 
-    if (!spec || !*spec || g_memory_base == NULL || g_watch_page)
+    if (!spec || !*spec || !g_memory_ready || g_watch_page)
         return;
 
     for (q = spec; *q == '['; q++)
@@ -3550,7 +3575,7 @@ void xbox_PeekSample(const char *label)
     const char *spec = getenv("RECOMP_PEEK");
     char buf[256], *q, *end;
 
-    if (!spec || !*spec || g_memory_base == NULL)
+    if (!spec || !*spec || !g_memory_ready)
         return;
     strncpy(buf, spec, sizeof buf - 1);
     buf[sizeof buf - 1] = 0;
@@ -4069,6 +4094,171 @@ void xbox_FaultCensusReport(void) { }
 
 static void xbox_heap_reset_base(void);
 
+#if defined(RECOMP_IDENTITY_LAYOUT)
+static BOOL identity_fail(const char *text)
+{
+    fprintf(stderr, "xbox_MemoryLayoutInit: identity layout: %s\n", text);
+    MessageBoxA(NULL, text, "xboxrecomp", MB_OK | MB_ICONERROR);
+    return FALSE;
+}
+
+/* Guest 0..0xFFFF, below the executable. The other layouts back it with
+ * guest RAM, so a title's stray store through a null structure pointer (one
+ * title writes field 0x14 of one during a race) lands in zeros and the title
+ * goes on. Here it would be unmapped, so map it the same way: VirtualAlloc
+ * refuses address 0, NtAllocateVirtualMemory takes base 1 and rounds it down
+ * to 0. Windows XP allows it; Windows 8 and later refuse it for every 32-bit
+ * process, so there the range stays unmapped and the log says so. */
+typedef LONG (NTAPI *identity_nt_alloc_fn)(HANDLE, PVOID *, ULONG_PTR, PSIZE_T, ULONG, ULONG);
+
+static void identity_map_low_window(void)
+{
+    identity_nt_alloc_fn nt_alloc = (identity_nt_alloc_fn)(void *)GetProcAddress(
+        GetModuleHandleA("ntdll.dll"), "NtAllocateVirtualMemory");
+    PVOID base = (PVOID)(uintptr_t)1;
+    SIZE_T size = XBOX_BASE_ADDRESS - 1u;
+    LONG st = nt_alloc ? nt_alloc(GetCurrentProcess(), &base, 0, &size,
+                                  MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+                       : (LONG)0xC0000001L;
+
+    if (st >= 0 && base == NULL && size >= XBOX_BASE_ADDRESS)
+        fprintf(stderr, "  [IDENTITY] guest 0x00000000..0x%08X mapped (zeros, read-write)\n",
+                XBOX_BASE_ADDRESS - 1u);
+    else
+        fprintf(stderr, "  [IDENTITY] guest 0x00000000..0x%08X stays unmapped (status 0x%08lX):"
+                " a store through a null pointer faults\n",
+                XBOX_BASE_ADDRESS - 1u, (unsigned long)st);
+}
+
+/* Identity layout: guest RAM, the guest pool and the main TIB are the
+ * executable's own window (identity_window.c), host 0x10000 up to
+ * XBOX_IDENTITY_TOP, at their guest addresses. Check that the image really
+ * owns all of it (the linker put the window first, the loader put the image
+ * at 0x10000) and make it readable, writable and executable. Nothing is
+ * mapped: there are no RAM mirrors and no view of a file mapping. */
+static BOOL identity_layout_init(void)
+{
+    uintptr_t a = XBOX_BASE_ADDRESS;
+    char text[256];
+    DWORD old;
+
+    if (g_memory_size > XBOX_IDENTITY_POOL_TOP - (16u << 20)) {
+        snprintf(text, sizeof text, "%u MB of guest RAM leave no room for the guest pool"
+                 " below 0x%08X.", (unsigned)(g_memory_size >> 20), XBOX_IDENTITY_POOL_TOP);
+        return identity_fail(text);
+    }
+    while (a < XBOX_IDENTITY_TOP) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (!VirtualQuery((LPCVOID)a, &mbi, sizeof mbi) || mbi.Type != MEM_IMAGE
+                || (uintptr_t)mbi.AllocationBase != XBOX_BASE_ADDRESS) {
+            snprintf(text, sizeof text, "the executable does not own guest address 0x%08X"
+                     " (allocation %p, type 0x%lX). This build needs its image at 0x%08X"
+                     " with the identity window as its first section.",
+                     (unsigned)a, mbi.AllocationBase, (unsigned long)mbi.Type,
+                     XBOX_BASE_ADDRESS);
+            return identity_fail(text);
+        }
+        a = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+    }
+    if (!VirtualProtect((LPVOID)(uintptr_t)XBOX_BASE_ADDRESS,
+                        XBOX_IDENTITY_TOP - XBOX_BASE_ADDRESS, PAGE_EXECUTE_READWRITE, &old)) {
+        snprintf(text, sizeof text, "the window 0x%08X..0x%08X could not be made writable"
+                 " (error %lu).", XBOX_BASE_ADDRESS, XBOX_IDENTITY_TOP, GetLastError());
+        return identity_fail(text);
+    }
+    identity_map_low_window();
+    g_memory_base = NULL;          /* host address of guest address 0 */
+#if defined(_WIN32)
+    g_win_reserve_method = "identity layout (the executable's own window)";
+#endif
+    fprintf(stderr, "  [IDENTITY] guest 0x%08X..0x%08X is the executable's window;"
+            " RAM %u MB, guest pool 0x%08X..0x%08X, main TIB 0x%08X\n",
+            XBOX_BASE_ADDRESS, XBOX_IDENTITY_TOP, (unsigned)(g_memory_size >> 20),
+            (unsigned)g_memory_size, XBOX_IDENTITY_POOL_TOP, XBOX_TIB_MAIN);
+    return TRUE;
+}
+
+/* Where the executable's NT headers go: the first 8-aligned run of zeros in
+ * the XBE header, at or after `from` (past the old headers, which stay valid
+ * until e_lfanew moves) and past the XBE's fixed fields, that holds `bytes`;
+ * or the gap between the header and the first section. 0 when there is
+ * none. */
+static uint32_t identity_header_gap(const uint8_t *xbe, size_t xbe_size,
+                                    uint32_t header_size, uint32_t bytes, uint32_t from)
+{
+    uint32_t i, run = 0, first_sec = 0xFFFFFFFFu, base, n, sh, end;
+
+    for (i = from > 0x200u ? from : 0x200u; i < header_size && i < xbe_size; i++) {
+        run = xbe[i] ? 0 : run + 1;
+        if (run >= bytes + 8u) {
+            uint32_t start = (i + 1 - run + 7u) & ~7u;
+            if (start + bytes <= i + 1)
+                return start;
+        }
+    }
+    if (xbe_size < 0x124)
+        return 0;
+    memcpy(&base, xbe + XBE_BASE_ADDR_OFFSET, 4);
+    memcpy(&n, xbe + XBE_SECTION_COUNT_OFFSET, 4);
+    memcpy(&sh, xbe + XBE_SECTION_HEADERS_OFFSET, 4);
+    for (i = 0; i < n && sh - base + (i + 1) * SECTHDR_SIZE <= xbe_size; i++) {
+        uint32_t va;
+        memcpy(&va, xbe + sh - base + i * SECTHDR_SIZE + SECTHDR_VA, 4);
+        if (va < first_sec)
+            first_sec = va;
+    }
+    end = (header_size + 7u) & ~7u;
+    if (end < from)
+        end = (from + 7u) & ~7u;
+    if (first_sec != 0xFFFFFFFFu && first_sec >= base && end + bytes <= first_sec - base)
+        return end;
+    return 0;
+}
+
+/* The XBE header goes to guest 0x10000, which is the executable's PE header
+ * page. Windows reads the PE header again after start (every CreateThread
+ * takes its stack sizes from it, exception dispatch its SafeSEH table), so
+ * two fields stay the executable's: "MZ" at 0 and e_lfanew at 0x3C. Neither
+ * is read by a title (the magic is "XBEH"; 0x3C lies in the header's
+ * signature). The NT headers move into a run of zeros of the XBE header
+ * (identity_header_gap), and e_lfanew points there before anything of the
+ * old ones is overwritten. Tested on Windows XP SP3 and Windows 10 WOW64
+ * (workspace probe "split"). */
+static BOOL identity_copy_header(const uint8_t *xbe, size_t xbe_size, uint32_t header_size)
+{
+    uint8_t *img = (uint8_t *)(uintptr_t)XBOX_BASE_ADDRESS;
+    uint32_t lfanew, bytes, gap;
+    const IMAGE_NT_HEADERS *nt;
+    uint8_t copy[0x800];
+    char text[200];
+
+    memcpy(&lfanew, img + 0x3C, 4);
+    nt = (const IMAGE_NT_HEADERS *)(img + lfanew);
+    bytes = (uint32_t)(offsetof(IMAGE_NT_HEADERS, OptionalHeader)
+                       + nt->FileHeader.SizeOfOptionalHeader
+                       + (uint32_t)nt->FileHeader.NumberOfSections * sizeof(IMAGE_SECTION_HEADER));
+    gap = bytes <= sizeof copy ? identity_header_gap(xbe, xbe_size, header_size, bytes, lfanew + bytes) : 0;
+    if (!gap || gap < lfanew + bytes) {
+        snprintf(text, sizeof text, "no room in the XBE header for the executable's"
+                 " %u bytes of NT headers.", bytes);
+        return identity_fail(text);
+    }
+    memcpy(copy, nt, bytes);
+    memcpy(img + gap, copy, bytes);
+    *(volatile uint32_t *)(img + 0x3C) = gap;           /* one aligned store */
+    /* Everything else of the XBE header, around "MZ", e_lfanew and the moved
+     * headers. */
+    memcpy(img + 2, xbe + 2, 0x3C - 2);
+    memcpy(img + 0x40, xbe + 0x40, (gap < header_size ? gap : header_size) - 0x40);
+    if (header_size > gap + bytes)
+        memcpy(img + gap + bytes, xbe + gap + bytes, header_size - (gap + bytes));
+    fprintf(stderr, "  [IDENTITY] XBE header at 0x%08X; the executable keeps \"MZ\" and"
+            " e_lfanew, its NT headers (%u bytes) moved to 0x%08X\n",
+            XBOX_BASE_ADDRESS, bytes, XBOX_BASE_ADDRESS + gap);
+    return TRUE;
+}
+#endif /* RECOMP_IDENTITY_LAYOUT */
+
 BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
 {
     g_force_return = getenv("RECOMP_FORCE_RETURN") != NULL;
@@ -4078,7 +4268,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
 #if defined(_WIN32)
     fault_census_start();
 #endif
-    if (g_memory_base) {
+    if (g_memory_ready) {
         fprintf(stderr, "xbox_MemoryLayoutInit: already initialized\n");
         return FALSE;
     }
@@ -4124,6 +4314,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
     }
 #endif
 
+#if !defined(RECOMP_IDENTITY_LAYOUT)
     /*
      * Create a file mapping backed by the page file.
      *
@@ -4284,6 +4475,11 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
         g_mapping_handle = NULL;
         return FALSE;
     }
+#else
+    if (!identity_layout_init())
+        return FALSE;
+#endif
+    g_memory_ready = 1;
 
     g_memory_offset = (uintptr_t)g_memory_base - XBOX_MAP_START;
 #if defined(_WIN32)
@@ -4319,7 +4515,12 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
      * expects whether or not the page is trapped.
      *
      * Best-effort: failing to protect it costs only the diagnostic. */
+#if defined(RECOMP_IDENTITY_LAYOUT)
+    /* The identity layout maps guest page 0 itself (identity_map_low_window). */
+    if (0) {
+#else
     if (XBOX_MAP_START == 0 && getenv("RECOMP_TRAP_NULL")) {
+#endif
         DWORD old_protect;
         /* Protection is applied at host page granularity, and the host page
          * is not always the guest's 4 KB -- Apple Silicon uses 16 KB, so this
@@ -4385,7 +4586,14 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
             header_size = 0x1000;  /* fallback: 4KB */
         if (header_size > xbe_size)
             header_size = (DWORD)xbe_size;
+#if defined(RECOMP_IDENTITY_LAYOUT)
+        if (!identity_copy_header(xbe, xbe_size, header_size))
+            return FALSE;
+#else
         memcpy(XBOX_VA(XBOX_BASE_ADDRESS), xbe, header_size);
+#endif
+        if (xbe_size >= 4)
+            memcpy(&g_xbe_magic, xbe, 4);
         fprintf(stderr, "  XBE header: %u bytes at %p (Xbox VA 0x%08X)\n",
                 header_size, XBOX_VA(XBOX_BASE_ADDRESS), XBOX_BASE_ADDRESS);
         /* The utility drive's cluster size lives in the init flags; the
@@ -4806,6 +5014,26 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
         }
     }
 
+#if defined(RECOMP_IDENTITY_LAYOUT)
+    /* The folded device range, from the end of the contiguous window to the
+     * top of the mask's high half (0x88000000..0x90000000 at 128 MB): a
+     * device register reached by lifted code folds here and must fault, for
+     * addr_mask_device_veh to serve it. With guest = host this is host
+     * address space anyone could allocate in (a 3 GB XP or a 4 GB WOW64
+     * process gets there with heaps and drivers), so hold it. */
+    {
+        uintptr_t lo = (uintptr_t)XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE;
+        uintptr_t hi = (uintptr_t)(uint32_t)(RECOMP_ADDR_MASK) + 1u;
+        if (VirtualAlloc((LPVOID)lo, hi - lo, MEM_RESERVE, PAGE_NOACCESS))
+            fprintf(stderr, "  [IDENTITY] folded device range 0x%08X..0x%08X held"
+                    " (faults go to the MMIO handler)\n", (unsigned)lo, (unsigned)hi);
+        else
+            fprintf(stderr, "  [IDENTITY] WARNING: folded device range 0x%08X..0x%08X"
+                    " could not be held (error %lu); a device access there may land in"
+                    " host memory\n", (unsigned)lo, (unsigned)hi, GetLastError());
+    }
+#endif
+
     /*
      * NV2A hardware register aperture at 0xFD000000 (16 MB).
      *
@@ -5114,11 +5342,12 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
         fprintf(stderr, "  RAM mirror: %d/%d views mapped (covers %d MB)\n",
                 mirrors_ok, num_mirrors,
                 (int)((mirrors_ok + 1) * g_memory_size / (1024 * 1024)));
-#if defined(RECOMP_ADDR_MASK)
+#if defined(RECOMP_ADDR_MASK) && !defined(RECOMP_IDENTITY_LAYOUT)
         /* Folded addresses keep everything below the mask's RAM half as it
          * is, so the mirrors inside it are part of RAM's folded image (with
          * 128 MB, guest 0x08000000..0x0FFFFFFF). Without them a folded access
-         * there would miss; say so loudly rather than run wrong. */
+         * there would miss; say so loudly rather than run wrong. (The
+         * identity layout has its guest pool there instead.) */
         {
             uint32_t half = ((uint32_t)(RECOMP_ADDR_MASK) & 0x7FFFFFFFu) + 1u;
             uint32_t m, need = (uint32_t)(half / g_memory_size);
@@ -5157,7 +5386,10 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
                 VirtualFree((LPVOID)host, (SIZE_T)ext, MEM_RELEASE);
 #endif
         }
-#if defined(RECOMP_ADDR_MASK)
+#if defined(RECOMP_IDENTITY_LAYOUT)
+        (void)mirror_top;
+        guest_vmem_init_identity((uint32_t)g_memory_size, XBOX_IDENTITY_POOL_TOP);
+#elif defined(RECOMP_ADDR_MASK)
         (void)mirror_top;
         guest_vmem_init_alias(g_memory_offset, (uint32_t)g_memory_size, g_mirrors_mapped);
 #else
@@ -5336,12 +5568,13 @@ void xbox_MemoryLayoutShutdown(void)
             g_mirror_views[m] = NULL;
         }
     }
-    /* Unmap base view */
+    /* Unmap base view (none in the identity layout: the image stays) */
     if (g_memory_base) {
         UnmapViewOfFile(g_memory_base);
         g_memory_base = NULL;
         g_memory_size = 0;
     }
+    g_memory_ready = 0;
     /* The apertures. Left mapped, a second init cannot place them: the first
      * run still owns 0x80000000, 0xFD000000, 0xFE800000, 0xFF000000 and the
      * tiled alias, and every one of those comes back as "failed" while init
@@ -5450,6 +5683,16 @@ BOOL xbox_IsXboxAddress(uintptr_t address)
 void *xbox_GetMemoryBase(void)
 {
     return g_memory_base;
+}
+
+int xbox_MemoryLayoutReady(void)
+{
+    return g_memory_ready;
+}
+
+uint32_t xbox_XbeHeaderMagic(void)
+{
+    return g_xbe_magic;
 }
 
 ptrdiff_t xbox_GetMemoryOffset(void)

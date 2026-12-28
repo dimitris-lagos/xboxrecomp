@@ -35,6 +35,9 @@ static uint32_t s_mirror_lo;    /* first address that aliases low memory */
 static uint32_t s_lo;           /* first tracked address: the top of the mirrors */
 static uint32_t s_top;          /* end of what the host let us reserve */
 static ptrdiff_t s_offset;      /* host address minus guest address */
+/* The host memory is not ours to reserve or free: the identity window
+ * (guest_vmem_init_identity). Commits zero pages instead. */
+static int s_preowned;
 static SRWLOCK s_lock = SRWLOCK_INIT;
 
 #if defined(RECOMP_ADDR_MASK)
@@ -139,12 +142,33 @@ int guest_vmem_init_alias(ptrdiff_t offset, uint32_t ram_size, uint32_t mirrors_
 }
 #endif
 
+#if defined(RECOMP_IDENTITY_LAYOUT)
+int guest_vmem_init_identity(uint32_t lo, uint32_t top)
+{
+    if (s_pages || !getenv("RECOMP_EXT_VMA") || lo >= top)
+        return 0;
+    s_offset = 0;
+    s_mirror_lo = s_lo = (lo + 0xFFFFu) & ~0xFFFFu;
+    s_top = top & ~0xFFFFu;
+    s_pages = calloc((s_top - s_lo) / VMEM_PAGE, sizeof s_pages[0]);
+    if (!s_pages) {
+        fprintf(stderr, "  Extended VMA: out of memory for the page table\n");
+        return 0;
+    }
+    s_preowned = 1;
+    fprintf(stderr, "  Extended VMA: identity layout, guest pool 0x%08X..0x%08X (%u MB) in"
+                    " the executable's window\n", s_lo, s_top, (s_top - s_lo) >> 20);
+    return 1;
+}
+#endif
+
 void guest_vmem_shutdown(void)
 {
-    if (s_pages && !s_alias)
+    if (s_pages && !s_alias && !s_preowned)
         VirtualFree((void *)((uintptr_t)s_lo + (uintptr_t)s_offset), 0, MEM_RELEASE);
     free(s_pages);
     s_pages = NULL;
+    s_preowned = 0;
 #if defined(RECOMP_ADDR_MASK)
     s_alias = 0;
 #endif
@@ -156,9 +180,9 @@ static int extvma_commit(uint32_t start, uint32_t end)
 {
     void *host = VMEM_HOST(start);
 
-    if (s_alias) {
-        /* Heap pages: zero the ones not committed yet, keep the rest, as a
-         * commit over committed pages does. */
+    if (s_alias || s_preowned) {
+        /* Heap pages, or the identity window: zero the ones not committed
+         * yet, keep the rest, as a commit over committed pages does. */
         uint32_t va;
         for (va = start; va < end; va += VMEM_PAGE)
             if (s_pages[page_index(va)].state != MEM_COMMIT_FLAG)

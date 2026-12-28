@@ -232,7 +232,7 @@ static Setting s_set[S_COUNT] = {
 
 /* The settings used for the old-PC graphics and audio path. */
 static const char *const s_low_pc[S_COUNT] = {
-    [S_API] = "gl", [S_RES] = "640x480", [S_ASPECT] = "4:3",
+    [S_API] = "d3d9", [S_RES] = "640x480", [S_ASPECT] = "4:3",
     [S_DISPLAY] = "windowed", [S_AA] = "off", [S_SMOOTH] = "off", [S_ANISO] = "0",
     [S_ATEST] = "console", [S_TEXCACHE] = "2048",
     [S_FPS] = "unlocked", [S_VSYNC] = "off", [S_PRECACHE] = "off",
@@ -273,11 +273,11 @@ static const struct { const char *name, *value; } s_backends[] = {
 #ifdef XBOXRECOMP_NV2A_VK
     { "Vulkan (experimental)", "vk" },
 #endif
-#ifdef XBOXRECOMP_NV2A_GL
-    { "OpenGL (old GPUs, Windows XP)", "gl" },
-#endif
 #ifdef XBOXRECOMP_NV2A_D3D9
-    { "Direct3D 9 (old GPUs, experimental)", "d3d9" },
+    { "Direct3D 9 (slow PCs)", "d3d9" },
+#endif
+#ifdef XBOXRECOMP_NV2A_GL
+    { "OpenGL (experimental)", "gl" },
 #endif
 };
 #define BACKEND_COUNT ((int)(sizeof s_backends / sizeof s_backends[0]))
@@ -295,7 +295,7 @@ int recomp_launcher_hide_backend(const char *value)
 
 /* The Graphics API list: what is built in, can start here and draws the title.
  * Its first entry is the default, and stands in for a saved choice that is not
- * listed: without Direct3D 11 (Windows XP) that is OpenGL. A host that can
+ * listed: without Direct3D 11 (Windows XP) that is Direct3D 9. A host that can
  * start only what the title hides gets those: a flawed picture, not none. */
 static void fill_backends(int have_d3d11, int have_vulkan)
 {
