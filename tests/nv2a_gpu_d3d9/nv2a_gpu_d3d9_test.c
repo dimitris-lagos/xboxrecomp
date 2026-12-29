@@ -30,6 +30,8 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 
+#include <windows.h>
+#include "guest_dirty.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1008,6 +1010,76 @@ int main(int argc, char **argv)
                     }
             printf("%s: %u vertex formats as the title stores them\n", bad ? "FAIL" : "PASS", tried);
             s_fail |= bad != 0;
+        }
+        /* The mesh pool: more meshes than it holds -- some drawn in every frame, some passing by, one the
+         * title writes in every frame, one that grows by some vertices a frame. Each must come out in its
+         * own colour whatever the pool did with it. Runs when RECOMP_NV2A_D3D9_POOL_MB is set. */
+        if (getenv("RECOMP_NV2A_D3D9_POOL_MB")) {
+            enum { MESHES = 120, VERTS = 20000, HOTS = 20, FRAMES = 90 };
+            const size_t mesh_bytes = (size_t)VERTS * 16, all = (size_t)(MESHES + 2) * mesh_bytes;
+            uint8_t *mem = (uint8_t *)VirtualAlloc(NULL, all, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            Nv2aGpuSurface front = make_surface(0x7000, 0, 0, 64, 48);
+            uint32_t f, m, k, bad = 0, drawn = 0;
+            int tracked = mem && guest_dirty_init(mem, all & ~(size_t)4095, NULL, 0);
+            nv2a_d3d9_set_vs_enabled(1);
+            for (m = 0; mem && m < MESHES + 2; m++)
+                for (k = 0; k < VERTS; k++) {
+                    const float p[3] = { k % 4 == 0 || k % 4 == 3 ? 10.0f : 50.0f, k % 4 < 2 ? 10.0f : 40.0f, 0.0f };
+                    const uint32_t c = 0xFF000000u | (m * 37u % 256) << 16 | (m * 91u % 256) << 8 | (m * 3u % 256);
+                    memcpy(mem + m * mesh_bytes + k * 16, p, 12);
+                    memcpy(mem + m * mesh_bytes + k * 16 + 12, &c, 4);
+                }
+            for (f = 0; tracked && f < FRAMES; f++) {
+                for (k = 0; k < HOTS + 12 + 2; k++) {
+                    Nv2aGpuAttr attr[NV2A_GPU_ATTRS];
+                    uint32_t count = VERTS, want, c;
+                    m = k < HOTS ? k : k < HOTS + 12 ? HOTS + (f * 3 + (k - HOTS)) % (MESHES - HOTS) : MESHES + (k - HOTS - 12);
+                    if (m >= MESHES) {                      /* the title writes these two; the second one grows */
+                        uint32_t j;
+                        c = 0xFF000000u | (f * 53u % 256) << 16 | (m == MESHES ? 0x8000u : 0x40u) | (f * 7u % 256);
+                        if (m == MESHES + 1)
+                            count = 400 + f * 200;
+                        if (m == MESHES + 1 || f % 4 != 3)  /* the first one rests every fourth frame */
+                            for (j = 0; j < 4; j++)
+                                memcpy(mem + m * mesh_bytes + j * 16 + 12, &c, 4);
+                    }
+                    memcpy(&want, mem + m * mesh_bytes + 12, 4);
+                    memset(attr, 0, sizeof attr);
+                    attr[0].type = 2; attr[0].size = 3; attr[0].stride = 16;
+                    attr[0].data = mem + m * mesh_bytes; attr[0].span = (uint32_t)mesh_bytes;
+                    attr[0].guest_va = 0x00100000u + (uint32_t)(m * mesh_bytes);
+                    attr[0].current[3] = 1.0f;
+                    attr[3].type = 0; attr[3].size = 4; attr[3].stride = 16;
+                    attr[3].data = mem + m * mesh_bytes + 12; attr[3].span = (uint32_t)mesh_bytes - 12;
+                    attr[3].guest_va = attr[0].guest_va + 12;
+                    memset(&rs, 0, sizeof rs);
+                    rs.color_mask = 0x01010101u;
+                    memset(&d, 0, sizeof d);
+                    d.primitive = 8;
+                    d.indices = idx; d.index_count = 4; d.first = 0; d.vertex_count = count;
+                    memcpy(d.attr, attr, sizeof attr);
+                    d.xf.mode = NV2A_GPU_XF_PROGRAM;
+                    d.xf.program = (const uint32_t (*)[4])prog;
+                    d.xf.constants = (const float (*)[4])consts;
+                    d.state = &rs;
+                    b->clear(&surf, NULL, &clr);
+                    b->draw(&surf, &d);
+                    if (m >= MESHES)
+                        b->draw(&surf, &d);                 /* a second pass of the same frame */
+                    drawn++;
+                    if (nv2a_d3d9_read_surface(0x7000, 0, 0, 64, 48, px) != 0 || ((px[25 * 64 + 30] ^ want) & 0xFFFFFF)) {
+                        if (bad++ < 8)
+                            printf("pool: frame %u mesh %u: 0x%08X, expected 0x%08X\n", f, m, px[25 * 64 + 30], want);
+                    }
+                }
+                b->flip(&front);
+            }
+            printf("%s: %u draws of meshes in a pool smaller than they are%s\n", bad || !tracked ? "FAIL" : "PASS",
+                   drawn, tracked ? "" : " (no write tracking)");
+            s_fail |= bad != 0 || !tracked;
+            guest_dirty_shutdown();
+            if (mem)
+                VirtualFree(mem, 0, MEM_RELEASE);
         }
     }
 

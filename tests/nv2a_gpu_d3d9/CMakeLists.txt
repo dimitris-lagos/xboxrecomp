@@ -77,6 +77,23 @@ add_executable(nv2a-index-pack-test nv2a_index_pack_test.c)
 target_include_directories(nv2a-index-pack-test PRIVATE ${S}/video)
 add_test(NAME nv2a-index-pack COMMAND nv2a-index-pack-test)
 
+# Where meshes lie in the pool: the rules, without a card.
+add_executable(nv2a-mesh-pool-test nv2a_mesh_pool_test.c)
+target_include_directories(nv2a-mesh-pool-test PRIVATE ${S}/video)
+add_test(NAME nv2a-mesh-pool COMMAND nv2a-mesh-pool-test)
+# The pool scene of nv2a-gpu-d3d9-test, with a pool smaller than its meshes, both rules.
+add_test(NAME nv2a-gpu-d3d9-pool COMMAND nv2a-gpu-d3d9-test)
+add_test(NAME nv2a-gpu-d3d9-pool-fifo COMMAND nv2a-gpu-d3d9-test)
+set_tests_properties(nv2a-gpu-d3d9-pool PROPERTIES ENVIRONMENT "RECOMP_NV2A_D3D9_POOL_MB=16")
+set_tests_properties(nv2a-gpu-d3d9-pool-fifo PROPERTIES
+                     ENVIRONMENT "RECOMP_NV2A_D3D9_POOL_MB=16;RECOMP_NV2A_D3D9_POOL=fifo")
+
+# Vertices in rows against one input after the other: random draws, byte for byte.
+add_executable(nv2a-vertex-pack-test nv2a_vertex_pack_test.c)
+target_include_directories(nv2a-vertex-pack-test PRIVATE ${S}/video ${S}/kernel)
+target_compile_definitions(nv2a-vertex-pack-test PRIVATE _CRT_SECURE_NO_WARNINGS)
+add_test(NAME nv2a-vertex-pack COMMAND nv2a-vertex-pack-test)
+
 # The title's movies over the frame, converted by the card and by the CPU.
 add_executable(nv2a-d3d9-overlay-test nv2a_d3d9_overlay_test.c ${S}/video/nv2a_d3d9_overlay.c)
 target_include_directories(nv2a-d3d9-overlay-test PRIVATE ${S}/kernel ${S} ${S}/video)
