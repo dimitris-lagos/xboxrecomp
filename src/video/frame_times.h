@@ -6,8 +6,9 @@
 #ifndef XBOX_FRAME_TIMES_H
 #define XBOX_FRAME_TIMES_H
 
-/* Once per flip, on the thread that presents. */
-void frame_times_flip(void);
+/* Once per flip, on the thread that presents. Returns whether the frame got a
+ * [SLOW-FRAME] line. */
+int frame_times_flip(void);
 
 /* RECOMP_FPS_CAP=<n> for the OpenGL back end: at most n frames a second.
  * RECOMP_FPS_CAP_AFTER=<s>: only from that many seconds after the first frame

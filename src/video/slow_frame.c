@@ -225,8 +225,9 @@ static int start(void)
     return 1;
 }
 
-void slow_frame_flip(double ms)
+int slow_frame_flip(double ms)
 {
+    int told = 0;
     static int on = -1, frames;
     static double avg;
     static uint64_t idle0, busy0, dpc0;
@@ -241,7 +242,7 @@ void slow_frame_flip(double ms)
     if (on < 0)
         on = start();
     if (!on)
-        return;
+        return 0;
     GetProcessAffinityMask(GetCurrentProcess(), &mask, &all);
     if (s_query_system
         && s_query_system(8 /* SystemProcessorPerformanceInformation */, c,
@@ -280,13 +281,15 @@ void slow_frame_flip(double ms)
             s_thr[b].d = 0;
         }
         fprintf(stderr, "\n");
+        told = 1;
     }
     avg += (ms - avg) * (ms > avg * 1.6 && frames > 60 ? 0.005 : 0.05);
     idle0 = idle;
     busy0 = busy;
     dpc0 = dpc;
     mask0 = mask;
+    return told;
 }
 #else
-void slow_frame_flip(double ms) { (void)ms; }
+int slow_frame_flip(double ms) { (void)ms; return 0; }
 #endif

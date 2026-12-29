@@ -712,6 +712,31 @@ static void d3d9_probe_wait(void)
     PROBE(PC_CARD, while (IDirect3DQuery9_GetData(s_done_query, NULL, 0, D3DGETDATA_FLUSH) == S_FALSE) {});
 }
 
+/* What the back end had to make in this frame, for the line below a
+ * [SLOW-FRAME]: seldom enough that a clock around each costs nothing. A
+ * managed texture goes to the card with the first draw that takes it, so that
+ * draw is timed too. The times are the clock's: another thread may have run. */
+enum { WORK_MESH, WORK_TEX, WORK_SHADER, WORK_FRESH, WORK_GONE, WORK_PRESENT, WORK_N };
+static struct { uint32_t n; uint64_t bytes, ticks, most; } s_work[WORK_N];
+static int s_work_fresh;                /* textures or a shader made since the last draw */
+
+static uint64_t work_now(void)
+{
+    LARGE_INTEGER q;
+    QueryPerformanceCounter(&q);
+    return (uint64_t)q.QuadPart;
+}
+
+static void work_done(int k, uint64_t from, uint64_t bytes)
+{
+    const uint64_t t = work_now() - from;
+    s_work[k].n++;
+    s_work[k].bytes += bytes;
+    s_work[k].ticks += t;
+    if (t > s_work[k].most)
+        s_work[k].most = t;
+}
+
 /* One scene a frame. Windows XP hands the drawing over to the driver at every
  * EndScene: one around each draw cost more than the draws. */
 static int s_in_scene;
@@ -1151,7 +1176,11 @@ static void texcache_trim(void)
         D3D9TexCacheEntry *e = &s_texcache[at++ & (TEXCACHE_SIZE - 1)];
         if (!e->used || s_frame_no - e->seen_frame <= TEX_IDLE_FRAMES * (e->kind == 2 ? 10u : 1u))
             continue;
-        texcache_drop(e);
+        {
+            const uint64_t t0 = work_now();
+            texcache_drop(e);
+            work_done(WORK_GONE, t0, 0);
+        }
         s_texcache_given_up++;
         gone++;
     }
@@ -1652,8 +1681,11 @@ static IDirect3DBaseTexture9 *nv2a_d3d9_texcache_get(const Nv2aGpuTexture *tex)
     e->seen_frame = s_frame_no;
     /* tex->bytes: every level, face and slice the decoders read */
     if (tex_source_stale(&e->src, from, tex->bytes, palette)) {
+        const uint64_t t0 = work_now();
         tex_source_watch(&e->src, from, tex->bytes, palette);
         tex_source_read(&e->src, texcache_fill(e, tex));
+        work_done(WORK_TEX, t0, tex->bytes);
+        s_work_fresh = 1;
         if (e->src.failed)
             s_texcache_decode_failures++;
     }
@@ -2445,6 +2477,7 @@ static D3D9VsEntry *d3d9_vs_lookup(const Nv2aGpuDraw *d)
             return NULL;
         }
     }
+    const uint64_t t0 = work_now();
     if (!nv2a_vs11_translate_ex(d->xf.program, NV2A_GPU_PROGRAM_SLOTS, d->xf.program_start,
                                 tok, NV2A_VS11_MAX_TOKENS, &e->info,
                                 flags)) {
@@ -2501,6 +2534,8 @@ static D3D9VsEntry *d3d9_vs_lookup(const Nv2aGpuDraw *d)
                     e->info.c_conv, e->info.c_tex, e->info.inputs);
         }
     }
+    work_done(WORK_SHADER, t0, 0);
+    s_work_fresh = 1;
     if (s_vs_made++ < 64)
         fprintf(stderr, "  [NV2A-D3D9] vertex program %08X (slot %u): vs_1_1 with %u instructions\n",
                 h, e->start, e->info.instructions);
@@ -3072,6 +3107,7 @@ static int d3d9_vertices(const Nv2aGpuDraw *d, uint32_t inputs, uint64_t format,
     const uint32_t epoch = guest_dirty_epoch();     /* before the ranges are looked at */
     int watchable = 1, found = 0;
     const uint8_t *packed = NULL;
+    uint64_t t0 = 0;
     Nv2aPackRun run[16];
     uint32_t nruns = 0;
     void *dst;
@@ -3134,6 +3170,7 @@ static int d3d9_vertices(const Nv2aGpuDraw *d, uint32_t inputs, uint64_t format,
         }
         if (slot == VB_CACHE)
             slot = oldest_slot;
+        t0 = work_now();
         /* Watch the ranges before reading them: a write that races with the
          * packing shows up as a change next time. */
         e = &s_vbc[slot];
@@ -3200,6 +3237,7 @@ static int d3d9_vertices(const Nv2aGpuDraw *d, uint32_t inputs, uint64_t format,
         e->last_use = ++s_vb_clock;
         s_vb_uploads++;
         s_vb_upload_bytes += bytes;
+        work_done(WORK_MESH, t0, bytes);
         if (found != 2 && (s_vb_frame_bytes += bytes) > s_vb_frame_most)
             s_vb_frame_most = s_vb_frame_bytes;
         *vb = e->vb;
@@ -3572,6 +3610,7 @@ static D3D9Ps1Program *d3d9_ps1x_program(const Nv2aPs11Graph *g, uint32_t stages
             return &s_ps1_prog[i];
     if (s_ps1_progs == PS1_PROGRAMS)
         d3d9_ps1x_forget();
+    const uint64_t t0 = work_now();
     p = &s_ps1_prog[s_ps1_progs++];
     p->hash = g->hash;
     if (!nv2a_ps11_compile(g, &p->prog)) {
@@ -3588,6 +3627,8 @@ static D3D9Ps1Program *d3d9_ps1x_program(const Nv2aPs11Graph *g, uint32_t stages
     }
     if (!p->failed) {
         s_ps_made += p->prog.passes;
+        work_done(WORK_SHADER, t0, 0);
+        s_work_fresh = 1;
     } else if (s_ps_refused++ < 32) {
         fprintf(stderr, "  [NV2A-D3D9] combiners %08X%08X (%u stages, %u values) stay on stage 0: %s\n",
                 (unsigned)(g->hash >> 32), (unsigned)g->hash, stages, g->n,
@@ -4349,10 +4390,15 @@ constants_known:
                 else if (ps1)
                     PROBE(PC_PS, d3d9_ps1x_pass(ps1, i, d));
                 HRESULT hr;
+                const uint64_t t0 = s_work_fresh ? work_now() : 0;
                 PROBE(PC_DRAW, hr = IDirect3DDevice9_DrawIndexedPrimitive(s_device, prim, (INT)base, 0,
                                                                          d->vertex_count, istart, prims));
                 if (FAILED(hr))
                     d3d9_short("a draw", d->vertex_count, prims, hr);
+                if (s_work_fresh) {
+                    work_done(WORK_FRESH, t0, 0);
+                    s_work_fresh = 0;
+                }
             }
         }
         return;
@@ -4557,11 +4603,35 @@ static int d3d9_overlay_frame(void *ctx, uint32_t w, uint32_t h, uint32_t *argb)
     return ok;
 }
 
+static void work_flip(int tell)
+{
+    static const char *const name[WORK_N] = { "meshes packed", "textures read", "shaders made",
+                                              "first draws with them", "textures given up", "present" };
+    static uint32_t draws, forced, early;
+    LARGE_INTEGER f;
+    int k;
+    if (tell) {
+        QueryPerformanceFrequency(&f);
+        fprintf(stderr, "  [NV2A-D3D9] in that frame: %u draws",
+                s_draw_count - (s_draw_count < draws ? 0 : draws));     /* set to 0 every 10 s */
+        for (k = 0; k < WORK_N; k++)
+            if (s_work[k].n)
+                fprintf(stderr, "; %u %s, %u KB, %.1f ms (longest %.1f)", s_work[k].n, name[k],
+                        (unsigned)(s_work[k].bytes >> 10), (double)s_work[k].ticks * 1000.0 / (double)f.QuadPart,
+                        (double)s_work[k].most * 1000.0 / (double)f.QuadPart);
+        fprintf(stderr, "; mesh chunks begun %u with DISCARD, %u forced\n", s_pool.early - early, s_pool.forced - forced);
+    }
+    draws = s_draw_count;
+    early = s_pool.early;
+    forced = s_pool.forced;
+    memset(s_work, 0, sizeof s_work);
+}
+
 static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
 {
     frame_cap_wait();
     frame_pace_wait();
-    frame_times_flip();
+    work_flip(frame_times_flip());
     s_flip_count++;
     s_frame_no++;
     s_vb_frame_bytes = 0;
@@ -4686,8 +4756,10 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
         HWND dest = (s_window && s_window != s_hidden_window) ? s_window : NULL;
         HRESULT hr;
         d3d9_yield_to_card();
+        const uint64_t t0 = work_now();
         PROBE(PC_PRESENT, hr = IDirect3DDevice9_Present(s_device, NULL, NULL,
                                                             d3d9_exclusive(&ew, &eh, &ehz) ? NULL : dest, NULL));
+        work_done(WORK_PRESENT, t0, 0);
         d3d9_probe_flip();
         d3d9_each_flip();
         if (hr == D3DERR_DEVICELOST) {

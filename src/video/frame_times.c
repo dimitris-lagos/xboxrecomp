@@ -80,8 +80,9 @@ static int ft_asked(const char *name)
     return e && *e && *e != '0';
 }
 
-void frame_times_flip(void)
+int frame_times_flip(void)
 {
+    int slow = 0;
     static int init, timed;
     static unsigned frames;
     static LARGE_INTEGER freq, prev;
@@ -98,7 +99,7 @@ void frame_times_flip(void)
         timed = s_ft_file || ft_asked("RECOMP_SAMPLE") || ft_asked("RECOMP_THREAD_CPU");
     }
     if (!timed)
-        return;                        /* nobody asks how long a frame took */
+        return 0;                      /* nobody asks how long a frame took */
     QueryPerformanceCounter(&now);
     if (prev.QuadPart) {
         ms = (double)(now.QuadPart - prev.QuadPart) * 1000.0 / (double)freq.QuadPart;
@@ -106,9 +107,10 @@ void frame_times_flip(void)
             host_sampler_frame(ms);    /* RECOMP_SAMPLE's spike mode */
         if (s_ft_file)
             ft_put((float)ms);
-        slow_frame_flip(ms);
+        slow = slow_frame_flip(ms);
     }
     prev = now;
+    return slow;
 }
 
 void frame_cap_wait(void)
