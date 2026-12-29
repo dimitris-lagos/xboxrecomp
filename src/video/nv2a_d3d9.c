@@ -756,6 +756,33 @@ static int d3d9_exclusive(uint32_t *w, uint32_t *h, uint32_t *hz)
     return 1;
 }
 
+/* With one processor every other program's turn comes out of a frame. While
+ * the screen is the title's own its process goes one class up, and back as
+ * soon as the screen is lost: the user is then in another program.
+ * RECOMP_HOST_PRIORITY=0: never. */
+static void d3d9_host_class(int on)
+{
+    static int wanted = -1;
+    static DWORD before;                /* the class to go back to; 0 while not raised */
+    if (wanted < 0) {
+        const char *e = getenv("RECOMP_HOST_PRIORITY");
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        wanted = si.dwNumberOfProcessors == 1 && !(e && e[0] == '0');
+    }
+    if (on && wanted && !before) {
+        const DWORD is = GetPriorityClass(GetCurrentProcess());
+        /* a class the user chose stays */
+        if (is == NORMAL_PRIORITY_CLASS && SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS)) {
+            before = is;
+            fprintf(stderr, "  [NV2A-D3D9] full screen on one processor: above other programs\n");
+        }
+    } else if (!on && before) {
+        SetPriorityClass(GetCurrentProcess(), before);
+        before = 0;
+    }
+}
+
 static void d3d9_present_params(D3DPRESENT_PARAMETERS *pp, uint32_t w, uint32_t h, int exclusive)
 {
     uint32_t hz = 0;
@@ -818,6 +845,7 @@ static int d3d9_reset(uint32_t w, uint32_t h)
         s_fullscreen = 1;               /* before it: Reset has the window drawn */
     hr = IDirect3DDevice9_Reset(s_device, &pp);
     s_fullscreen = SUCCEEDED(hr) && !pp.Windowed;
+    d3d9_host_class(s_fullscreen);
     if (!pp.Windowed) {
         fprintf(stderr, "  [NV2A-D3D9] full screen %ux%u: %s (0x%08X)\n", w, h,
                 SUCCEEDED(hr) ? "ok" : "failed", (unsigned)hr);
@@ -983,6 +1011,7 @@ void nv2a_d3d9_shutdown(void)
     s_window = NULL;
     s_window_req = NULL;
     s_fullscreen = 0;
+    d3d9_host_class(0);
     s_initialized = 0;
 }
 
@@ -1516,11 +1545,6 @@ static int texcache_fill(D3D9TexCacheEntry *e, const Nv2aGpuTexture *tex)
                 }
             }
         }
-    ok = s_tex_decoder ? s_tex_decoder(tex, scratch) : nv2a_gpu_decode_texture(tex, scratch);
-    if (!ok)
-        return 0;
-    s_texcache_decodes++;
-    s_texcache_bytes_decoded += texels * 4;
     {
         IDirect3DTexture9 *t2 = NULL;
         if (e->texture && e->kind != 0) {
@@ -1540,11 +1564,21 @@ static int texcache_fill(D3D9TexCacheEntry *e, const Nv2aGpuTexture *tex)
         hr = IDirect3DTexture9_LockRect(t2, 0, &lr, NULL, 0);
         if (FAILED(hr))
             return 0;
-        for (row = 0; row < tex->height; row++)
-            memcpy((uint8_t *)lr.pBits + (size_t)row * (size_t)lr.Pitch,
-                   scratch + (size_t)row * tex->width, (size_t)tex->width * 4);
-        if (FAILED(IDirect3DTexture9_UnlockRect(t2, 0)))
+        /* Straight into the texture where its rows follow each other: through
+         * `scratch` a 512x512 image passes the CPU's caches twice more. */
+        if (lr.Pitch == (INT)(tex->width * 4) && tex->depth <= 1) {
+            ok = s_tex_decoder ? s_tex_decoder(tex, (uint32_t *)lr.pBits)
+                               : nv2a_gpu_decode_texture(tex, (uint32_t *)lr.pBits);
+        } else {
+            ok = s_tex_decoder ? s_tex_decoder(tex, scratch) : nv2a_gpu_decode_texture(tex, scratch);
+            for (row = 0; ok && row < tex->height; row++)
+                memcpy((uint8_t *)lr.pBits + (size_t)row * (size_t)lr.Pitch,
+                       scratch + (size_t)row * tex->width, (size_t)tex->width * 4);
+        }
+        if (FAILED(IDirect3DTexture9_UnlockRect(t2, 0)) || !ok)
             return 0;
+        s_texcache_decodes++;
+        s_texcache_bytes_decoded += texels * 4;
     }
     return 1;
 }
@@ -4658,6 +4692,7 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
         d3d9_each_flip();
         if (hr == D3DERR_DEVICELOST) {
             s_need_reset = 1;
+            d3d9_host_class(0);
         } else if (hr == D3DERR_DEVICENOTRESET) {
             RECT rect;
             GetClientRect(s_window ? s_window : s_hidden_window, &rect);

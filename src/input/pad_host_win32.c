@@ -126,6 +126,10 @@ typedef DWORD (WINAPI *XInputSetStateFn)(DWORD, XINPUT_VIBRATION *);
 static XInputGetStateFn s_xi_get;
 static XInputSetStateFn s_xi_set;
 
+/* The packet number of what each port last published through XInput. */
+static DWORD s_xi_packet[PAD_PORTS];
+static int s_xi_known[PAD_PORTS];
+
 static int load_xinput(void)
 {
     static const char *const dlls[] = { "xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll" };
@@ -186,9 +190,14 @@ static void read_xinput(void)
         asked[i] = now;
         absent[i] = s_xi_get(i, &st) != ERROR_SUCCESS;
         if (absent[i]) {
+            s_xi_known[i] = 0;
             publish((int)i, 0, NULL, NULL);
             continue;
         }
+        if (s_xi_known[i] && st.dwPacketNumber == s_xi_packet[i])
+            goto rumble;                    /* nothing moved since the last look */
+        s_xi_packet[i] = st.dwPacketNumber;
+        s_xi_known[i] = 1;
         memset(&raw, 0, sizeof raw);
         for (j = 0; j < sizeof k / sizeof k[0]; j++)
             if (st.Gamepad.wButtons & k[j].bit)
@@ -199,6 +208,7 @@ static void read_xinput(void)
         raw.rx = st.Gamepad.sThumbRX; raw.ry = st.Gamepad.sThumbRY;
         fill_directions(&raw);
         publish((int)i, 1, &raw, "XInput controller");
+rumble:
         if (take_rumble((int)i, &lo, &hi)) {
             XINPUT_VIBRATION v;
             v.wLeftMotorSpeed = lo;
@@ -387,9 +397,16 @@ static void read_sdl(void)
 static DWORD WINAPI reader(LPVOID arg)
 {
     int was_sdl = -1;
+    DWORD nap;
+    SYSTEM_INFO si;
     (void)arg;
+    /* A look goes through the pad's driver. With one processor every look also
+     * takes the title off it: 500 a second were 3 % of an Athlon XP. A pad
+     * reports every 4-8 ms, and no press is as short as 8 ms. */
+    GetSystemInfo(&si);
+    nap = si.dwNumberOfProcessors == 1 ? 8 : 2;
     /* A press that begins and ends while this thread waits for a processor is
-     * lost for good, and one look every 2 ms costs next to nothing. */
+     * lost for good. */
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     for (;;) {
         int sdl = use_sdl();
@@ -400,6 +417,7 @@ static DWORD WINAPI reader(LPVOID arg)
             else if (!sdl && s_sdl_up)
                 sdl_close_all();
             was_sdl = sdl;
+            memset(s_xi_known, 0, sizeof s_xi_known);   /* the ports held SDL's pads */
         }
         if (sdl && s_sdl_up)
             read_sdl();
@@ -409,7 +427,7 @@ static DWORD WINAPI reader(LPVOID arg)
         (void)was_sdl; (void)sdl;
         read_xinput();
 #endif
-        Sleep(2);
+        Sleep(nap);
     }
 }
 
