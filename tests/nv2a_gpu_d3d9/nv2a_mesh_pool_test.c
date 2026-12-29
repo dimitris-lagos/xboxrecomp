@@ -92,7 +92,8 @@ static uint32_t rnd(void)
 #define HOT 320
 #define TRACK 600
 #define SOME 15
-static Mesh hot[HOT], track[TRACK], some[SOME], marks, grown[4096];
+#define BURST 60
+static Mesh hot[HOT], track[TRACK], some[SOME], marks, grown[4096], burst[BURST];
 
 static void run(const char *name, uint32_t chunks, uint32_t frames, int fifo, int mixed)
 {
@@ -125,6 +126,7 @@ static void run(const char *name, uint32_t chunks, uint32_t frames, int fifo, in
     memset(&marks, 0, sizeof marks);
     marks.stride = 24; marks.bytes = 105000 / 24 * 24; marks.arrays = marks.key = key++;
     memset(grown, 0, sizeof grown);
+    memset(burst, 0, sizeof burst);
 
     for (s_frame = 1; s_frame <= frames; s_frame++) {
         uint32_t work;
@@ -135,11 +137,11 @@ static void run(const char *name, uint32_t chunks, uint32_t frames, int fifo, in
             for (i = 0; i < TRACK; i++) { track[i].chunk1 = 0; track[i].ever = 0; track[i].arrays = track[i].key = key++; }
         }
         for (i = 0; i < HOT; i++)
-            if (mixed != 1 || s_frame > i * 7 % 1200)       /* mixed: they turn up one by one, between the course's */
+            if ((mixed != 1 && mixed != 3) || s_frame > i * 7 % 1200)  /* mixed: they turn up one by one, between the course's */
                 draw(&hot[i], 0);
         for (i = 0; i < TRACK; i++) {
             const uint32_t at = i * 1500 / TRACK, now = s_frame % 1500;
-            if ((now + 1500 - at) % 1500 < 150)
+            if ((now + 1500 - at) % 1500 < (mixed == 3 ? 700u : 150u))  /* 3: a wide view, a crowded pool */
                 draw(&track[i], 0);
         }
         for (i = 0; i < SOME; i++)
@@ -155,6 +157,18 @@ static void run(const char *name, uint32_t chunks, uint32_t frames, int fifo, in
             draw(g, 0);
             /* a second pass of the same frame draws it again: a hit */
             draw(g, 0);
+        }
+        /* now and then a corner brings 1.4 to 2.9 MB at once, in the picture for 60 frames */
+        if (mixed == 3 && s_frame > 1300 && s_frame % 200 < 60) {
+            const uint32_t n = 28 + s_frame / 200 * 11 % 33;
+            for (i = 0; i < n; i++) {
+                if (s_frame % 200 == 0) {
+                    memset(&burst[i], 0, sizeof burst[i]);
+                    burst[i].stride = 20; burst[i].bytes = 50000; burst[i].arrays = burst[i].key = key++;
+                }
+                if (s_frame % 200 == 0 || burst[i].ever)
+                    draw(&burst[i], 0);
+            }
         }
         CHECK(f_moved <= MESH_POOL_MOVE_BYTES || f_moved <= 105000, "moved %u bytes in a frame", f_moved);
         if (s_frame > 1300) {                   /* after the start */
@@ -194,6 +208,10 @@ int main(int argc, char **argv)
     run("strm-mix", chunks, frames, 0, 1);
     run("fifo-2nd", chunks, frames, 1, 2);
     run("strm-2nd", chunks, frames, 0, 2);
+    run("fifo-big", chunks, frames > 13000 ? frames : 13000, 1, 3);
+    run("strm-big", chunks, frames > 13000 ? frames : 13000, 0, 3);
+    if (chunks >= 16)
+        CHECK(P.early <= 2, "%u chunks begun with DISCARD in the race with large frames", P.early);
     printf("%s\n", s_bad ? "FAIL" : "PASS");
     return s_bad != 0;
 }

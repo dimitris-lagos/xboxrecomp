@@ -140,12 +140,77 @@ static void world_draw(Nv2aGpuDraw *d, uint32_t count, uint32_t pairs)
         d->attr[i].span = d->attr[i].data ? (uint32_t)(sizeof s_guest - (d->attr[i].data - s_guest)) : 0;
 }
 
+/* The shapes with a loop of their own: every one is recognised, and gives the bytes of the reference, with
+ * every short there is, at any place in memory, and nothing past its end. */
+static int shapes(void)
+{
+    static const struct { uint32_t stride, n; struct { uint8_t attr, type, size, at; } in[4]; } s_shape[] = {
+        { 20, 4, { { 0, 1, 3, 0 }, { 2, 1, 3, 6 }, { 3, 4, 4, 12 }, { 9, 1, 2, 16 } } },
+        { 20, 3, { { 0, 1, 3, 0 }, { 2, 1, 3, 6 }, { 3, 4, 4, 12 } } },
+        { 20, 2, { { 0, 1, 3, 0 }, { 2, 1, 3, 6 } } },
+        { 20, 2, { { 0, 1, 3, 0 }, { 9, 1, 2, 16 } } },
+        { 20, 1, { { 0, 1, 3, 0 } } },
+        { 24, 3, { { 0, 2, 3, 0 }, { 2, 6, 3, 12 }, { 9, 5, 2, 20 } } },
+        { 24, 2, { { 0, 2, 3, 0 }, { 9, 2, 2, 16 } } },
+        { 24, 2, { { 0, 2, 3, 0 }, { 9, 5, 2, 20 } } },
+        { 24, 1, { { 0, 2, 3, 0 } } },
+        { 64, 3, { { 0, 2, 4, 0 }, { 2, 2, 4, 32 }, { 3, 2, 4, 48 } } },
+    };
+    uint32_t i, k, c, place, bad = 0, wrong = 0;
+    for (i = 0; i < 65536; i++) {
+        const int16_t h = (int16_t)i;
+        memcpy(s_guest + 0x80000 + 2 * i, &h, 2);
+    }
+    for (i = 0; i < sizeof s_shape / sizeof s_shape[0]; i++)
+        for (c = 0; c < 6; c++)
+            for (place = 0; place < 9; place += place ? 7 : 1) {    /* 0, 1, and 8: the shorts that lay in the colour */
+                static const uint32_t counts[6] = { 1, 2, 3, 57, 1000, 6553 };  /* the last: every short */
+                Nv2aPackRun run[16], again[16];
+                Nv2aGpuDraw d;
+                uint32_t st, st2, nruns, mask = 0;
+                uint8_t *o = s_out;
+                const uint8_t *old;
+                uint64_t format;
+                memset(&d, 0, sizeof d);
+                d.vertex_count = s_shape[i].stride == 64 && c == 5 ? 2000 : counts[c];
+                for (k = 0; k < s_shape[i].n; k++) {
+                    Nv2aGpuAttr *at = &d.attr[s_shape[i].in[k].attr];
+                    mask |= 1u << s_shape[i].in[k].attr;
+                    at->type = s_shape[i].in[k].type;
+                    at->size = s_shape[i].in[k].size;
+                    at->stride = s_shape[i].stride;
+                    at->data = s_guest + 0x80000 + place + s_shape[i].in[k].at;
+                    at->span = (d.vertex_count - 1) * at->stride + nv2a_gpu_attr_bytes(at->type, at->size);
+                }
+                format = d3d9_vertex_format(&d, mask);
+                old = d3d9_pack_inputs(&d, format, &st);
+                nruns = nv2a_vertex_pack_plan(&d, format, run, &st2);
+                memcpy(again, run, sizeof run);
+                if (nv2a_vertex_pack_shapes(again, nruns, d.vertex_count, &o) != d.vertex_count) {
+                    printf("shape %u is not recognised\n", i);
+                    wrong++;
+                }
+                memset(s_out, 0xEE, (size_t)d.vertex_count * st + 16);
+                nv2a_vertex_pack_rows(run, nruns, d.vertex_count, s_out + place, &bad);
+                if (st != st2 || bad || memcmp(old, s_out + place, (size_t)d.vertex_count * st)
+                    || s_out[place + (size_t)d.vertex_count * st] != 0xEE) {
+                    printf("shape %u, %u vertices, +%u: differs\n", i, d.vertex_count, place);
+                    wrong++;
+                }
+            }
+    printf("shapes: %u wrong\n", wrong);
+    return wrong != 0;
+}
+
 int main(int argc, char **argv)
 {
     const uint32_t draws = argc > 1 ? (uint32_t)atoi(argv[1]) : 200000;
     static const uint32_t types[8] = { 0, 1, 2, 4, 5, 6, 2, 99 };
     uint32_t n, a, i, wrong = 0, bad_new = 0, kinds[8] = { 0 }, merged = 0, whole_copy = 0;
 
+    for (i = 0; i < sizeof s_guest; i++)
+        s_guest[i] = (uint8_t)(rnd() >> 11);
+    wrong += (uint32_t)shapes();
     for (i = 0; i < sizeof s_guest; i++)
         s_guest[i] = (uint8_t)(rnd() >> 11);
     for (n = 0; n < draws; n++) {

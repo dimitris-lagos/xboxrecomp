@@ -54,6 +54,7 @@
 #include "nv2a_combiner.h"
 #include "nv2a_backend.h"
 #include "nv2a_gpu_backend.h"
+#include "nv2a_dxt.h"
 #include "nv2a_index_range.h"
 #include "nv2a_index_lists.h"
 #if defined(_WIN32)
@@ -2251,73 +2252,11 @@ static void expand_tables(void)
     for (x = 0; x < 32; x++) s_ex5[x] = (uint8_t)expand(x, 5);
 }
 
-/* A 2D DXT1/3/5 image, a block at a time: the palettes are worked out once
- * per block, where d3d8_dxt_decode_texel() does it for each of its sixteen
- * texels (11 ms for one 512x512 DXT5 image). Same results. */
+/* A DXT1/3/5 image or volume, whole (nv2a_dxt.h). */
 static int decode_dxt(const Texture *t, uint32_t *out)
 {
-    uint32_t fmt = t->color, bb = d3d8_format_dxt_block_bytes(fmt), w = t->width, h = t->height;
-    uint32_t bx, by, i, x, y, z;
-    /* A volume as sample_tex reads it: up to four slices together, each
-     * block of the group's first slice followed by the same block of the
-     * others; groups of four slices one after another. One slice: in order. */
-    const uint32_t d = t->depth > 1 ? t->depth : 1, bd = d < 4 ? d : 4;
-    const uint32_t bw = (w + 3) >> 2, bh = (h + 3) >> 2;
-    const uint8_t *base, *b;
-
-    if (!bb || !w || !h)
-        return 0;
-    expand_tables();
-    base = pb_host(t->offset);
-    for (z = 0; z < d; z++, out += (size_t)w * h)
-    for (by = 0; by < h; by += 4)
-        for (bx = 0; bx < w; bx += 4) {
-            const uint8_t *cb;
-            uint32_t c0, c1, r0, g0, b0, r1, g1, b1, c[4], a[16], idx, opaque = bb == 8 ? 0xFF000000u : 0;
-
-            b = base + ((((size_t)(z / bd) * bh + (by >> 2)) * bw + (bx >> 2)) * bd + z % bd) * bb;
-            cb = b + (bb - 8);
-            c0 = cb[0] | ((uint32_t)cb[1] << 8), c1 = cb[2] | ((uint32_t)cb[3] << 8);
-            r0 = s_ex5[c0 >> 11], g0 = s_ex6[(c0 >> 5) & 63], b0 = s_ex5[c0 & 31];
-            r1 = s_ex5[c1 >> 11], g1 = s_ex6[(c1 >> 5) & 63], b1 = s_ex5[c1 & 31];
-
-            c[0] = opaque | (r0 << 16) | (g0 << 8) | b0;
-            c[1] = opaque | (r1 << 16) | (g1 << 8) | b1;
-            if (c0 > c1 || bb == 16) {
-                c[2] = opaque | (((2 * r0 + r1) / 3) << 16) | (((2 * g0 + g1) / 3) << 8) | ((2 * b0 + b1) / 3);
-                c[3] = opaque | (((r0 + 2 * r1) / 3) << 16) | (((g0 + 2 * g1) / 3) << 8) | ((b0 + 2 * b1) / 3);
-            } else {                       /* three colours and transparent black */
-                c[2] = opaque | (((r0 + r1) / 2) << 16) | (((g0 + g1) / 2) << 8) | ((b0 + b1) / 2);
-                c[3] = 0;
-            }
-            if (bb == 8) {
-                memset(a, 0, sizeof a);
-            } else if (fmt == 0x0E) {      /* four bits each */
-                for (i = 0; i < 16; i++)
-                    a[i] = (uint32_t)s_ex4[(b[i >> 1] >> (4 * (i & 1))) & 15] << 24;
-            } else {                       /* two end points and 3-bit indices */
-                uint32_t p[8], lo = b[2] | ((uint32_t)b[3] << 8) | ((uint32_t)b[4] << 16);
-                uint32_t hi = b[5] | ((uint32_t)b[6] << 8) | ((uint32_t)b[7] << 16);
-                p[0] = b[0], p[1] = b[1];
-                if (b[0] > b[1])
-                    for (i = 1; i < 7; i++) p[i + 1] = ((7 - i) * p[0] + i * p[1]) / 7;
-                else {
-                    for (i = 1; i < 5; i++) p[i + 1] = ((5 - i) * p[0] + i * p[1]) / 5;
-                    p[6] = 0, p[7] = 255;
-                }
-                for (i = 0; i < 8; i++) {
-                    a[i] = p[(lo >> (3 * i)) & 7] << 24;
-                    a[i + 8] = p[(hi >> (3 * i)) & 7] << 24;
-                }
-            }
-            idx = cb[4] | ((uint32_t)cb[5] << 8) | ((uint32_t)cb[6] << 16) | ((uint32_t)cb[7] << 24);
-            for (y = 0; y < 4 && by + y < h; y++) {
-                uint32_t *o = out + (size_t)(by + y) * w + bx;
-                for (x = 0; x < 4 && bx + x < w; x++)
-                    o[x] = a[4 * y + x] | c[(idx >> (2 * (4 * y + x))) & 3];
-            }
-        }
-    return 1;
+    return nv2a_dxt_decode(pb_host(t->offset), t->color, t->width, t->height,
+                           t->depth > 1 ? t->depth : 1, out);
 }
 
 static int decode_fast(const Texture *t, uint32_t *out)

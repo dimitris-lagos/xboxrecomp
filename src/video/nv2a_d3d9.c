@@ -1583,11 +1583,6 @@ static int texcache_fill(D3D9TexCacheEntry *e, const Nv2aGpuTexture *tex)
              * it produces only 2D images. Without the VOLUMEMAP cap, fall through
              * to the 2D-of-first-slice path below. */
             if (s_volume_maps && !s_volumes_off && !s_tex_decoder) {
-                ok = nv2a_gpu_decode_texture_level(tex, 0, scratch);
-                if (!ok)
-                    return 0;
-                s_texcache_decodes += tex->depth;
-                s_texcache_bytes_decoded += all * 4;
                 {
                     IDirect3DVolumeTexture9 *vol = NULL;
                     if (e->texture && e->kind != 2) {
@@ -1608,25 +1603,33 @@ static int texcache_fill(D3D9TexCacheEntry *e, const Nv2aGpuTexture *tex)
                     {
                         D3DLOCKED_BOX box;
                         uint32_t s;
+                        int direct;
                         hr = IDirect3DVolumeTexture9_LockBox(vol, 0, &box, NULL, 0);
                         if (FAILED(hr)) {
                             if (!e->texture)
                                 IDirect3DVolumeTexture9_Release(vol);
                             return 0;
                         }
-                        for (s = 0; s < tex->depth; s++) {
+                        /* Straight into the texture where rows and slices follow
+                         * each other, as for a 2D image below. */
+                        direct = box.RowPitch == (INT)(tex->width * 4)
+                                 && box.SlicePitch == (INT)(texels * 4);
+                        ok = nv2a_gpu_decode_texture_level(tex, 0, direct ? (uint32_t *)box.pBits : scratch);
+                        for (s = 0; ok && !direct && s < tex->depth; s++) {
                             for (row = 0; row < tex->height; row++)
                                 memcpy((uint8_t *)box.pBits + (size_t)s * (size_t)box.SlicePitch
                                        + (size_t)row * (size_t)box.RowPitch,
                                        scratch + ((size_t)s * tex->height + row) * tex->width,
                                        (size_t)tex->width * 4);
                         }
-                        if (FAILED(IDirect3DVolumeTexture9_UnlockBox(vol, 0))) {
+                        if (FAILED(IDirect3DVolumeTexture9_UnlockBox(vol, 0)) || !ok) {
                             if (!e->texture)
                                 IDirect3DVolumeTexture9_Release(vol);
                             return 0;
                         }
                     }
+                    s_texcache_decodes += tex->depth;
+                    s_texcache_bytes_decoded += all * 4;
                     e->texture = (IDirect3DBaseTexture9 *)vol;
                     e->kind = 2;
                     return 1;
@@ -4880,7 +4883,7 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
                 "reused, %u packed (%llu KB), %u through the ring; ring %llu KB; combiners: %u "
                 "draws as ps_2_x (%u shaders made, %u refused), %u as ps_1_x (%u passes), %u on stage 0, "
                 "%u shaders made, %u refused; %u surfaces made since the start; "
-                "mesh pool %u MB%s, %u chunks begun, %u early, %u forced, %u emptied while drawn, %u meshes moved "
+                "mesh pool %u MB%s, %u chunks begun, %u early, %u forced, %u given up early, %u emptied while drawn, %u meshes moved "
                 "(%llu KB), new %llu kept %llu written %llu KB, most packed in a frame %u KB; "
                 "targets hold %u KB, %u MB free for the card\n",
                 s_flip_count, s_clear_count, s_partial_colour_masks,
@@ -4891,7 +4894,7 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
                 (unsigned long long)(s_ring_bytes >> 10), s_ps2_draws, s_ps2_made, s_ps2_refused,
                 s_ps_draws, s_ps_passes, s_ps_ffp_draws, s_ps_made, s_ps_refused, s_surfaces_made,
                 s_pool.n * (POOL_CHUNK_BYTES >> 20), s_pool.fifo ? " (fifo)" : "", s_pool.turns, s_pool.early,
-                s_pool.forced, s_pool.left, s_pool.moves, (unsigned long long)(s_pool.moved_bytes >> 10),
+                s_pool.forced, s_pool.spilled, s_pool.left, s_pool.moves, (unsigned long long)(s_pool.moved_bytes >> 10),
                 (unsigned long long)(s_pool.bytes[MESH_NEW] >> 10), (unsigned long long)(s_pool.bytes[MESH_KEPT] >> 10),
                 (unsigned long long)(s_pool.bytes[MESH_WRITTEN] >> 10), s_vb_frame_most >> 10,
                 d3d9_target_bytes() >> 10,

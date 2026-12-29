@@ -16,6 +16,7 @@
  * without an array is a copy that does not move on. */
 
 #include "nv2a_gpu_backend.h"
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 #if defined(_M_IX86) || defined(_M_X64) || defined(__SSE__)
@@ -23,6 +24,16 @@
 #define NV2A_PACK_FETCH(p) _mm_prefetch((const char *)(p), _MM_HINT_NTA)
 #else
 #define NV2A_PACK_FETCH(p) ((void)(p))
+#endif
+#if defined(_M_IX86) && defined(_M_IX86_FP) && _M_IX86_FP >= 1
+#define NV2A_PACK_MMX 1                 /* shorts to floats four at a time, with SSE and MMX only */
+/* The EMMS is at the end of nv2a_pack_shape(), whose floats are all SSE. */
+#pragma warning(disable : 4799 4730)
+#endif
+#if defined(_MSC_VER)
+#define NV2A_PACK_INLINE static __forceinline
+#else
+#define NV2A_PACK_INLINE static inline __attribute__((always_inline))
 #endif
 
 /* How an input lies in a packed vertex. */
@@ -161,6 +172,132 @@ static inline uint32_t nv2a_vertex_pack_plan(const Nv2aGpuDraw *d, uint64_t form
     return n;
 }
 
+/* h / 32767.0f, the same bits for every h, without the division: 1/32767 is
+ * 2^-15 + 2^-30 + 2^-45 + ..., the first product is exact, and the second one
+ * carries enough of the rest for the sum to round as the quotient does. */
+#define NV2A_PACK_N1 (1.0f / 32768.0f)
+#define NV2A_PACK_N2 (32769.0f / 32768.0f / 1073741824.0f)
+
+NV2A_PACK_INLINE void nv2a_pack_shortn(uint8_t *o, const uint8_t *s, uint32_t words)
+{
+#ifdef NV2A_PACK_MMX
+    const __m128 n1 = _mm_set1_ps(NV2A_PACK_N1), n2 = _mm_set1_ps(NV2A_PACK_N2);
+    if (words == 3) {                   /* reads a fourth short: not for the last vertex */
+        const __m64 h = *(const __m64 *)s;
+        __m128 v = _mm_cvtpi32x2_ps(_mm_srai_pi32(_mm_unpacklo_pi16(h, h), 16),
+                                    _mm_srai_pi32(_mm_unpackhi_pi16(h, h), 16));
+        v = _mm_add_ps(_mm_mul_ps(v, n1), _mm_mul_ps(v, n2));
+        _mm_storel_pi((__m64 *)o, v);
+        _mm_store_ss((float *)(o + 8), _mm_movehl_ps(v, v));
+    } else {                            /* two: the shapes have no other */
+        const __m64 h = _mm_cvtsi32_si64(*(const int *)s);
+        __m128 v = _mm_cvtpi32_ps(_mm_setzero_ps(), _mm_srai_pi32(_mm_unpacklo_pi16(h, h), 16));
+        v = _mm_add_ps(_mm_mul_ps(v, n1), _mm_mul_ps(v, n2));
+        _mm_storel_pi((__m64 *)o, v);
+    }
+#else
+    while (words--) {
+        int16_t h;
+        float f;
+        memcpy(&h, s, 2);
+        f = (float)h * NV2A_PACK_N1 + (float)h * NV2A_PACK_N2;
+        memcpy(o, &f, 4);
+        s += 2;
+        o += 4;
+    }
+#endif
+}
+
+NV2A_PACK_INLINE uint8_t *nv2a_pack_one(uint8_t *o, const uint8_t *s, uint32_t op, uint32_t words)
+{
+    uint32_t w, i;
+    if (op == PK_COPY) {
+        for (i = 0; i < words; i++) {
+            memcpy(&w, s + 4 * i, 4);
+            memcpy(o + 4 * i, &w, 4);
+        }
+    } else if (op == PK_NORMAL) {
+        memcpy(&w, s, 4);
+        memcpy(o, &s_pk_n11[w & 2047], 4);
+        memcpy(o + 4, &s_pk_n11[w >> 11 & 2047], 4);
+        memcpy(o + 8, &s_pk_n10[w >> 22], 4);
+    } else if (op == PK_RGBA) {
+        memcpy(&w, s, 4);
+        w = (w & 0xFF00FF00u) | (w >> 16 & 0xFFu) | (w & 0xFFu) << 16;
+        memcpy(o, &w, 4);
+    } else {
+        nv2a_pack_shortn(o, s, words);
+    }
+    return o + 4 * words;
+}
+
+/* A whole draw of one shape: up to four runs of one array, known when this is
+ * compiled, so that a vertex is a straight line of code. */
+NV2A_PACK_INLINE uint8_t *nv2a_pack_shape(Nv2aPackRun *run, uint32_t count, uint8_t *o, uint32_t n,
+                                          uint32_t op0, uint32_t w0, uint32_t op1, uint32_t w1,
+                                          uint32_t op2, uint32_t w2, uint32_t op3, uint32_t w3)
+{
+    const uint32_t step = run[0].step;
+    const uint8_t *s = run[0].at;
+    const ptrdiff_t d1 = n > 1 ? run[1].at - s : 0, d2 = n > 2 ? run[2].at - s : 0;
+    const ptrdiff_t d3 = n > 3 ? run[3].at - s : 0;
+    uint32_t k;
+    for (k = count; k; k--, s += step) {
+        NV2A_PACK_FETCH(s + NV2A_PACK_AHEAD);
+        o = nv2a_pack_one(o, s, op0, w0);
+        if (n > 1) o = nv2a_pack_one(o, s + d1, op1, w1);
+        if (n > 2) o = nv2a_pack_one(o, s + d2, op2, w2);
+        if (n > 3) o = nv2a_pack_one(o, s + d3, op3, w3);
+    }
+#ifdef NV2A_PACK_MMX
+    _mm_empty();
+#endif
+    for (k = 0; k < n; k++)
+        run[k].at += (size_t)count * step;
+    return o;
+}
+
+/* The shapes most of a race's vertices have: car bodies (normalised shorts),
+ * the course (floats and packed normals), skinned or lit ones (a wide copy).
+ * Writes `count` vertices of one of them, or none; returns how many. */
+static inline uint32_t nv2a_vertex_pack_shapes(Nv2aPackRun *run, uint32_t nruns, uint32_t count, uint8_t **o)
+{
+    uint32_t shape = 0, r;
+    if (!nruns || nruns > 4 || !count || run[0].step < 8)
+        return 0;
+    for (r = 0; r < nruns; r++) {
+        if (!run[r].step || run[r].step != run[0].step || run[r].op > PK_SHORTN || run[r].words > 15
+            || (r && run[r].ahead))
+            return 0;
+        shape = shape << 8 | (uint32_t)(run[r].op + 1) << 4 | run[r].words;
+    }
+#define S1(a, x) ((uint32_t)((a) + 1) << 4 | (x))
+#define S2(a, x, b, y) (S1(a, x) << 8 | S1(b, y))
+#define S3(a, x, b, y, c, z) (S2(a, x, b, y) << 8 | S1(c, z))
+#define S4(a, x, b, y, c, z, d, q) (S3(a, x, b, y, c, z) << 8 | S1(d, q))
+#define SHAPE(name, n, a, x, b, y, c, z, d, q) \
+    case name: *o = nv2a_pack_shape(run, count, *o, n, a, x, b, y, c, z, d, q); return count
+    switch (shape) {
+    SHAPE(S4(PK_SHORTN, 3, PK_SHORTN, 3, PK_RGBA, 1, PK_SHORTN, 2), 4,
+          PK_SHORTN, 3, PK_SHORTN, 3, PK_RGBA, 1, PK_SHORTN, 2);
+    SHAPE(S3(PK_SHORTN, 3, PK_SHORTN, 3, PK_RGBA, 1), 3, PK_SHORTN, 3, PK_SHORTN, 3, PK_RGBA, 1, 0, 0);
+    SHAPE(S2(PK_SHORTN, 3, PK_SHORTN, 3), 2, PK_SHORTN, 3, PK_SHORTN, 3, 0, 0, 0, 0);
+    SHAPE(S2(PK_SHORTN, 3, PK_SHORTN, 2), 2, PK_SHORTN, 3, PK_SHORTN, 2, 0, 0, 0, 0);
+    SHAPE(S1(PK_SHORTN, 3), 1, PK_SHORTN, 3, 0, 0, 0, 0, 0, 0);
+    SHAPE(S3(PK_COPY, 3, PK_NORMAL, 3, PK_COPY, 1), 3, PK_COPY, 3, PK_NORMAL, 3, PK_COPY, 1, 0, 0);
+    SHAPE(S2(PK_COPY, 3, PK_COPY, 2), 2, PK_COPY, 3, PK_COPY, 2, 0, 0, 0, 0);
+    SHAPE(S2(PK_COPY, 3, PK_COPY, 1), 2, PK_COPY, 3, PK_COPY, 1, 0, 0, 0, 0);
+    SHAPE(S1(PK_COPY, 3), 1, PK_COPY, 3, 0, 0, 0, 0, 0, 0);
+    SHAPE(S2(PK_COPY, 4, PK_COPY, 8), 2, PK_COPY, 4, PK_COPY, 8, 0, 0, 0, 0);
+    default: return 0;
+    }
+#undef S1
+#undef S2
+#undef S3
+#undef S4
+#undef SHAPE
+}
+
 /* Write the `count` vertices of the runs to dst, which is only written, from
  * its start to its end. *bad counts the elements that lay past their array. */
 static inline void nv2a_vertex_pack_rows(Nv2aPackRun *run, uint32_t nruns, uint32_t count, void *dst, uint32_t *bad)
@@ -172,7 +309,9 @@ static inline void nv2a_vertex_pack_rows(Nv2aPackRun *run, uint32_t nruns, uint3
         memcpy(dst, run[0].at, (size_t)count * run[0].step);    /* the title's vertices as they are */
         return;
     }
-    for (k = 0; k < count; k++) {
+    /* The last one apart: a shape may read two bytes past its array. */
+    k = count > 1 ? nv2a_vertex_pack_shapes(run, nruns, count - 1, &o) : 0;
+    for (; k < count; k++) {
         for (r = 0; r < nruns; r++) {
             Nv2aPackRun *p = &run[r];
             const uint8_t *s = p->at;
@@ -204,7 +343,7 @@ static inline void nv2a_vertex_pack_rows(Nv2aPackRun *run, uint32_t nruns, uint3
                     int16_t h;
                     float f;
                     memcpy(&h, s + 2 * i, 2);
-                    f = (float)h / 32767.0f;
+                    f = (float)h * NV2A_PACK_N1 + (float)h * NV2A_PACK_N2;
                     memcpy(o, &f, 4);
                 }
             } else if (op == PK_UBYTEN) {

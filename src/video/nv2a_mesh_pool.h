@@ -8,8 +8,8 @@
  *
  * A chunk is only ever written from its start to its end (NOOVERWRITE), and
  * from its start again only after it was given up -- every mesh in it
- * forgotten -- and MESH_POOL_QUIET_FRAMES flips have passed, so that the card
- * has read whatever was drawn from it. A chunk that must be written sooner is
+ * forgotten -- and MESH_POOL_QUIET_FRAMES flips have passed since the last
+ * draw from it, so that the card has read whatever was drawn from it. A chunk that must be written sooner is
  * written with DISCARD, which lets the driver swap it and may stall.
  *
  * Three streams fill a chunk each, so that what dies together lies together:
@@ -30,6 +30,11 @@
  * written meshes leaves as soon as it is full; a mesh in it that the title
  * stopped writing (MESH_POOL_SETTLED_FRAMES old) is moved like any other.
  *
+ * MESH_POOL_SPARE chunks are to be really empty, for the frame that brings a
+ * few megabytes at once: when there are fewer, the leaving chunk drawn least
+ * is given up early if no more than MESH_POOL_SPILL_BYTES of it are still in
+ * the picture. Packing those again costs less than a wait for the card.
+ *
  * fifo: the rule before this one, for comparison: one stream, the chunks in a
  * circle, the next one given up a chunk ahead. */
 
@@ -41,6 +46,8 @@
 #define MESH_POOL_QUIET_FRAMES 3        /* flips after which the card has read what was drawn before */
 #define MESH_POOL_IDLE_FRAMES 8         /* not drawn from for these: nothing in it is in the picture */
 #define MESH_POOL_MOVE_BYTES (96u << 10) /* of meshes moved out of leaving chunks, a frame */
+#define MESH_POOL_SPARE 2               /* chunks to have empty, not only on their way to it */
+#define MESH_POOL_SPILL_BYTES (192u << 10) /* still drawn from a leaving chunk that is given up for that */
 #define MESH_POOL_SETTLED_FRAMES 8      /* a written mesh this old is not being written any more */
 
 enum { MESH_NEW, MESH_KEPT, MESH_WRITTEN, MESH_STREAMS };
@@ -67,6 +74,7 @@ typedef struct {
     uint32_t turns;                     /* chunks begun */
     uint32_t early;                     /* of them with DISCARD: the card might still read them */
     uint32_t forced;                    /* of them taken from meshes still held: no chunk was empty */
+    uint32_t spilled;                   /* leaving chunks given up early, to have some empty */
     uint32_t left;                      /* chunks that had to leave while drawn from */
     uint32_t moves;                     /* meshes moved out of leaving chunks */
     uint64_t moved_bytes, bytes[MESH_STREAMS];
@@ -119,6 +127,12 @@ static inline uint32_t nv2a_mesh_pool_victim(const Nv2aMeshPool *p, uint32_t fra
     return v;
 }
 
+/* Has the card read everything that was drawn from the chunk? */
+static inline int nv2a_mesh_pool_quiet(const Nv2aMeshChunk *c, uint32_t frame)
+{
+    return !c->written || frame - c->used >= MESH_POOL_QUIET_FRAMES;
+}
+
 /* The stream's chunk `full` has no room left: an empty one for it, the one
  * the card has been done with for longest. */
 static inline uint32_t nv2a_mesh_pool_next(Nv2aMeshPool *p, uint32_t frame, uint32_t full, int stream)
@@ -132,8 +146,8 @@ static inline uint32_t nv2a_mesh_pool_next(Nv2aMeshPool *p, uint32_t frame, uint
     if (full != MESH_POOL_CHUNKS)
         p->chunk[full].state = p->chunk[full].stream == MESH_WRITTEN ? MESH_CHUNK_LEAVING : MESH_CHUNK_FULL;
     for (k = 0; k < p->n; k++) {
-        const uint32_t age = frame - p->chunk[k].given_up;
-        const int quiet = !p->chunk[k].written || age >= MESH_POOL_QUIET_FRAMES;
+        const uint32_t age = frame - p->chunk[k].used;
+        const int quiet = nv2a_mesh_pool_quiet(&p->chunk[k], frame);
         if (p->chunk[k].state != MESH_CHUNK_EMPTY)
             continue;
         if (best == MESH_POOL_CHUNKS || quiet > best_quiet || (quiet == best_quiet && age > best_age)) {
@@ -146,6 +160,7 @@ static inline uint32_t nv2a_mesh_pool_next(Nv2aMeshPool *p, uint32_t frame, uint
         best = nv2a_mesh_pool_victim(p, frame, 1);
         if (best == MESH_POOL_CHUNKS)
             return best;
+        best_quiet = nv2a_mesh_pool_quiet(&p->chunk[best], frame);
         nv2a_mesh_pool_give_up(p, frame, best);
         p->forced++;
     }
@@ -240,7 +255,7 @@ static inline int nv2a_mesh_pool_drawn(Nv2aMeshPool *p, uint32_t frame, uint32_t
  * room made ahead of the streams. */
 static inline void nv2a_mesh_pool_flip(Nv2aMeshPool *p, uint32_t frame)
 {
-    uint32_t k, ahead = 0;
+    uint32_t k, ahead = 0, empty = 0, least = MESH_POOL_CHUNKS;
     p->moved = 0;
     if (p->fifo)
         return;
@@ -252,6 +267,13 @@ static inline void nv2a_mesh_pool_flip(Nv2aMeshPool *p, uint32_t frame)
         if (c->state == MESH_CHUNK_LEAVING && frame - c->used > MESH_POOL_IDLE_FRAMES)
             nv2a_mesh_pool_give_up(p, frame, k);        /* nothing in it is drawn any more */
         ahead += c->state == MESH_CHUNK_EMPTY || c->state == MESH_CHUNK_LEAVING;
+        empty += c->state == MESH_CHUNK_EMPTY;
+        if (c->state == MESH_CHUNK_LEAVING && (least == MESH_POOL_CHUNKS || c->heat < p->chunk[least].heat))
+            least = k;
+    }
+    if (empty < MESH_POOL_SPARE && least != MESH_POOL_CHUNKS && p->chunk[least].heat <= MESH_POOL_SPILL_BYTES) {
+        nv2a_mesh_pool_give_up(p, frame, least);
+        p->spilled++;
     }
     while (ahead < p->ahead && (k = nv2a_mesh_pool_victim(p, frame, 0)) != MESH_POOL_CHUNKS) {
         if (frame - p->chunk[k].used > MESH_POOL_IDLE_FRAMES) {
