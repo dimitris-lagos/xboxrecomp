@@ -113,41 +113,108 @@ int frame_times_flip(void)
     return slow;
 }
 
-void frame_cap_wait(void)
-{
-    static int init;
-    static double period, next, from;      /* ms; next 0: not started */
-    static double per_ms;
-    LARGE_INTEGER q;
-    double now;
+/* RECOMP_FPS_CAP: one limit, two places that may hold it (the title's thread
+ * or the presenting one), each with a clock and a timer of its own. */
+typedef struct {
+    double next;                           /* ms; 0: not started */
+    HANDLE timer;
+    int    timer_asked;
+} CapClock;
+static double s_cap_period, s_cap_from, s_cap_per_ms;       /* ms, ms, ticks */
+static volatile LONG s_cap_state;          /* 0 not read, 1 being read, 2 known */
+static volatile LONG s_cap_title_at;       /* tick count of the title's last wait */
+static volatile LONG s_cap_title;          /* the title holds the limit itself */
 
-    if (!init) {
-        const char *e = getenv("RECOMP_FPS_CAP"), *a = getenv("RECOMP_FPS_CAP_AFTER");
-        const int n = e ? atoi(e) : 0;
-        init = 1;
-        if (n > 0) {
+int frame_cap_on(void)
+{
+    if (s_cap_state != 2) {
+        if (InterlockedCompareExchange(&s_cap_state, 1, 0) == 0) {
+            const char *e = getenv("RECOMP_FPS_CAP"), *a = getenv("RECOMP_FPS_CAP_AFTER");
+            const int n = e ? atoi(e) : 0;
+            LARGE_INTEGER q;
             QueryPerformanceFrequency(&q);
-            per_ms = (double)q.QuadPart / 1000.0;
+            s_cap_per_ms = (double)q.QuadPart / 1000.0;
             QueryPerformanceCounter(&q);
-            from = (double)q.QuadPart / per_ms + (a ? atof(a) * 1000.0 : 0.0);
-            period = 1000.0 / n;
-            fprintf(stderr, "  [FPS-CAP] %d frames a second, %s s after the first\n", n, a ? a : "0");
+            s_cap_from = (double)q.QuadPart / s_cap_per_ms + (a ? atof(a) * 1000.0 : 0.0);
+            if (n > 0) {
+                s_cap_period = 1000.0 / n;
+                fprintf(stderr, "  [FPS-CAP] %d frames a second, %s s after the first\n", n, a ? a : "0");
+            }
+            InterlockedExchange(&s_cap_state, 2);
+        } else {
+            while (s_cap_state != 2)
+                Sleep(0);
         }
     }
-    if (period <= 0.0)
-        return;
+    return s_cap_period > 0.0;
+}
+
+static double cap_now(void)
+{
+    LARGE_INTEGER q;
     QueryPerformanceCounter(&q);
-    now = (double)q.QuadPart / per_ms;
-    if (now < from)
+    return (double)q.QuadPart / s_cap_per_ms;
+}
+
+/* Sleeps to about 1 ms before the frame is due, then spins. A frame that is
+ * more than one period late starts the clock again: the next do not hurry. */
+static void cap_wait(CapClock *c)
+{
+    double now = cap_now();
+
+    if (now < s_cap_from)
         return;
-    if (next <= 0.0 || now - next > period)
-        next = now;                         /* late: the next ones do not hurry */
-    while (now < next) {
-        Sleep(next - now > 2.0 ? (DWORD)(next - now - 1.0) : 0);
-        QueryPerformanceCounter(&q);
-        now = (double)q.QuadPart / per_ms;
+    if (!c->timer_asked) {
+        /* a high-resolution timer (Windows 10); looked up, as XP has none */
+        typedef HANDLE (WINAPI *CreateTimerEx)(LPSECURITY_ATTRIBUTES, LPCWSTR, DWORD, DWORD);
+        const HMODULE k = GetModuleHandleW(L"kernel32.dll");
+        const CreateTimerEx make = k ? (CreateTimerEx)(void *)GetProcAddress(k, "CreateWaitableTimerExW") : NULL;
+        c->timer_asked = 1;
+        if (make)
+            c->timer = make(NULL, NULL, 0x00000002 /* HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
     }
-    next += period;
+    if (c->next <= 0.0 || now - c->next > s_cap_period)
+        c->next = now;
+    if (c->timer && c->next - now > 1.5) {
+        LARGE_INTEGER due;
+        due.QuadPart = -(LONGLONG)((c->next - now - 1.0) * 10000.0);
+        if (SetWaitableTimer(c->timer, &due, 0, NULL, NULL, FALSE))
+            WaitForSingleObject(c->timer, 100);
+        now = cap_now();
+    }
+    while (now < c->next) {
+        if (c->timer)
+            YieldProcessor();
+        else
+            Sleep(c->next - now > 2.0 ? (DWORD)(c->next - now - 1.0) : 0);
+        now = cap_now();
+    }
+    c->next += s_cap_period;
+}
+
+void frame_cap_title(void)
+{
+    static CapClock clock;
+
+    if (!frame_cap_on())
+        return;
+    cap_wait(&clock);
+    InterlockedExchange(&s_cap_title_at, (LONG)GetTickCount());
+    InterlockedExchange(&s_cap_title, 1);
+}
+
+void frame_cap_wait(void)
+{
+    static CapClock clock;
+
+    if (!frame_cap_on())
+        return;
+    /* a title that stopped calling (a film, a loading screen) is held here */
+    if (s_cap_title && GetTickCount() - (DWORD)s_cap_title_at < 500) {
+        clock.next = 0.0;
+        return;
+    }
+    cap_wait(&clock);
 }
 
 void frame_pace_wait(void)

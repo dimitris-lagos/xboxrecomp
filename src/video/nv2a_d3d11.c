@@ -3159,42 +3159,7 @@ static void tex_cache_init(void)
 
 /* For the [PERF] line's companion: entries in use, and evictions since the
  * previous call (those of entries used in the last 2 frames apart). */
-/* RECOMP_FPS_CAP=<n>: present at most n frames a second (0 or unset: no
- * cap). Each frame has a deadline one period after the last; the wait sleeps
- * on a high-resolution timer to about 1 ms before it, then spins. A frame that
- * is already late resets the deadline instead of rushing the next ones. */
 static int s_chain_tearing;   /* the swap chain was made with ALLOW_TEARING */
-
-static void fps_cap_wait(void)
-{
-    static int init;
-    static double period_ms, next_ms;
-    static HANDLE timer;
-    double now;
-    if (!init) {
-        const char *e = getenv("RECOMP_FPS_CAP");
-        int n = e ? atoi(e) : 0;
-        init = 1;
-        if (n > 0) {
-            period_ms = 1000.0 / n;
-            timer = CreateWaitableTimerExW(NULL, NULL, 0x00000002 /* HIGH_RESOLUTION */,
-                                           TIMER_ALL_ACCESS);
-            if (!timer) timer = CreateWaitableTimerW(NULL, TRUE, NULL);
-            fprintf(stderr, "  [FPS-CAP] %d frames a second\n", n);
-        }
-    }
-    if (period_ms <= 0) return;
-    now = qpc_ms();
-    if (next_ms <= 0 || now - next_ms > period_ms) next_ms = now;
-    if (next_ms - now > 1.5 && timer) {
-        LARGE_INTEGER due;
-        due.QuadPart = -(LONGLONG)((next_ms - now - 1.0) * 10000.0);
-        if (SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE))
-            WaitForSingleObject(timer, 100);
-    }
-    while (qpc_ms() < next_ms) YieldProcessor();
-    next_ms += period_ms;
-}
 
 static void tex_cache_report(void)
 {
@@ -7563,7 +7528,7 @@ static int present_target(Target *t, uint32_t lw, uint32_t lh)
     overlay_draw(t->srv, lw, lh, x, y, w, h);
     perf_overlay_frame(s_dev, s_chain);
     frame_timer(0);
-    fps_cap_wait();
+    frame_cap_wait();
     {
         double p0 = qpc_ms();
         HRESULT hr = IDXGISwapChain_Present(s_chain, (UINT)vsync,
