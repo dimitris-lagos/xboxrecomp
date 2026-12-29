@@ -4526,6 +4526,7 @@ static int d3d9_overlay_frame(void *ctx, uint32_t w, uint32_t h, uint32_t *argb)
 static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
 {
     frame_cap_wait();
+    frame_pace_wait();
     frame_times_flip();
     s_flip_count++;
     s_frame_no++;

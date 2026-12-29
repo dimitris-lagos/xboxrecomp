@@ -14,4 +14,8 @@ void frame_times_flip(void);
  * (a fast computer made as slow as a weak one, for a profile at its rate). */
 void frame_cap_wait(void);
 
+/* A frame that is early waits up to 10 ms, so that frames come evenly
+ * (frame_pace.h). RECOMP_FRAME_PACE=<ms>: another limit; 0: none waits. */
+void frame_pace_wait(void);
+
 #endif

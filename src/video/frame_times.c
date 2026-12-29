@@ -7,6 +7,7 @@
  * A killed process loses at most the last 200 ms.
  */
 #include "frame_times.h"
+#include "frame_pace.h"
 #include "slow_frame.h"
 
 #include "../platform/host_sampler.h"
@@ -145,4 +146,44 @@ void frame_cap_wait(void)
         now = (double)q.QuadPart / per_ms;
     }
     next += period;
+}
+
+void frame_pace_wait(void)
+{
+    static int init;
+    static FramePace pace;
+    static double per_ms, held;
+    static unsigned frames, waits;
+    LARGE_INTEGER q;
+    double now, ready, to;
+
+    if (!init) {
+        const char *e = getenv("RECOMP_FRAME_PACE");
+        init = 1;
+        pace.limit = e && *e ? atof(e) : 10.0;
+        if (pace.limit > 0.0) {
+            QueryPerformanceFrequency(&q);
+            per_ms = (double)q.QuadPart / 1000.0;
+            fprintf(stderr, "  [FRAME-PACE] an early frame waits up to %.1f ms\n", pace.limit);
+        }
+    }
+    if (pace.limit <= 0.0)
+        return;
+    QueryPerformanceCounter(&q);
+    ready = now = (double)q.QuadPart / per_ms;
+    to = frame_pace_ready(&pace, now);
+    /* Sleep(1) may take two: under 1 ms early is on time */
+    while (to - now >= 1.0) {
+        Sleep(to - now > 3.0 ? (DWORD)(to - now - 1.0) : 1);
+        QueryPerformanceCounter(&q);
+        now = (double)q.QuadPart / per_ms;
+    }
+    pace.shown = now;
+    held += now - ready;
+    waits += now > ready;
+    if (++frames == 600) {
+        fprintf(stderr, "  [FRAME-PACE] 600 frames: %u waited, %.2f ms a frame\n", waits, held / 600.0);
+        frames = waits = 0;
+        held = 0.0;
+    }
 }
