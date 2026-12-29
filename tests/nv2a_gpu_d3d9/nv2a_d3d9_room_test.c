@@ -2,6 +2,7 @@
  * resolution: RECOMP_NV2A_D3D9_BUDGET_MB gives it 29 MB for its targets. A
  * 640x480 surface takes 5.3 MB drawn at 1366x1024, as much again for its
  * depth, and 1.2 MB each at its own size. Exit 77: no D3D9 device. */
+#include <windows.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -257,6 +258,17 @@ int main(void)
     draw(0, 0.0f, -2);
     draw(0, 0.0f, -3);
     CHECK(reads[0] == 2 && reads[1] == 2);
+
+    /* Until the title loads (a long frame): what the scene before left goes
+     * then, with room to spare too; what was drawn a moment ago stays. */
+    clear(9, COLOUR(9));
+    b->flip(&front);
+    CHECK(pixel(8, 10, 10) == COLOUR(8));
+    Sleep(300);
+    b->flip(&front);
+    CHECK(pixel(8, 10, 10) == 0);
+    CHECK(pixel(9, 10, 10) == COLOUR(9));
+    CHECK(pixel(0, 10, 10) == COLOUR(0));
 
     nv2a_d3d9_shutdown();
     printf("%s\n", failures ? "FAIL" : "PASS: a full card loses no draw it could make smaller");

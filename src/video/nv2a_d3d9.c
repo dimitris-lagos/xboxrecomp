@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <intrin.h>
 #include "nv2a_index_pack.h"
 #include "nv2a_mesh_pool.h"
 #include "nv2a_vertex_pack.h"
@@ -619,7 +620,8 @@ static void d3d9_set_ps_const(const float (*c)[4], uint32_t n)
  * inside the calls is printed for each; `card` waits at the end of a frame for
  * the card to finish it. A diagnostic: the picture is wrong while it runs. */
 enum { PM_WHOLE, PM_WAIT, PM_NO_PIXELS, PM_ONE_TRIANGLE, PM_NO_DRAWS, PM_CONST_KEPT, PM_RESEND, PM_N };
-enum { PC_CARD, PC_DRAW, PC_VB, PC_IB, PC_PRESENT, PC_CLEAR, PC_COPY, PC_CONST, PC_TARGET, PC_SCENE, PC_PS, PC_N };
+enum { PC_CARD, PC_DRAW, PC_VB, PC_IB, PC_PRESENT, PC_CLEAR, PC_COPY, PC_CONST, PC_TARGET, PC_SCENE, PC_PS,
+       PC_STATE, PC_N };
 static int s_probe = -1, s_probe_mode = -1;
 static IDirect3DQuery9 *s_done_query;
 static uint64_t s_probe_c[PC_N];
@@ -651,8 +653,41 @@ static uint32_t d3d9_regs_key(const Nv2aGpuDraw *d)
     return d->regs_gen ? d->regs_gen : d->state_gen;
 }
 
+/* The same calls for the line below a [SLOW-FRAME]: the sum of each kind and the
+ * longest single ones, with the draw they belong to. The processor's own
+ * counter: two clocks around each of 5000 calls would show in the frame. */
+#define CALLS_TOP 5
+static struct { uint64_t sum[PC_N], from; struct { uint64_t t; uint32_t kind, draw; } top[CALLS_TOP]; } s_calls;
+static int s_calls_on;
+
+#if defined(_M_IX86) || defined(_M_X64)
+#define calls_clock() __rdtsc()
+#else
+#define calls_clock() 0u
+#endif
+
+static void calls_done(int k, uint64_t t)
+{
+    int i, least = 0;
+    s_calls.sum[k] += t;
+    if (t < 100000u)                    /* 0.05 ms at 2 GHz */
+        return;
+    for (i = 1; i < CALLS_TOP; i++)
+        if (s_calls.top[i].t < s_calls.top[least].t)
+            least = i;
+    if (t > s_calls.top[least].t) {
+        s_calls.top[least].t = t;
+        s_calls.top[least].kind = (uint32_t)k;
+        s_calls.top[least].draw = s_draw_count;
+    }
+}
+
 #define PROBE(k, call) do { \
-        if (d3d9_probe_on()) { \
+        if (s_calls_on) { \
+            const uint64_t c_ = calls_clock(); \
+            call; \
+            calls_done(k, calls_clock() - c_); \
+        } else if (d3d9_probe_on()) { \
             LARGE_INTEGER a_, b_; \
             QueryPerformanceCounter(&a_); \
             call; \
@@ -716,7 +751,7 @@ static void d3d9_probe_wait(void)
  * [SLOW-FRAME]: seldom enough that a clock around each costs nothing. A
  * managed texture goes to the card with the first draw that takes it, so that
  * draw is timed too. The times are the clock's: another thread may have run. */
-enum { WORK_MESH, WORK_TEX, WORK_SHADER, WORK_FRESH, WORK_GONE, WORK_PRESENT, WORK_N };
+enum { WORK_MESH, WORK_TEX, WORK_SHADER, WORK_FRESH, WORK_GONE, WORK_PRESENT, WORK_BACK, WORK_N };
 static struct { uint32_t n; uint64_t bytes, ticks, most; } s_work[WORK_N];
 static int s_work_fresh;                /* textures or a shader made since the last draw */
 
@@ -1119,14 +1154,17 @@ static void d3d9_unbind_targets(void)
     }
 }
 
-/* Release the targets and depth surfaces out of use, between draws. 0: there are none. */
-static int d3d9_make_room(void)
+/* Release the targets and depth surfaces out of use for `idle` frames, between
+ * draws. 0: there are none. Freeing `evict_from` bytes or more, the textures go
+ * too, so that those the driver put into AGP memory come back to the card: the
+ * next frame sends every one again, 70-130 ms on an Athlon XP. */
+static int d3d9_make_room(uint32_t idle, uint32_t evict_from)
 {
     const uint32_t held = d3d9_target_bytes();
     uint32_t i, n = 0;
     d3d9_unbind_targets();
     for (i = 0; i < s_num_targets; i++)
-        if (s_targets[i].render_target && s_frame_no - s_targets[i].seen_frame > TARGET_IDLE_FRAMES) {
+        if (s_targets[i].render_target && s_frame_no - s_targets[i].seen_frame > idle) {
             target_release(&s_targets[i]);
             n++;
         }
@@ -1135,27 +1173,48 @@ static int d3d9_make_room(void)
         return 0;
     fprintf(stderr, "  [NV2A-D3D9] frame %u: %u targets out of use released, %u KB with depth\n", s_frame_no, n,
             (held - d3d9_target_bytes()) >> 10);
-    IDirect3DDevice9_EvictManagedResources(s_device);
+    if (held - d3d9_target_bytes() >= evict_from)
+        IDirect3DDevice9_EvictManagedResources(s_device);
     return 1;
 }
 
 /* At a flip: a card with little left does not wait for a surface to fail. What a
  * driver takes back by itself are the textures, and then it sends them again in
  * each frame; the targets of the menus before a race cost it that way without
- * one error. With room to spare they stay, in case the title comes back to them. */
+ * one error. With room to spare they stay, in case the title comes back to them.
+ *
+ * A frame of LOAD_MS or more is a title that loads: what the scene before left
+ * goes then, before the new one's textures need the place, and nobody sees the
+ * time it takes. Otherwise it went seconds into a race, in a frame of its own. */
 #define TIGHT_BYTES (32u << 20)
+#define EVICT_BYTES (4u << 20)          /* less is not worth sending all textures again */
+#define LOAD_MS 200u
+#define LOAD_IDLE_FRAMES 40
 static int s_tight;
 static void d3d9_trim_targets(void)
 {
-    const char *e = getenv("RECOMP_NV2A_D3D9_BUDGET_MB");
-    const uint32_t mb = e && e[0] ? strtoul(e, NULL, 10) : 0;
-    uint32_t i;
+    static DWORD last;
+    const DWORD now = GetTickCount(), took = now - last;
+    const char *e;
+    uint32_t mb, i;
+    const int first = last == 0;
+    last = now;
+    if (!first && took >= LOAD_MS && s_device && !s_need_reset)
+        for (i = 0; i < s_num_targets; i++)
+            if (s_targets[i].render_target && s_frame_no - s_targets[i].seen_frame > LOAD_IDLE_FRAMES) {
+                d3d9_make_room(LOAD_IDLE_FRAMES, UINT32_MAX);
+                break;
+            }
+    if (s_frame_no % 32)
+        return;
+    e = getenv("RECOMP_NV2A_D3D9_BUDGET_MB");
+    mb = e && e[0] ? strtoul(e, NULL, 10) : 0;
     s_tight = s_device && !s_need_reset
               && (mb ? (uint64_t)d3d9_target_bytes() + TIGHT_BYTES > (uint64_t)mb << 20
                      : IDirect3DDevice9_GetAvailableTextureMem(s_device) < TIGHT_BYTES);
     for (i = 0; s_tight && i < s_num_targets; i++)
         if (s_targets[i].render_target && s_frame_no - s_targets[i].seen_frame > TARGET_IDLE_FRAMES) {
-            d3d9_make_room();
+            d3d9_make_room(TARGET_IDLE_FRAMES, EVICT_BYTES);
             break;
         }
 }
@@ -1280,7 +1339,7 @@ static void target_depth(D3D9TargetEntry *e, const Nv2aGpuSurface *s)
                 s_surfaces_made++;
                 break;
             }
-            if (!d3d9_is_full(hr) || !(d3d9_make_room() || target_to_guest_size(e) || !e->render_target
+            if (!d3d9_is_full(hr) || !(d3d9_make_room(TARGET_IDLE_FRAMES, 0) || target_to_guest_size(e) || !e->render_target
                                        || target_shrink_other(e)))
                 break;
             if (!e->render_target)
@@ -1335,7 +1394,7 @@ static D3D9TargetEntry *nv2a_d3d9_get_or_create_target(const Nv2aGpuSurface *s)
     }
     if (s_want_room) {                  /* for the textures and draws refused since */
         static uint32_t last = ~0u;
-        if (last != s_frame_no && !d3d9_make_room())
+        if (last != s_frame_no && !d3d9_make_room(TARGET_IDLE_FRAMES, 0))
             target_shrink_other(NULL);
         last = s_frame_no;
         s_want_room = 0;
@@ -1372,7 +1431,7 @@ static D3D9TargetEntry *nv2a_d3d9_get_or_create_target(const Nv2aGpuSurface *s)
             hr = target_create_color(s_device, e, w, h, aax, aay);
             if (!d3d9_short("a target", e->tw, e->th, hr))
                 break;
-            if (d3d9_is_full(hr) && d3d9_make_room())
+            if (d3d9_is_full(hr) && d3d9_make_room(TARGET_IDLE_FRAMES, 0))
                 continue;
             if (d3d9_is_full(hr) && e->tw == w && e->th == h && target_shrink_other(e))
                 continue;
@@ -1678,6 +1737,10 @@ static IDirect3DBaseTexture9 *nv2a_d3d9_texcache_get(const Nv2aGpuTexture *tex)
         back = s_tex_gone[h & 1023].hash == h && s_frame_no - s_tex_gone[h & 1023].frame < TEX_SOON_FRAMES;
     }
     e->last_use = ++s_tex_access_counter;
+    if (first && s_frame_no - e->seen_frame > 30 && e->texture) {
+        s_work[WORK_BACK].n++;          /* the driver may have to send it again */
+        s_work[WORK_BACK].bytes += tex_bytes(e);
+    }
     e->seen_frame = s_frame_no;
     /* tex->bytes: every level, face and slice the decoders read */
     if (tex_source_stale(&e->src, from, tex->bytes, palette)) {
@@ -4085,9 +4148,10 @@ static void draw_in_clip(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     /* Lighting, FVF, and stage-0 diffuse are set here per phase-A contract;
      * the remaining fixed-function states come from the title's render state. */
     nv2a_d3d9_set_render_state(D3DRS_LIGHTING, FALSE);
-    int proceed = d3d9_apply_state(d->state, t->depth != NULL, zmax,
-                                   max((float)t->tw / (float)t->width, (float)t->th / (float)t->height),
-                                   s_draw_wnear);
+    int proceed;
+    PROBE(PC_STATE, proceed = d3d9_apply_state(d->state, t->depth != NULL, zmax,
+                                               max((float)t->tw / (float)t->width, (float)t->th / (float)t->height),
+                                               s_draw_wnear));
     if (!proceed) return;   /* both-face cull: skip entirely */
     if (vs && combiners && d3d9_ps2x_on()) {
         /* everything in the pixel shader, the fog too: our program for the
@@ -4495,6 +4559,12 @@ static void nv2a_d3d9_draw_internal(const Nv2aGpuSurface *s, const Nv2aGpuDraw *
         s_each[i].prim = d->primitive;
         return;
     }
+    if (s_calls_on) {
+        const uint64_t c = calls_clock();
+        draw_in_clip(s, d);
+        s_calls.sum[PC_CARD] += calls_clock() - c;      /* `card` is of the other probe: here a whole draw */
+        return;
+    }
     draw_in_clip(s, d);
 }
 
@@ -4606,10 +4676,21 @@ static int d3d9_overlay_frame(void *ctx, uint32_t w, uint32_t h, uint32_t *argb)
 static void work_flip(int tell)
 {
     static const char *const name[WORK_N] = { "meshes packed", "textures read", "shaders made",
-                                              "first draws with them", "textures given up", "present" };
+                                              "first draws with them", "textures given up", "present",
+                                              "textures not drawn for 30 frames" };
+    static const char *const call[PC_N] = { "card", "draw", "vb", "ib", "present", "clear", "copy", "const",
+                                            "target", "scene", "ps", "state" };
     static uint32_t draws, forced, early;
+    static uint64_t flip;
+    static int asked;
     LARGE_INTEGER f;
-    int k;
+    const uint64_t c = calls_clock(), q = work_now();
+    int k, i;
+    if (!asked) {
+        const char *e = getenv("RECOMP_THREAD_CPU");
+        asked = 1;
+        s_calls_on = calls_clock() && e && *e && *e != '0' && !d3d9_probe_on();
+    }
     if (tell) {
         QueryPerformanceFrequency(&f);
         fprintf(stderr, "  [NV2A-D3D9] in that frame: %u draws",
@@ -4620,7 +4701,24 @@ static void work_flip(int tell)
                         (unsigned)(s_work[k].bytes >> 10), (double)s_work[k].ticks * 1000.0 / (double)f.QuadPart,
                         (double)s_work[k].most * 1000.0 / (double)f.QuadPart);
         fprintf(stderr, "; mesh chunks begun %u with DISCARD, %u forced\n", s_pool.early - early, s_pool.forced - forced);
+        if (s_calls_on && q > flip) {
+            const double ms = (double)(q - flip) * 1000.0 / (double)f.QuadPart / (double)(c - s_calls.from);
+            fprintf(stderr, "  [NV2A-D3D9] its draws %.1f ms, textures drawn with %u KB; calls (ms):",
+                    (double)s_calls.sum[PC_CARD] * ms, s_tex_frame_bytes >> 10);
+            for (k = PC_CARD + 1; k < PC_N; k++)
+                fprintf(stderr, " %s %.1f", call[k], (double)s_calls.sum[k] * ms);
+            fprintf(stderr, "; longest:");
+            for (i = 0; i < CALLS_TOP; i++)
+                if (s_calls.top[i].t)
+                    fprintf(stderr, " %s %.1f at draw %u", call[s_calls.top[i].kind],
+                            (double)s_calls.top[i].t * ms,
+                            s_calls.top[i].draw - (s_draw_count < draws ? 0 : draws));
+            fprintf(stderr, "\n");
+        }
     }
+    memset(&s_calls, 0, sizeof s_calls);
+    s_calls.from = c;
+    flip = q;
     draws = s_draw_count;
     early = s_pool.early;
     forced = s_pool.forced;
@@ -4640,8 +4738,7 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
     s_tex_most_bytes = max(s_tex_most_bytes, s_tex_frame_bytes);
     s_tex_frame_bytes = 0;
     depths_trim(TARGET_IDLE_FRAMES);
-    if (s_frame_no % 32 == 0)
-        d3d9_trim_targets();
+    d3d9_trim_targets();
     d3d9_forget_setup();                /* before textures go: a kept draw set-up names them */
     if (s_tight)
         texcache_trim();

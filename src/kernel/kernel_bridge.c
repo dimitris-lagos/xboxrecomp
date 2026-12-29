@@ -28,6 +28,7 @@
 #include "kernel.h"
 #include "guest_vmem.h"
 #include "guest_dirty.h"
+#include "file_ahead.h"
 #include "kernel_missing.h"
 #include "kernel_trace.h"
 #include "xbox_memory_layout.h"
@@ -1066,6 +1067,9 @@ static void bridge_NtClose(void)
     }
 
     bridge_forget_async_handle(raw_handle);
+#ifdef _WIN32
+    file_ahead_close(raw_handle);
+#endif
     thobj_detach_token(raw_handle);
 
     /* Close real handles but skip fake/synthetic ones */
@@ -4768,8 +4772,12 @@ static void bridge_NtCreateFile(void)
 
     /* FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT. Neither set
      * means the caller wants asynchronous completion on this handle. */
-    if (g_eax == 0 && handle_va && (options & 0x30u) == 0u)
+    if (g_eax == 0 && handle_va && (options & 0x30u) == 0u) {
         bridge_note_async_handle(BRIDGE_MEM32(handle_va));
+#ifdef _WIN32
+        file_ahead_open(BRIDGE_MEM32(handle_va), bridge_resolve_handle(BRIDGE_MEM32(handle_va)));
+#endif
+    }
 
     /* An FMV the host can decode itself.
      *
@@ -5711,13 +5719,26 @@ static void bridge_NtReadFile(void)
      * its own cursor and moves the pointer itself once the read completes
      * would advance twice and skip every other chunk. */
 #ifdef _WIN32
+    /* A file the title streams may have the bytes in memory (file_ahead.h).
+     * Such a file is only ever read, so no queued request concerns it, and
+     * its handle is asynchronous, so there is no file pointer to move. */
+    const uint32_t ahead = poff && off.QuadPart >= 0 && bridge_async_io_enabled()
+                         ? file_ahead_read(STACK_ARG(0), off.QuadPart, length, XBOX_TO_NATIVE(buffer_va)) : 0;
+    if (ahead) {
+        ios.Status = STATUS_SUCCESS;
+        ios.Information = ahead;
+        g_eax = 0;
+    }
     /* Done in place after queued requests: wait for them first. A title
      * that installs a cache file through the I/O thread and reads it back
      * here would otherwise read old bytes or find the file still short; on
      * one processor its own thread gets there first (a dirty-disc error). */
-    async_io_drain();
+    if (!ahead)
+        async_io_drain();
+#else
+    const uint32_t ahead = 0;
 #endif
-    {
+    if (!ahead) {
         uint64_t r0 = xbox_HostNowNs(), rdt;
         int keep_pos = poff && bridge_async_io_enabled() &&
                        bridge_handle_is_async(STACK_ARG(0));

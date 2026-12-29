@@ -16,6 +16,7 @@
 #include "kernel.h"
 #include "kernel_trace.h"
 #include "cache_keep.h"
+#include "file_ahead.h"
 #include "platform/host_time.h"
 #include <stdio.h>
 #include <string.h>
@@ -785,6 +786,7 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
     if (len > 0 && s_game_dir[len - 1] == L'\\')
         s_game_dir[len - 1] = L'\0';
     prefetch_game_metadata(s_game_dir);
+    file_ahead_start(s_game_dir);
 
     len = wcslen(s_save_dir);
     if (len > 0 && s_save_dir[len - 1] == L'\\')
