@@ -15,9 +15,6 @@
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_EXT_demote_to_helper_invocation : require
 #extension GL_EXT_samplerless_texture_functions : require
-#ifdef EXACT_DEPTH
-#extension GL_EXT_fragment_shader_barycentric : require
-#endif
 #include "draw.glsl"
 #include "state.glsl"
 
@@ -26,7 +23,7 @@ layout(set = 0, binding = 2) uniform texture3D   images3d[];
 layout(set = 0, binding = 3) uniform textureCube cubes[];
 layout(set = 0, binding = 4) uniform sampler     samplers[];
 
-#ifdef EACH
+#if defined(EACH) || defined(CUTOUT)
 layout(location = 0) in vec4 i_d0;
 layout(location = 1) in vec4 i_d1;
 layout(location = 2) in float i_fog;
@@ -45,14 +42,8 @@ layout(location = 7) flat in vec4 flat0;
 layout(location = 8) flat in vec4 flat1;
 layout(location = 11) flat in vec4 flat_b0;
 layout(location = 12) flat in vec4 flat_b1;
-#ifdef EXACT_DEPTH
-// Each corner's depth in the title's units as (hi, lo), and the scale to 0..1
-// (vertex.glsl); 0: the GPU's depth.
-layout(location = 13) pervertexEXT in float zv[3];
-layout(location = 14) flat in float zscale;
-layout(location = 15) pervertexEXT in float zlo[3];
-layout(location = 16) pervertexEXT in float znear[3];   // all 1: the exact depth
-#endif
+layout(location = 17) flat in uint rectangle;
+layout(std430, set = 0, binding = 5) readonly buffer Limits { vec4 limits[]; };
 
 layout(location = 0) out vec4 color;
 
@@ -66,7 +57,7 @@ void inputs()
 {
     vec2 none = vec2(0.0);
 
-    if (abs(gl_FragCoord.w - 1.0) < 1e-6) {
+    if ((state_flags() & 1u << 28) != 0u || abs(gl_FragCoord.w - 1.0) < 1e-6) {
         finer = 0.0;
         d0 = interpolateAtOffset(i_d0, none);
         d1 = interpolateAtOffset(i_d1, none);
@@ -94,6 +85,43 @@ void inputs()
 #define FINER , finer
 #else
 #define FINER
+#endif
+
+#ifdef CUTOUT
+// In the middle of the pixel, or at a sample: only its alpha test is the sample's own.
+// The depth stays the pixel's, which what is drawn over it later (its light) has too.
+vec4 d0, d1, b0, b1, tex[4];
+float fog;
+
+void inputs(int i, bool at_sample)
+{
+    if (!at_sample) {
+        d0 = i_d0;
+        d1 = i_d1;
+        b0 = i_b0;
+        b1 = i_b1;
+        fog = i_fog;
+        tex[0] = i_tex[0];
+        tex[1] = i_tex[1];
+        tex[2] = i_tex[2];
+        tex[3] = i_tex[3];
+        return;
+    }
+    d0 = interpolateAtSample(i_d0, i);
+    d1 = interpolateAtSample(i_d1, i);
+    b0 = interpolateAtSample(i_b0, i);
+    b1 = interpolateAtSample(i_b1, i);
+    fog = interpolateAtSample(i_fog, i);
+    tex[0] = interpolateAtSample(i_tex[0], i);
+    tex[1] = interpolateAtSample(i_tex[1], i);
+    tex[2] = interpolateAtSample(i_tex[2], i);
+    tex[3] = interpolateAtSample(i_tex[3], i);
+}
+
+bool lost;
+#define LOSE lost = true
+#else
+#define LOSE demote
 #endif
 
 vec4 argb(uint c)
@@ -146,29 +174,6 @@ vec4 shadow(Stage s, vec2 uv, float ref)
     return vec4(mix(row.x, row.y, f.y));
 }
 
-// Drawn larger, a flat picture one texel to a pixel sampled where the title's
-// pixel centre is, as the title drew it: between texels, a linear filter would
-// take in what lies past the picture's edge (a font's next glyph). Not when
-// the texels are not one to a pixel or not square to the screen.
-bool sharp(vec2 size, inout vec2 uv, out vec2 gx, out vec2 gy)
-{
-    float k = float(draws[push.index].flags >> 16 & 0xFFu);     // no constant: any scale's
-    vec2 p = floor(gl_FragCoord.xy) + 0.5, at;
-
-    gx = dFdx(uv);
-    gy = dFdy(uv);
-    if (k < 2.0 || abs(gl_FragCoord.w - 1.0) >= 1e-6)
-        return false;
-    gx *= k;
-    gy *= k;
-    if (abs(abs(gx.x * size.x) - 1.0) > 1e-3 || abs(gx.y * size.y) > 1e-3
-        || abs(gy.x * size.x) > 1e-3 || abs(abs(gy.y * size.y) - 1.0) > 1e-3)
-        return false;
-    at = (floor(p / k) + 0.5) * k - p;
-    uv += (gx * at.x + gy * at.y) / k;
-    return true;
-}
-
 vec4 sample_stage(uint st, vec3 c)
 {
     Stage s = draws[push.index].stage[st];
@@ -178,16 +183,15 @@ vec4 sample_stage(uint st, vec3 c)
 
     switch (s.kind) {
     case 1u: {
+        if ((s.flags & 32u) != 0u) {
+            vec4 l = limits[draws[push.index].limits + 4u * rectangle + st];
+            c.xy = clamp(c.xy, l.xy, l.zw);
+        }
         vec2 uv = c.xy * s.scale;
         if ((s.flags & 2u) != 0u)
             uv += (1.0 - s.scale) * 0.5;    // of 0..1, the border left over
-        vec2 gx, gy;
         if ((s.flags & 4u) != 0u)
             v = shadow(s, uv, c.z);
-        else if ((s.flags & 32u) != 0u
-                 && sharp(vec2(textureSize(sampler2D(images2d[s.image], samplers[s.smp]), 0)),
-                          uv, gx, gy))
-            v = textureGrad(sampler2D(images2d[s.image], samplers[s.smp]), uv, gx, gy);
         else
             v = texture(sampler2D(images2d[s.image], samplers[s.smp]), uv FINER);
         break;
@@ -197,7 +201,7 @@ vec4 sample_stage(uint st, vec3 c)
     default: return vec4(1.0);          // unusable: multiplies through
     }
     if ((s.flags & 1u) != 0u && v.a == 0.0)
-        demote;
+        LOSE;
     return v;
 }
 
@@ -266,7 +270,7 @@ void run_stage(uint st)
         uint less = (state_clip_plane() >> (st * 4u)) & 0xFu;
         for (uint j = 0u; j < 4u; j++)
             if ((((less >> j) & 1u) != 0u) == (c[j] >= 0.0))
-                demote;
+                LOSE;
         t[st] = vec4(0.0);
         break;
     }
@@ -293,7 +297,7 @@ void run_stage(uint st)
         float z = dots[(st - 1u) & 3u] * draws[push.index].surface.z
                 * ((state_flags() & 1024u) != 0u ? exp2(-64.0) : 1.0) / dots[st];
         if ((state_flags() & 2048u) == 0u && !(z >= 0.0 && z <= 1.0))
-            demote;
+            LOSE;
         if ((state_flags() & 1u << 24) != 0u)
             z = draws[push.index].surface.z / max(z, draws[push.index].surface.z);
         gl_FragDepth = clamp(z, 0.0, 1.0);
@@ -617,78 +621,9 @@ vec3 faded(vec3 c)
     return vec3(min((new >> cut) + (old >> cut), most)) / vec3(most);
 }
 
-#ifdef EXACT_DEPTH
-// A number as the sum of two floats (hi, lo), and the steps that keep it so
-// exactly: Knuth's TwoSum, Dekker's product.
-vec2 ff_two_sum(float a, float b)
+// colour, from the inputs.
+void shade()
 {
-    precise float s = a + b, bb = s - a, e = (a - (s - bb)) + (b - bb);
-
-    return vec2(s, e);
-}
-
-vec2 ff_two_prod(float a, float b)
-{
-    precise float p = a * b, ca = 4097.0 * a, ah = ca - (ca - a), al = a - ah,
-                  cb = 4097.0 * b, bh = cb - (cb - b), bl = b - bh,
-                  e = ((ah * bh - p) + ah * bl + al * bh) + al * bl;
-
-    return vec2(p, e);
-}
-
-vec2 ff_add(vec2 a, vec2 b)
-{
-    precise vec2 s = ff_two_sum(a.x, b.x);
-    precise float e = s.y + (a.y + b.y);
-
-    return ff_two_sum(s.x, e);
-}
-
-vec2 ff_mul(vec2 a, float b)
-{
-    precise vec2 p = ff_two_prod(a.x, b);
-    precise float e = p.y + a.y * b;
-
-    return ff_two_sum(p.x, e);
-}
-#endif
-
-void main()
-{
-#ifdef EXACT_DEPTH
-    // From the corners' own depths, only the differences interpolated, rounded
-    // once at the end. Only where every corner is near the screen (vertex.glsl).
-    // The barycentrics' slopes outside the branch, where every pixel has them.
-    vec4 slopes = vec4(dFdx(gl_BaryCoordNoPerspEXT.yz), dFdy(gl_BaryCoordNoPerspEXT.yz));
-    if (zscale > 0.0 && znear[0] > 0.0 && znear[1] > 0.0 && znear[2] > 0.0) {
-        precise vec3 b = gl_BaryCoordNoPerspEXT;
-        precise vec2 z0 = vec2(zv[0], zlo[0]), z1 = vec2(zv[1], zlo[1]), z2 = vec2(zv[2], zlo[2]);
-        precise vec2 d1 = ff_add(z1, -z0), d2 = ff_add(z2, -z0);
-        precise vec2 zz = ff_add(z0, ff_add(ff_mul(d1, b.y), ff_mul(d2, b.z)));
-        // A polygon offset as the console adds it: factor times the larger of
-        // the depth's slopes across a pixel of the title's, plus units, in
-        // whole steps of the depth (Z24 and Z16 alike) before it is stored.
-        float units = draws[push.index].offset, factor = draws[push.index].offset_factor;
-        if (units != 0.0 || factor != 0.0) {
-            float larger = float(max(draws[push.index].flags >> 16 & 0xFFu, 1u));
-            float dx = d1.x * slopes.x + d2.x * slopes.y, dy = d1.x * slopes.z + d2.x * slopes.w;
-            zz = ff_add(zz, vec2(factor * max(abs(dx), abs(dy)) * larger + units, 0.0));
-        }
-        precise vec2 r = ff_mul(zz, zscale);
-        gl_FragDepth = clamp(r.x + r.y, 0.0, 1.0);
-    } else
-        gl_FragDepth = gl_FragCoord.z;
-#elif defined(DEPTH_REPLACE)
-    gl_FragDepth = gl_FragCoord.z;
-#endif
-#ifdef EACH
-    inputs();
-#endif
-    if ((state_flags() & 1u << 26) != 0u) {     // SET_CLIP_MIN and _MAX of a w-buffer
-        float w = 1.0 / gl_FragCoord.w;
-        if (w < draws[push.index].range.x || w > draws[push.index].range.y)
-            demote;
-    }
     dots = float[](0.0, 0.0, 0.0, 0.0);
     if (SPECIALIZED) {          // no loop, for what its index decides to be constant
         run_stage(0u);
@@ -707,12 +642,52 @@ void main()
                                            ? t[0] : vec4(1.0));
         color = clamp(plain, 0.0, 1.0);
     }
+}
+
+void main()
+{
+#ifdef DEPTH_REPLACE
+    gl_FragDepth = gl_FragCoord.z;
+    // A w-buffer's polygon offset is added to w, and 1 / (w + offset) is not linear
+    // across a triangle as 1 / w is: at the vertices only it would be lost near the eye.
+    if ((state_flags() & 1u << 30) != 0u) {
+        float w = 1.0 / gl_FragCoord.w;
+        w += draws[push.index].offset + draws[push.index].slope * max(abs(dFdx(w)), abs(dFdy(w)));
+        gl_FragDepth = 1.0 / max(w, 1.0);
+    }
+#endif
+#ifdef EACH
+    inputs();
+#endif
+    if ((state_flags() & 1u << 26) != 0u) {     // SET_CLIP_MIN and _MAX of a w-buffer
+        float w = 1.0 / gl_FragCoord.w;
+        if (w < draws[push.index].range.x || w > draws[push.index].range.y)
+            demote;
+    }
 #ifdef CUTOUT
-    int n = covered(color.a);
-    if (n == 0)
+    bool each = (state_flags() & 0xC000u) == 0xC000u;
+    bool is_flat = abs(gl_FragCoord.w - 1.0) < 1e-6;    // its pixels stay what they are
+    int tests = each ? 1 << (state_flags() >> 12 & 3u) : 1, mask = 0;
+    vec4 sum = vec4(0.0);
+    float passed = 0.0;
+    for (int i = 0; i < tests; i++) {
+        inputs(i, each && !is_flat);
+        lost = false;
+        shade();
+        int n = each ? (alpha_passes(color.a) ? 1 : 0) : covered(color.a);
+        if (!lost && n > 0) {
+            sum += color;
+            passed += 1.0;
+            mask |= ((1 << n) - 1) << i;
+        }
+    }
+    if (mask == 0)
         demote;
-    gl_SampleMask[0] = (1 << n) - 1;
+    if (each)                   // the samples' own colours, on their average
+        color = sum / max(passed, 1.0);
+    gl_SampleMask[0] = mask;
 #else
+    shade();
 #ifdef EACH                 // one of the samples its own alpha covers
     uint how = state_flags() >> 14 & 3u;
     if (how == 1u || how == 2u) {

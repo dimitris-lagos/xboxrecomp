@@ -1,0 +1,51 @@
+/*
+ * The title's scene made larger by FSR, with what the title draws over it (its instruments,
+ * its menus) at the larger size already: the passes between the images nv2a_vk.c makes. The
+ * rasteriser's thread; commands through nv2a_vk_record.h.
+ */
+#ifndef NV2A_VK_UPSCALE_H
+#define NV2A_VK_UPSCALE_H
+
+#include <stdint.h>
+#include "nv2a_vk_api.h"
+
+#define NV2A_VK_UP_GREY (128.0f / 255.0f)       /* compose.frag has it too */
+
+enum {
+    UP_COLOR,                   /* w x h: the scene, clean */
+    UP_MOTION, UP_NEW, UP_DEPTH,        /* and what nv2a_vk_scene.h has, at that size */
+    UP_LARGE,                   /* out_w x out_h: of FSR */
+    UP_BLACK, UP_GREY,          /* what is drawn over it, over these */
+    UP_FINAL,
+    UP_IMAGES
+};
+
+typedef struct {
+    VkInstance instance;
+    VkDevice dev;
+    VkPhysicalDevice phys;
+    uint32_t w, h, out_w, out_h;
+    VkFormat format;            /* of UP_COLOR, UP_BLACK, UP_GREY and UP_FINAL */
+    int plain;                  /* for tests: no FSR, out is w x h */
+    int dlss;                   /* DLSS if it is to be had, else FSR */
+    VkImage image[UP_IMAGES];
+    VkImageView view[UP_IMAGES], scene[3];      /* nv2a_vk_scene.h's */
+} Nv2aVkUpscaleOf;
+
+VkFormat nv2a_vk_upscale_format(int image, VkFormat surface);
+/* 0: not to be had, said why. Nothing may still run with what was open. */
+int  nv2a_vk_upscale_open(const Nv2aVkUpscaleOf *of);
+void nv2a_vk_upscale_close(void);
+const char *nv2a_vk_upscale_says(void);
+/* 1 once a frame was refused: it was shown as it is. */
+int  nv2a_vk_upscale_failed(void);
+
+void nv2a_vk_upscale_jitter(uint32_t n, float *x, float *y);
+
+/* Each outside rendering; bound state is lost. What is read is in
+ * SHADER_READ_ONLY_OPTIMAL, what is drawn in COLOR_ATTACHMENT_OPTIMAL, FSR's in GENERAL. */
+void nv2a_vk_upscale_reduce(VkCommandBuffer cmd);
+void nv2a_vk_upscale_large(VkCommandBuffer cmd, float jitter_x, float jitter_y, float ms, int reset);
+void nv2a_vk_upscale_compose(VkCommandBuffer cmd);
+
+#endif

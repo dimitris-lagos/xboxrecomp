@@ -1,5 +1,5 @@
 /*
- * The host's window on the title's picture (fb_present.c, fb_present_sdl.c):
+ * The host's window on the title's picture (host_window.c, host_window_sdl.c):
  * what the executor tells it, and what a renderer presenting into it may use.
  */
 #ifndef XBOXRECOMP_HOST_WINDOW_H
@@ -25,6 +25,9 @@ void xbox_HostFrameDone(const HostFrame *f);
  * set): the window shows it as it is written until the first frame is done,
  * and opens if it is not open. */
 void xbox_HostFrameDrawing(const HostFrame *f);
+/* Opens the window now, if the run has one, not at the title's first surface.
+ * Android's comes from the system, POSIX's from xbox_HostWindowMain: nothing. */
+void xbox_HostWindowOpen(void);
 int  xbox_FramebufferDumpBmp(const char *path);
 /* Title bar: "<XBE title> | FPS: n | draws: n". The name is the certificate's
  * UTF-16 title (40 chars max); the stats come from each flip. */
@@ -42,6 +45,12 @@ void xbox_FramebufferWindowSetTitle(const uint16_t *name, int max_chars);
  * the renderer draws the video overlay too. */
 void *xbox_FramebufferWindowHandle(void);
 void  xbox_FramebufferWindowSetExternal(int on);
+/* The console's widescreen setting, and whether the title's mode is one. */
+void xbox_SetVideoWidescreen(int on);
+int  xbox_DisplayIsWide(void);
+/* The display palette's 256 colours; 0: none is modelled. */
+int  nv2a_hook_palette_snapshot(uint8_t *rgb);
+
 /* A function key pressed in the window, on its thread: nonzero if it was the
  * renderer's. Its number is Windows's (VK_F1 is 0x70). */
 void  xbox_FramebufferWindowOnKey(int (*fn)(unsigned key));
@@ -62,7 +71,23 @@ void  xbox_FramebufferOverlay(uint32_t *rgb);
  * window's thread, a moment later). */
 int   xbox_FramebufferWindowFullscreen(int on);
 
-#if !defined(_WIN32)
+#if defined(__ANDROID__)
+/* Android's window comes and goes with the app: the one there is now, to be
+ * released (ANativeWindow_release), or NULL; and whether this is still it.
+ * xbox_FramebufferWindowHandle then only says that there has been one. */
+struct ANativeWindow;
+struct ANativeWindow *xbox_AndroidWindowAcquire(void);
+int xbox_AndroidWindowIs(struct ANativeWindow *w);
+/* From any thread: a key for xbox_FramebufferWindowOnKey's function, on the window's
+ * thread (0: there is no window); and the app is closed. */
+int  xbox_AndroidWindowPress(unsigned key);
+void xbox_AndroidWindowClose(void);
+/* The screen's, in dots per inch as Android rounds it. */
+int  xbox_AndroidWindowDensity(void);
+/* Whether the device had a pad, built in or not, when Back was last pressed: the
+ * input side knows one only from its first button. */
+int  xbox_AndroidPadThere(void);
+#elif !defined(_WIN32)
 /* POSIX hosts: the framebuffer window needs the process main thread (AppKit
  * on macOS), so a title that wants it calls this from main() with its boot
  * sequence. With RECOMP_FB_WINDOW set it opens the window, runs guest_main on
@@ -71,11 +96,5 @@ int   xbox_FramebufferWindowFullscreen(int on);
  * just calls guest_main. */
 int  xbox_HostWindowMain(int (*guest_main)(void));
 #endif
-
-/* The console's widescreen setting, and whether the title's mode is one. */
-void xbox_SetVideoWidescreen(int on);
-int  xbox_DisplayIsWide(void);
-/* The display palette's 256 colours; 0: none is modelled. */
-int  nv2a_hook_palette_snapshot(uint8_t *rgb);
 
 #endif /* XBOXRECOMP_HOST_WINDOW_H */

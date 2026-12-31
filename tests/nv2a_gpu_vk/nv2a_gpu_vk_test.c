@@ -14,7 +14,7 @@
 #undef Nv2aBackend
 #include "../../src/nv2a_vk/host/nv2a_vk_host.h"
 #include "../../src/nv2a_vk/nv2a_vk_spirv.h"
-#include "../../src/nv2a_vk/nv2a_vk_unroll.h"
+#include "../../src/nv2a_vk/nv2a_vk_vsh.h"
 #include "guest_dirty.h"
 #include "platform/recomp_settings.h"
 #include "test_menu.h"
@@ -73,6 +73,38 @@ static uint32_t wbuffer_centre(uint32_t control0)
     if (!nv2a_vk_peek(SURF_VA, sizeof s_gpu, (uint8_t *)s_gpu))
         return 0;
     return s_gpu[(H / 2) * W + W / 2] & 0x00FFFFFFu;
+}
+
+/* A polygon offset in a z-buffer and in a w-buffer. The last three are more than a
+ * sixteenth of the depth, as those of a shadow on the road near the eye are. */
+static void decals(void)
+{
+    static const struct { float behind, factor, units; uint32_t want; } c[] = {
+        {     0.0f,  0.0f,      0.0f, 0x00FF0000u },
+        {     0.0f, -0.1f,   -100.0f, 0x000000FFu },
+        {    50.0f, -0.1f,   -100.0f, 0x000000FFu },
+        {   150.0f, -0.1f,   -100.0f, 0x00FF0000u },
+        {   250.0f, -0.3f,   -300.0f, 0x000000FFu },
+        {   350.0f, -0.3f,   -300.0f, 0x00FF0000u },
+        {  6000.0f,  0.0f,  -7000.0f, 0x000000FFu },
+        {  8000.0f,  0.0f,  -7000.0f, 0x00FF0000u },
+        { 50000.0f,  0.0f, -200000.0f, 0x000000FFu },
+    };
+    int i, w;
+
+    for (w = 0; w < 2; w++)
+        for (i = 0; i < (int)(sizeof c / sizeof c[0]); i++) {
+            uint32_t got = 0;
+
+            nv2a_gpu_backend_register(s_vk_backend);
+            fill_guest(0xFFFF00FFu);
+            decal_draws(w ? 0x00110001u : 0x00100001u, c[i].behind, c[i].factor, c[i].units);
+            if (nv2a_vk_peek(SURF_VA, sizeof s_gpu, (uint8_t *)s_gpu))
+                got = s_gpu[(H / 2) * W + W / 2] & 0x00FFFFFFu;
+            printf("RESULT decal (%c-buffer): %g behind, offset %g: %06X\n", w ? 'w' : 'z',
+                   c[i].behind, c[i].units, got);
+            CHECK(got == c[i].want);
+        }
 }
 
 /* Pixels the title's CPU writes over a clear, frame after frame: the second time with the
@@ -284,30 +316,27 @@ static void window_and_menu(void)
     run("fixed-function after the menu", scene_ffp, 4, 0.06);
 }
 
-/* The interpreter is still as the unroller knows it, in all three shaders: else the
- * programs would quietly be interpreted, which costs the card twice the time. */
-static void programs_unroll(void)
+/* own.vert is still as nv2a_vk_vsh.c knows it: else the programs would quietly be
+ * interpreted, which costs the card twice the time. */
+static void programs_of_their_own(void)
 {
-    static const struct { const uint32_t *code; size_t words; } from[3] = {
-        { nv2a_vk_prog_spv, sizeof nv2a_vk_prog_spv / 4 },
-        { nv2a_vk_w_prog_spv, sizeof nv2a_vk_w_prog_spv / 4 },
-        { nv2a_vk_x_prog_spv, sizeof nv2a_vk_x_prog_spv / 4 },
+    static const struct { const uint32_t *code; size_t words; } from[2] = {
+        { nv2a_vk_own_spv, sizeof nv2a_vk_own_spv / 4 },
+        { nv2a_vk_w_own_spv, sizeof nv2a_vk_w_own_spv / 4 },
     };
-    static const uint32_t ins[136][4] = { { 0, 1, 2, 3 } };
-    size_t one = 0, all = 0;
+    static const uint8_t how[16];
+    static const uint32_t mov[4] = { 0, 0x0020001B, 0x0836106C, 0x2070F801 };   /* oPos = v0 */
+    uint32_t ins[1][4];
+    size_t words = 0;
     int i;
 
-    for (i = 0; i < 3; i++) {
-        uint32_t *a = nv2a_vk_unroll(from[i].code, from[i].words, ins, 1, &one);
-        uint32_t *b = nv2a_vk_unroll(from[i].code, from[i].words, ins, 136, &all);
+    memcpy(ins[0], mov, sizeof mov);
+    for (i = 0; i < 2; i++) {
+        uint32_t *a = nv2a_vk_vsh(ins, 1, how, from[i].code, from[i].words, &words);
 
-        CHECK(a != NULL && b != NULL);
-        CHECK(one < from[i].words && all > from[i].words);
+        CHECK(a != NULL && words > 0);
         free(a);
-        free(b);
-        CHECK(nv2a_vk_unroll(from[i].code, from[i].words, ins, 0, &one) == NULL);
     }
-    CHECK(nv2a_vk_unroll(nv2a_vk_fixed_spv, sizeof nv2a_vk_fixed_spv / 4, ins, 1, &one) == NULL);
 }
 
 int main(void)
@@ -323,7 +352,7 @@ int main(void)
     }
     s_vk_backend = nv2a_vk_backend();
     CHECK(s_vk_backend != NULL);
-    programs_unroll();
+    programs_of_their_own();
 
     run("clear", scene_clear, 0, 0.0);
     run("clear-channels", scene_clear_channels, 4, 0.01);
@@ -358,6 +387,7 @@ int main(void)
     CHECK(zb == 0x00FF0000u);
     CHECK(wb == 0x000000FFu);
     CHECK(wbuffer_centre(0) == 0x00FF0000u);
+    decals();
     run("blend", scene_blend, 4, 0.01);
     run("view-inside", scene_view_inside, 0, 0.0);
     printf("RESULT view-inside: wrong pixels %u CPU, %u Vulkan\n",

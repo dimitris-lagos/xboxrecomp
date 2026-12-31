@@ -9,21 +9,7 @@ layout(location = 9) out vec4 o_b0;
 layout(location = 10) out vec4 o_b1;
 layout(location = 11) flat out vec4 o_flat_b0;
 layout(location = 12) flat out vec4 o_flat_b1;
-#ifdef EXACT_DEPTH
-// The depth in the title's units, a float and what it leaves out of the double
-// program.vert worked out, and the scale to 0..1 (0: the GPU's depth). batch.frag
-// interpolates it itself: the GPU's float steps swap surfaces a few apart.
-layout(location = 13) out float o_z;
-layout(location = 14) flat out float o_zscale;
-layout(location = 15) out float o_zlo;
-// 1 where the corner is near the screen; else the hardware's barycentrics are
-// too coarse (a corner just in front of the eye lies millions of pixels away)
-// and the GPU's depth, from the clipped triangle, is taken.
-layout(location = 16) out float o_near;
-
-double g_exact_z = 0.0;     // set by program.vert
-bool g_has_exact_z = false;
-#endif
+layout(location = 17) flat out uint o_rectangle;     // which of the batch's
 
 invariant gl_Position;
 
@@ -124,14 +110,27 @@ void emit(vec4 pos, vec4 d0, vec4 d1, vec4 b0, vec4 b1, float size, float fog, v
         z = pos.w / max(pos.z + add, 1.0);
 #else
     float z = pos.z * s.z * ((draws[push.index].flags & 1024u) != 0u ? exp2(-64.0) : 1.0) * pos.w;
-#ifdef EXACT_DEPTH
-    o_z = g_has_exact_z ? float(g_exact_z) : pos.z;
-    o_zlo = g_has_exact_z ? float(g_exact_z - double(o_z)) : 0.0;
-    o_zscale = (draws[push.index].flags & 256u) != 0u ? 0.0
-             : s.z * ((draws[push.index].flags & 1024u) != 0u ? exp2(-64.0) : 1.0);
-    o_near = pos.w > 0.0 && abs(p.x * s.x - 1.0) <= 4.0 && abs(p.y * s.y - 1.0) <= 4.0
-             && o_z * o_zscale >= -1.0 && o_z * o_zscale <= 2.0 ? 1.0 : 0.0;
-#endif
+    float was = z;
+
+    // From w alone, by the frame's projection that comes nearest the title's own depth, if
+    // one does within what its floats lose (nv2a_vk_projection.h).
+    if ((draws[push.index].flags & 1u << 29) != 0u && pos.w > 0.0) {
+        vec4 b = vec4(push.projections[0].yw, push.projections[1].yw);
+        precise vec4 less = pos.w * vec4(push.projections[0].xz, push.projections[1].xz) - b;
+        precise vec4 from_w = pos.w - less;
+        vec4 off = abs(from_w - z);
+        float near = min(min(off.x, off.y), min(off.z, off.w));
+
+        if (near <= 8.0 * exp2(-24.0) * pos.w + push.lost)
+            z = near == off.x ? from_w.x : near == off.y ? from_w.y
+              : near == off.z ? from_w.z : from_w.w;
+    }
+    // A polygon offset's units: steps of the title's depth buffer. The GPU's are a float's,
+    // far smaller near the eye.
+    z += push.offset * s.z * pos.w;
+    // What the title has on the near or far plane is not cut off there.
+    if (was >= 0.0 && was <= pos.w)
+        z = clamp(z, 0.0, pos.w);
 #endif
 
     gl_Position = vec4((p.x * s.x - 1.0) * pos.w, (p.y * s.y - 1.0) * pos.w, z, pos.w);
@@ -147,4 +146,5 @@ void emit(vec4 pos, vec4 d0, vec4 d1, vec4 b0, vec4 b1, float size, float fog, v
     o_fog = fog_distance(fog);
     for (int i = 0; i < 4; i++)
         o_tex[i] = tex[i];
+    o_rectangle = uint(gl_VertexIndex) >> 2;
 }

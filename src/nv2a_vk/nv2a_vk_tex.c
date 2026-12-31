@@ -3,15 +3,19 @@
  *
  * The format codes are the NV097 colour field, the D3DFMT table in
  * ../d3d/d3d8_xbox.h. DXT blocks are stored in rows, as Vulkan's BC1-BC3 want
- * them, so they are copied; everything else is expanded to 8 bits a channel.
+ * them, so they are copied (or expanded too, on a GPU without them);
+ * everything else is expanded to 8 bits a channel.
  */
 #include <math.h>
 #include <string.h>
 #if defined(_M_X64) || defined(__SSE2__)
 #include <emmintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 #include "nv2a_vk_tex.h"
 #include "nv2a_backend_services.h"
+#include "../d3d/d3d8_swizzle.h"
 
 /* How one texel is read; the memory order is a separate question. */
 typedef enum {
@@ -173,7 +177,8 @@ static uint32_t level_guest_bytes(Texel t, Order order, const Nv2aVkTexInfo *i,
     uint32_t two = 2 * (uint32_t)i->border;
 
     if (order == M_BLOCKS)
-        return level_host_bytes(i, level);
+        return (at_level(i->width, level) + 3) / 4 * ((at_level(i->height, level) + 3) / 4)
+             * at_level(i->depth, level) * i->block_bytes;
     return stored(i, at_level(i->width - two, level))
          * stored(i, at_level(i->height - two, level))
          * (i->depth > 1 ? stored(i, at_level(i->depth, level)) : 1) * texel_bytes(t);
@@ -202,6 +207,10 @@ static uint32_t signed_channels(Texel t, uint32_t filter)
     }
 }
 
+static int s_unpacks;           /* nv2a_vk_tex_card_has_bc(0) */
+
+void nv2a_vk_tex_card_has_bc(int has) { s_unpacks = !has; }
+
 int nv2a_vk_tex_info(const Nv2aBatchTexture *t, uint32_t format_word,
                      uint32_t filter, Nv2aVkTexInfo *out)
 {
@@ -223,6 +232,11 @@ int nv2a_vk_tex_info(const Nv2aBatchTexture *t, uint32_t format_word,
                 ? (signed_channels(texel, filter) ? NV2A_VK_RGBA16S : NV2A_VK_BGRA8)
                 : texel == T_DXT1 ? NV2A_VK_BC1
                 : texel == T_DXT3 ? NV2A_VK_BC2 : NV2A_VK_BC3;
+    if (order == M_BLOCKS) {
+        out->block_bytes = texel == T_DXT1 ? 8 : 16;
+        if (s_unpacks)
+            out->format = NV2A_VK_BGRA8;
+    }
     if (nv2a_vk_tex_depth(t->t.color, &depth))
         out->format = NV2A_VK_DEPTH;
     if (((format_word >> 4) & 0xF) == 3 && order != M_LINEAR) {
@@ -257,7 +271,7 @@ int nv2a_vk_tex_info(const Nv2aBatchTexture *t, uint32_t format_word,
     }
     for (level = 0; level < out->levels; level++)
         total += level_guest_bytes(texel, order, out, level);
-    /* Faces start on 128 bytes, as in nv2a_pb_exec.c's tex_face_stride. */
+    /* Faces start on 128 bytes, as in nv2a_soft.c's tex_face_stride. */
     out->face_stride = (total + 127u) & ~127u;
     out->guest_bytes = out->face_stride * (out->faces - 1) + total;
     out->host_bytes = face_host_bytes(out) * out->faces;
@@ -455,6 +469,20 @@ static void put_signed(const uint32_t *argb, uint32_t n, uint32_t mask, uint8_t 
     }
 }
 
+/* A DXT block's texels at (x, y) of a picture of w by h dwords, less those past its edges. */
+static void unpack_block(const uint8_t *block, Texel t, uint32_t x, uint32_t y, uint32_t w,
+                         uint32_t h, uint8_t *picture)
+{
+    uint32_t color = t == T_DXT1 ? 0x0C : t == T_DXT3 ? 0x0E : 0x0F, i, argb;
+
+    for (i = 0; i < 16; i++) {
+        uint32_t tx = x + (i & 3), ty = y + (i >> 2);
+
+        if (tx < w && ty < h && d3d8_dxt_decode_texel(block, color, i & 3, i >> 2, 4, &argb))
+            memcpy(picture + ((size_t)ty * w + tx) * 4, &argb, 4);
+    }
+}
+
 static void decode_level(const uint8_t *guest, const uint32_t *palette, Texel t,
                          Order order, uint32_t pitch, uint32_t mask,
                          const Nv2aVkTexInfo *i, uint32_t level, uint8_t *out)
@@ -469,13 +497,20 @@ static void decode_level(const uint8_t *guest, const uint32_t *palette, Texel t,
     if (order == M_BLOCKS) {
         /* A volume's blocks follow their neighbours in depth, up to four of
          * them, before the next in the row (NV_texture_compression_vtc). */
-        uint32_t row = (w + 3) / 4 * ((h + 3) / 4), n = i->format == NV2A_VK_BC1 ? 8 : 16;
+        uint32_t wide = (w + 3) / 4, row = wide * ((h + 3) / 4), n = i->block_bytes;
 
         for (z = 0; z < d; z++)
-            for (x = 0; x < row; x++, out += n) {
+            for (x = 0; x < row; x++) {
                 uint32_t first = z & ~3u, deep = d - first < 4 ? d - first : 4;
+                const uint8_t *block = guest + (size_t)(first * row + x * deep + (z - first)) * n;
 
-                memcpy(out, guest + (size_t)(first * row + x * deep + (z - first)) * n, n);
+                if (i->format == NV2A_VK_BGRA8) {
+                    unpack_block(block, t, x % wide * 4, x / wide * 4, w, h,
+                                 out + (size_t)z * w * h * 4);
+                } else {
+                    memcpy(out, block, n);
+                    out += n;
+                }
             }
         return;
     }
@@ -555,6 +590,19 @@ static Lane lane_mix(Lane l, const uint8_t *b, Lane k)
     __m128i m = _mm_mul_epu32(x, k);
 
     return _mm_xor_si128(_mm_add_epi64(m, _mm_shuffle_epi32(x, 0xB1)), _mm_srli_epi64(m, 29));
+}
+#elif defined(__aarch64__)
+typedef uint64x2_t Lane;
+#define LANE_SET(hi, lo)  vcombine_u64(vcreate_u64(lo), vcreate_u64(hi))
+#define LANE_GET(v, l)    vst1q_u64(v, l)
+
+static Lane lane_mix(Lane l, const uint8_t *b, Lane k)
+{
+    uint64x2_t x = veorq_u64(l, vreinterpretq_u64_u8(vld1q_u8(b)));
+    uint64x2_t m = vmull_u32(vmovn_u64(x), vmovn_u64(k));
+
+    return veorq_u64(vaddq_u64(m, vreinterpretq_u64_u32(vrev64q_u32(vreinterpretq_u32_u64(x)))),
+                     vshrq_n_u64(m, 29));
 }
 #else
 typedef struct { uint64_t v[2]; } Lane;

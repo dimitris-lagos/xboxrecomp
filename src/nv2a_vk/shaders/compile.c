@@ -117,7 +117,7 @@ int main(int argc, char **argv)
 {
     FILE *out;
 
-    if (argc != 4)
+    if (argc != 6)
         return 2;
     glslang_initialize_process();
     out = fopen(argv[2], "wb");
@@ -131,9 +131,17 @@ int main(int argc, char **argv)
         "#define RECIPROCAL\n");
     one(out, argv[1], "program.vert", "nv2a_vk_w_prog_spv", GLSLANG_STAGE_VERTEX,
         "#define RECIPROCAL\n");
+    one(out, argv[1], "own.vert", "nv2a_vk_own_spv", GLSLANG_STAGE_VERTEX, "");
+    one(out, argv[1], "own.vert", "nv2a_vk_w_own_spv", GLSLANG_STAGE_VERTEX,
+        "#define RECIPROCAL\n");
     one(out, argv[1], "fixed.vert", "nv2a_vk_fixed_spv", GLSLANG_STAGE_VERTEX, "");
     one(out, argv[1], "fixed.vert", "nv2a_vk_w_fixed_spv", GLSLANG_STAGE_VERTEX,
         "#define RECIPROCAL\n");
+    /* For nv2a_vk_shrink() only. */
+    one(out, argv[1], "fixed.vert", "nv2a_vk_own_fixed_spv", GLSLANG_STAGE_VERTEX,
+        "#define OWN_STATE\n");
+    one(out, argv[1], "fixed.vert", "nv2a_vk_w_own_fixed_spv", GLSLANG_STAGE_VERTEX,
+        "#define OWN_STATE\n#define RECIPROCAL\n");
     one(out, argv[1], "batch.frag", "nv2a_vk_frag_spv", GLSLANG_STAGE_FRAGMENT, "");
     one(out, argv[1], "batch.frag", "nv2a_vk_depth_frag_spv", GLSLANG_STAGE_FRAGMENT,
         "#define DEPTH_REPLACE\n");
@@ -143,23 +151,13 @@ int main(int argc, char **argv)
         "#define EACH\n");
     one(out, argv[1], "batch.frag", "nv2a_vk_each_depth_frag_spv", GLSLANG_STAGE_FRAGMENT,
         "#define EACH\n#define DEPTH_REPLACE\n");
-    /* The exact depth (nv2a_vk_exact_depth()): the same, with EXACT_DEPTH. */
-    one(out, argv[1], "batch.vert", "nv2a_vk_x_vert_spv", GLSLANG_STAGE_VERTEX,
-        "#define EXACT_DEPTH\n");
-    one(out, argv[1], "program.vert", "nv2a_vk_x_prog_spv", GLSLANG_STAGE_VERTEX,
-        "#define EXACT_DEPTH\n");
-    one(out, argv[1], "fixed.vert", "nv2a_vk_x_fixed_spv", GLSLANG_STAGE_VERTEX,
-        "#define EXACT_DEPTH\n");
-    one(out, argv[1], "batch.frag", "nv2a_vk_x_frag_spv", GLSLANG_STAGE_FRAGMENT,
-        "#define EXACT_DEPTH\n");
-    one(out, argv[1], "batch.frag", "nv2a_vk_x_depth_frag_spv", GLSLANG_STAGE_FRAGMENT,
-        "#define EXACT_DEPTH\n#define DEPTH_REPLACE\n");
-    one(out, argv[1], "batch.frag", "nv2a_vk_x_cutout_frag_spv", GLSLANG_STAGE_FRAGMENT,
-        "#define EXACT_DEPTH\n#define CUTOUT\n");
-    one(out, argv[1], "batch.frag", "nv2a_vk_x_each_frag_spv", GLSLANG_STAGE_FRAGMENT,
-        "#define EXACT_DEPTH\n#define EACH\n");
-    one(out, argv[1], "batch.frag", "nv2a_vk_x_each_depth_frag_spv", GLSLANG_STAGE_FRAGMENT,
-        "#define EXACT_DEPTH\n#define EACH\n#define DEPTH_REPLACE\n");
+    one(out, argv[1], "own.vert", "nv2a_vk_motion_own_spv", GLSLANG_STAGE_VERTEX,
+        "#define RECIPROCAL\n#define MOTION\n");
+    one(out, argv[1], "motion.frag", "nv2a_vk_motion_frag_spv", GLSLANG_STAGE_FRAGMENT, "");
+    one(out, argv[1], "motion.frag", "nv2a_vk_motion_depth_frag_spv", GLSLANG_STAGE_FRAGMENT,
+        "#define DEPTH_REPLACE\n");
+    one(out, argv[1], "reduce.frag", "nv2a_vk_reduce_frag_spv", GLSLANG_STAGE_FRAGMENT, "");
+    one(out, argv[1], "compose.frag", "nv2a_vk_compose_frag_spv", GLSLANG_STAGE_FRAGMENT, "");
     one(out, argv[1], "rearrange.vert", "nv2a_vk_rearrange_vert_spv", GLSLANG_STAGE_VERTEX, "");
     one(out, argv[1], "place.frag", "nv2a_vk_place_frag_spv", GLSLANG_STAGE_FRAGMENT, "");
     one(out, argv[1], "depths.frag", "nv2a_vk_depths_frag_spv", GLSLANG_STAGE_FRAGMENT, "");
@@ -180,7 +178,23 @@ int main(int argc, char **argv)
     one(out, argv[1], "smaa_weights.comp", "nv2a_vk_smaa_weights_comp_spv",
         GLSLANG_STAGE_COMPUTE, "");
     one(out, argv[1], "smaa_blend.comp", "nv2a_vk_smaa_blend_comp_spv", GLSLANG_STAGE_COMPUTE, "");
+    one(out, argv[1], "window.vert", "nv2a_vk_window_vert_spv", GLSLANG_STAGE_VERTEX, "");
+    one(out, argv[1], "window.frag", "nv2a_vk_window_frag_spv", GLSLANG_STAGE_FRAGMENT, "");
     one(out, argv[1], "rearrange.vert", "nv2a_vk_whole_vert_spv", GLSLANG_STAGE_VERTEX, "");
     one(out, argv[1], "menu.frag", "nv2a_vk_menu_frag_spv", GLSLANG_STAGE_FRAGMENT, "");
+    if (fclose(out) != 0)
+        return 1;
+    /* The network that makes textures larger (tools/texture_upscale). */
+    out = fopen(argv[5], "wb");
+    if (!out)
+        return 2;
+    fprintf(out, "/* Generated from net.comp by nv2a-vk-compile "
+                 "(src/nv2a_vk/shaders/CMakeLists.txt): do not edit. */\n");
+    one(out, argv[4], "net.comp", "net_feed_spv", GLSLANG_STAGE_COMPUTE, "#define FEED\n");
+    one(out, argv[4], "net.comp", "net_first_spv", GLSLANG_STAGE_COMPUTE, "#define FIRST\n");
+    one(out, argv[4], "net.comp", "net_into_spv", GLSLANG_STAGE_COMPUTE, "#define INTO\n");
+    one(out, argv[4], "net.comp", "net_times_spv", GLSLANG_STAGE_COMPUTE, "#define TIMES\n");
+    one(out, argv[4], "net.comp", "net_outof_spv", GLSLANG_STAGE_COMPUTE, "#define OUTOF\n");
+    one(out, argv[4], "net.comp", "net_draw_spv", GLSLANG_STAGE_COMPUTE, "#define DRAW\n");
     return fclose(out) != 0;
 }

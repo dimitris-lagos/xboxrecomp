@@ -13,6 +13,7 @@
 enum { NV2A_VK_SMOOTH_OFF = 0, NV2A_VK_SMOOTH_FXAA, NV2A_VK_SMOOTH_SMAA, NV2A_VK_SMOOTHS };
 
 #define NV2A_VK_SMOOTH_SLOTS 2          /* pictures in flight, at most */
+#define NV2A_VK_SMOOTH_FORMAT VK_FORMAT_R8G8B8A8_UNORM  /* of the smoothed one, which can be sampled */
 
 /* `family`: of the queue the commands go to. */
 void nv2a_vk_smooth_start(VkPhysicalDevice phys, VkDevice dev, uint32_t family);

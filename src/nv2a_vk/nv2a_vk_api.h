@@ -14,7 +14,8 @@
 
 #define NV2A_VK_INSTANCE(F) \
     F(vkDestroyInstance) F(vkEnumeratePhysicalDevices) \
-    F(vkGetPhysicalDeviceProperties) F(vkGetPhysicalDeviceFeatures2) \
+    F(vkGetPhysicalDeviceProperties) F(vkGetPhysicalDeviceProperties2) \
+    F(vkGetPhysicalDeviceFeatures2) \
     F(vkGetPhysicalDeviceQueueFamilyProperties) \
     F(vkGetPhysicalDeviceMemoryProperties) F(vkGetPhysicalDeviceFormatProperties) \
     F(vkEnumerateDeviceExtensionProperties) \
@@ -40,7 +41,7 @@
     F(vkCreateQueryPool) F(vkGetQueryPoolResults) F(vkCmdResetQueryPool) \
     F(vkCmdWriteTimestamp2) F(vkCmdBeginQuery) F(vkCmdEndQuery) \
     F(vkCreateSemaphore) F(vkWaitSemaphores) \
-    F(vkCreateFence) F(vkWaitForFences) F(vkResetFences) F(vkQueueSubmit) \
+    F(vkCreateFence) F(vkGetFenceStatus) F(vkWaitForFences) F(vkResetFences) F(vkQueueSubmit) \
     F(vkCmdPipelineBarrier2) F(vkCmdCopyBuffer) F(vkCmdCopyBufferToImage) F(vkCmdCopyImageToBuffer) \
     F(vkCmdCopyImage) F(vkCmdBlitImage) F(vkCmdResolveImage) F(vkCmdClearDepthStencilImage) \
     F(vkCmdBeginRendering) F(vkCmdEndRendering) F(vkCmdClearAttachments) \
@@ -53,7 +54,10 @@
     F(vkCmdSetDepthBiasEnable) F(vkCmdSetDepthBias) \
     F(vkCmdSetStencilTestEnable) F(vkCmdSetStencilOp) \
     F(vkCmdSetStencilCompareMask) F(vkCmdSetStencilWriteMask) \
-    F(vkCmdSetStencilReference) F(vkCmdSetPrimitiveTopology) \
+    F(vkCmdSetStencilReference) F(vkCmdSetPrimitiveTopology)
+
+/* VK_EXT_extended_dynamic_state3's; NULL on a card without it. */
+#define NV2A_VK_DEVICE_BLEND(F) \
     F(vkCmdSetColorBlendEnableEXT) F(vkCmdSetColorBlendEquationEXT) \
     F(vkCmdSetColorWriteMaskEXT)
 
@@ -62,8 +66,9 @@ extern PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr;
 NV2A_VK_GLOBAL(NV2A_VK_DECLARE)
 NV2A_VK_INSTANCE(NV2A_VK_DECLARE)
 NV2A_VK_DEVICE(NV2A_VK_DECLARE)
+NV2A_VK_DEVICE_BLEND(NV2A_VK_DECLARE)
 
-/* 1 if every entry point was found. */
+/* 1 if every entry point was found, but NV2A_VK_DEVICE_BLEND's. */
 int nv2a_vk_api_load(void);
 int nv2a_vk_api_load_instance(VkInstance instance);
 int nv2a_vk_api_load_device(VkDevice device);

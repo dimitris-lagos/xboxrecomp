@@ -47,6 +47,8 @@ void nv2a_vk_present_drop(int picture);
  * (1 before that), and for one of this size. */
 int nv2a_vk_present_scale(void);
 int nv2a_vk_present_fill(uint32_t w, uint32_t h);
+/* The size a picture of w x h, all of the title's, has in the window. 0: there is none. */
+int nv2a_vk_present_shown(uint32_t w, uint32_t h, uint32_t *out_w, uint32_t *out_h);
 
 /* Closes the window, as its own button does: that ends the run. Any thread. */
 void nv2a_vk_present_close(void);
@@ -87,6 +89,11 @@ Nv2aVkAspect nv2a_vk_present_aspect(Nv2aVkAspect asked, int wide);
 void nv2a_vk_present_fit(uint32_t win_w, uint32_t win_h, Nv2aVkAspect aspect, uint32_t pic_w,
                          uint32_t h, uint32_t rows, unsigned crop, VkOffset3D to[2],
                          VkOffset3D from[2]);
+
+/* Of a window's size, the least in its shape that does not shrink a picture, and half the
+ * window at least: what the images shown are where the system enlarges them (Android). */
+void nv2a_vk_present_size(uint32_t *win_w, uint32_t *win_h, Nv2aVkAspect aspect, uint32_t pic_w,
+                          uint32_t h, uint32_t rows, unsigned crop);
 
 /* The overscan crop, per mille at each edge (RECOMP_NV2A_VK_OVERSCAN, in percent). */
 void     nv2a_vk_present_overscan(unsigned per_mille);

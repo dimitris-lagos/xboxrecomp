@@ -28,7 +28,12 @@ typedef struct {
     int      border;                    /* of them in the image, on each side of
                                          * level 0, the only one: width and height
                                          * count them */
+    uint32_t block_bytes;               /* of a DXT block in guest memory; else 0 */
 } Nv2aVkTexInfo;
+
+/* 0: the card has no BC formats, so DXT textures are NV2A_VK_BGRA8 from here on. Before
+ * the first texture. */
+void nv2a_vk_tex_card_has_bc(int has);
 
 /* What the stage samples. `format_word` and `filter` are SET_TEXTURE_FORMAT
  * and SET_TEXTURE_FILTER as sent. 0: not a texture this can decode. */

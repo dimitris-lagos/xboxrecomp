@@ -80,14 +80,47 @@ if(WIN32)
         # src/kernel's (nv2a_vk/host/nv2a_vk_host.c).
         add_library(xbox_nv2a_vk OBJECT
             ${_vk}/nv2a_vk.c ${_vk}/nv2a_vk_api.c ${_vk}/nv2a_vk_tex.c
-            ${_vk}/nv2a_vk_vtx.c ${_vk}/nv2a_vk_unroll.c ${_vk}/nv2a_vk_present.c ${_vk}/nv2a_vk_settings.c
-            ${_vk}/nv2a_vk_pipeline_cache.c ${_vk}/nv2a_vk_pipelines.c
-            ${_vk}/nv2a_vk_progress.c ${_vk}/nv2a_vk_smooth.c ${_vk}/nv2a_vk_mods.c
-            ${_vk}/host/nv2a_vk_host.c)
+            ${_vk}/nv2a_vk_vtx.c ${_vk}/nv2a_vk_edges.c ${_vk}/nv2a_vk_shrink.c
+            ${_vk}/nv2a_vk_vsh.c ${_vk}/nv2a_vk_projection.c ${_vk}/nv2a_vk_present.c
+            ${_vk}/nv2a_vk_record.c ${_vk}/nv2a_vk_settings.c ${_vk}/nv2a_vk_pipeline_cache.c
+            ${_vk}/nv2a_vk_pipelines.c ${_vk}/nv2a_vk_quirks.c ${_vk}/nv2a_vk_progress.c
+            ${_vk}/nv2a_vk_smooth.c ${_vk}/nv2a_vk_window_draw.c ${_vk}/nv2a_vk_mods.c
+            ${_vk}/nv2a_vk_upscaled.c ${_vk}/nv2a_vk_scene.c ${_vk}/nv2a_vk_motion.c
+            ${_vk}/nv2a_vk_upscale.c ${_vk}/nv2a_vk_dlss.c
+            ${_vk}/host/nv2a_vk_host.c ${_vk}/host/guest_writes.c)
         target_include_directories(xbox_nv2a_vk PRIVATE
             ${_vk}/host/inc ${_vk}/host ${_vk} ${CMAKE_CURRENT_SOURCE_DIR}/..
             ${CMAKE_CURRENT_SOURCE_DIR}/../kernel ${XBOXRECOMP_VULKAN_INCLUDE})
-        target_compile_definitions(xbox_nv2a_vk PRIVATE _CRT_SECURE_NO_WARNINGS)
+        target_compile_definitions(xbox_nv2a_vk PRIVATE _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN)
+        # FSR 3.1 (nv2a_vk_fsr.h): needs only the headers of AMD's FidelityFX SDK 2.4.0, the
+        # folder Kits/FidelityFX. Its DLLs are looked for beside the exe as it runs.
+        set(XBOXRECOMP_FSR_SDK "" CACHE PATH "FidelityFX SDK, Kits/FidelityFX: FSR in the Vulkan back end")
+        if(XBOXRECOMP_FSR_SDK)
+            if(NOT EXISTS ${XBOXRECOMP_FSR_SDK}/upscalers/include/ffx_upscale.h)
+                message(FATAL_ERROR "XBOXRECOMP_FSR_SDK has no upscalers/include/ffx_upscale.h")
+            endif()
+            target_sources(xbox_nv2a_vk PRIVATE ${_vk}/nv2a_vk_fsr.cpp)
+            target_include_directories(xbox_nv2a_vk PRIVATE ${XBOXRECOMP_FSR_SDK}/api/include
+                ${XBOXRECOMP_FSR_SDK}/upscalers/include)
+            target_compile_definitions(xbox_nv2a_vk PRIVATE NV2A_VK_FSR NOMINMAX)
+            target_compile_definitions(xbox_video PRIVATE NV2A_VK_FSR)      # the launcher lists it
+        endif()
+        # DLSS (nv2a_vk_dlss.h): NVIDIA's DLSS SDK 310.9.16 with its static library, which links into
+        # the exe. nvngx_dlss.dll is looked for beside the exe as it runs.
+        set(XBOXRECOMP_DLSS_SDK "" CACHE PATH "DLSS SDK: DLSS in the Vulkan back end")
+        if(XBOXRECOMP_DLSS_SDK)
+            set(_ngx ${XBOXRECOMP_DLSS_SDK}/lib/Windows_x86_64/x64/nvsdk_ngx_s.lib)
+            if(NOT EXISTS ${_ngx})
+                message(FATAL_ERROR "XBOXRECOMP_DLSS_SDK has no ${_ngx}")
+            endif()
+            if(NOT XBOXRECOMP_FSR_SDK)          # the jitter
+                target_sources(xbox_nv2a_vk PRIVATE ${_vk}/nv2a_vk_fsr.cpp)
+            endif()
+            target_include_directories(xbox_nv2a_vk PRIVATE ${XBOXRECOMP_DLSS_SDK}/include)
+            target_compile_definitions(xbox_nv2a_vk PRIVATE NV2A_VK_DLSS)
+            target_compile_definitions(xbox_video PRIVATE NV2A_VK_DLSS)
+            target_link_libraries(xbox_video PUBLIC ${_ngx})
+        endif()
         target_sources(xbox_video PRIVATE $<TARGET_OBJECTS:xbox_nv2a_vk>)
         target_compile_definitions(xbox_video PRIVATE XBOXRECOMP_NV2A_VK=1)
     endif()

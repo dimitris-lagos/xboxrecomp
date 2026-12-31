@@ -56,10 +56,11 @@ target_link_libraries(nv2a-cpu-read-gl PRIVATE opengl32 user32 gdi32)
 find_path(XBOXRECOMP_VULKAN_INCLUDE vulkan/vulkan_core.h PATHS "$ENV{VULKAN_SDK}/Include")
 if(XBOXRECOMP_VULKAN_INCLUDE)
     file(GLOB VK ${S}/nv2a_vk/*.c)
-    add_library(vk OBJECT ${VK} ${S}/nv2a_vk/host/nv2a_vk_host.c)
+    add_library(vk OBJECT ${VK} ${S}/nv2a_vk/host/nv2a_vk_host.c
+        ${S}/nv2a_vk/host/guest_writes.c)
     target_include_directories(vk PRIVATE ${S}/nv2a_vk/host/inc ${S}/nv2a_vk/host
         ${S}/nv2a_vk ${S} ${S}/kernel ${XBOXRECOMP_VULKAN_INCLUDE})
-    target_compile_definitions(vk PRIVATE _CRT_SECURE_NO_WARNINGS)
+    target_compile_definitions(vk PRIVATE _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN)
     cpu_read_test(vk READ_VK 1 $<TARGET_OBJECTS:vk>)
     target_link_libraries(nv2a-cpu-read-vk PRIVATE user32 gdi32)
 endif()

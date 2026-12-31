@@ -15,23 +15,9 @@ const float INF = uintBitsToFloat(0x7F800000u);
 
 #include "fetch.glsl"
 
-// EXACT_DEPTH: the registers in double, so that surfaces a few depth steps
-// apart keep their order; batch.frag gets the depth unrounded (vertex.glsl).
-#ifdef EXACT_DEPTH
-#define REG4 dvec4
-#define REG(v) dvec4(v)
-#define VEC(v) vec4(v)
-#define FLT(v) float(v)
-#else
-#define REG4 vec4
-#define REG(v) v
-#define VEC(v) v
-#define FLT(v) v
-#endif
-
-REG4 operand(REG4 v, uint swizzle, bool negate)
+vec4 operand(vec4 v, uint swizzle, bool negate)
 {
-    REG4 s = REG4(v[swizzle >> 6 & 3u], v[swizzle >> 4 & 3u], v[swizzle >> 2 & 3u],
+    vec4 s = vec4(v[swizzle >> 6 & 3u], v[swizzle >> 4 & 3u], v[swizzle >> 2 & 3u],
                   v[swizzle & 3u]);
 
     return negate ? -s : s;
@@ -41,51 +27,6 @@ bvec4 mask_of(uint m)
 {
     return bvec4((m & 8u) != 0u, (m & 4u) != 0u, (m & 2u) != 0u, (m & 1u) != 0u);
 }
-
-#ifdef EXACT_DEPTH
-vec4 ilu(uint op, vec4 c);
-
-// As mac() below, nothing rounded to float in between.
-dvec4 mac(uint op, dvec4 a, dvec4 b, dvec4 c)
-{
-    precise dvec4 p = a * b;
-    precise double s;
-
-    p = mix(p, dvec4(0.0), equal(a, dvec4(0.0)));
-    p = mix(p, dvec4(0.0), equal(b, dvec4(0.0)));
-    switch (op) {
-    case 2u: return p;                                          // MUL
-    case 3u: p = a + c; return p;                               // ADD
-    case 4u: p = p + c; return p;                               // MAD
-    case 5u: s = p.x + p.y + p.z; return dvec4(s);              // DP3
-    case 6u: s = p.x + p.y + p.z + b.w; return dvec4(s);        // DPH
-    case 7u: s = p.x + p.y + p.z + p.w; return dvec4(s);        // DP4
-    case 8u: return dvec4(1.0, p.y, a.z, b.w);                  // DST
-    case 9u: return mix(b, a, lessThan(a, b));                  // MIN
-    case 10u: return mix(b, a, greaterThanEqual(a, b));         // MAX
-    case 11u: return dvec4(lessThan(a, b));                     // SLT
-    case 12u: return dvec4(greaterThanEqual(a, b));             // SGE
-    default: return a;                                          // MOV
-    }
-}
-
-// RCP and RCC in double too, RCC within rcc()'s limits; the rest as ilu().
-dvec4 ilu_reg(uint op, dvec4 c)
-{
-    double x = c.x, r;
-
-    if (op != 2u && op != 3u)
-        return dvec4(ilu(op, vec4(c)));
-    if (x == 0.0)
-        return dvec4(op == 3u ? rcc(float(x)) : rcp(float(x)));
-    r = 1.0 / x;
-    if (op == 3u)
-        r = sign(r) * clamp(abs(r), double(uintBitsToFloat(0x1F800000u)),
-                            double(uintBitsToFloat(0x5F800000u)));
-    return dvec4(r);
-}
-#else
-#define ilu_reg ilu
 
 vec4 mac(uint op, vec4 a, vec4 b, vec4 c)
 {
@@ -107,7 +48,6 @@ vec4 mac(uint op, vec4 a, vec4 b, vec4 c)
     default: return a;                                          // MOV
     }
 }
-#endif
 
 vec4 ilu(uint op, vec4 c)
 {
@@ -149,14 +89,14 @@ vec4 colour(vec4 c)
 
 void main()
 {
-    REG4 r[13], o[13];
+    vec4 r[13], o[13];
     vec4 pos, tex[4];
     uint at = words[push.vertex], end = at + 4u * words[push.vertex + 1u];
     int a0 = 0;
 
     for (int i = 0; i < 13; i++) {
-        r[i] = i == 12 ? REG4(0.0, 0.0, 0.0, 1.0) : REG4(0.0);
-        o[i] = i == 3 || i == 4 || i >= 7 ? REG4(0.0, 0.0, 0.0, 1.0) : REG4(0.0);
+        r[i] = i == 12 ? vec4(0.0, 0.0, 0.0, 1.0) : vec4(0.0);
+        o[i] = i == 3 || i == 4 || i >= 7 ? vec4(0.0, 0.0, 0.0, 1.0) : vec4(0.0);
     }
     for (; at < end; at += 4u) {
         uint w1 = words[at + 1u], w2 = words[at + 2u], w3 = words[at + 3u];
@@ -164,14 +104,14 @@ void main()
         uint ma = w2 >> 26 & 3u, mb = w2 >> 11 & 3u, mc = w3 >> 28 & 3u;
         uint ra = w2 >> 28, rb = w2 >> 13 & 15u, rc = (w2 & 3u) << 2 | w3 >> 30;
         uint dst = w3 >> 20 & 15u, outs = w3 >> 12 & 15u;
-        REG4 vtx = REG4(0.0), con = REG4(0.0), a, b, c, m = REG4(0.0), s = REG4(0.0);
+        vec4 vtx = vec4(0.0), con = vec4(0.0), a, b, c, m = vec4(0.0), s = vec4(0.0);
 
         // A source is a temporary (1), the attribute (2) or the constant
         // (3, and 0).
         if (ma == 2u || mb == 2u || mc == 2u)
-            vtx = REG(fetch(w1 >> 9 & 15u));
+            vtx = fetch(w1 >> 9 & 15u);
         if (ma == 3u || mb == 3u || mc == 3u || ma == 0u || mb == 0u || mc == 0u)
-            con = REG(constant(int(w1 >> 13 & 255u) + ((w3 & 2u) != 0u ? a0 : 0)));
+            con = constant(int(w1 >> 13 & 255u) + ((w3 & 2u) != 0u ? a0 : 0));
         a = ma == 1u ? r[ra <= 12u ? ra : 0u] : ma == 2u ? vtx : con;
         b = mb == 1u ? r[rb <= 12u ? rb : 0u] : mb == 2u ? vtx : con;
         c = mc == 1u ? r[rc <= 12u ? rc : 0u] : mc == 2u ? vtx : con;
@@ -184,7 +124,7 @@ void main()
         if (mop != 0u)
             m = mac(mop, a, b, c);
         if (iop != 0u)
-            s = ilu_reg(iop, c);
+            s = ilu(iop, c);
         if (mop != 0u && mop != 13u && dst <= 12u)
             r[dst] = mix(r[dst], m, mask_of(w3 >> 24));
         if (iop != 0u) {
@@ -194,7 +134,7 @@ void main()
         }
         if (outs != 0u && (w3 & 0x800u) != 0u) {
             uint to = w3 >> 3 & 255u;
-            REG4 v = (w3 & 4u) != 0u ? s : m;
+            vec4 v = (w3 & 4u) != 0u ? s : m;
             if (to == 0u)
                 r[12] = mix(r[12], v, mask_of(outs));
             else if (to < 13u)
@@ -202,17 +142,13 @@ void main()
         }
     }
 
-    // What transform_vertex() in nv2a_pb_exec.c does with w = 0 and +inf.
-    pos = VEC(r[12]);
-#ifdef EXACT_DEPTH
-    g_exact_z = r[12].z;
-    g_has_exact_z = true;
-#endif
+    // What nv2a_transform_vertex() in nv2a_transform.c does with w = 0 and +inf.
+    pos = r[12];
     if (floatBitsToUint(pos.w) == 0u || floatBitsToUint(pos.w) == 0x7F800000u)
         pos.w = 1.0;
     pos = placed(pos, push.vertex + 4u);
     for (int i = 0; i < 4; i++)
-        tex[i] = VEC(o[9 + i]);
-    emit(pos, colour(VEC(o[3])), colour(VEC(o[4])), colour(VEC(o[7])), colour(VEC(o[8])),
-         FLT(o[6].x) * uintBitsToFloat(words[push.vertex + 5u]), FLT(o[5].x), tex);
+        tex[i] = o[9 + i];
+    emit(pos, colour(o[3]), colour(o[4]), colour(o[7]), colour(o[8]),
+         o[6].x * uintBitsToFloat(words[push.vertex + 5u]), o[5].x, tex);
 }

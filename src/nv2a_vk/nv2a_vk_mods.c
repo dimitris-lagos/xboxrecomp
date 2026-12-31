@@ -2,7 +2,11 @@
 #include "nv2a_vk_mods.h"
 
 #include <stdio.h>
+#if defined(_WIN32)
 #include <windows.h>
+#else
+#include "platform/win32_compat.h"
+#endif
 
 #define MODS_MAX 32
 

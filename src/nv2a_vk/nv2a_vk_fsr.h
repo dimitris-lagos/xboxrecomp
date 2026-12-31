@@ -1,0 +1,55 @@
+/*
+ * FSR 3.1 on the renderer's own Vulkan device, through AMD's signed DLLs (FidelityFX SDK
+ * 2.4.0), which are loaded when first asked for: a build needs only their headers
+ * (NV2A_VK_FSR), and without the DLLs, or on a card they refuse, open() says no.
+ * One thread at a time.
+ */
+#ifndef NV2A_VK_FSR_H
+#define NV2A_VK_FSR_H
+
+#include <stdint.h>
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct {
+    VkPhysicalDevice phys;
+    VkDevice dev;
+    PFN_vkGetDeviceProcAddr proc;
+    uint32_t render_w, render_h, out_w, out_h;
+} Nv2aVkFsrOf;
+
+typedef struct { VkImage image; VkFormat format; } Nv2aVkFsrImage;
+
+typedef struct {
+    VkCommandBuffer cmd;
+    /* Of the render size but the last, each of one mip and one sample; in
+     * SHADER_READ_ONLY_OPTIMAL, and `out`, made for storage, in GENERAL. `motion`: from a
+     * pixel now to where it was a frame ago, in parts of the picture. `depth`: 1 / w.
+     * `reactive`: 0 to 0.9, how little of the frames before may be used; may be none. */
+    Nv2aVkFsrImage color, depth, motion, reactive, out;
+    float jitter_x, jitter_y;   /* nv2a_vk_fsr_jitter()'s, in pixels of the render size */
+    float ms;                   /* since the frame before */
+    float fov;                  /* vertical, in radians */
+    float sharpness;            /* 0: none, to 1 */
+    int   reset;                /* what was before is no guide */
+} Nv2aVkFsrFrame;
+
+/* 1: ready for that size (what was open for another goes: nothing may still run with it). */
+int  nv2a_vk_fsr_open(const Nv2aVkFsrOf *of);
+void nv2a_vk_fsr_close(void);
+/* Where in its pixel frame number `n` samples: the scene is to be moved by that much. */
+void nv2a_vk_fsr_jitter(uint32_t n, uint32_t render_w, uint32_t out_w, float *x, float *y);
+int  nv2a_vk_fsr_record(const Nv2aVkFsrFrame *f);
+/* The version in use, or why there is none. */
+const char *nv2a_vk_fsr_says(void);
+/* For the test: which of these versions is taken, or -1. */
+int  nv2a_vk_fsr_pick(const char *const *names, uint32_t n);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

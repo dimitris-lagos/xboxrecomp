@@ -24,6 +24,9 @@ int xr_env_path(const char *name, char *out, size_t n);
 FILE *xr_fopen(const char *path, const char *mode);
 int xr_replace(const char *from, const char *to);   /* over to, whole or not at all */
 int xr_remove(const char *path);
+int xr_folder_make(const char *path);               /* its parent is there; 1 if it was too */
+/* Each file straight in it, in no order. path ends in a separator. */
+void xr_folder_list(const char *path, void (*file)(const char *name, void *arg), void *arg);
 
 /* "" with RECOMP_SETTINGS=0. In UTF-8. */
 const char *xr_settings_path(void);

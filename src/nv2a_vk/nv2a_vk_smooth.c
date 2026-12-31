@@ -5,6 +5,7 @@
 
 #include "nv2a_vk_smooth.h"
 #include "nv2a_vk_present_spirv.h"
+#include "platform/host_log.h"
 #include "smaa/AreaTex.h"
 #include "smaa/SearchTex.h"
 
@@ -60,7 +61,7 @@ void nv2a_vk_smooth_start(VkPhysicalDevice phys, VkDevice dev, uint32_t family)
 static int cannot(const char *why)
 {
     s.made = -1;
-    fprintf(stderr, "[NV2A-VK] edges are not smoothed: %s\n", why);
+    xbox_HostLog("[NV2A-VK] edges are not smoothed: %s\n", why);
     return 0;
 }
 
@@ -272,9 +273,9 @@ static int targets(int how, uint32_t w, uint32_t h, void (*idle)(void))
     }
     for (i = 0; i < n; i++)
         if (!s.out[i].image
-            && !image_make(&s.out[i], VK_FORMAT_R8G8B8A8_UNORM, w, h, VK_IMAGE_USAGE_STORAGE_BIT
-                           | (i == LAST ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT
-                                        : VK_IMAGE_USAGE_SAMPLED_BIT)))
+            && !image_make(&s.out[i], NV2A_VK_SMOOTH_FORMAT, w, h, VK_IMAGE_USAGE_STORAGE_BIT
+                           | VK_IMAGE_USAGE_SAMPLED_BIT
+                           | (i == LAST ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0)))
             return 0;
     return 1;
 }

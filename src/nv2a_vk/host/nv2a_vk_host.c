@@ -199,6 +199,79 @@ static int attrs_of(const Nv2aGpuDraw *d, Nv2aRawBatch *b, Nv2aBatchAttr *out)
     return 1;
 }
 
+/* The batch being drawn, for nv2a_batch_transform(). */
+static const Nv2aGpuDraw *s_draw;
+static uint32_t s_draw_aa[2];
+
+static void attr_read(const Nv2aGpuAttr *a, uint32_t element, float out[4])
+{
+    if (a->data)
+        nv2a_gpu_attr_decode(a->type, a->size, a->data + (size_t)element * a->stride, out);
+    else
+        memcpy(out, a->current, sizeof a->current);
+}
+
+/* Texture coordinates as the vertex has them: no texgen, no texture matrix. */
+static int coords_plain(const uint32_t *regs)
+{
+    uint32_t st, i;
+
+    for (st = 0; st < NV2A_GPU_STAGES; st++) {
+        if (regs[(0x0420 + 4 * st) / 4])            /* SET_TEXTURE_MATRIX_ENABLE */
+            return 0;
+        for (i = 0; i < 4; i++)
+            if (regs[(0x03C0 + 16 * st + 4 * i) / 4])       /* SET_TEXGEN_S.. */
+                return 0;
+    }
+    return 1;
+}
+
+int nv2a_batch_transform(uint32_t first, uint32_t count, Nv2aVshOutput *out)
+{
+    const Nv2aGpuDraw *d = s_draw;
+    const Nv2aGpuTransform *xf;
+    uint32_t i, k, a;
+
+    if (!d || !d->indices || first + count > d->index_count)
+        return 0;
+    xf = &d->xf;
+    if (xf->mode != NV2A_GPU_XF_PROGRAM
+        && (xf->mode != NV2A_GPU_XF_FIXED || !coords_plain(d->regs)))
+        return 0;
+    for (i = 0; i < count; i++, out++) {
+        uint32_t e = d->indices[first + i] - d->first;
+        float in[NV2A_VSH_INPUTS][4];
+
+        for (a = 0; a < NV2A_VSH_INPUTS; a++)
+            attr_read(&d->attr[a], e, in[a]);
+        memset(out, 0, sizeof *out);
+        if (xf->mode == NV2A_GPU_XF_PROGRAM) {
+            if (!nv2a_vsh_run_state(xf->program, xf->program_start, xf->constants,
+                                    (const float (*)[4])in, out))
+                return 0;
+            if (out->pos[3] == 0.0f || out->pos[3] - out->pos[3] != 0.0f)
+                out->pos[3] = 1.0f;     /* already in pixels, as the executor takes it */
+        } else {
+            float clip[4];
+
+            for (k = 0; k < 4; k++)
+                clip[k] = xf->composite[4 * k] * in[0][0] + xf->composite[4 * k + 1] * in[0][1]
+                        + xf->composite[4 * k + 2] * in[0][2] + xf->composite[4 * k + 3] * in[0][3];
+            if (clip[3] == 0.0f)
+                return 0;
+            for (k = 0; k < 3; k++)
+                out->pos[k] = clip[k] / clip[3] + xf->viewport_offset[k];
+            out->pos[3] = clip[3];
+            memcpy(out->tex[0], in[xf->texcoord_attr], sizeof out->tex[0]);
+            for (k = 1; k < 4; k++)
+                memcpy(out->tex[k], in[9 + k], sizeof out->tex[k]);
+        }
+        out->pos[0] *= (float)s_draw_aa[0];
+        out->pos[1] *= (float)s_draw_aa[1];
+    }
+    return 1;
+}
+
 static void host_draw(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
 {
     static unsigned dropped;
@@ -240,7 +313,11 @@ static void host_draw(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     target_of(s, &target);
     b.target = &target;
     b.regs = d->regs;
+    s_draw = d;
+    s_draw_aa[0] = s->aa_sx ? s->aa_sx : 1;
+    s_draw_aa[1] = s->aa_sy ? s->aa_sy : 1;
     s_vk->draw(&b);
+    s_draw = NULL;
 }
 
 /* The renderer takes the clear rectangle as the title sent it, from the
@@ -332,7 +409,7 @@ static int s_own[MAPPED];               /* that variable was set at the start: i
 
 static const char *mapped(int which)
 {
-    static const char *const scales[] = { "1", "1", "2", "3", "4" };
+    static const char *const scales[NV2A_VK_SCALES + 1] = { "1", "1", "2", "3", "4", "5" };
     const char *e, *x;
     int n;
 
@@ -371,6 +448,9 @@ static void settings_map(void)
         if ((e = mapped(s_mapped[i].which)) != NULL)
             default_env(s_mapped[i].env, e);
     }
+    /* Every vertex program as a shader of its own, on any card: interpreted, a race
+     * of Forza Motorsport ran at half the rate. */
+    default_env("RECOMP_NV2A_VK_OWN_PROGRAMS", "1");
     e = getenv("RECOMP_WIDESCREEN");
     default_env("RECOMP_NV2A_VK_ASPECT", e && *e == '1' ? "16:9" : "4:3");
 }
@@ -547,8 +627,34 @@ void nv2a_batch_report(void *to, uint64_t time, uint32_t pixels)
     (void)to; (void)time; (void)pixels;
 }
 
+uint64_t nv2a_perf_gpu_ticks(const uint64_t *t, uint32_t n)
+{
+    static SRWLOCK lock = SRWLOCK_INIT;
+    static uint64_t end;                /* of what is counted */
+    uint64_t ticks = 0;
+    uint32_t i;
+
+    AcquireSRWLockExclusive(&lock);
+    for (i = 0; i < n; i++) {
+        uint64_t from = t[2 * i], to = t[2 * i + 1];
+
+        if (to < from)
+            continue;
+        if (to < end && end - to > (uint64_t)1 << 32)
+            end = 0;                    /* the clock started again */
+        if (from < end)
+            from = end < to ? end : to;
+        ticks += to - from;
+        if (to > end)
+            end = to;
+    }
+    ReleaseSRWLockExclusive(&lock);
+    return ticks;
+}
+
 /* No page guards: the renderer then copies back "always" where "touch" is asked. */
 volatile long g_guest_guard_waiting;
+void (*guest_guard_wake)(void);
 uint8_t *guest_guard_start(int (*serve)(const GuestTouch *t)) { (void)serve; return NULL; }
 void guest_guard_own(void) { }
 void guest_guard_set(uint32_t va, uint32_t bytes, GuestGuard g) { (void)va; (void)bytes; (void)g; }
@@ -607,6 +713,40 @@ int xr_remove(const char *path)
 {
     wchar_t p[MAX_PATH];
     return wide(path, p, MAX_PATH) && DeleteFileW(p);
+}
+
+int xr_folder_make(const char *path)
+{
+    wchar_t p[MAX_PATH];
+    DWORD is;
+
+    if (!wide(path, p, MAX_PATH))
+        return 0;
+    if (CreateDirectoryW(p, NULL))
+        return 1;
+    is = GetFileAttributesW(p);
+    return is != INVALID_FILE_ATTRIBUTES && (is & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+void xr_folder_list(const char *path, void (*file)(const char *name, void *arg), void *arg)
+{
+    WIN32_FIND_DATAW d;
+    wchar_t p[MAX_PATH];
+    char name[3 * MAX_PATH + 1];
+    HANDLE h;
+
+    if (!wide(path, p, MAX_PATH - 1))
+        return;
+    wcscat(p, L"*");
+    h = FindFirstFileW(p, &d);
+    if (h == INVALID_HANDLE_VALUE)
+        return;
+    do {
+        if (!(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            && WideCharToMultiByte(CP_UTF8, 0, d.cFileName, -1, name, sizeof name, NULL, NULL) > 0)
+            file(name, arg);
+    } while (FindNextFileW(h, &d));
+    FindClose(h);
 }
 
 const char *xr_settings_path(void) { return ""; }

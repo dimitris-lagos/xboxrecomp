@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.20)
+project(nv2a_vk_motion_test C)
+set(R ${CMAKE_CURRENT_SOURCE_DIR}/../..)
+add_executable(nv2a-vk-motion-test motion_test.c ${R}/src/nv2a_vk/nv2a_vk_motion.c)
+target_include_directories(nv2a-vk-motion-test PRIVATE ${R}/src/nv2a_vk)

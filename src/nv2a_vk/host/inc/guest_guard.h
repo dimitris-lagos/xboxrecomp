@@ -49,6 +49,8 @@ void guest_guard_set(uint32_t va, uint32_t bytes, GuestGuard g);
  * ask first: */
 extern volatile long g_guest_guard_waiting;
 void guest_guard_poll(void);
+/* Set by an owner that sleeps: called by a thread that now waits for it. */
+extern void (*guest_guard_wake)(void);
 
 /* What a touch's code is in: "function + 0x1c", or its offset in the program. */
 void guest_guard_name(uintptr_t code, char *out, size_t bytes);

@@ -14,10 +14,11 @@ if(NOT XBOXRECOMP_VULKAN_INCLUDE)
 endif()
 set(S ${CMAKE_CURRENT_SOURCE_DIR}/../../src)
 file(GLOB VK ${S}/nv2a_vk/*.c)
-add_library(vk OBJECT ${VK} ${S}/nv2a_vk/host/nv2a_vk_host.c)
+add_library(vk OBJECT ${VK} ${S}/nv2a_vk/host/nv2a_vk_host.c
+    ${S}/nv2a_vk/host/guest_writes.c)
 target_include_directories(vk PRIVATE ${S}/nv2a_vk/host/inc ${S}/nv2a_vk/host
     ${S}/nv2a_vk ${S} ${S}/kernel ${XBOXRECOMP_VULKAN_INCLUDE})
-target_compile_definitions(vk PRIVATE _CRT_SECURE_NO_WARNINGS)
+target_compile_definitions(vk PRIVATE _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN)
 add_executable(nv2a-gpu-vk-test nv2a_gpu_vk_test.c $<TARGET_OBJECTS:vk>
     ../nv2a_gpu_d3d11/test_menu.c ${S}/platform/recomp_settings.c
     ${S}/kernel/nv2a_pb_exec.c ${S}/kernel/nv2a_vsh_interp.c ${S}/kernel/nv2a_combiner.c
@@ -40,4 +41,12 @@ foreach(run "async 1 async" "sync 1 sync" "untracked 0 sync")
     add_test(NAME nv2a-gpu-vk-${name} COMMAND nv2a-gpu-vk-test)
     set_tests_properties(nv2a-gpu-vk-${name} PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT
         "RECOMP_NV2A_BACKEND=vk;RECOMP_RESOLUTION=640x480;RECOMP_GUEST_DIRTY=${dirty};RECOMP_NV2A_VK_SHADER_COMPILE=${how};RECOMP_NV2A_VK_PIPELINE_CACHE=${CMAKE_CURRENT_BINARY_DIR}/pipelines-${name}.cache")
+endforeach()
+# The renderer's parts that need no Vulkan device.
+foreach(part projection shrink quirks tex)
+    add_executable(nv2a-vk-${part}-test nv2a_vk_${part}_test.c ${S}/nv2a_vk/nv2a_vk_${part}.c)
+    target_include_directories(nv2a-vk-${part}-test PRIVATE ${S}/nv2a_vk/host/inc ${S}/nv2a_vk
+        ${S}/kernel ${S}/d3d ${XBOXRECOMP_VULKAN_INCLUDE})
+    target_compile_definitions(nv2a-vk-${part}-test PRIVATE _CRT_SECURE_NO_WARNINGS)
+    add_test(NAME nv2a-vk-${part} COMMAND nv2a-vk-${part}-test)
 endforeach()

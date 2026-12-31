@@ -6,8 +6,8 @@ struct Stage {
     uint smp;
     uint flags;         // 1: alpha kill, 2: the image has four border texels
                         // on each side, 4: depths, 8: four compared, 16: what
-                        // is there is 1 over each, 32: a flat picture one
-                        // texel to a pixel sampled as drawn at 1x (sharp())
+                        // is there is 1 over each, 32: read within limits
+                        // (nv2a_vk_edges.h)
     vec2 scale;         // coordinates to normalised ones
     vec2 lum;           // bump luminance: scale, offset; or what a depth is
                         // taken times, both of them
@@ -33,6 +33,9 @@ struct Draw {
                         // 1 << 24: the depth buffer holds 1 over each depth
                         // 1 << 25: the depth is w, 1 << 26: no w outside `range`
                         // 1 << 27: added here to the faded surface (faded())
+                        // 1 << 28: each sample shaded, but as the pixel
+                        // 1 << 29: push.projections is set
+                        // 1 << 30: `offset` and `slope` are added to each pixel's w
     uint alpha_func;    // 0: no test, else the GL compare function
     uint alpha_ref;
     uint fog_color;
@@ -42,11 +45,12 @@ struct Draw {
     vec3 eye;
     uint shadow_func;
     vec2 range;         // of w
-    float offset;       // what is added to depths
-    float offset_factor;    // times the depth's largest slope (exact depth)
+    float offset;       // push.offset
     uint fade_image;    // faded(): the surface before this, among the 2D ones
     uint fade_by;       // what it is taken times, R8G8B8; bit 24: six bits of green
-    uint unused0, unused1;
+    uint limits;        // where its rectangles' are, in vec4s: one a stage
+    float slope;        // a w-buffer's offset by its slope (1 << 30)
+    uint unused;
     Stage stage[4];
 };
 
@@ -57,6 +61,17 @@ layout(constant_id = 0) const bool TWO_SIDED = false;
 layout(push_constant) uniform Push {
     uint index;         // into draws
     uint vertex;        // program.vert: where its header is, in words
+#ifdef OWN_PROGRAM
+    uint constants;     // where the title's are, in fours of words
+#endif
+    // Read for each vertex, so not from a buffer: 2 ms more a frame on an Adreno 740.
+    layout(offset = 12) float offset;           // what is added to depths
+#ifdef MOTION
+    layout(offset = 16) uint before;            // as constants, a frame ago; ~0: none
+#else
+    layout(offset = 16) vec4 projections[2];    // nv2a_vk_projection.h: two in each
+    layout(offset = 48) float lost;
+#endif
 } push;
 
 // Fog distances past any real one: an infinite distance (W fog on a vertex
@@ -66,7 +81,7 @@ const float FOG_FAR = 1.0e29, FOG_NONE = 1.0e30, FOG_NAN = -1.0e30;
 
 // The fixed-function fog factor from the interpolated distance, per pixel as
 // the console works out EXP and EXP2; the ABS modes take the distance's
-// absolute value. The rest as fog_factor() in nv2a_pb_exec.c.
+// absolute value. The rest as fog_factor() in nv2a_soft.c.
 float fog_factor(float d)
 {
     uint mode = draws[push.index].fog_mode;

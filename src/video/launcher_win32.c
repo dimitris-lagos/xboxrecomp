@@ -98,7 +98,7 @@ static PathSetting s_paths[] = {
                         " language='*'\"")
 #endif
 
-enum { S_PRESET, S_API, S_RES, S_ASPECT, S_DISPLAY, S_AA, S_SMOOTH, S_ANISO, S_ATEST, S_TEXCACHE, S_FPS, S_VSYNC, S_PRECACHE, S_AUDIO,
+enum { S_PRESET, S_API, S_RES, S_ASPECT, S_DISPLAY, S_AA, S_SMOOTH, S_UPSCALE, S_ANISO, S_ATEST, S_TEXCACHE, S_FPS, S_VSYNC, S_PRECACHE, S_AUDIO,
        S_AUDIO_MIX, S_AUDIO_OUTPUT,
        S_LOG_ALL, S_RUN_LOG, S_LOG_GFX, S_LOG_AUDIO, S_LOG_SYS, S_LOG_GAME, S_OVERLAY, S_SPIKES,
        S_INCIDENT, S_SAMPLE, S_AUDIO_HOST, S_DEBUG_WIN, S_PIPELINE, S_PACKET_RUN,
@@ -110,6 +110,23 @@ static const struct { int first; const char *title; } s_sections[] = {
     { S_AUDIO, "Audio" }, { S_LOG_ALL, "Logging and profiling" }, { S_PIPELINE, "Experiments" },
 };
 #define SECTION_COUNT ((int)(sizeof s_sections / sizeof s_sections[0]))
+
+/* What makes the scene larger is an option of the build (src/video/CMakeLists.txt);
+ * without one the row belongs to no back end and is not listed. */
+#ifdef NV2A_VK_FSR
+#define UPSCALE_FSR(x) , x
+#define UPSCALE_FSR_N 1
+#else
+#define UPSCALE_FSR(x)
+#define UPSCALE_FSR_N 0
+#endif
+#ifdef NV2A_VK_DLSS
+#define UPSCALE_DLSS(x) , x
+#define UPSCALE_DLSS_N 1
+#else
+#define UPSCALE_DLSS(x)
+#define UPSCALE_DLSS_N 0
+#endif
 
 /* A row that not every graphics back end acts on names those that do
  * (on_value of S_API): the others would leave it without effect. */
@@ -133,6 +150,13 @@ static Setting s_set[S_COUNT] = {
     { "Edge smoothing", "edge_smoothing",
       { "Off", "FXAA (fastest, slightly softer)", "SMAA (sharper)" },
       { "off", "fxaa", "smaa" }, 3, 0, NULL, .on = 1 + S_API, .on_value = "vk" },
+    /* RECOMP_NV2A_VK_UPSCALE (nv2a_vk_upscale.h): the 3D picture, drawn at the
+     * resolution above without anti-aliasing, made as large as the window.
+     * A card that cannot is said in the run log, and shows it as before. */
+    { "Upscaling", "upscaling",
+      { "Off" UPSCALE_FSR("AMD FSR 3.1") UPSCALE_DLSS("NVIDIA DLSS (GeForce RTX)") },
+      { "off" UPSCALE_FSR("fsr") UPSCALE_DLSS("dlss") }, 1 + UPSCALE_FSR_N + UPSCALE_DLSS_N, 0, NULL,
+      .on = 1 + S_API, .on_value = UPSCALE_FSR_N + UPSCALE_DLSS_N ? "vk" : "none" },
     { "Anisotropic filtering", "anisotropic", { "Off", "2x", "4x", "8x", "16x" },
       { "0", "2", "4", "8", "16" }, 5, 0, NULL, .on = 1 + S_API, .on_value = "d3d11|vk" },
     /* RECOMP_NV2A_D3D11_ATEST_LOD: the mip level of alpha-tested textures
@@ -245,7 +269,8 @@ static Setting s_set[S_COUNT] = {
 /* The settings used for the old-PC graphics and audio path. */
 static const char *const s_low_pc[S_COUNT] = {
     [S_API] = "d3d9", [S_RES] = "640x480", [S_ASPECT] = "4:3",
-    [S_DISPLAY] = "windowed", [S_AA] = "off", [S_SMOOTH] = "off", [S_ANISO] = "0",
+    [S_DISPLAY] = "windowed", [S_AA] = "off", [S_SMOOTH] = "off", [S_UPSCALE] = "off",
+    [S_ANISO] = "0",
     [S_ATEST] = "console", [S_TEXCACHE] = "2048",
     [S_FPS] = "unlocked", [S_VSYNC] = "off", [S_PRECACHE] = "off",
     [S_AUDIO] = "off", [S_AUDIO_MIX] = "auto", [S_AUDIO_OUTPUT] = "waveout",
@@ -271,6 +296,7 @@ static const char *const s_high[S_COUNT] = {
  * (default_value). */
 static const char *const s_default[S_COUNT] = {
     [S_PRESET] = "high", [S_DISPLAY] = "borderless", [S_AA] = "ssaa2", [S_SMOOTH] = "smaa",
+    [S_UPSCALE] = "off",
     [S_ANISO] = "16", [S_ATEST] = "screen", [S_TEXCACHE] = "8192", [S_FPS] = "unlocked",
     [S_VSYNC] = "on", [S_PRECACHE] = "on", [S_AUDIO] = "on", [S_AUDIO_MIX] = "auto",
     [S_AUDIO_OUTPUT] = "auto", [S_LOG_ALL] = "off", [S_RUN_LOG] = "off", [S_LOG_GFX] = "off",
@@ -805,6 +831,7 @@ static const char *env_value(int i)
     case S_API:    return getenv("RECOMP_NV2A_BACKEND");
     case S_RES:    return getenv("RECOMP_RESOLUTION");
     case S_SMOOTH: return getenv("RECOMP_PRESENT_SMOOTHING");
+    case S_UPSCALE: return getenv("RECOMP_NV2A_VK_UPSCALE");
     case S_ANISO:  return getenv("RECOMP_NV2A_D3D11_ANISO");
     case S_FPS:    return getenv("FZ_TIME_STEP") ? "unlocked" : NULL;
     case S_AA:
@@ -1099,6 +1126,7 @@ static void put_settings(void)
     put_flag("RECOMP_FULLSCREEN", put_sel(S_DISPLAY) == 1);
     put("RECOMP_NV2A_D3D11_SSAA", put_sel(S_AA) == 1 ? "2" : "1");
     put("RECOMP_PRESENT_SMOOTHING", run_value(S_SMOOTH));
+    put("RECOMP_NV2A_VK_UPSCALE", run_value(S_UPSCALE));
     put("RECOMP_NV2A_D3D11_ANISO", run_value(S_ANISO));
     put("RECOMP_NV2A_D3D11_ATEST_LOD", run_value(S_ATEST));
     put("RECOMP_NV2A_D3D11_TEX_CACHE", run_value(S_TEXCACHE));
@@ -1145,7 +1173,8 @@ static void apply(void)
         fprintf(stderr, "  [LAUNCHER] %s: %s (%s)\n", s_tset[i].label, run_value(S_COUNT + i), s_tset_env[i]);
     launcher_import_apply();               /* over the paths and the title's settings */
     if (!strcmp(run_value(S_API), "vk"))
-        fprintf(stderr, "  [LAUNCHER] edge smoothing %s\n", run_value(S_SMOOTH));
+        fprintf(stderr, "  [LAUNCHER] edge smoothing %s, upscaling %s\n", run_value(S_SMOOTH),
+                run_value(S_UPSCALE));
     fprintf(stderr, "  [LAUNCHER] %s %s %s, %s, AA %s, anisotropic %s, %s, vsync %s (%s)\n",
             run_value(S_API), run_value(S_RES), run_value(S_ASPECT), run_value(S_DISPLAY),
             run_value(S_AA), run_value(S_ANISO),

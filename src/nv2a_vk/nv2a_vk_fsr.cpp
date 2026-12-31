@@ -1,0 +1,255 @@
+/* nv2a_vk_fsr.h. C++ for the helpers of AMD's Vulkan header. */
+#include "nv2a_vk_fsr.h"
+#include <stdio.h>
+#include <string.h>
+
+static char s_says[160] = "not asked for";
+
+extern "C" const char *nv2a_vk_fsr_says(void) { return s_says; }
+
+/* The newest 3.1.x, whatever the order: 4 is another thing, for cards of its own. */
+extern "C" int nv2a_vk_fsr_pick(const char *const *names, uint32_t n)
+{
+    int best = -1, most = -1, patch;
+
+    for (uint32_t i = 0; i < n; i++)
+        if (names[i] && strncmp(names[i], "3.1.", 4) == 0
+            && sscanf(names[i] + 4, "%d", &patch) == 1 && patch > most) {
+            most = patch;
+            best = (int)i;
+        }
+    return best;
+}
+
+/* Halton's sequence, as AMD's own query gives it; here so that DLSS has it without AMD's DLLs. */
+static float halton(uint32_t i, uint32_t base)
+{
+    float f = 1.0f, r = 0.0f;
+
+    for (; i; i /= base) {
+        f /= (float)base;
+        r += f * (float)(i % base);
+    }
+    return r;
+}
+
+extern "C" void nv2a_vk_fsr_jitter(uint32_t n, uint32_t render_w, uint32_t out_w, float *x, float *y)
+{
+    float ratio = render_w ? (float)out_w / (float)render_w : 1.0f;
+    uint32_t phases = (uint32_t)(8.0f * ratio * ratio);
+
+    n = n % (phases ? phases : 1u) + 1u;
+    *x = halton(n, 2) - 0.5f;
+    *y = halton(n, 3) - 0.5f;
+}
+
+#if defined(NV2A_VK_FSR) && defined(_WIN32)
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <ffx_api.h>
+#include <vk/ffx_api_vk.h>
+#include <ffx_upscale.h>
+
+static struct {
+    HMODULE dll;
+    PfnFfxCreateContext create;
+    PfnFfxDestroyContext destroy;
+    PfnFfxQuery query;
+    PfnFfxDispatch dispatch;
+    ffxContext context;
+    Nv2aVkFsrOf of;
+} s;
+
+static void message(uint32_t type, const wchar_t *text)
+{
+    fprintf(stderr, "[NV2A-VK] FSR (%u): %ls\n", type, text);
+}
+
+/* The loader finds the upscaler's DLL beside itself: so by its whole path. */
+static int loaded(void)
+{
+    wchar_t path[1024];
+    DWORD n;
+
+    if (s.dll)
+        return 1;
+    n = GetEnvironmentVariableW(L"RECOMP_NV2A_VK_FSR_DIR", path, 900);
+    if (!n || n >= 900) {
+        n = GetModuleFileNameW(NULL, path, 900);
+        while (n && path[n - 1] != L'\\' && path[n - 1] != L'/')
+            n--;
+    } else if (path[n - 1] != L'\\' && path[n - 1] != L'/') {
+        path[n++] = L'\\';
+    }
+    wcscpy_s(path + n, 1024 - n, L"amd_fidelityfx_loader_vk.dll");
+    s.dll = LoadLibraryExW(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (!s.dll) {
+        snprintf(s_says, sizeof s_says, "amd_fidelityfx_loader_vk.dll is not there (%lu)",
+                 GetLastError());
+        return 0;
+    }
+    s.create = (PfnFfxCreateContext)GetProcAddress(s.dll, "ffxCreateContext");
+    s.destroy = (PfnFfxDestroyContext)GetProcAddress(s.dll, "ffxDestroyContext");
+    s.query = (PfnFfxQuery)GetProcAddress(s.dll, "ffxQuery");
+    s.dispatch = (PfnFfxDispatch)GetProcAddress(s.dll, "ffxDispatch");
+    if (s.create && s.destroy && s.query && s.dispatch)
+        return 1;
+    FreeLibrary(s.dll);
+    s.dll = NULL;
+    snprintf(s_says, sizeof s_says, "the DLL is not the one expected");
+    return 0;
+}
+
+/* The FSR 3.1 the DLL has for this card. (Names and ids belong together in one query only.) */
+static int version_31(VkDeviceContext *device, uint64_t *id)
+{
+    ffxQueryDescGetVersions q = {};
+    uint64_t ids[16], count = 0;
+    const char *names[16];
+
+    q.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
+    q.createDescType = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
+    q.device = device;
+    q.outputCount = &count;
+    if (s.query(NULL, &q.header) != FFX_API_RETURN_OK || !count) {
+        snprintf(s_says, sizeof s_says, "the DLL has no upscaler for this card");
+        return 0;
+    }
+    if (count > 16)
+        count = 16;
+    q.versionIds = ids;
+    q.versionNames = names;
+    if (s.query(NULL, &q.header) != FFX_API_RETURN_OK)
+        return 0;
+    int i = nv2a_vk_fsr_pick(names, (uint32_t)count);
+    if (i < 0) {
+        snprintf(s_says, sizeof s_says, "the DLL has no FSR 3.1 (%s)", names[0] ? names[0] : "?");
+        return 0;
+    }
+    *id = ids[i];
+    snprintf(s_says, sizeof s_says, "FSR %s", names[i]);
+    return 1;
+}
+
+extern "C" void nv2a_vk_fsr_close(void)
+{
+    if (s.context)
+        s.destroy(&s.context, NULL);
+    s.context = NULL;
+}
+
+extern "C" int nv2a_vk_fsr_open(const Nv2aVkFsrOf *of)
+{
+    ffxCreateContextDescUpscale up = {};
+    ffxCreateBackendVKDesc vk = {};
+    ffxOverrideVersion version = {};
+    ffxReturnCode_t r;
+
+    if (s.context && !memcmp(&s.of, of, sizeof *of))
+        return 1;
+    nv2a_vk_fsr_close();
+    if (!loaded())
+        return 0;
+    vk.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
+    vk.deviceContext.vkDevice = of->dev;
+    vk.deviceContext.vkPhysicalDevice = of->phys;
+    vk.deviceContext.vkDeviceProcAddr = of->proc;
+    if (!version_31(&vk.deviceContext, &version.versionId))
+        return 0;
+    version.header.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
+    up.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
+    up.header.pNext = &vk.header;
+    vk.header.pNext = &version.header;
+    /* A w-buffer holds 1 / w: near 1, far 0, no end. The title's colours are a screen's. */
+    up.flags = FFX_UPSCALE_ENABLE_DEPTH_INVERTED | FFX_UPSCALE_ENABLE_DEPTH_INFINITE
+             | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE | FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE;
+    if (GetEnvironmentVariableA("RECOMP_NV2A_VK_FSR_CHECK", NULL, 0)) {
+        up.flags |= FFX_UPSCALE_ENABLE_DEBUG_CHECKING;
+        up.fpMessage = message;
+    }
+    up.maxRenderSize.width = of->render_w;
+    up.maxRenderSize.height = of->render_h;
+    up.maxUpscaleSize.width = of->out_w;
+    up.maxUpscaleSize.height = of->out_h;
+    r = s.create(&s.context, &up.header, NULL);
+    if (r != FFX_API_RETURN_OK) {
+        s.context = NULL;
+        snprintf(s_says, sizeof s_says, "FSR could not start (%u)", (unsigned)r);
+        return 0;
+    }
+    s.of = *of;
+    return 1;
+}
+
+static FfxApiResource resource(const Nv2aVkFsrImage *i, uint32_t w, uint32_t h, int out)
+{
+    VkImageCreateInfo ci = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = i->format;
+    ci.extent.width = w;
+    ci.extent.height = h;
+    ci.extent.depth = 1;
+    ci.mipLevels = ci.arrayLayers = 1;
+    ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | (out ? VK_IMAGE_USAGE_STORAGE_BIT : 0u);
+    return ffxApiGetResourceVK((void *)i->image, ffxApiGetImageResourceDescriptionVK(i->image, ci, 0),
+                               out ? FFX_API_RESOURCE_STATE_UNORDERED_ACCESS
+                                   : FFX_API_RESOURCE_STATE_COMPUTE_READ);
+}
+
+extern "C" int nv2a_vk_fsr_record(const Nv2aVkFsrFrame *f)
+{
+    ffxDispatchDescUpscale d = {};
+    const uint32_t w = s.of.render_w, h = s.of.render_h;
+    ffxReturnCode_t r;
+
+    if (!s.context)
+        return 0;
+    d.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
+    d.commandList = f->cmd;
+    d.color = resource(&f->color, w, h, 0);
+    d.depth = resource(&f->depth, w, h, 0);
+    d.motionVectors = resource(&f->motion, w, h, 0);
+    if (f->reactive.image)
+        d.reactive = resource(&f->reactive, w, h, 0);
+    d.output = resource(&f->out, s.of.out_w, s.of.out_h, 1);
+    /* As much as the scene was moved right and down (the test measures both signs). */
+    d.jitterOffset.x = f->jitter_x;
+    d.jitterOffset.y = f->jitter_y;
+    d.motionVectorScale.x = (float)w;
+    d.motionVectorScale.y = (float)h;
+    d.renderSize.width = w;
+    d.renderSize.height = h;
+    d.upscaleSize.width = s.of.out_w;
+    d.upscaleSize.height = s.of.out_h;
+    d.enableSharpening = f->sharpness > 0.0f;
+    d.sharpness = f->sharpness;
+    d.frameTimeDelta = f->ms;
+    d.preExposure = 1.0f;
+    d.reset = f->reset != 0;
+    d.cameraNear = 3.402823466e+38f;        /* inverted: the two change places */
+    d.cameraFar = 1.0f;
+    d.cameraFovAngleVertical = f->fov;
+    d.viewSpaceToMetersFactor = 1.0f;
+    d.flags = FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB;
+    r = s.dispatch(&s.context, &d.header);
+    if (r != FFX_API_RETURN_OK)
+        snprintf(s_says, sizeof s_says, "a frame was refused (%u)", (unsigned)r);
+    return r == FFX_API_RETURN_OK;
+}
+
+#else
+
+extern "C" int nv2a_vk_fsr_open(const Nv2aVkFsrOf *of)
+{
+    (void)of;
+    snprintf(s_says, sizeof s_says, "built without FSR");
+    return 0;
+}
+extern "C" void nv2a_vk_fsr_close(void) {}
+extern "C" int nv2a_vk_fsr_record(const Nv2aVkFsrFrame *f) { (void)f; return 0; }
+
+#endif

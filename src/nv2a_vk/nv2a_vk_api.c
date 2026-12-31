@@ -4,6 +4,8 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#else
+#include <dlfcn.h>
 #endif
 
 #define DEFINE(name) PFN_##name name;
@@ -11,6 +13,7 @@ PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr;
 NV2A_VK_GLOBAL(DEFINE)
 NV2A_VK_INSTANCE(DEFINE)
 NV2A_VK_DEVICE(DEFINE)
+NV2A_VK_DEVICE_BLEND(DEFINE)
 
 static int missing(const char *name)
 {
@@ -27,7 +30,15 @@ int nv2a_vk_api_load(void)
         return 0;
     vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)(void *)
         GetProcAddress(lib, "vkGetInstanceProcAddr");
-#endif                                  /* other hosts: not done yet */
+#elif !defined(__APPLE__)               /* there: not done yet */
+    void *lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+
+    if (!lib)                           /* Android's name for it */
+        lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+    if (!lib)
+        return 0;
+    vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
+#endif
     if (!vkGetInstanceProcAddr)
         return 0;
 #define GLOBAL(name) \
@@ -52,5 +63,7 @@ int nv2a_vk_api_load_device(VkDevice device)
     if (!(name = (PFN_##name)vkGetDeviceProcAddr(device, #name))) \
         return missing(#name);
     NV2A_VK_DEVICE(DEVICE)
+#define OPTIONAL(name) name = (PFN_##name)vkGetDeviceProcAddr(device, #name);
+    NV2A_VK_DEVICE_BLEND(OPTIONAL)
     return 1;
 }

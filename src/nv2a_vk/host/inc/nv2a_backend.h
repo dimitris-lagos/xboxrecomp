@@ -5,8 +5,9 @@
  * to do and hands it to the registered back end: each batch as the title sent
  * it (where the vertices are, the indices, the state as programmed), each
  * clear, each 2D copy and each flip. There are two, built with the toolkit: the
- * software one (the executor's own CPU rasteriser, into guest memory) and the
- * Vulkan renderer (src/nv2a_vk). One is in use at a time.
+ * software one (a CPU rasteriser, into guest memory) and the Vulkan renderer
+ * (src/nv2a_vk). One is in use at a time, and until one is registered nothing
+ * is drawn.
  *
  * A back end asks the toolkit for what it needs through
  * nv2a_backend_services.h, and through nothing else.
@@ -213,13 +214,28 @@ typedef struct Nv2aBackend {
     /* The walk found nothing new on this pass. Called often, from the thread
      * that walks: return at once unless there is something to do. */
     void (*poll)(void);
+
+    /* 1: it draws from the executor's own state and not from what it is
+     * handed (the software back end). So each immediate vertex carries all 16
+     * attributes, and it notes itself which surface it drew into. */
+    int reads_executor;
 } Nv2aBackend;
 
 /* The back end in use from now on, in place of the one before. The table is
  * kept by address. Call while the title submits no work. */
 void nv2a_backend_register(const Nv2aBackend *backend);
 
-/* The software back end: in use until another is registered. */
+/* Draws nothing: in use until another is registered, and a start for a table
+ * that has only some of the functions. */
+const Nv2aBackend *nv2a_backend_none(void);
+
+/* The software back end, in a build that has nv2a_soft.c, and what a message
+ * about Vulkan missing says of it. */
+#if defined(XBOXRECOMP_NV2A_SOFT)
 const Nv2aBackend *nv2a_backend_software(void);
+#define NV2A_OR_THE_CPU " RECOMP_NV2A_VK=0 draws on the CPU."
+#else
+#define NV2A_OR_THE_CPU ""
+#endif
 
 #endif /* NV2A_BACKEND_H */

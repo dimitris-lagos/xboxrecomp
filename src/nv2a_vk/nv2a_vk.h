@@ -19,6 +19,11 @@ int nv2a_vk_init(void);
  * cannot, or cannot show the pictures. */
 void nv2a_vk_init_from_env(void);
 
+/* Before the title starts, after xbox_HostWindowOpen (../video/host_window.h):
+ * waits at most `ms` until its pictures can be shown. NULL: they can, or the run
+ * has no window or another renderer; else why not, and the caller ends the run. */
+const char *nv2a_vk_window_wait(unsigned ms);
+
 /* Nonzero: what the GPU drew is sampled by way of guest memory, to compare with.
  * Slow. For tests. */
 void nv2a_vk_textures_via_ram(int on);
@@ -27,6 +32,24 @@ void nv2a_vk_textures_via_ram(int on);
  * draws compare their textures with memory again, not only once a frame.
  * Any thread. */
 void nv2a_vk_textures_written(void);
+
+/* The title's 2D textures, for a tool that looks on (nv2a-replay's --textures). Not cubes,
+ * volumes, those with signed channels or a border, nor what the GPU drew. */
+typedef struct {
+    uint64_t id;                /* nv2a_vk_upscaled_id(): the same in every run */
+    uint32_t width, height, levels;
+    uint32_t block;             /* 0: 0xAARRGGBB dwords; else BC1, 2 or 3 */
+    const uint8_t *texels;      /* every level, the largest first, rows tightly packed */
+    uint32_t bytes;
+} Nv2aVkTitleTexture;
+typedef struct {
+    void (*upload)(const Nv2aVkTitleTexture *t);
+    /* A stage samples it: SET_TEXTURE_ADDRESS and _FILTER, and whether the draw tests
+     * depths. */
+    void (*sampled)(uint64_t id, uint32_t address, uint32_t filter, int depth_test);
+} Nv2aVkTextureHooks;
+/* On the executor's thread, before its first texture; NULL: none. */
+void nv2a_vk_texture_hooks(const Nv2aVkTextureHooks *hooks);
 
 /* When what the GPU drew reaches guest memory, for the title's CPU to see.
  * NEVER, the default: only where the toolkit itself needs it. For a title that
@@ -39,18 +62,22 @@ typedef enum {
 } Nv2aVkCopyback;
 void nv2a_vk_copyback(Nv2aVkCopyback mode);
 
-/* Frame capture on: ALWAYS, so what it saves of drawn surfaces is what was
- * drawn; off: the mode from before. Any thread. */
+/* Frame capture on: ALWAYS instead of TOUCH, whose closed pages it cannot read;
+ * off: TOUCH again. Any thread. */
 void nv2a_vk_capture_copyback(int on);
 
 /* How many pixels wide and high the GPU draws one of the title's, 1 to
  * NV2A_VK_SCALES, or NV2A_VK_SCALE_FIT: the fewest that fill the picture in the
  * window, once that has kept its size for a while (RECOMP_NV2A_VK_SCALE, a
- * number or `fit`). Any thread, any time: from the next flip on. */
-#define NV2A_VK_SCALES 4
+ * number or `fit`). Any thread, any time: from the next flip on. Fewer once the
+ * title draws into an image that would be larger than the card can have. */
+#define NV2A_VK_SCALES 5
 #define NV2A_VK_SCALE_FIT 0
 void nv2a_vk_scale(int scale);
 int nv2a_vk_scale_is(void);
+
+/* For tests: the widest and highest image the card can have, 0 for what it says. */
+void nv2a_vk_image_most(uint32_t most);
 
 /* The least anisotropy, 2 to 16, of textures with mip levels that the title
  * filters; 1 is the title's own (RECOMP_NV2A_VK_ANISO=title|2|4|8|16). Any
@@ -59,23 +86,22 @@ int nv2a_vk_scale_is(void);
 void nv2a_vk_anisotropy(int most);
 int nv2a_vk_anisotropy_is(void);
 
-/* Depth worked out in double in the vertex program and interpolated exactly in
- * the fragment shader, for surfaces a few depth steps apart that the GPU's float
- * steps would swap (RECOMP_NV2A_VK_EXACT_DEPTH=off|on). Triangles without a
- * polygon offset or a w-buffer only; slower, and it needs a card with doubles
- * and fragment shader barycentrics (_can). Off by default. Any thread, any
- * time: from the next batch on. */
-void nv2a_vk_exact_depth(int on);
-int nv2a_vk_exact_depth_is(void);
-int nv2a_vk_exact_depth_can(void);
-
 /* Drawn at 2x or more: a flat picture with its texels one to the title's pixel
- * (text, a HUD icon) sampled at the centre of the title's pixel, so it looks as
- * at 1x; a linear filter between texels would take in a font's next glyph
- * (RECOMP_NV2A_VK_SHARP_2D=on|off). On by default. Any thread, any time: from
- * the next batch on. */
-void nv2a_vk_sharp_2d(int on);
-int nv2a_vk_sharp_2d_is(void);
+ * (text, a HUD icon) read no nearer its edges than at 1x, past which a linear
+ * filter would take in what lies next to it, a font's next glyph
+ * (nv2a_vk_edges.h; RECOMP_NV2A_VK_FIX_EDGE_BLEEDING=on|off). On by default. Any
+ * thread, any time: from the next batch on. */
+void nv2a_vk_fix_edge_bleeding(int on);
+int nv2a_vk_fix_edge_bleeding_is(void);
+
+/* The title's textures twice as large, those there are files for, made ahead of playing
+ * by a program of its own (nv2a_vk_upscaled.h): each is sampled as it is until its file has
+ * been read. RECOMP_NV2A_VK_TEXTURE_UPSCALE=on|off. Off by default. Any thread, any time:
+ * from the next frame on. And whether there are files, as of the start or the last time it
+ * was switched on. */
+void nv2a_vk_texture_upscale(int on);
+int nv2a_vk_texture_upscale_is(void);
+int nv2a_vk_texture_upscale_can(void);
 
 /* Samples of a pixel where the title draws with a depth buffer as large as a
  * picture, 1, 2, 4 or 8, or what the card has below that; what it draws without
@@ -86,16 +112,17 @@ int nv2a_vk_sharp_2d_is(void);
 #define NV2A_VK_SAMPLES 8
 void nv2a_vk_samples(int n);
 int nv2a_vk_samples_is(void);
+int nv2a_vk_samples_can(int n);                 /* the card has as many */
 void nv2a_vk_shade_samples(int on);
 int nv2a_vk_shade_samples_is(void);
 
 /* An alpha test there, without blending, as cut-out leaves and fences have edges
  * of their own (RECOMP_NV2A_VK_ALPHA_TEST_AA=pixel|soft|sharp|sample). PIXEL: one for a
  * pixel, as the console's. SOFT: alpha says how many samples are covered. SHARP,
- * the default: as many as the pixel's part of the edge. SAMPLE: one for each, or
- * SHARP where the card cannot. With supersampling too: SOFT and SHARP then go by each
- * sample's own alpha, and PIXEL shades a cut-out once for a pixel. Any thread, any
- * time: from the next batch on. */
+ * the default: as many as the pixel's part of the edge. SAMPLE: one for each.
+ * All are PIXEL where the card shades no samples. With supersampling too: SOFT and
+ * SHARP then go by each sample's own alpha, and PIXEL shades a cut-out as the pixel. Any
+ * thread, any time: from the next batch on. */
 typedef enum {
     NV2A_VK_ALPHA_TEST_AA_PIXEL = 0, NV2A_VK_ALPHA_TEST_AA_SOFT, NV2A_VK_ALPHA_TEST_AA_SHARP,
     NV2A_VK_ALPHA_TEST_AA_SAMPLE,
@@ -117,8 +144,8 @@ typedef enum {
 void nv2a_vk_shader_compile(Nv2aVkShaderCompile how);
 
 /* Whether the shaders that draw until then are being compiled, how many of how many: in
- * a title's run, before it starts, and after the antialiasing, the alpha test's or the
- * exact depth is changed (RECOMP_NV2A_VK_PREPARE=0: each at its first draw, as in tools).
+ * a title's run, before it starts, and after the antialiasing or the alpha test's
+ * is changed (RECOMP_NV2A_VK_PREPARE=0: each at its first draw, as in tools).
  * Any thread. */
 int nv2a_vk_preparing(int *done, int *count);
 /* Whether those settings are drawn as asked for: in a title's run a change waits for its
@@ -141,6 +168,9 @@ Nv2aVkAspect nv2a_vk_aspect_is(void);
 /* Waits until everything drawn is done and every picture handed over: for
  * tools, on the executor's thread. */
 void nv2a_vk_wait(void);
+/* Before nv2a_vk_init(), for the tests: the window shares the queue, as on a card that
+ * has one. */
+void nv2a_vk_test_one_queue(int one);
 
 /* Everything drawn, into guest memory. On the executor's thread. */
 void nv2a_vk_store(void);
@@ -217,8 +247,7 @@ enum {
 
 /* Slow calls the executor's thread makes (Nv2aVkStats.slow). */
 enum {
-    NV2A_VK_SLOW_LOCK,          /* the queue, shared with the present */
-    NV2A_VK_SLOW_SUBMIT,        /* vkQueueSubmit */
+    NV2A_VK_SLOW_SUBMIT,        /* vkQueueSubmit, with the window's use of the queue */
     NV2A_VK_SLOW_WAIT,          /* for the card to finish a frame */
     NV2A_VK_SLOW_PIPELINE,      /* a pipeline made while drawing */
     NV2A_VK_SLOW_KINDS
@@ -236,9 +265,11 @@ typedef struct {
     unsigned refused;           /* draws and clears into a target the card
                                  * cannot draw: not drawn */
     unsigned programs;          /* draws whose vertices the GPU transformed */
+    unsigned own_programs;      /* those with the program as a shader of its own */
     unsigned specialized_draws; /* draws with a pipeline of their state's own */
     unsigned specialized_pipelines;     /* such pipelines, */
     unsigned specialized_due;   /* and those still to compile */
+    unsigned shrunk;            /* those with their shaders cut down to it (nv2a_vk_shrink.h) */
     unsigned waits;             /* in a title's run: draws that waited for a general
                                  * pipeline to compile; from 10 ms each is logged */
     unsigned waits_unlike;      /* of those: none with its shaders was there */
@@ -265,7 +296,7 @@ typedef struct {
     unsigned checked, check_differ;     /* RECOMP_NV2A_VK_CHECK: passes compared with
                                          * the way through guest memory, and not the same */
     unsigned resolved, spread;  /* from several samples to one, and back */
-    unsigned long long texture_bytes, hashed_bytes;
+    unsigned long long texture_bytes, hashed_bytes, compared_bytes;
     double wait_ms, readback_ms;
     /* Only timed with RECOMP_NV2A_VK_STATS: */
     double texture_ms;
