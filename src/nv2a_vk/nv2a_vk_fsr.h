@@ -1,5 +1,5 @@
 /*
- * FSR 3.1 on the renderer's own Vulkan device, through AMD's signed DLLs (FidelityFX SDK
+ * FSR 3.1, or 4 on the cards that have it, on the renderer's own Vulkan device, through AMD's signed DLLs (FidelityFX SDK
  * 2.4.0), which are loaded when first asked for: a build needs only their headers
  * (NV2A_VK_FSR), and without the DLLs, or on a card they refuse, open() says no.
  * One thread at a time.
@@ -20,6 +20,7 @@ typedef struct {
     VkDevice dev;
     PFN_vkGetDeviceProcAddr proc;
     uint32_t render_w, render_h, out_w, out_h;
+    int four;                   /* FSR 4 if the DLL has it for this card, else 3.1 */
 } Nv2aVkFsrOf;
 
 typedef struct { VkImage image; VkFormat format; } Nv2aVkFsrImage;
@@ -46,8 +47,9 @@ void nv2a_vk_fsr_jitter(uint32_t n, uint32_t render_w, uint32_t out_w, float *x,
 int  nv2a_vk_fsr_record(const Nv2aVkFsrFrame *f);
 /* The version in use, or why there is none. */
 const char *nv2a_vk_fsr_says(void);
-/* For the test: which of these versions is taken, or -1. */
-int  nv2a_vk_fsr_pick(const char *const *names, uint32_t n);
+/* For the test: which of these versions is taken, or -1: the newest 3.1, or with `four` the
+ * newest 4. */
+int  nv2a_vk_fsr_pick(const char *const *names, uint32_t n, int four);
 
 #ifdef __cplusplus
 }

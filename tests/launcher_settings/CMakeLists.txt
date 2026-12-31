@@ -27,6 +27,7 @@ endfunction()
 launcher_settings_test(launcher_settings_all XBOXRECOMP_NV2A_VK=1 XBOXRECOMP_NV2A_GL=1
                        XBOXRECOMP_NV2A_D3D9=1)
 launcher_settings_test(launcher_settings_vk XBOXRECOMP_NV2A_VK=1)
+launcher_settings_test(launcher_settings_fsr XBOXRECOMP_NV2A_VK=1 NV2A_VK_FSR=1)
 launcher_settings_test(launcher_settings_old_gpus XBOXRECOMP_NV2A_GL=1 XBOXRECOMP_NV2A_D3D9=1)
 launcher_settings_test(launcher_settings_gl XBOXRECOMP_NV2A_GL=1)
 launcher_settings_test(launcher_settings_d3d9 XBOXRECOMP_NV2A_D3D9=1)

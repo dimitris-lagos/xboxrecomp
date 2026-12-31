@@ -114,10 +114,10 @@ static const struct { int first; const char *title; } s_sections[] = {
 /* What makes the scene larger is an option of the build (src/video/CMakeLists.txt);
  * without one the row belongs to no back end and is not listed. */
 #ifdef NV2A_VK_FSR
-#define UPSCALE_FSR(x) , x
-#define UPSCALE_FSR_N 1
+#define UPSCALE_FSR(x, y) , x, y
+#define UPSCALE_FSR_N 2
 #else
-#define UPSCALE_FSR(x)
+#define UPSCALE_FSR(x, y)
 #define UPSCALE_FSR_N 0
 #endif
 #ifdef NV2A_VK_DLSS
@@ -152,10 +152,11 @@ static Setting s_set[S_COUNT] = {
       { "off", "fxaa", "smaa" }, 3, 0, NULL, .on = 1 + S_API, .on_value = "vk" },
     /* RECOMP_NV2A_VK_UPSCALE (nv2a_vk_upscale.h): the 3D picture, drawn at the
      * resolution above without anti-aliasing, made as large as the window.
-     * A card that cannot is said in the run log, and shows it as before. */
+     * A card that cannot is said in the run log, and shows it as before (FSR 4
+     * and DLSS: with FSR 3.1). */
     { "Upscaling", "upscaling",
-      { "Off" UPSCALE_FSR("AMD FSR 3.1") UPSCALE_DLSS("NVIDIA DLSS (GeForce RTX)") },
-      { "off" UPSCALE_FSR("fsr") UPSCALE_DLSS("dlss") }, 1 + UPSCALE_FSR_N + UPSCALE_DLSS_N, 0, NULL,
+      { "Off" UPSCALE_FSR("AMD FSR 3.1", "AMD FSR 4.1 (Radeon RX 6000 or newer)") UPSCALE_DLSS("NVIDIA DLSS (GeForce RTX)") },
+      { "off" UPSCALE_FSR("fsr", "fsr4") UPSCALE_DLSS("dlss") }, 1 + UPSCALE_FSR_N + UPSCALE_DLSS_N, 0, NULL,
       .on = 1 + S_API, .on_value = UPSCALE_FSR_N + UPSCALE_DLSS_N ? "vk" : "none" },
     { "Anisotropic filtering", "anisotropic", { "Off", "2x", "4x", "8x", "16x" },
       { "0", "2", "4", "8", "16" }, 5, 0, NULL, .on = 1 + S_API, .on_value = "d3d11|vk" },

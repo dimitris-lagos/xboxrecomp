@@ -3,8 +3,8 @@
  * lines and discs that slides by a known amount a frame. It is sampled small and with the
  * jitter, as the renderer draws, and what FSR makes of it after 48 frames has to be nearer
  * to the large picture than the small one stretched is. With the motion or the jitter of
- * the wrong sign it has to be worse than with the right one: that pins both signs.
- * Then the picture's edges (edges.h).
+ * the wrong sign it has to be worse than with the right one: that pins both signs. Then
+ * the picture's edges (edges.h). With FSR 3.1, then with FSR 4 where the card has it.
  */
 #include "nv2a_vk_fsr.h"
 #include "nv2a_vk_spirv.h"
@@ -315,8 +315,10 @@ int main(void)
     Nv2aVkFsrOf of;
     int bad = 0;
     static const char *const some[] = { "4.0.2", "3.0.9", "3.1.4", "3.10.1", "3.1.11", "2.3.4" };
+    static const char *const more[] = { "4.0.9", "3.1.6", "4.1.2", "4.1.10", "2.3.4" };
 
-    if (nv2a_vk_fsr_pick(some, 6) != 4 || nv2a_vk_fsr_pick(some, 2) != -1 || nv2a_vk_fsr_pick(some + 3, 1) != -1) {
+    if (nv2a_vk_fsr_pick(some, 6, 0) != 4 || nv2a_vk_fsr_pick(some, 2, 0) != -1 || nv2a_vk_fsr_pick(some + 3, 1, 0) != -1
+        || nv2a_vk_fsr_pick(more, 5, 1) != 3 || nv2a_vk_fsr_pick(more, 5, 0) != 1 || nv2a_vk_fsr_pick(some + 1, 5, 1) != -1) {
         printf("FAIL: the version picked\n");
         return 1;
     }
@@ -337,15 +339,24 @@ int main(void)
         printf("skip: %s\n", nv2a_vk_fsr_says());
         return 77;
     }
-    printf("%s\n", nv2a_vk_fsr_says());
-    double plain = run(1, 1, 1), right = run(1, 1, 0), motion = run(-1, 1, 0), jitter = run(1, -1, 0);
-    printf("RESULT mean square error x1000: stretched %.2f, FSR %.2f, motion turned round %.2f, jitter turned round %.2f\n",
-           plain * 1000, right * 1000, motion * 1000, jitter * 1000);
-    /* Measured with 3.1.6: 0.61 of the stretched one; with a wrong sign 1.5 and 5 times it. */
-    bad |= !(right < 0.7 * plain);
-    bad |= !(right < 0.8 * motion);
-    bad |= !(right < 0.8 * jitter);
-    bad |= edges();
+    const double plain = run(1, 1, 1);
+    /* Measured, of the stretched one: 3.1.6 0.61, 4.1.2 0.25; with a wrong sign 1.6 times it and more. */
+    for (int four = 0; four < 2; four++) {
+        of.four = four;
+        if (!nv2a_vk_fsr_open(&of) || (four && !strncmp(nv2a_vk_fsr_says(), "FSR 3.1.", 8))) {
+            /* A card without 4 has 3.1 again, and says so: no fault, and nothing new to measure. */
+            printf("asked for %s: %s\n", four ? "4" : "3.1", nv2a_vk_fsr_says());
+            bad |= strncmp(nv2a_vk_fsr_says(), "FSR 3.1.", 8) != 0;
+            continue;
+        }
+        double right = run(1, 1, 0), motion = run(-1, 1, 0), jitter = run(1, -1, 0);
+        printf("RESULT %s, mean square error x1000: stretched %.2f, FSR %.2f, motion turned round %.2f, jitter turned round %.2f\n",
+               nv2a_vk_fsr_says(), plain * 1000, right * 1000, motion * 1000, jitter * 1000);
+        bad |= !(right < (four ? 0.4 : 0.7) * plain);
+        bad |= !(right < 0.8 * motion);
+        bad |= !(right < 0.8 * jitter);
+        bad |= edges();
+    }
     nv2a_vk_fsr_close();
     vkDestroyDevice(s_dev, NULL);
     vkDestroyInstance(s_inst, NULL);

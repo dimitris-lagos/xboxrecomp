@@ -15,7 +15,8 @@
  * player reads, nv2a_vk_upscaler()'s number, and how nv2a_vk_upscale_says() begins with it on. */
 #ifdef NV2A_VK_FSR
 #define NV2A_VK_UPSCALERS_FSR(X) \
-    X("fsr", "AMD FSR 3.1", 1, "FSR 3")
+    X("fsr", "AMD FSR 3.1", 1, "FSR 3") \
+    X("fsr4", "AMD FSR 4.1 (Radeon RX 6000 or newer)", 4, "FSR 4")
 #else
 #define NV2A_VK_UPSCALERS_FSR(X)
 #endif
@@ -44,6 +45,7 @@ typedef struct {
     VkFormat format;            /* of UP_COLOR, UP_BLACK, UP_GREY and UP_FINAL */
     int plain;                  /* for tests: no FSR, out is w x h */
     int dlss;                   /* DLSS if it is to be had, else FSR */
+    int fsr4;                   /* FSR 4 if it is to be had, else 3.1 */
     VkImage image[UP_IMAGES];
     VkImageView view[UP_IMAGES], scene[3];      /* nv2a_vk_scene.h's */
 } Nv2aVkUpscaleOf;

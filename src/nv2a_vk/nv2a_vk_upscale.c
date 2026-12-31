@@ -239,6 +239,7 @@ int nv2a_vk_upscale_open(const Nv2aVkUpscaleOf *of)
         f.render_h = of->h;
         f.out_w = of->out_w;
         f.out_h = of->out_h;
+        f.four = of->fsr4;
         if (of->dlss) {
             Nv2aVkDlssOf d;
 

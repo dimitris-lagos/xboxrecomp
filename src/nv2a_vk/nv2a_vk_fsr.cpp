@@ -7,17 +7,21 @@ static char s_says[160] = "not asked for";
 
 extern "C" const char *nv2a_vk_fsr_says(void) { return s_says; }
 
-/* The newest 3.1.x, whatever the order: 4 is another thing, for cards of its own. */
-extern "C" int nv2a_vk_fsr_pick(const char *const *names, uint32_t n)
+/* Whatever the order. 4 is a network, for cards of its own: only when it is asked for. */
+extern "C" int nv2a_vk_fsr_pick(const char *const *names, uint32_t n, int four)
 {
-    int best = -1, most = -1, patch;
+    int best = -1, most = -1, major, minor, patch;
 
-    for (uint32_t i = 0; i < n; i++)
-        if (names[i] && strncmp(names[i], "3.1.", 4) == 0
-            && sscanf(names[i] + 4, "%d", &patch) == 1 && patch > most) {
-            most = patch;
+    for (uint32_t i = 0; i < n; i++) {
+        if (!names[i] || sscanf(names[i], "%d.%d.%d", &major, &minor, &patch) != 3)
+            continue;
+        if (four ? major != 4 : major != 3 || minor != 1)
+            continue;
+        if (minor * 1000 + patch > most) {
+            most = minor * 1000 + patch;
             best = (int)i;
         }
+    }
     return best;
 }
 
@@ -103,8 +107,8 @@ static int loaded(void)
     return 0;
 }
 
-/* The FSR 3.1 the DLL has for this card. (Names and ids belong together in one query only.) */
-static int version_31(VkDeviceContext *device, uint64_t *id)
+/* The FSR 3.1, or 4, the DLL has for this card. (Names and ids belong together in one query only.) */
+static int version_of(VkDeviceContext *device, int four, uint64_t *id)
 {
     ffxQueryDescGetVersions q = {};
     uint64_t ids[16], count = 0;
@@ -124,9 +128,10 @@ static int version_31(VkDeviceContext *device, uint64_t *id)
     q.versionNames = names;
     if (s.query(NULL, &q.header) != FFX_API_RETURN_OK)
         return 0;
-    int i = nv2a_vk_fsr_pick(names, (uint32_t)count);
+    int i = nv2a_vk_fsr_pick(names, (uint32_t)count, four);
     if (i < 0) {
-        snprintf(s_says, sizeof s_says, "the DLL has no FSR 3.1 (%s)", names[0] ? names[0] : "?");
+        snprintf(s_says, sizeof s_says, "the DLL has no FSR %s for this card (its newest: %s)",
+                 four ? "4" : "3.1", names[0] ? names[0] : "?");
         return 0;
     }
     *id = ids[i];
@@ -141,28 +146,27 @@ extern "C" void nv2a_vk_fsr_close(void)
     s.context = NULL;
 }
 
-extern "C" int nv2a_vk_fsr_open(const Nv2aVkFsrOf *of)
+static int open_version(const Nv2aVkFsrOf *of, int four)
 {
     ffxCreateContextDescUpscale up = {};
     ffxCreateBackendVKDesc vk = {};
     ffxOverrideVersion version = {};
+    ffxCreateContextDescUpscaleVersion built = {};
     ffxReturnCode_t r;
 
-    if (s.context && !memcmp(&s.of, of, sizeof *of))
-        return 1;
-    nv2a_vk_fsr_close();
-    if (!loaded())
-        return 0;
     vk.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
     vk.deviceContext.vkDevice = of->dev;
     vk.deviceContext.vkPhysicalDevice = of->phys;
     vk.deviceContext.vkDeviceProcAddr = of->proc;
-    if (!version_31(&vk.deviceContext, &version.versionId))
+    if (!version_of(&vk.deviceContext, four, &version.versionId))
         return 0;
     version.header.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
     up.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
     up.header.pNext = &vk.header;
     vk.header.pNext = &version.header;
+    built.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION;
+    built.version = FFX_UPSCALER_VERSION;       /* of the headers, not the one asked for */
+    version.header.pNext = &built.header;
     /* A w-buffer holds 1 / w: near 1, far 0, no end. The title's colours are a screen's. */
     up.flags = FFX_UPSCALE_ENABLE_DEPTH_INVERTED | FFX_UPSCALE_ENABLE_DEPTH_INFINITE
              | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE | FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE;
@@ -177,8 +181,24 @@ extern "C" int nv2a_vk_fsr_open(const Nv2aVkFsrOf *of)
     r = s.create(&s.context, &up.header, NULL);
     if (r != FFX_API_RETURN_OK) {
         s.context = NULL;
-        snprintf(s_says, sizeof s_says, "FSR could not start (%u)", (unsigned)r);
+        snprintf(s_says, sizeof s_says, "FSR %s could not start (%u)", four ? "4" : "3.1", (unsigned)r);
         return 0;
+    }
+    return 1;
+}
+
+extern "C" int nv2a_vk_fsr_open(const Nv2aVkFsrOf *of)
+{
+    if (s.context && !memcmp(&s.of, of, sizeof *of))
+        return 1;
+    nv2a_vk_fsr_close();
+    if (!loaded())
+        return 0;
+    if (!of->four || !open_version(of, 1)) {
+        if (of->four)
+            fprintf(stderr, "[NV2A-VK] FSR 3.1 in place of 4: %s\n", s_says);
+        if (!open_version(of, 0))
+            return 0;
     }
     s.of = *of;
     return 1;

@@ -25,7 +25,7 @@ Changed from that version, all in `nv2a_vk.c` and the files beside it:
   the end.
 - What guest memory was written comes from `src/kernel`'s dirty-page tracking
   (`host/guest_writes.c`).
-- FSR 3.1 and DLSS (below).
+- FSR 3.1, FSR 4 and DLSS (below).
 
 ## Building
 
@@ -52,11 +52,11 @@ The runtime's own variables are used where the renderer's are not set:
 
 `RECOMP_NV2A_VK_STATS=1` logs what it drew and dropped.
 
-## FSR 3.1 and DLSS
+## FSR and DLSS
 
 Off by default, and only in a build that was given the SDKs. The title draws at
-`RECOMP_RESOLUTION`; `RECOMP_NV2A_VK_UPSCALE=fsr` or `dlss` (the settings
-window's "Upscaling") makes the scene as large as the window shows it.
+`RECOMP_RESOLUTION`; `RECOMP_NV2A_VK_UPSCALE=fsr` (3.1), `fsr4` or `dlss` (the
+settings window's "Upscaling") makes the scene as large as the window shows it.
 
     -DXBOXRECOMP_FSR_SDK=<FidelityFX SDK 2.4.0>/Kits/FidelityFX
     -DXBOXRECOMP_DLSS_SDK=<DLSS SDK 310.9.16>
@@ -64,7 +64,8 @@ window's "Upscaling") makes the scene as large as the window shows it.
 FSR needs `amd_fidelityfx_loader_vk.dll` and `amd_fidelityfx_upscaler_vk.dll`
 beside the program (or in `RECOMP_NV2A_VK_FSR_DIR`), DLSS `nvngx_dlss.dll`
 (`RECOMP_NV2A_VK_DLSS_DIR`). Nothing of either SDK is in this repository. Where
-the card has no DLSS, FSR is used.
+the card has no DLSS or no FSR 4, FSR 3.1 is used, and the log says why. AMD names
+the Radeon RX 6000, 7000 and 9000 for FSR 4, on Vulkan with driver 26.10.1 or newer.
 
 - A title gives no motion. Each draw of the scene is looked for in the frame
   before (`nv2a_vk_motion.c`) and made once more with both frames' vertex

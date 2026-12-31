@@ -157,7 +157,11 @@ static void backend_rows(void)
     static const struct { const char *api, *image, *timing, *diag, *tests; } of[] = {
         { "d3d11", "antialiasing anisotropic atest_lod tex_cache ", "framerate vsync shader_precache ",
           "perf_overlay spike_log ", "pb_pipeline pb_upload_run " },
+#if defined(NV2A_VK_FSR)
+        { "vk", "antialiasing edge_smoothing upscaling anisotropic ", "framerate vsync ", "",
+#else
         { "vk", "antialiasing edge_smoothing anisotropic ", "framerate vsync ", "",
+#endif
           "pb_pipeline pb_upload_run " },
         { "gl", "", "framerate ", "", "pb_upload_run " },
         { "d3d9", "", "framerate ", "", "pb_upload_run " },
@@ -183,6 +187,11 @@ static void backend_rows(void)
     }
     s_set[S_API].sel = 0;
 
+#if defined(NV2A_VK_FSR)
+    CHECK(!strcmp(s_set[S_UPSCALE].values[1], "fsr") && strstr(s_set[S_UPSCALE].names[1], "3.1"));
+    CHECK(!strcmp(s_set[S_UPSCALE].values[2], "fsr4") && strstr(s_set[S_UPSCALE].names[2], "4.1"));
+    CHECK(s_set[S_UPSCALE].count == 3);
+#endif
     CHECK(one_of("a|bc", "a") && one_of("a|bc", "bc"));
     CHECK(!one_of("a|bc", "b") && !one_of("a|bc", "c") && !one_of("ab", "a"));
 }

@@ -4798,7 +4798,7 @@ typedef struct {
 #define UP_AGAIN 1024u
 #define SETTLED 30u
 static struct {
-    int mode;                   /* 0: off; 1: FSR; 2: as it is, for tests; 3: DLSS */
+    int mode;                   /* 0: off; 1: FSR 3.1; 2: as it is, for tests; 3: DLSS; 4: FSR 4 */
     int open, jittered;         /* this frame's scene is drawn moved by: */
     float jitter_x, jitter_y;   /* in pixels of w x h */
     uint32_t w, h, out_w, out_h;        /* the screen's surface, and what comes out */
@@ -7754,6 +7754,7 @@ static int up_open(uint32_t w, uint32_t h, uint32_t out_w, uint32_t out_h, VkFor
     of.format = format;
     of.plain = s_up.mode == 2;
     of.dlss = s_up.mode == 3;
+    of.fsr4 = s_up.mode == 4;
     of.instance = g.instance;
     if (!nv2a_vk_upscale_open(&of))
         return 0;
@@ -8095,7 +8096,7 @@ static void scene_start(void)
     const char *e = getenv("RECOMP_NV2A_VK_UPSCALE");
 
     s_up.mode = !e || !*e || !strcmp(e, "0") || !strcmp(e, "off") ? 0 : !strcmp(e, "plain") ? 2
-              : !strcmp(e, "dlss") ? 3 : 1;
+              : !strcmp(e, "dlss") ? 3 : !strcmp(e, "fsr4") ? 4 : 1;
     if (s_up.mode && !(s_up.again = (Again *)malloc(UP_AGAIN * sizeof *s_up.again)))
         s_up.mode = 0;
     s_scene.on = s_up.mode != 0;
