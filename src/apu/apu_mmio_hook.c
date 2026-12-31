@@ -72,7 +72,7 @@ static void apu_mmio_wr(void *dev, uint32_t off, uint64_t v, int size)
 
 static bool apu_decode_and_handle(PCONTEXT ctx, uint32_t mmio_offset, int is_write)
 {
-    const uint8_t *ip = (const uint8_t *)ctx->Rip;
+    const uint8_t *ip = (const uint8_t *)MMIO_CTX_IP(ctx);
 
     (void)is_write;
     if (!g_apu_state) return false;
@@ -83,7 +83,7 @@ static bool apu_decode_and_handle(PCONTEXT ctx, uint32_t mmio_offset, int is_wri
     g_apu_mmio_decode_fail++;
     if (g_apu_mmio_decode_fail <= 20) {
         fprintf(stderr, "[APU] MMIO decode fail at RIP=%p offset=0x%X: %02X %02X %02X %02X %02X %02X\n",
-                (void*)ctx->Rip, mmio_offset, ip[0], ip[1], ip[2], ip[3], ip[4], ip[5]);
+                (void*)MMIO_CTX_IP(ctx), mmio_offset, ip[0], ip[1], ip[2], ip[3], ip[4], ip[5]);
         fflush(stderr);
     }
     return false;
@@ -92,6 +92,23 @@ static bool apu_decode_and_handle(PCONTEXT ctx, uint32_t mmio_offset, int is_wri
 /* ============================================================
  * Public API (called from VEH in main.c)
  * ============================================================ */
+
+/* A register access made by a call rather than a fault (xbox_MmioRead /
+ * xbox_MmioWrite, for lifted code built with device-aware accessors): the
+ * same model accessors the fault path uses. 0 when the APU is not up or the
+ * address is not its, and the caller then makes the plain access. */
+int apu_mmio_direct(uint32_t xbox_va, int size, int is_write, uint64_t *val)
+{
+    uint32_t off = xbox_va - APU_MMIO_BASE;
+
+    if (!g_apu_state || xbox_va < APU_MMIO_BASE || off >= APU_MMIO_SIZE)
+        return 0;
+    if (is_write)
+        apu_mmio_wr(g_apu_state, off, *val, size);
+    else
+        *val = apu_mmio_rd(g_apu_state, off, size);
+    return 1;
+}
 
 bool apu_hook_handle_mmio(PCONTEXT ctx, uintptr_t fault_addr,
                           uint32_t fault_xbox_va, int is_write)
@@ -103,7 +120,10 @@ bool apu_hook_handle_mmio(PCONTEXT ctx, uintptr_t fault_addr,
      * a title that waits on one waits forever, and the only way to work out
      * what it is waiting for is to see the register traffic that precedes the
      * wait. */
-    if (apu_env_on("RECOMP_APU_TRACE")) {
+    static int trace = -1;   /* read once: a getenv per access was a hot spot */
+    if (trace < 0)
+        trace = apu_env_on("RECOMP_APU_TRACE");
+    if (trace) {
         static unsigned n;
         if (n++ < 400) {
             /* The value as well as the offset: finding which register carries
@@ -189,5 +209,26 @@ bool apu_hook_handle_mmio_posix(void *ucv, uintptr_t fault_addr,
                 (void *)(uintptr_t)MMIO_CTX_PC(uc),
                 *(const uint32_t *)(uintptr_t)MMIO_CTX_PC(uc), off);
     return false;
+}
+
+/* As on Windows: a register access made by a call rather than a fault. */
+int apu_mmio_direct(uint32_t xbox_va, int size, int is_write, uint64_t *val)
+{
+    uint32_t off = xbox_va - APU_MMIO_BASE;
+
+    if (!g_apu_state || xbox_va < APU_MMIO_BASE || off >= APU_MMIO_SIZE)
+        return 0;
+    if (is_write)
+        apu_mmio_wr(g_apu_state, off, *val, size);
+    else
+        *val = apu_mmio_rd(g_apu_state, off, size);
+    return 1;
+}
+#elif !defined(_WIN32)
+/* No trapped APU on this host: the caller makes the plain access. */
+int apu_mmio_direct(uint32_t xbox_va, int size, int is_write, uint64_t *val)
+{
+    (void)xbox_va; (void)size; (void)is_write; (void)val;
+    return 0;
 }
 #endif

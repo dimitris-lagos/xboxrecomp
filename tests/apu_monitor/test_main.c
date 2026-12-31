@@ -44,6 +44,8 @@ unsigned xa2_underruns(void) { return 0; }
 uint64_t xa2_samples_played(void) { return dev_head; }
 int  xa2_queued_samples(void) { return (int)(dev_tail - dev_head); }
 void xa2_expect_drain(void)  {}
+int  xa2_follow_settings(void) { return 0; }
+void xa2_set_backend(const Xa2Backend *b) { (void)b; }   /* the OpenAL output's hook */
 int  xa2_submit_samples(const int16_t *s, int n)
 {
     got_calls++;
@@ -131,6 +133,7 @@ static void voice_trace_case(void)
     g_apu_ram_ptr = (uint8_t *)calloc(1, 64u << 20);
     if (!d || !g_apu_ram_ptr) { failures++; return; }
 
+    d->regs[NV_PAPU_SECTL] = NV_PAPU_SECTL_XCNTMODE_ON;
     d->regs[NV_PAPU_VPVADDR]   = VPV;
     d->regs[NV_PAPU_VPSGEADDR] = SGE;
     d->regs[NV_PAPU_TVL2D] = 0;              /* voice 0 heads the 2D list */
@@ -216,6 +219,7 @@ static void ring_case(void)
     snprintf(pa, sizeof(pa), "apu_monitor_ring_%s_a.txt", g_mode);
     snprintf(pb, sizeof(pb), "apu_monitor_ring_%s_b.txt", g_mode);
 
+    d->regs[NV_PAPU_SECTL] = NV_PAPU_SECTL_XCNTMODE_ON;
     d->regs[NV_PAPU_VPVADDR]   = VPV;
     d->regs[NV_PAPU_VPSGEADDR] = SGE;
     d->regs[NV_PAPU_TVL2D] = 0;

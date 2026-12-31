@@ -21,6 +21,7 @@
 
 #pragma once
 
+#include <stdlib.h>
 #include "apu_shim.h"
 #include "apu_regs.h"
 #include "apu_debug.h"
@@ -175,12 +176,18 @@ static inline void setup_svf(sv_filter *sv, float fc, float q, int t) {
     }
 }
 
+/* The voice filter's coefficients are those of this filter: f = 2 sin(pi fc
+ * / 48000) and the damping q = 10^(-dB/20) for a DLS2 resonance of dB, the
+ * lowpass at 0 dB below the cutoff and dB above it at the cutoff, as DLS2
+ * defines resonance. The input is not scaled by the resonance (qnrm, kept
+ * for reference) and the band is not soft-limited: both took the whole
+ * response down as the resonance rose -- 11 dB at +17 dB, where a title
+ * raises the resonance to make an engine layer louder -- and 3 dB with
+ * none. */
 static inline float run_svf(sv_filter *sv, float in) {
     float out;
-    in = sv->qnrm * in;
     for (int i = 0; i < F_R; i++) {
-        sv->b = flush_to_zero(sv->b - sv->b * sv->b * sv->b * 0.001f);
-        sv->h = flush_to_zero(in - sv->l - sv->q * sv->b);
+        sv->h = flush_to_zero(fminf(fmaxf(in - sv->l - sv->q * sv->b, -1.0f), 1.0f));
         sv->b = sv->b + sv->f * sv->h;
         sv->l = flush_to_zero(sv->l + sv->f * sv->b);
         sv->n = sv->l + sv->h;
@@ -204,7 +211,10 @@ static inline float run_svf(sv_filter *sv, float in) {
 typedef struct {
     int buf_pos;
     struct {
-        float buf[HRTF_BUFLEN];
+        /* The history twice over (each sample at buf_pos and buf_pos +
+         * HRTF_BUFLEN), so the taps read one contiguous run back from
+         * buf_pos + HRTF_BUFLEN without wrapping. */
+        float buf[2 * HRTF_BUFLEN];
         float hrir_coeff_cur[HRTF_NUM_TAPS];
         float hrir_coeff_tar[HRTF_NUM_TAPS];
     } ch[2];
@@ -222,23 +232,42 @@ static inline void hrtf_filter_clear_history(HrtfFilter *f) {
     memset(f->ch[1].buf, 0, sizeof(f->ch[1].buf));
 }
 
+/* One scale for every entry and both ears. The coefficients arrive as
+ * sign-magnitude s.7 bytes (HRIR / 128): a title's DirectSound impulse
+ * responses then have gains of 1.4-4.5 between 250 Hz and 1 kHz, about 3
+ * on average over the directions and ears. The XDK says HRTF processing
+ * attenuates a 3D voice by roughly 6 dB (its 3D buffers default to no
+ * headroom where 2D ones get 6 dB): 1/6 puts the average there. 1/12 was
+ * chosen while the taps were read as two's complement, with gains twice
+ * these; with the right decode it left 3D voices 12 dB down and a racing
+ * title's engine and turbo blow-off barely audible. At 1/6 the 3D bins of
+ * a race peak at 0.95; 1/4 drives them past full scale. Dividing each ear
+ * by the sum of its own magnitudes (an older choice) scaled the two ears
+ * differently, and at low frequencies the far ear of a source to one side
+ * came out louder than the near ear. */
+#define HRTF_COEFF_SCALE (1.0f / 6.0f)
+
+/* RECOMP_APU_HRTF_SCALE=<n> divides by n instead of 6 (diagnostics: the
+ * level of the 3D voices against the rest of the mix). */
+static inline float hrtf_coeff_scale(void)
+{
+    static float s = 0.0f;
+    if (s == 0.0f) {
+        const char *e = getenv("RECOMP_APU_HRTF_SCALE");
+        float n = e ? (float)atof(e) : 0.0f;
+        s = n > 0.0f ? 1.0f / n : HRTF_COEFF_SCALE;
+    }
+    return s;
+}
+
 static inline void
 hrtf_filter_set_target_params(HrtfFilter *f, float hrir_coeff[2][HRTF_NUM_TAPS],
                               float itd) {
     f->itd_tar = fmaxf(-(float)HRTF_MAX_DELAY_SAMPLES,
                         fminf(itd, (float)HRTF_MAX_DELAY_SAMPLES));
-    for (int ch = 0; ch < 2; ch++) {
-        float *coeff = f->ch[ch].hrir_coeff_tar;
-        memcpy(coeff, hrir_coeff[ch], sizeof(f->ch[ch].hrir_coeff_tar));
-        float s = 0.0f;
-        for (int k = 0; k < HRTF_NUM_TAPS; k++) {
-            s += fabsf(coeff[k]);
-        }
-        if (s == 0.0f || s == 1.0f) break;
-        for (int k = 0; k < HRTF_NUM_TAPS; k++) {
-            coeff[k] /= s;
-        }
-    }
+    for (int ch = 0; ch < 2; ch++)
+        for (int k = 0; k < HRTF_NUM_TAPS; k++)
+            f->ch[ch].hrir_coeff_tar[k] = hrir_coeff[ch][k] * hrtf_coeff_scale();
 }
 
 static inline float hrtf_filter_smooth_param(float cur, float tar) {
@@ -263,21 +292,22 @@ static inline void hrtf_filter_process(HrtfFilter *f,
         hrtf_filter_step_parameters(f);
         for (int ch = 0; ch < 2; ch++) {
             float *buf = f->ch[ch].buf;
-            float *coeff = f->ch[ch].hrir_coeff_cur;
-            buf[f->buf_pos] = in[n][ch];
+            const float *coeff = f->ch[ch].hrir_coeff_cur;
+            buf[f->buf_pos] = buf[f->buf_pos + HRTF_BUFLEN] = in[n][ch];
             float d = f->itd_cur * (ch == 0 ? +1.0f : -1.0f);
             if (d < 0.0f) d = 0.0f;
             int di = (int)d;
             float dfrac = d - di;
             float acc = 0.0f;
-            for (int k = 0; k < HRTF_NUM_TAPS; k++) {
-                int idx1 = (f->buf_pos - di - k + HRTF_BUFLEN) % HRTF_BUFLEN;
-                float s = buf[idx1];
-                if (dfrac > 0.0f) {
-                    int idx2 = (idx1 - 1 + HRTF_BUFLEN) % HRTF_BUFLEN;
-                    s = s * (1 - dfrac) + buf[idx2] * dfrac;
-                }
-                acc += coeff[k] * s;
+            /* x[-k] is the sample di + k back; the delay is at most
+             * HRTF_MAX_DELAY_SAMPLES, so x[-k-1] stays inside buf. */
+            const float *x = buf + f->buf_pos + HRTF_BUFLEN - di;
+            if (dfrac > 0.0f) {
+                for (int k = 0; k < HRTF_NUM_TAPS; k++)
+                    acc += coeff[k] * (x[-k] * (1 - dfrac) + x[-k - 1] * dfrac);
+            } else {
+                for (int k = 0; k < HRTF_NUM_TAPS; k++)
+                    acc += coeff[k] * x[-k];
             }
             out[n][ch] = acc;
         }
@@ -380,12 +410,14 @@ typedef struct MCPXAPUVoiceFilter {
     uint16_t voice;
     float resample_buf[NUM_SAMPLES_PER_FRAME * 2];
     SRC_STATE *resampler;
-    /* Linear-interpolation resampler state (voice_resample): the two source
-     * samples the output sits between, the output's position in [0,1)
-     * between them, and whether they have been fetched yet. */
-    float rs_last[2], rs_next[2], rs_pos;
+    /* Resampler state (voice_resample): the source samples at nodes -3..4
+     * around the output (by channel), the output's position past node 0, and
+     * whether the voice has started (until then the history is silence). */
+    float rs_hist[2][8], rs_pos;
     int   rs_have;
     sv_filter svf[2];
+    float peq_s1, peq_s2;   /* the parametric EQ band's state (mono 2D voices) */
+    float i3dl2_d, i3dl2_r; /* the I3DL2 lowpasses' state, direct and reflected (3D) */
     HrtfFilter hrtf;
     float gain_prev[8];     /* each bin's gain at the end of the last frame */
     bool gain_valid;
@@ -431,6 +463,9 @@ typedef struct MCPXAPUVPState {
     volatile uint8_t voice_locked[MCPX_HW_MAX_VOICES];
     volatile LONG voice_spin[MCPX_HW_MAX_VOICES];   /* see voice_spin_lock */
     uint16_t idle_trap_last;   /* the idle voice trapped last; see mcpx_apu_vp_frame */
+    volatile uint8_t voice_starting[MCPX_HW_MAX_VOICES]; /* inside VOICE_ON */
+    volatile LONG walking;      /* the frame thread is in the voice lists;
+                                   written under s_fe_lock (apu_vp.c) */
 
     struct {
         int current_entry;
@@ -492,8 +527,12 @@ struct MCPXAPUState {
     uint32_t regs[0x20000];
 
     /* The sequencer's sample counter (what XGSCNT reads back). Resets when
-     * the title writes XGSCNT; advances 48 kHz while the sequencer runs. */
+     * the title writes XGSCNT; advances 48 kHz while the sequencer runs and
+     * wraps only at 32 bits. */
     uint64_t sample_count;
+    /* Samples since the last SSL tick: the tick's own phase, kept apart so
+     * the periodic interrupt never pulls XGSCNT back. */
+    uint32_t ssl_phase;
 
     int ep_frame_div;
     int sleep_acc_us;
@@ -539,10 +578,21 @@ struct MCPXAPUState {
  * Forward declarations for APU sub-module functions
  * ============================================================ */
 
+/* Sequencer: one frame of the sample counter and the SSL tick (apu_core.c) */
+void mcpx_apu_seq_tick(MCPXAPUState *d);
+
 /* VP functions */
+/* The sequencer runs: SECTL's XCNTMODE is not off. */
+static inline bool mcpx_apu_seq_on(MCPXAPUState *d)
+{
+    return (*(volatile uint32_t *)&d->regs[NV_PAPU_SECTL] & NV_PAPU_SECTL_XCNTMODE)
+           != NV_PAPU_SECTL_XCNTMODE_OFF;
+}
+
 void mcpx_apu_vp_init(MCPXAPUState *d);
 void mcpx_apu_vp_finalize(MCPXAPUState *d);
-void mcpx_apu_vp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME]);
+/* False, with nothing done, while the sequencer is off. */
+bool mcpx_apu_vp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME]);
 void mcpx_apu_vp_reset(MCPXAPUState *d);
 /* FECTL was written: runs the methods queued while the front end was trapped. */
 void mcpx_apu_fe_resumed(MCPXAPUState *d);
@@ -552,8 +602,18 @@ void mcpx_apu_dsp_init(MCPXAPUState *d);
 void mcpx_apu_dsp_finalize(MCPXAPUState *d);
 void mcpx_apu_update_dsp_preference(MCPXAPUState *d);
 void mcpx_apu_dsp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME]);
+/* Wait for the frame the GP is still working on and put it in the period
+ * (nothing when none is pending); before a period is handed on. */
+void mcpx_apu_dsp_flush(MCPXAPUState *d);
+unsigned mcpx_apu_dsp_slots_take(void);
 void mcpx_apu_dsp_ack_poll(MCPXAPUState *d);
 void mcpx_apu_dsp_gprst_write(uint32_t val);
+int64_t mcpx_apu_dsp_gprst(void);
+/* GPRST as the frame thread last read it (bits 0-3) and, from bit 4 up, how
+ * often the GP left reset. */
+uint32_t mcpx_apu_dsp_gp_reset_state(void);
+/* The boot ROM's load of the GP's program from scratch into P memory. */
+void mcpx_apu_dsp_gp_boot(MCPXAPUState *d);
 
 /* Monitor (host output): call after each 32-sample frame; on the last frame
  * of an EP period it adds the software mixer and test tone to frame_buf and

@@ -23,12 +23,15 @@
 #include "apu.h"
 #include "apu_xaudio2.h"
 #include "apu_wav.h"
+#include "apu_hwmix.h"
 #include "fpconv.h"
 #include "../kernel/xbox_memory_layout.h"   /* XBOX_WORKER_STACK_TOP */
+#include "../platform/recomp_settings.h"
 #if defined(__APPLE__)
 #include <pthread.h>
 #include <pthread/qos.h>
 #endif
+#include "../kernel/recomp_incident.h"
 
 /* ============================================================
  * Globals
@@ -91,6 +94,7 @@ extern uint32_t g_xbox_image_lo, g_xbox_image_hi;
 extern uint32_t xbox_ContiguousAllocatedBytes(void);
 extern size_t g_xbox_total_ram;
 extern size_t g_xbox_map_size;     /* host mapping; 0 means same as RAM */
+extern uint32_t g_xbox_contig_size; /* the contiguous window: 64 MB, or RAM's 128 MB */
 
 /* How far up the host actually mapped guest RAM: the map size when it was
  * set apart from the RAM size (xbox_SetMapSize), else the RAM size. */
@@ -117,8 +121,17 @@ uint8_t *mcpx_apu_phys(uint64_t addr)
      * read code as PCM: full-scale white noise on every effect, and music
      * that lost its upper half each time its ring crossed the boundary.
      * There is no window up here, so it is RAM as far as the host mapped it;
-     * only above that does the address wrap. */
+     * only above that does the address wrap.
+     * Where the contiguous window is as large as RAM (128 MB), the allocator
+     * also hands out pages above 64 MB, and DirectSound's buffers can be
+     * among them: a page in use there is the window, as below. Read as RAM,
+     * the voices played whatever the heap held at that address -- clipping
+     * noise from the start of a race. */
     if (a >= (64u << 20)) {
+        if (xbox_PhysRamNamedAt(a))
+            return g_apu_ram_ptr + a;
+        if (a < g_xbox_contig_size && xbox_ContiguousPageMap()[a >> 12])
+            return g_apu_ram_ptr + 0x80000000u + a;
         if (a < apu_mapped_ram())
             return g_apu_ram_ptr + a;
         return g_apu_ram_ptr + (a & 0x03FFFFFFu);
@@ -148,6 +161,28 @@ uint8_t *mcpx_apu_phys(uint64_t addr)
     return g_apu_ram_ptr + (a & 0x03FFFFFFu);
 }
 
+/* mcpx_apu_phys for a whole 4 KB page at once: the host address of the
+ * page's first byte when every byte of the page resolves the same way (then
+ * byte i of the page is that pointer + i), or NULL when it does not: a page
+ * with named heap bytes (named at byte precision) or one the image's or the
+ * contiguous arena's bounds cut. Every case above is a constant offset or a
+ * mask of the high bits, so a page that takes one case throughout is linear. */
+uint8_t *mcpx_apu_phys_page(uint32_t pa)
+{
+    uint32_t a = pa & 0x0FFFF000u, e = a + 0x1000u;
+    if (xbox_PhysRamPageNamed(a))
+        return NULL;
+    if (a < g_xbox_image_hi && e > g_xbox_image_lo
+            && !(a >= g_xbox_image_lo && e <= g_xbox_image_hi))
+        return NULL;
+    {
+        uint32_t c = xbox_ContiguousAllocatedBytes(), m = apu_mapped_ram();
+        if ((c > a && c < e) || (m > a && m < e))
+            return NULL;
+    }
+    return mcpx_apu_phys(a);
+}
+
 /* Which of the cases above resolved an address, for the RECOMP_APU_TRACE
  * per-voice line and the doorbell line: "named" (a heap page
  * MmGetPhysicalAddress named: its mirror alias, or one the record holds), "win" (a page the contiguous allocator handed
@@ -162,10 +197,13 @@ const char *mcpx_apu_phys_class(uint64_t addr)
     uint32_t alias = xbox_PhysRamAlias();
     if (alias && a >= alias && a - alias < (64u << 20))
         return "named";
-    if (a >= (64u << 20))
-        return a < apu_mapped_ram() ? "ram" : "wrap";
     if (xbox_PhysRamNamedAt(a))
         return "named";
+    if (a >= (64u << 20)) {
+        if (a < g_xbox_contig_size && xbox_ContiguousPageMap()[a >> 12])
+            return "win";
+        return a < apu_mapped_ram() ? "ram" : "wrap";
+    }
     if (xbox_ContiguousPageMap()[a >> 12])
         return "win";
     if (a >= g_xbox_image_lo && a < g_xbox_image_hi)
@@ -358,6 +396,19 @@ static void apu_deliver_irq(MCPXAPUState *d)
             qemu_mutex_lock(&d->lock);
             return;
         }
+        if (held_off > 50) {
+            /* Delivered beside a guest thread at raised IRQL: the routine
+             * and that thread's DirectSound code (which raised IRQL to keep
+             * it out) now run at once. Counted, as it is the window in which
+             * a voice's state can be lost (RECOMP_DISPATCH_GATE closes it). */
+            static unsigned beside;
+            beside++;
+            if (beside <= 3 || (beside & (beside - 1)) == 0) {
+                fprintf(stderr, "[APU] interrupt delivered beside raised IRQL (%u times; "
+                                "RECOMP_DISPATCH_GATE=1 serialises it)\n", beside);
+                fflush(stderr);
+            }
+        }
         held_off = 0;
         how = XBOX_IRQ_GATED;   /* an absent gate's leave takes nothing */
     } else {
@@ -399,7 +450,7 @@ uint64_t mcpx_apu_read(void *opaque, hwaddr addr, unsigned int size)
          * advanced by the frame thread while the sequencer runs. It used to
          * return the host clock divided by 100, which advances far too fast
          * and in the wrong units for a title comparing it against SSL. */
-        r = d->sample_count;
+        r = (uint32_t)d->sample_count;
         break;
     default:
         if (addr < 0x20000) {
@@ -431,6 +482,7 @@ void mcpx_apu_write(void *opaque, hwaddr addr, uint64_t val,
          * the title writes (0, so far, always) becomes the new start. */
         qatomic_set(&d->regs[addr], (uint32_t)val);
         d->sample_count = val;
+        d->ssl_phase = 0;
         break;
     case NV_PAPU_ISTS:
         qatomic_and(&d->regs[NV_PAPU_ISTS], ~(uint32_t)val);
@@ -528,6 +580,44 @@ typedef struct {
 
 static WaveOutState g_waveout = { 0 };
 
+/* The incident collector (recomp_incident.h): the ring's last seconds. */
+static void apu_incident(const char *dir, const char *reason)
+{
+    char path[700];
+    (void)reason;
+    snprintf(path, sizeof path, "%s/audio-last-30s.wav", dir);
+    if (apu_wav_ring_save(path))
+        fprintf(stderr, "[INCIDENT] audio -> %s\n", path);
+}
+
+/* Incidents (recomp_incident.h) get the last 30 s of the output. They may be
+ * turned on while the title runs. */
+static int s_incident_ring;
+
+static void monitor_incidents(void)
+{
+    static int registered;
+
+    if (s_incident_ring || !xbox_IncidentOn())
+        return;
+    s_incident_ring = 1;
+    if (apu_wav_ring_enable(30) && !registered) {
+        registered = 1;
+        xbox_IncidentRegister(apu_incident);
+    }
+}
+
+/* Pacing marks in samples (xa2_pacing_marks): high is all the device
+ * buffers, capped so a period submitted below it never fills a buffer the
+ * voice has no slot for; low is half of it. */
+static void monitor_marks(MCPXAPUState *d, int *low, int *high)
+{
+    xa2_pacing_marks(xa2_get_buffer_size(), xa2_get_buffer_count(),
+                     MIXER_FRAME_SAMPLES, low, high);
+    d->monitor.queued_bytes_low  = *low * SAMPLE_BYTES;
+    d->monitor.queued_bytes_high = *high * SAMPLE_BYTES;
+}
+
 void mcpx_apu_monitor_init(MCPXAPUState *d, Error **errp)
 {
     (void)errp;
@@ -543,17 +633,17 @@ void mcpx_apu_monitor_init(MCPXAPUState *d, Error **errp)
         if (wav && *wav)
             apu_wav_open(wav, secs ? atof(secs) : 0.0);
     }
+    s_incident_ring = 0;
+    monitor_incidents();
+
+    /* RECOMP_APU_HWMIX: voices on the sound card's mixer (apu_openal.c).
+     * Unset, this does nothing. */
+    apu_hwmix_backend_init();
 
     /* Try XAudio2 first (lower latency) */
     if (xa2_init()) {
-        /* Pacing marks in samples (xa2_pacing_marks): high is all the
-         * device buffers, capped so a period submitted below it never
-         * fills a buffer the voice has no slot for; low is half of it. */
         int low, high;
-        xa2_pacing_marks(xa2_get_buffer_size(), xa2_get_buffer_count(),
-                         MIXER_FRAME_SAMPLES, &low, &high);
-        d->monitor.queued_bytes_low  = low * SAMPLE_BYTES;
-        d->monitor.queued_bytes_high = high * SAMPLE_BYTES;
+        monitor_marks(d, &low, &high);
         fprintf(stderr, "[APU] Using %s audio backend (pacing: %d..%d samples queued)\n",
                 XA2_BACKEND_NAME, low, high);
         if (high < 2 * MIXER_FRAME_SAMPLES)
@@ -598,6 +688,7 @@ void mcpx_apu_monitor_init(MCPXAPUState *d, Error **errp)
 void mcpx_apu_monitor_finalize(MCPXAPUState *d)
 {
     (void)d;
+    apu_hwmix_backend_shutdown();
     apu_wav_close();
     if (xa2_is_active()) {
         xa2_shutdown();
@@ -715,13 +806,23 @@ static struct {
     unsigned trap_spells, trap_long;        /* long: > 20 ms */
     int64_t  next_report_us;
     int64_t  first_submit_us;               /* for the rate lines */
+    uint64_t first_submitted;               /* what was submitted before it */
 } g_hs = { -1 };
 
+/* RECOMP_AUDIO_HOST may be turned on and off while the title runs. */
 static int hs_on(void)
 {
-    if (g_hs.on < 0)
-        g_hs.on = apu_env_on("RECOMP_APU_TRACE") ||
-                  apu_env_on("RECOMP_AUDIO_HOST");
+    static unsigned seen;
+
+    if (recomp_settings_new(&seen) || g_hs.on < 0) {
+        int on = apu_env_on("RECOMP_APU_TRACE") || apu_env_on("RECOMP_AUDIO_HOST");
+        if (on != g_hs.on) {
+            g_hs.acct.t0_us = 0;            /* what passed meanwhile is unknown */
+            g_hs.trap_start_us = 0;
+            g_hs.first_submit_us = 0;
+        }
+        g_hs.on = on;
+    }
     return g_hs.on;
 }
 
@@ -781,8 +882,12 @@ static void hs_submit(int n, int ok, int q)
     uint64_t played;
     unsigned u;
 
-    if (!hs_on() || !xa2_is_active())
+    if (!xa2_is_active())
         return;
+    if (!hs_on()) {
+        g_hs.submitted += (uint64_t)n;      /* stays the WAV's index */
+        return;
+    }
     now = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
     played = xa2_samples_played();
 
@@ -791,6 +896,7 @@ static void hs_submit(int n, int ok, int q)
      * at, pauses included. */
     if (!g_hs.first_submit_us) {
         g_hs.first_submit_us = now;
+        g_hs.first_submitted = g_hs.submitted;
         fprintf(stderr, "[APU] first submit t=%.6f\n", now / 1e6);
     }
     if (g_hs.acct.t0_us == 0) {
@@ -835,7 +941,7 @@ static void hs_submit(int n, int ok, int q)
                 g_hs.trap_spells, g_hs.trap_long, g_hs.trap_max_us / 1000.0,
                 xa2_underruns());
         fprintf(stderr, "[APU] last submit t=%.6f samples=%llu\n", now / 1e6,
-                (unsigned long long)(g_hs.submitted - (uint64_t)n));
+                (unsigned long long)(g_hs.submitted - (uint64_t)n - g_hs.first_submitted));
         g_hs.gap_max_us = 0;
         g_hs.trap_max_us = 0;
         g_hs.q_min = q;
@@ -910,6 +1016,22 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
         return;
     }
 
+    /* The GP may still be on the period's last frame (its own thread). */
+    mcpx_apu_dsp_flush(d);
+    {
+        /* Slices of this period the DSP stage never wrote: they reach the
+         * device as digital zero. Counted always, a few lines a run. */
+        static unsigned lines, periods_short;
+        unsigned m = mcpx_apu_dsp_slots_take() & 0xFFu;
+        if (m && m != 0xFFu) {
+            periods_short++;
+            if (lines < 40) {
+                lines++;
+                fprintf(stderr, "[APU] period at frame %d: slices written 0x%02X (%u short periods so far)\n",
+                        d->ep_frame_div, m, periods_short);
+            }
+        }
+    }
     memcpy(period, d->monitor.frame_buf, sizeof(period));
     /* The VP monitor point accumulates into frame_buf, so the next period
      * has to start from silence. */
@@ -935,8 +1057,10 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
 
     /* A period dropped while pacing is stalled never reaches the device,
      * so it stays out of the dump too. */
-    if (!(xa2_is_active() && d->pace_stalled))
+    if (!(xa2_is_active() && d->pace_stalled)) {
         apu_wav_write((const int16_t *)period, MIXER_FRAME_SAMPLES);
+        apu_wav_ring_push((const int16_t *)period, MIXER_FRAME_SAMPLES);
+    }
 
     /* RECOMP_MUTE=1: the device gets silence. Everything up to here runs
      * as usual -- the mix, its pacing and the WAV tap above -- so a muted
@@ -1166,6 +1290,14 @@ static void throttle(MCPXAPUState *d)
  * se_frame - Process one audio frame (VP -> GP -> EP pipeline)
  * ============================================================ */
 
+/* What the holds did since the last "[APU] frame time" line: stops that
+ * ended inside the hold, the longest of them, and the stops that outlasted
+ * it, whose frames went out as silence (light frames, one slice each). */
+static struct {
+    unsigned held, expired, light_after;
+    int64_t longest_us;
+} s_seq_stats;
+
 static void se_frame(MCPXAPUState *d)
 {
     mcpx_apu_update_dsp_preference(d);
@@ -1189,8 +1321,48 @@ static void se_frame(MCPXAPUState *d)
     float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
     memset(mixbins, 0, sizeof(mixbins));
 
-    mcpx_apu_vp_frame(d, mixbins);
-    mcpx_apu_dsp_frame(d, mixbins);
+    {
+        /* Where a frame's time goes: the voices, then the DSP stage (which
+         * waits for the GP worker's previous frame). A frame is 667 us of
+         * sound; once these add up to more, the device is fed slower than
+         * it plays. Every 10 s, one line. */
+        static LARGE_INTEGER freq;
+        static double vp_sum, dsp_sum, vp_max, dsp_max;
+        static unsigned frames, over;
+        LARGE_INTEGER t0, t1, t2;
+        double vp_us, dsp_us;
+
+        if (!freq.QuadPart)
+            QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&t0);
+        if (!mcpx_apu_vp_frame(d, mixbins)) {
+            mcpx_debug_end_frame();
+            return;             /* stopped since the frame was decided on */
+        }
+        QueryPerformanceCounter(&t1);
+        mcpx_apu_dsp_frame(d, mixbins);
+        QueryPerformanceCounter(&t2);
+        vp_us = (double)(t1.QuadPart - t0.QuadPart) * 1e6 / (double)freq.QuadPart;
+        dsp_us = (double)(t2.QuadPart - t1.QuadPart) * 1e6 / (double)freq.QuadPart;
+        vp_sum += vp_us;
+        dsp_sum += dsp_us;
+        if (vp_us > vp_max) vp_max = vp_us;
+        if (dsp_us > dsp_max) dsp_max = dsp_us;
+        if (vp_us + dsp_us > 1e6 * NUM_SAMPLES_PER_FRAME / 48000.0)
+            over++;
+        if (++frames == 15000) {
+            fprintf(stderr, "[APU] frame time: voices %.0f us avg %.0f max, DSP stage %.0f avg"
+                            " %.0f max; %u of %u frames over 667 us\n",
+                    vp_sum / frames, vp_max, dsp_sum / frames, dsp_max, over, frames);
+            fprintf(stderr, "[APU] sequencer stops: %u held (longest %.1f ms), %u outlasted the"
+                            " hold, %u silent frames after them\n",
+                    s_seq_stats.held, s_seq_stats.longest_us / 1000.0,
+                    s_seq_stats.expired, s_seq_stats.light_after);
+            memset(&s_seq_stats, 0, sizeof s_seq_stats);
+            vp_sum = dsp_sum = vp_max = dsp_max = 0.0;
+            frames = over = 0;
+        }
+    }
     mcpx_apu_monitor_frame(d);
 
     d->ep_frame_div++;
@@ -1219,17 +1391,37 @@ int mcpx_apu_frame_kind(MCPXAPUState *d, int64_t now_us)
                             NV_PAPU_SECTL_XCNTMODE);
     uint32_t fectl = qatomic_read(&d->regs[NV_PAPU_FECTL]);
 
+    /* RECOMP_APU_SEQ_HOLD=0: a stopped sequencer gets lightweight frames at
+     * once, as before the hold. With the GP running on its own thread one
+     * frame behind (RECOMP_APU_GP), a held frame left the period it was
+     * filling with noise bursts in the output. Read once. */
+    static int hold_on = -1;
+    if (hold_on < 0) {
+        const char *e = getenv("RECOMP_APU_SEQ_HOLD");
+        hold_on = !(e && e[0] == '0');
+    }
     if (xcntmode == NV_PAPU_SECTL_XCNTMODE_OFF) {
-        if (!d->seq_ran || g_test_tone.active)
+        if (!d->seq_ran || g_test_tone.active || !hold_on) {
+            if (d->seq_off)
+                s_seq_stats.light_after++;
             return APU_FRAME_LIGHT;
+        }
         if (!d->seq_off) {
             d->seq_off = true;
             d->seq_off_us = now_us;
         }
         if (now_us - d->seq_off_us < APU_SEQ_HOLD_US)
             return APU_FRAME_HELD;
+        s_seq_stats.expired++;
+        s_seq_stats.light_after++;
         d->seq_ran = false;
         return APU_FRAME_LIGHT;
+    }
+    if (d->seq_off && d->seq_ran) {
+        int64_t len = now_us - d->seq_off_us;
+        s_seq_stats.held++;
+        if (len > s_seq_stats.longest_us)
+            s_seq_stats.longest_us = len;
     }
     d->seq_off = false;
     if (g_test_tone.active)
@@ -1310,6 +1502,61 @@ static void apu_frame_gap_check(MCPXAPUState *d, ApuFrameGap *g, int64_t now_us)
     g->full0 = d->pace_full_asks;
 }
 
+/* XGSCNT, once per pass of the frame thread. It stands still while the
+ * sequencer is off, and it never steps back by itself: XACT reads it as a
+ * free-running clock.
+ *
+ * Its sample-limit interrupt (ISTS bit 3, every SSL samples) is not raised.
+ * DirectSound sets SSL to 2048 samples and answers the bit as "the DSPs fell
+ * behind": XDK 5849 stops the sequencer, restarts both DSPs and zeroes
+ * XGSCNT, XDK 3911 sets the whole APU up again. Raised every SSL samples, as
+ * it once was here, that ran 23 times a second for as long as the title
+ * played sound. These DSPs never fall behind. RECOMP_APU_SSL_TICK=1 raises it
+ * as before, for a title that will not start its sound without one. */
+void mcpx_apu_seq_tick(MCPXAPUState *d)
+{
+    static int tick = -1;
+    uint32_t ssl = qatomic_read(&d->regs[NV_PAPU_SSL]);
+
+    if (tick < 0) {
+        const char *e = getenv("RECOMP_APU_SSL_TICK");
+        tick = e && e[0] == '1';
+    }
+    if (!mcpx_apu_seq_on(d))
+        return;
+    d->sample_count += NUM_SAMPLES_PER_FRAME;
+    d->ssl_phase += NUM_SAMPLES_PER_FRAME;
+    if (ssl && d->ssl_phase >= ssl) {
+        d->ssl_phase -= ssl;
+        if (tick) {
+            qatomic_or(&d->regs[NV_PAPU_ISTS], NV_PAPU_ISTS_SSLINTSTS);
+            d->set_irq = true;
+        }
+    }
+}
+
+/* Between two periods, d->lock not held (an output change waits for the
+ * device, and the title's voice calls need the lock). The GP is idle here:
+ * the period's last frame was flushed before it was handed over. */
+static void monitor_follow_settings(MCPXAPUState *d)
+{
+    int low, high;
+
+    monitor_incidents();
+    if (!xa2_follow_settings())
+        return;
+    qemu_mutex_lock(&d->lock);
+    if (xa2_is_active()) {
+        monitor_marks(d, &low, &high);
+        fprintf(stderr, "[APU] pacing: %d..%d samples queued\n", low, high);
+    }
+    d->pace_stalled = false;
+    d->pace_drain_us = 0;
+    d->pace_q_seen = 0;
+    hs_rebase();
+    qemu_mutex_unlock(&d->lock);
+}
+
 static void *mcpx_apu_frame_thread(void *arg)
 {
     MCPXAPUState *d = MCPX_APU_DEVICE(arg);
@@ -1325,6 +1572,22 @@ static void *mcpx_apu_frame_thread(void *arg)
                         " pace waits may run late\n");
 #endif
     ApuFrameGap gap = { 0 };
+#if defined(_WIN32)
+    /* RECOMP_APU_PRIORITY=above|highest|critical raises this thread (and
+     * the GP worker it starts, which takes the same priority) above the
+     * title's threads; unset leaves it normal. */
+    {
+        const char *e = getenv("RECOMP_APU_PRIORITY");
+        if (e && *e) {
+            int p = !strcmp(e, "critical") ? THREAD_PRIORITY_TIME_CRITICAL
+                  : !strcmp(e, "highest")  ? THREAD_PRIORITY_HIGHEST
+                  : !strcmp(e, "above")    ? THREAD_PRIORITY_ABOVE_NORMAL
+                  : THREAD_PRIORITY_NORMAL;
+            SetThreadPriority(GetCurrentThread(), p);
+            fprintf(stderr, "[APU] frame thread priority %d (RECOMP_APU_PRIORITY=%s)\n", p, e);
+        }
+    }
+#endif
     qemu_mutex_lock(&d->lock);
 
     while (!qatomic_read(&d->exiting)) {
@@ -1386,7 +1649,18 @@ static void *mcpx_apu_frame_thread(void *arg)
         } else if (seq_held) {
             /* The sequencer is stopped for the moment (DirectSound's SSL
              * service routine; mcpx_apu_frame_kind): no frame, as for a
-             * trapped front end. The wait is below. */
+             * trapped front end. The wait is below.
+             *
+             * The GP worker may still be on the last rendered frame (it runs
+             * one frame behind, mcpx_apu_gp_submit). On the MCPX the GP
+             * stops with the sequencer, so its frame is finished and written
+             * into the period now, and nothing of the GP runs while the
+             * sequencer is stopped. With the worker left running across the
+             * hold, a title that stops the sequencer every 43 ms got bursts
+             * of noise in one channel; with the hold turned off instead,
+             * every frame inside a stop went out as a silent slice, and a
+             * race with many cars, whose stops last longer, clicked. */
+            mcpx_apu_dsp_flush(d);
         } else {
             /* Lightweight: just monitor frame (test tone + software mixer) */
             mcpx_apu_monitor_frame(d);
@@ -1401,27 +1675,7 @@ static void *mcpx_apu_frame_thread(void *arg)
                 mcpx_apu_pace_rendered(d);
         }
 
-        /* The SSL tick: the sequencer's periodic sample-limit interrupt.
-         *
-         * DirectSound (Black, XDK 5849) resets XGSCNT to 0, programs SSL
-         * (0x800 = 2048 samples) and enables ISTS bit 3 in IEN. Its service
-         * routine -- dispatched on that bit, kicking the GP doorbell and
-         * reposting front-end commands -- is what lets the rest of
-         * DirectSound initialisation finish. Without the tick the title
-         * re-runs the sequencer setup forever and never gets past audio. */
-        {
-            uint32_t sectl = qatomic_read(&d->regs[NV_PAPU_SECTL]);
-            uint32_t ssl = qatomic_read(&d->regs[NV_PAPU_SSL]);
-            d->sample_count += NUM_SAMPLES_PER_FRAME;
-            if (ssl
-                    && d->sample_count >= ssl
-                    && (sectl & NV_PAPU_SECTL_XCNTMODE)
-                           != NV_PAPU_SECTL_XCNTMODE_OFF) {
-                d->sample_count -= ssl;
-                qatomic_or(&d->regs[NV_PAPU_ISTS], NV_PAPU_ISTS_SSLINTSTS);
-                d->set_irq = true;
-            }
-        }
+        mcpx_apu_seq_tick(d);
 
         /* What xemu's frame thread does after each frame: turn a pending
          * notification (set by the voice processor or a trapped method) into
@@ -1445,6 +1699,8 @@ static void *mcpx_apu_frame_thread(void *arg)
          * select, blocked in voice_lock at raised IRQL, which in turn held
          * off every USB interrupt. */
         qemu_mutex_unlock(&d->lock);
+        if (d->ep_frame_div % 8 == 0)
+            monitor_follow_settings(d);
         SwitchToThread();
         qemu_mutex_lock(&d->lock);
         if (fe_trapped &&
@@ -1925,3 +2181,11 @@ static void mixer_render(int16_t frame_buf[][2], int num_samples)
     }
     LeaveCriticalSection(&g_mixer_cs);
 }
+
+#ifndef APU_HAVE_GP
+/* No GP model in this build: nothing to run compiled code on. */
+void mcpx_apu_gp_set_compiled(int (*fn)(struct Dsp56k *d, int max))
+{
+    (void)fn;
+}
+#endif

@@ -1,4 +1,5 @@
 #include "wma_decoder.h"
+#include "../platform/host_dll.h"   /* optional DLLs on older Windows */
 
 #include <stdlib.h>
 #include <string.h>
@@ -108,6 +109,8 @@ int xbox_wma_decode_file(const char *path, XboxWmaPcm *out)
     if (!out) return -1;
     memset(out, 0, sizeof(*out));
     if (!path) return -1;
+    if (!host_dll_present("mfplat.dll") || !host_dll_present("mfreadwrite.dll"))
+        return -1;
 
     co_hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     if (SUCCEEDED(co_hr)) {

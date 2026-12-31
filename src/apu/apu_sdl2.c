@@ -240,6 +240,12 @@ void xa2_expect_drain(void)
     g_dry = 1;
 }
 
+/* One output here: RECOMP_AUDIO_BACKEND chooses among the Windows ones. */
+int xa2_follow_settings(void)
+{
+    return 0;
+}
+
 unsigned xa2_underruns(void)
 {
     return g_underruns;

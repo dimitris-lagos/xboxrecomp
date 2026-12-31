@@ -68,7 +68,7 @@ static inline int64_t qemu_clock_get_ms(int type) {
 
 #ifndef qemu_cond_timedwait
 static inline void qemu_cond_timedwait(QemuCond *c, QemuMutex *m, int ms) {
-    SleepConditionVariableCS(&c->cv, &m->cs, (DWORD)ms);
+    host_cv_sleep(&c->cv, &m->cs, (DWORD)ms);
 }
 #endif
 
@@ -76,12 +76,17 @@ static inline void qemu_cond_timedwait(QemuCond *c, QemuMutex *m, int ms) {
 
 typedef void *(*QemuThreadFunc)(void *arg);
 
+#include "../platform/host_thread_name.h"
+
 #ifndef qemu_thread_create
 static inline void qemu_thread_create(QemuThread *t, const char *name,
                                        void *(*func)(void *), void *arg,
                                        int mode) {
-    (void)name; (void)mode;
+    wchar_t wname[64];
+    (void)mode;
     t->thread = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)func, arg, 0, NULL);
+    if (name && MultiByteToWideChar(CP_UTF8, 0, name, -1, wname, 64))
+        host_thread_name(t->thread, wname);
 }
 #endif
 
@@ -100,6 +105,9 @@ static inline void qemu_thread_join(QemuThread *t) {
 extern uint8_t *g_apu_ram_ptr; /* Set at init to point at Xbox 64MB RAM */
 /* Where a physical address the title handed the APU lives. See apu_core.c. */
 uint8_t *mcpx_apu_phys(uint64_t addr);
+/* The host address of a whole 4 KB physical page, or NULL when its bytes do
+ * not all resolve alike (then go byte by byte through mcpx_apu_phys). */
+uint8_t *mcpx_apu_phys_page(uint32_t pa);
 /* Which case of mcpx_apu_phys resolved an address, for trace lines. */
 const char *mcpx_apu_phys_class(uint64_t addr);
 
