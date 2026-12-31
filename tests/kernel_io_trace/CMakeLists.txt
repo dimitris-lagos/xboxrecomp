@@ -1,0 +1,16 @@
+cmake_minimum_required(VERSION 3.20)
+project(kernel_io_trace_test C)
+if(NOT WIN32)
+    message(FATAL_ERROR "kernel_io_trace drives the Win32 file API: Windows only")
+endif()
+set(CMAKE_C_STANDARD 11)
+add_subdirectory(../.. runtime)
+add_executable(kernel_io_trace_test test_main.c)
+target_include_directories(kernel_io_trace_test PRIVATE ../../src/kernel)
+target_link_libraries(kernel_io_trace_test PRIVATE xboxrecomp)
+enable_testing()
+# One process per mode: the switches are read once and cached, so they cannot
+# be flipped inside a run.
+add_test(NAME kernel_io_trace_default COMMAND kernel_io_trace_test default)
+add_test(NAME kernel_io_trace_all COMMAND kernel_io_trace_test all)
+add_test(NAME kernel_io_trace_off COMMAND kernel_io_trace_test off)
