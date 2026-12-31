@@ -1,8 +1,13 @@
 /* nv2a_vk_scene.h. */
 #include "nv2a_vk_scene.h"
-#include <windows.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#include <windows.h>
+#else
+#include "platform/win32_compat.h"
+#endif
+#include "platform/host_log.h"
 #include "nv2a_vk_record.h"
 #include "nv2a_vk_spirv.h"
 
@@ -30,13 +35,13 @@ static struct {
  * second for it. A thread compiles those. `ready` is under the lock, a pipeline is written
  * before it and read after it. */
 static struct {
-    SRWLOCK lock;
+    CRITICAL_SECTION lock;
     CONDITION_VARIABLE work;
     uint16_t next[PIPELINES];   /* places in s.pipes, in turn */
     uint32_t asked, done;
     uint8_t ready[PIPELINES];
     int started, runs;
-} c = { SRWLOCK_INIT, CONDITION_VARIABLE_INIT };
+} c;
 
 static VkShaderModule module(const uint32_t *words, size_t bytes)
 {
@@ -62,6 +67,8 @@ int nv2a_vk_scene_start(VkDevice dev, VkPhysicalDevice phys, VkPipelineLayout la
             return 0;
     }
     memset(&s, 0, sizeof s);
+    InitializeCriticalSection(&c.lock);
+    InitializeConditionVariable(&c.work);
     s.dev = dev;
     s.layout = layout;
     s.frag = module(nv2a_vk_motion_frag_spv, sizeof nv2a_vk_motion_frag_spv);
@@ -169,18 +176,24 @@ static VkPipeline pipeline_made(const Nv2aVkOwnProgram *program, uint64_t k)
 static DWORD WINAPI compiler(LPVOID unused)
 {
     (void)unused;
-    AcquireSRWLockExclusive(&c.lock);
+    EnterCriticalSection(&c.lock);
     for (;;) {
         uint32_t i;
         VkPipeline made;
+        ULONGLONG from;
 
         while (c.done == c.asked)
-            SleepConditionVariableSRW(&c.work, &c.lock, INFINITE, 0);
+            SleepConditionVariableCS(&c.work, &c.lock, INFINITE);
         i = c.next[c.done];
-        ReleaseSRWLockExclusive(&c.lock);
+        LeaveCriticalSection(&c.lock);
+        from = GetTickCount64();
         made = pipeline_made(s.pipes[i].of, s.pipes[i].key);
+        from = GetTickCount64() - from;
+        if (from >= 100)
+            xbox_HostLog("[NV2A-VK] a motion pipeline took %u ms, on a thread of its own\n",
+                         (unsigned)from);
         nv2a_vk_pipelines_cache_grew();
-        AcquireSRWLockExclusive(&c.lock);
+        EnterCriticalSection(&c.lock);
         s.pipes[i].pipeline = made;
         c.ready[i] = 1;
         c.done++;
@@ -202,9 +215,9 @@ static int compile_later(uint32_t i)
     }
     if (!c.runs)
         return 0;
-    AcquireSRWLockExclusive(&c.lock);
+    EnterCriticalSection(&c.lock);
     c.next[c.asked++] = (uint16_t)i;        /* each place once: there is room */
-    ReleaseSRWLockExclusive(&c.lock);
+    LeaveCriticalSection(&c.lock);
     WakeConditionVariable(&c.work);
     return 1;
 }
@@ -236,9 +249,9 @@ static VkPipeline pipeline_for(const Nv2aVkOwnProgram *program, uint64_t key, in
         }
     }
     if (s.pipes[i].made == ASKED) {
-        AcquireSRWLockShared(&c.lock);
+        EnterCriticalSection(&c.lock);
         s.pipes[i].made = c.ready[i] ? READY : ASKED;
-        ReleaseSRWLockShared(&c.lock);
+        LeaveCriticalSection(&c.lock);
         *later = s.pipes[i].made == ASKED;
         if (*later)
             return VK_NULL_HANDLE;

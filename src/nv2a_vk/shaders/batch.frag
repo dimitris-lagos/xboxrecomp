@@ -704,7 +704,7 @@ void main()
         demote;
 #endif
 #ifdef MOTION
-    if (color.a < 0.5)
+    if (!(color.a >= 0.5))      // nor what is no number
         demote;
 #ifdef DEPTH_REPLACE
     moved((state_flags() & 1u << 30) != 0u ? gl_FragDepth : gl_FragCoord.w);

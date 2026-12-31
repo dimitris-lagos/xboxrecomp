@@ -1847,6 +1847,25 @@ static Picture *next_picture(void)
     return pic;
 }
 
+/* What the player got of the title's frames, every ten seconds: a counter in the title's
+ * counts those that were passed over too. */
+static void say_shown(ULONGLONG now)
+{
+    static ULONGLONG since;
+    static Nv2aVkPresentStats was;
+    Nv2aVkPresentStats is;
+
+    if (since && now - since < 10000)
+        return;
+    nv2a_vk_present_stats(&is);
+    if (since)
+        xbox_HostLog("[NV2A-VK] the window in %u ms: %u pictures shown, %u passed over\n",
+                     (unsigned)(now - since), is.shown - was.shown,
+                     is.passed_over - was.passed_over);
+    since = now;
+    was = is;
+}
+
 static DWORD WINAPI present_thread(LPVOID unused)
 {
     Picture *shown = NULL;
@@ -1941,6 +1960,7 @@ static DWORD WINAPI present_thread(LPVOID unused)
                 nv2a_perf_shown(pic->frame);
                 late(pic->frame);
                 drawn = at;
+                say_shown(at);
             }
             was = panel;
         }
