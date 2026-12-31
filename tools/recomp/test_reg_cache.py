@@ -140,7 +140,7 @@ def test_runtime_header_rebases_xbox_ptr_last():
     text = open(HEADER, encoding="utf-8").read()
     assert text.rfind("static inline") < text.index('#include "recomp_opt.h"')
     names = open(HEADER.replace("recomp_types.h", "recomp_opt.h"), encoding="utf-8").read()
-    assert "static inline" not in names
+    assert not re.search(r"^static", names, re.M)
     at = names.index("#define XBOX_PTR(addr) ((uintptr_t)(uint32_t)(addr) + _rmb)")
     assert "#define RECOMP_MEMBASE_DECL" in names[at:]
 
