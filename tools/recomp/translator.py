@@ -3614,6 +3614,7 @@ class BatchTranslator:
     """Translates multiple functions and writes C source files."""
 
     entry_stubs = False     # --entry-stubs; see translate_batch_split
+    record_pass = None      # called with each function's C as it is written
 
     def __init__(self, xbe_path, func_json_path, labels_json_path=None,
                  identified_json_path=None, abi_json_path=None,
@@ -4066,6 +4067,9 @@ class BatchTranslator:
                 print("  %s recomp_types.h (runtime register model)"
                       % ("refreshed" if have is not None else "wrote"),
                       file=sys.stderr)
+            for path in glob.glob(types_src.replace("recomp_types.h", "recomp_opt*.h")):    # it includes them
+                with open(path, "r", encoding="utf-8") as src:
+                    write_if_changed(os.path.join(output_dir, os.path.basename(path)), src.read())
         except OSError as e:
             print(f"  WARNING: could not write recomp_types.h ({e}); copy "
                   f"it from templates/runtime/ by hand or the build will "
@@ -4107,7 +4111,7 @@ class BatchTranslator:
                 "",
             ]
             for addr, name, code in chunk:
-                c_lines.append(code)
+                c_lines.append(self.record_pass(code) if self.record_pass else code)
 
             write_if_changed(c_path, "\n".join(c_lines))
             generated_files.append(c_path)

@@ -59,11 +59,23 @@
  * Nothing reported it because generated code is compiled with /w (see the game
  * CMakeLists) -- MSVC's C4013 was emitted and discarded. Same failure as the
  * missing stdlib.h in kernel_bridge.c, in a hotter path. */
+#if defined(_M_X64) || defined(__x86_64__) || defined(__SSE2__) \
+    || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#define RECOMP_HOST_SSE2 1
+#else
+#define RECOMP_HOST_SSE2 0
+#endif
+/* MSVC: _M_IX86_FP 2 = /arch:SSE2, its x86 default; 1 = /arch:SSE, Athlon XP; GCC/Clang: __SSE2__. */
+
 #include <math.h>
 #if defined(_M_IX86) || defined(_M_X64) || defined(__i386__) || defined(__x86_64__)
 #include <xmmintrin.h>
+#if RECOMP_HOST_SSE2
 #include <emmintrin.h>
 #endif
+#endif
+
+#include "recomp_opt_names.h"   /* names for the general versions, where a cheaper one follows */
 
 /* The x87 transcendentals (fsin, fcos, fptan, fpatan, fyl2x, fyl2xp1, f2xm1).
  * Hosts' libm need not agree in the last bit, so a project that compares
@@ -281,6 +293,27 @@ extern RECOMP_TLS uint32_t g_seh_ebp;
 #include <setjmp.h>
 jmp_buf *recomp_setjmp_slot(uint32_t buf_va);
 int recomp_guest_longjmp(uint32_t buf_va, uint32_t value);
+
+/* ---- stack switches (fibers) -------------------------------------------
+ *
+ * The same problem as longjmp, the other way round: a routine that loads esp
+ * from somewhere and returns (XAPI's SwitchToFiber) means to resume another
+ * call chain, but the lifted `ret` returns to the C caller on the host stack.
+ * recomp_fiber_switch() moves the host stack with the guest one
+ * (src/kernel/recomp_fiber.c). A hand-written replacement of the switch
+ * routine calls it in place of the esp load: the caller's context is
+ * suspended at its current esp, and the context suspended at resume_esp
+ * resumes, returning from its own call. A stack nothing has run on yet
+ * starts on a new host fiber with esp = resume_esp by calling first_run,
+ * which does what the original's tail would do there (pop the laid-out
+ * frame, then dispatch the return address it holds). It returns 0 when the
+ * switch could not be made (a context resumes only on the host thread it
+ * last ran on), and the caller should then undo what it recorded for the
+ * switch. recomp_fiber_release() drops the contexts suspended inside a guest
+ * stack that is being freed.
+ */
+int recomp_fiber_switch(uint32_t resume_esp, void (*first_run)(void));
+void recomp_fiber_release(uint32_t stack_lo, uint32_t stack_hi);
 extern RECOMP_TLS uint32_t g_ebp;
 
 /* EFLAGS.DF, and the signed step the string instructions take because of it.
@@ -532,6 +565,7 @@ static inline double recomp_x87_tan(double x) {
     recomp_x87_sincos_pi66(x, &s, &c);
     return s / c;
 }
+#include "recomp_opt_math.h"   /* the same x87 results for less */
 
 static inline double recomp_fscale(double value, double scale) {
     if (isnan(value) || isnan(scale)) return value + scale;
@@ -675,6 +709,7 @@ void recomp_trace_esp(const char *name, const char *tag);
 #define MEM8(addr)   (*(volatile uint8_t  *)XBOX_PTR(addr))
 #define MEM16(addr)  (*(volatile uint16_t *)XBOX_PTR(addr))
 #define MEM32(addr)  (*(volatile uint32_t *)XBOX_PTR(addr))
+#include "recomp_opt_mem.h"   /* folded addresses, device-aware accesses */
 
 /** Signed memory reads. */
 #define SMEM8(addr)  (*(volatile int8_t   *)XBOX_PTR(addr))
@@ -1534,12 +1569,14 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va);
  * 2's static init, where the clobber demonstrably exists. It is the right tool
  * for vtable-dispatch-heavy code and the wrong one for early boot.
  */
+#include "recomp_opt_calls.h"   /* RECOMP_PROFILED_CALL */
+
 #ifdef RECOMP_ABI_CHECK
 void recomp_abi_violation_log(uint32_t va, uint32_t ebx0, uint32_t esi0,
                               uint32_t edi0, uint32_t esp0);
 #define RECOMP_ABI_CALL(va, fn) do { \
     uint32_t _ab = g_ebx, _as = g_esi, _ad = g_edi, _ap = g_esp; \
-    (fn)(); \
+    RECOMP_PROFILED_CALL(va, fn); \
     if (g_ebx != _ab || g_esi != _as || g_edi != _ad || g_esp < _ap + 4) \
         recomp_abi_violation_log((va), _ab, _as, _ad, _ap); \
 } while(0)
@@ -1548,9 +1585,10 @@ void recomp_abi_violation_log(uint32_t va, uint32_t ebx0, uint32_t esi0,
  * keeps the counts (a project defines recomp_call_profile_hit). Diffing the counts
  * of two situations shows which functions one of them runs and the other does not. */
 void recomp_call_profile_hit(uint32_t va);
-#define RECOMP_ABI_CALL(va, fn) do { recomp_call_profile_hit(va); (fn)(); } while(0)
+#define RECOMP_ABI_CALL(va, fn) do { \
+    recomp_call_profile_hit(va); RECOMP_PROFILED_CALL(va, fn); } while(0)
 #else
-#define RECOMP_ABI_CALL(va, fn) (fn)()
+#define RECOMP_ABI_CALL(va, fn) RECOMP_PROFILED_CALL(va, fn)
 #endif
 
 /* A guarded arm of an indirect call. When a recorded run saw a call site
@@ -1615,7 +1653,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
     /* Skip garbage VAs outside code section + kernel thunk range */ \
     if (!RECOMP_ICALL_IS_CODE(_va)) { \
         recomp_icall_not_code_log(_va); \
-        g_esp += 4; eax = 0; break; \
+        g_esp += 4; g_eax = 0; break; \
     } \
     recomp_func_t _fn = recomp_lookup_manual(_va); \
     if (!_fn) _fn = recomp_lookup(_va); \
@@ -1623,7 +1661,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
     if (_fn) { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_RESOLVED); \
                RECOMP_ABI_CALL(_va, _fn); } \
     else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
-           recomp_icall_fail_log(_va); g_esp += 4; eax = 0; } \
+           recomp_icall_fail_log(_va); g_esp += 4; g_eax = 0; } \
 } while(0)
 
 /**
@@ -1641,7 +1679,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
     g_icall_count++; \
     if (!RECOMP_ICALL_IS_CODE(_va)) { \
         recomp_icall_not_code_log(_va); \
-        g_esp = (saved_esp); eax = 0; break; \
+        g_esp = (saved_esp); g_eax = 0; break; \
     } \
     recomp_func_t _fn = recomp_lookup_manual(_va); \
     if (!_fn) _fn = recomp_lookup(_va); \
@@ -1649,7 +1687,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
     if (_fn) { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_RESOLVED); \
                RECOMP_ABI_CALL(_va, _fn); } \
     else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
-           recomp_icall_fail_log(_va); g_esp = (saved_esp); eax = 0; } \
+           recomp_icall_fail_log(_va); g_esp = (saved_esp); g_eax = 0; } \
 } while(0)
 
 /* Caller cleanup: a failed call pops only its return address. */
@@ -1661,7 +1699,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
     g_icall_count++; \
     if (!RECOMP_ICALL_IS_CODE(_va)) { \
         recomp_icall_not_code_log(_va); \
-        g_esp += 4; eax = 0; break; \
+        g_esp += 4; g_eax = 0; break; \
     } \
     recomp_func_t _fn = recomp_lookup_manual(_va); \
     if (!_fn) _fn = recomp_lookup(_va); \
@@ -1669,7 +1707,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
     if (_fn) { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_RESOLVED); \
                RECOMP_ABI_CALL(_va, _fn); } \
     else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
-           recomp_icall_fail_log(_va); g_esp += 4; eax = 0; } \
+           recomp_icall_fail_log(_va); g_esp += 4; g_eax = 0; } \
 } while(0)
 
 /**
@@ -1687,7 +1725,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
     g_icall_count++; \
     if (!RECOMP_ICALL_IS_CODE(_va)) { \
         recomp_icall_not_code_log(_va); \
-        g_esp = (saved_esp); eax = 0; break; \
+        g_esp = (saved_esp); g_eax = 0; break; \
     } \
     RECOMP_ICALL_OBSERVE_SITE((site), _va); \
     recomp_func_t _fn = recomp_lookup_manual(_va); \
@@ -1696,7 +1734,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
     if (_fn) { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_RESOLVED); \
                RECOMP_ABI_CALL(_va, _fn); } \
     else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
-           recomp_icall_fail_log(_va); g_esp = (saved_esp); eax = 0; } \
+           recomp_icall_fail_log(_va); g_esp = (saved_esp); g_eax = 0; } \
 } while(0)
 
 /* Caller cleanup: a failed call pops only its return address. */
@@ -1708,7 +1746,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
     g_icall_count++; \
     if (!RECOMP_ICALL_IS_CODE(_va)) { \
         recomp_icall_not_code_log(_va); \
-        g_esp += 4; eax = 0; break; \
+        g_esp += 4; g_eax = 0; break; \
     } \
     RECOMP_ICALL_OBSERVE_SITE((site), _va); \
     recomp_func_t _fn = recomp_lookup_manual(_va); \
@@ -1717,7 +1755,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
     if (_fn) { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_RESOLVED); \
                RECOMP_ABI_CALL(_va, _fn); } \
     else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
-           recomp_icall_fail_log(_va); g_esp += 4; eax = 0; } \
+           recomp_icall_fail_log(_va); g_esp += 4; g_eax = 0; } \
 } while(0)
 
 /**
@@ -1818,9 +1856,40 @@ static inline RecompMmx MMX_FROM_PS(float lo, float hi, int truncate)
 }
 
 static inline int32_t recomp_sse_d2i(double v, int truncate) {
-#if defined(_M_IX86) || defined(_M_X64) || defined(__i386__) || defined(__x86_64__)
+#if RECOMP_HOST_SSE2
     return truncate ? _mm_cvttsd_si32(_mm_set_sd(v))
                     : _mm_cvtsd_si32(_mm_set_sd(v));
+#elif defined(_M_IX86) || defined(__i386__)
+    double rounded;
+    if (isnan(v)) {
+        return INT32_MIN;
+    }
+    if (truncate) {
+        rounded = trunc(v);
+    } else {
+        /* cvtsd2si obeys the MXCSR RC bits; without SSE2 the compiler routes
+         * nearbyint through the x87 control word, so round-to-nearest-even is
+         * done explicitly -- floor, then compare the fraction with 0.5, ties
+         * go to the even neighbour. */
+        unsigned int rc = (_mm_getcsr() >> 13) & 3u;
+        switch (rc) {
+        case 1: rounded = floor(v); break;
+        case 2: rounded = ceil(v);  break;
+        case 3: rounded = trunc(v); break;
+        default: {
+            double fl = floor(v);
+            double frac = v - fl;
+            if (frac < 0.5)      rounded = fl;
+            else if (frac > 0.5) rounded = fl + 1.0;
+            else rounded = (fl * 0.5 == floor(fl * 0.5)) ? fl : fl + 1.0;
+            break;
+        }
+        }
+    }
+    /* Out-of-range rounded values (and the NaN/infinity that reach this
+     * far) are the integer indefinite, matching cvtsd2si. */
+    return (rounded >= -2147483648.0 && rounded < 2147483648.0)
+        ? (int32_t)rounded : INT32_MIN;
 #else
     double rounded = truncate ? trunc(v) : nearbyint(v);
     return rounded >= -2147483648.0 && rounded < 2147483648.0
@@ -2302,5 +2371,7 @@ static inline RecompMmx MMX_PSADBW(RecompMmx a, RecompMmx b) {
  * enumerates every site whether or not it is ever reached. */
 void recomp_unimpl(const char *text, uint32_t va);
 #define RECOMP_UNIMPL(_text, _va) recomp_unimpl((_text), (_va))
+
+#include "recomp_opt.h"   /* last: the names of generated code that keeps registers in locals */
 
 #endif /* RECOMP_TYPES_H */

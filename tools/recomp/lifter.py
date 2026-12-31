@@ -3054,6 +3054,19 @@ class Lifter:
                 target_expr = _fmt_operand_read(ops[0])
                 unique_targets = sorted(set(switch_targets))
                 lines = [f"{{ uint32_t _jt = {target_expr}; /* switch: {len(switch_targets)} entries, {len(unique_targets)} targets */"]
+                op = ops[0]
+                if (len(unique_targets) > 4 and op.mem_index and op.mem_scale == 4
+                        and not op.mem_base
+                        and all(self._table_word(op.mem_disp + 4 * i) == t
+                                for i, t in enumerate(switch_targets))):
+                    # Indexed, so the compiler makes a jump table of its own:
+                    # the comparisons below are a chain, and one of Forza's
+                    # material setters walked 36 of them on every call.
+                    lines.append(f"switch ({_fmt_reg(op.mem_index)}) {{")
+                    for i, t in enumerate(switch_targets):
+                        lines.append(f"case {i}u: goto loc_{t:08X};")
+                    lines.append("default: break; }")
+                    unique_targets = []
                 for t in unique_targets:
                     lines.append(f"if (_jt == 0x{t:08X}u) goto loc_{t:08X};")
                 lines.append(f"g_seh_ebp = ebp; RECOMP_ITAIL(_jt); return; }}")

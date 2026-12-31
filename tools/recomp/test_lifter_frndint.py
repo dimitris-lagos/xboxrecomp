@@ -97,6 +97,96 @@ int main(void) {
             self.assertEqual(0, ran.returncode,
                              f"check on line {ran.returncode} failed")
 
+    def test_matches_the_library_rounding_bit_for_bit(self):
+        # recomp_frndint rounds through an integer conversion instead of
+        # floor/ceil/trunc/fmod. Same results to the bit, sign of zero
+        # included, at the edges (halves, the last fractions below 2^52, tiny
+        # and subnormal values) and on random doubles of every magnitude.
+        from .c_fixture import compiler, command
+        cc = compiler()
+        if not cc:
+            self.skipTest("no C compiler available")
+        source = r'''
+#include <stdint.h>
+#include <string.h>
+#include <stdio.h>
+#include <math.h>
+#include "recomp_types.h"
+
+ptrdiff_t g_xbox_mem_offset;
+
+static double reference(double v, int rc) {
+    double r;
+    if (!isfinite(v)) return v;
+    if (rc == 1) r = floor(v);
+    else if (rc == 2) r = ceil(v);
+    else if (rc == 3) r = trunc(v);
+    else {
+        double lo = floor(v), f = v - lo;
+        r = lo;
+        if (f > 0.5 || (f == 0.5 && fmod(lo, 2.0) != 0.0)) r = lo + 1.0;
+    }
+    return r == 0.0 ? copysign(0.0, v) : r;
+}
+
+static uint64_t bits(double d) { uint64_t u; memcpy(&u, &d, 8); return u; }
+static double from_bits(uint64_t u) { double d; memcpy(&d, &u, 8); return d; }
+
+static int check(double v) {
+    int rc;
+    for (rc = 0; rc < 4; rc++) {
+        double got = recomp_frndint(v, (uint16_t)(0x037Fu | (rc << 10)));
+        double want = reference(v, rc);
+        if (bits(got) != bits(want) && !(isnan(got) && isnan(want))) {
+            printf("%a rc %d: %a, want %a\n", v, rc, got, want);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int main(void) {
+    static const double edge[] = {
+        0.0, 0.5, 1.5, 2.5, 0.49999999999999994, 0.5000000000000001,
+        1.0, 4503599627370495.5, 4503599627370494.5, 4503599627370496.0,
+        4503599627370497.0, 9007199254740993.0, 1e-310, 4.9e-324, 1e300,
+        2147483647.5, 2147483648.5, 9.2233720368547758e18,
+    };
+    uint64_t x = 0x9E3779B97F4A7C15ull;
+    unsigned i;
+    for (i = 0; i < sizeof edge / sizeof edge[0]; i++) {
+        if (check(edge[i]) || check(-edge[i])) return 1;
+        if (check(nextafter(edge[i], 0.0)) || check(-nextafter(edge[i], 0.0)))
+            return 1;
+    }
+    if (check((double)INFINITY) || check(-(double)INFINITY) || check((double)NAN))
+        return 1;
+    for (i = 0; i < 2000000; i++) {
+        /* xorshift64: random bit patterns cover every exponent; scaled
+         * values cover the fractions that matter most. */
+        x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+        if (check(from_bits(x))) return 1;
+        if (check((double)(int64_t)(x >> 11) / 4096.0 - 1e12)) return 1;
+        if (check((double)(x >> 40) / 8.0 * ((x & 1) ? -1.0 : 1.0))) return 1;
+    }
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="frndint-ref-") as tmp:
+            tmp = Path(tmp)
+            src, exe = tmp / "test.c", tmp / "test.exe"
+            src.write_text(source, encoding="utf-8")
+            built = subprocess.run(
+                command(cc, [src], exe,
+                        include_dirs=[_ROOT / "templates" / "runtime"],
+                        gnu_flags=['-std=c11']
+                            + ([] if os.name == 'nt' else ['-lm'])),
+                cwd=tmp, capture_output=True, text=True)
+            self.assertEqual(0, built.returncode, built.stdout + built.stderr)
+            ran = subprocess.run([str(exe)], capture_output=True, text=True,
+                                 timeout=120)
+            self.assertEqual(0, ran.returncode, ran.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

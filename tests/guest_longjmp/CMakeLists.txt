@@ -1,0 +1,13 @@
+cmake_minimum_required(VERSION 3.20)
+project(guest_longjmp_test C)
+# The native half of the guest's setjmp/longjmp (src/kernel/xbox_memory_layout.c).
+set(CMAKE_C_STANDARD 11)
+add_subdirectory(../.. runtime)
+add_executable(guest_longjmp_test test_main.c)
+target_include_directories(guest_longjmp_test PRIVATE ../../src/kernel ../../src)
+target_link_libraries(guest_longjmp_test PRIVATE xboxrecomp)
+if(WIN32)
+    target_link_libraries(guest_longjmp_test PRIVATE winmm)
+endif()
+enable_testing()
+add_test(NAME guest_longjmp_test COMMAND guest_longjmp_test)
