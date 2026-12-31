@@ -249,8 +249,8 @@ static LONG CALLBACK veh_handler(PEXCEPTION_POINTERS ep)
             return EXCEPTION_CONTINUE_SEARCH;
         }
 
-        fprintf(stderr, "[CRASH] Access violation at RIP=0x%llX, fault addr=0x%llX (%s)\n",
-            (unsigned long long)ep->ContextRecord->Rip,
+        fprintf(stderr, "[CRASH] Access violation at 0x%llX, fault addr=0x%llX (%s)\n",
+            (unsigned long long)(uintptr_t)ep->ExceptionRecord->ExceptionAddress,
             (unsigned long long)fault_addr,
             ep->ExceptionRecord->ExceptionInformation[0] ? "write" : "read");
         fprintf(stderr, "  Xbox regs: eax=0x%08X ecx=0x%08X edx=0x%08X esp=0x%08X\n",
@@ -259,7 +259,7 @@ static LONG CALLBACK veh_handler(PEXCEPTION_POINTERS ep)
             g_ebx, g_esi, g_edi);
         fprintf(stderr, "  Xbox VA of fault: 0x%08X\n",
             (uint32_t)(fault_addr - (uintptr_t)g_xbox_mem_offset));
-        print_guest_context((void *)ep->ContextRecord->Rip);
+        print_guest_context(ep->ExceptionRecord->ExceptionAddress);
 
         /*
          * TODO: Add game-specific diagnostics here. Examples:
@@ -273,6 +273,7 @@ static LONG CALLBACK veh_handler(PEXCEPTION_POINTERS ep)
          *   fprintf(stderr, "  Game state: %u\n", state);
          */
 
+#if defined(_M_X64)
         /* Print native stack return addresses for debugging */
         {
             uintptr_t *sp = (uintptr_t *)ep->ContextRecord->Rsp;
@@ -283,6 +284,7 @@ static LONG CALLBACK veh_handler(PEXCEPTION_POINTERS ep)
                 }
             }
         }
+#endif
         fflush(stderr);
     }
 
