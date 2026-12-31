@@ -1,6 +1,10 @@
 """x87_locals: the x87 stack on C locals inside a run of code."""
 
-from tools.recomp import x87_locals
+import re
+
+import pytest
+
+from tools.recomp import reg_liveness, x87_locals
 
 HEAD = ["void sub_00010000(void)", "{", "    uint32_t r_eax = g_eax, r_esp = g_esp;"]
 
@@ -80,9 +84,15 @@ def test_unknown_statement_keeps_the_memory_form():
     assert out[-2].startswith("g_fp_stack[")
 
 
-def test_helpers_that_use_the_whole_stack_see_it():
-    out = rewrite("    fp_push(MEMF(eax));", "    recomp_fnsave(eax, 0);")
-    assert out[-2].startswith("g_fp_stack[") and out[-1] == "recomp_fnsave(eax, 0);"
+@pytest.mark.parametrize("line", ["recomp_fnsave(eax, 0);", "recomp_frstor(eax, 0);",
+                                  "recomp_fxsave(eax);", "recomp_fxrstor(eax);"])
+def test_helpers_that_use_the_whole_stack_see_it(line):
+    out = rewrite("    fp_push(MEMF(eax));", "    " + line,
+                  "    MEMF(eax) = (float)fp_top(); fp_pop();")
+    k = out.index(line)
+    assert out[k - 1].startswith("g_fp_stack[")
+    # and what comes after it reads the stack again
+    assert out[k + 1].startswith("_st0 = g_fp_stack[")
 
 
 def test_leaf_call_is_inlined():
@@ -94,9 +104,61 @@ def test_leaf_call_is_inlined():
     out = rewrite(call % ("00020000", "00020000"), call % ("00030000", "00030000"),
                   leaves=leaves, suffix="_STACK")
     assert out[1] == "_st0 = recomp_leaf_00020000(MEMF_STACK(esp), MEMD_STACK(esp + 4)); /* call */"
-    # the function does not name edx, so only eax is set
-    assert out[2] == ("{ uint64_t _v = (uint64_t)recomp_leaf_00030000(_st0); (void)_v; "
-                      "eax = (uint32_t)_v; } /* call */")
+    # eax is a local of the function, edx is not: its global
+    assert out[2] == ("{ uint64_t _v = (uint64_t)recomp_leaf_00030000(_st0); "
+                      "eax = (uint32_t)_v; g_edx = (uint32_t)(_v >> 32); } /* call */")
+
+
+def _convert(*regs):
+    """A function that names regs and returns what an edx:eax leaf gave."""
+    names = "".join("r_%s = g_%s, " % (r, r) for r in regs)
+    lines = ["void sub_00010000(void)", "{", "    uint32_t %sr_esp = g_esp;" % names,
+             "    fp_push(MEMF_STACK(esp + 4)); /* fld */",
+             "    PUSH32(esp, 0x00010005u); { RECOMP_REGS_STORE(); "
+             "RECOMP_ABI_CALL(0x00030000u, sub_00030000); RECOMP_REGS_LOAD(); } /* call */",
+             "    esp += 4; { RECOMP_REGS_STORE(); return; } /* ret */", "}"]
+    leaves = x87_locals.read_leaves("/* RECOMP_LEAF 00030000 (st0) -> edx:eax */")
+    out, changed = x87_locals.rewrite_function(lines, leaves)
+    assert changed
+    return out
+
+
+@pytest.mark.parametrize("regs, eax, edx", [
+    (("eax",), "eax", "g_edx"), (("edx",), "g_eax", "edx"),
+    (("eax", "edx"), "eax", "edx"), ((), "g_eax", "g_edx")])
+def test_leaf_result_in_two_registers_is_never_lost(regs, eax, edx):
+    line = next(x for x in _convert(*regs) if "recomp_leaf_" in x)
+    assert "{ uint64_t _v = (uint64_t)recomp_leaf_00030000(_st0); " \
+           "%s = (uint32_t)_v; %s = (uint32_t)(_v >> 32); }" % (eax, edx) in line
+
+
+@pytest.mark.parametrize("regs", [("eax",), ("edx",), ("eax", "edx"), ()])
+@pytest.mark.parametrize("value", [-3, 7, -(1 << 40), (1 << 31) + 5])
+def test_leaf_result_keeps_its_sign_and_high_half(regs, value):
+    """The generated assignments, carried out on a 64-bit two's complement value."""
+    line = next(x for x in _convert(*regs) if "recomp_leaf_" in x)
+    v, got = value & (1 << 64) - 1, {}
+    for reg, high in re.findall(r"\b(?:g_)?(e[ad]x) = \(uint32_t\)(\(_v >> 32\)|_v);", line):
+        got[reg] = v >> 32 if high != "_v" else v & 0xFFFFFFFF
+    assert (got["edx"] << 32 | got["eax"]) == v
+
+
+def test_caller_reads_a_leaf_result_its_callee_never_names():
+    """After reg_liveness the caller still loads eax, and stores no stale one."""
+    call = "    PUSH32(esp, 0x00020005u); { RECOMP_REGS_STORE(); " \
+           "RECOMP_ABI_CALL(0x00010000u, sub_00010000); RECOMP_REGS_LOAD(); }"
+    lines = {"sub_00010000": _convert()[2:-1],
+             "sub_00020000": ["    uint32_t r_eax = g_eax, r_ecx = g_ecx, r_esp = g_esp;",
+                              call, "    PUSH32(esp, eax); /* push */",
+                              "    esp += 4; { RECOMP_REGS_STORE(); return; } /* ret */"]}
+    fs = {n: reg_liveness.Function(n, b, True) for n, b in lines.items()}
+    tree = reg_liveness.Tree(fs, set(), set())
+    tree.solve()
+    out = {n: "\n".join(reg_liveness.rewrite(f, lines[n], tree, [0, 0])) for n, f in fs.items()}
+    after = out["sub_00020000"].split("sub_00010000);")[1].split("}")[0]
+    assert "r_eax = g_eax" in after and "r_ecx = g_ecx" not in after
+    assert "g_eax = (uint32_t)_v;" in out["sub_00010000"]
+    assert "g_eax = r_eax" not in out["sub_00010000"]
 
 
 def test_chunk_is_rewritten_once():

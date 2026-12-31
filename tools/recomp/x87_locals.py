@@ -57,7 +57,7 @@ _TOUCH = re.compile(r"\bfp_(?:push|pop|top|st|st1)\b|\bg_fp_(?:top|stack)\b")
 _LABEL = re.compile(r"^(loc_\w+)\s*:")
 _CALL = re.compile(r"\bRECOMP_\w*CALL\w*\(|\bsub_[0-9A-F]{8}(?:_gen)?\(\)|\bRECOMP_(?:UNIMPL|REGS_STORE|REGS_LOAD)\b"
     # helpers that use the whole stack state
-    r"|\brecomp_(?:fninit|fnsave|frstor|fldenv|fnstenv|fp_(?:env|status|tag)_\w+|setjmp\w*|guest_longjmp)\b")
+    r"|\brecomp_(?:fninit|fnsave|frstor|fxsave|fxrstor|fldenv|fnstenv|fp_(?:env|status|tag)_\w+|setjmp\w*|guest_longjmp)\b")
 _COND = re.compile(r"^(\s*if \(.*\)) (goto \w+;)(.*)$")
 _COND_BACK = re.compile(r"^(\s*if \(.*\)) \{ (RECOMP_BACK_EDGE\(\w+\); goto \w+;) \}(.*)$")
 _LEAF_DECL = re.compile(r"RECOMP_LEAF ([0-9A-F]{8}) \(([^)]*)\) -> ([^*\n]*)")
@@ -242,6 +242,12 @@ def _names_reg(reg, text):
     return re.search(r"\br_%s = " % reg, text) is not None
 
 
+def _result_reg(reg, text):
+    """Where a leaf's result goes. A function that does not name the register
+    may still return it to its caller, so then it is the global."""
+    return reg if _names_reg(reg, text) else "g_" + reg
+
+
 def _leaf_sets(regs, text):
     """Pointer arguments for the registers a leaf sets: (refs, before, after).
     A register the function does not keep in a local is the global; an SSE one
@@ -289,14 +295,13 @@ def rewrite_function(lines, leaves=None, suffix=""):
             if leaf[1] == "fp":
                 st.push(call, code)
             elif leaf[1] == "eax":
-                code.append("%s = %s;" % ("eax" if _names_reg("eax", text) else "g_eax", call))
+                code.append("%s = %s;" % (_result_reg("eax", text), call))
             elif leaf[1] == "none":
                 code.append(call + ";")
             else:
-                code.append("{ uint64_t _v = (uint64_t)%s; (void)_v; %s%s}" % (
-                    call,
-                    "eax = (uint32_t)_v; " if "r_eax = g_eax" in text else "",
-                    "edx = (uint32_t)(_v >> 32); " if "r_edx = g_edx" in text else ""))
+                code.append("{ uint64_t _v = (uint64_t)%s; %s = (uint32_t)_v; "
+                            "%s = (uint32_t)(_v >> 32); }" % (
+                                call, _result_reg("eax", text), _result_reg("edx", text)))
             code += after
             if leaf[2]:
                 code.append("esp += %d;" % leaf[2])
