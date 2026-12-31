@@ -52,6 +52,8 @@
 #include "../nv2a/nv2a_mmio_hook.h"
 #include "../platform/host_thread_name.h"
 #include "../platform/recomp_log.h"    /* recomp_log_on: who reads the frame statistics */
+#include "../platform/recomp_settings.h"
+#include "settings_menu.h"
 
 /* The contiguous window's size (kernel.h): 64 MB, 128 MB with a devkit's RAM. */
 extern uint32_t g_xbox_contig_size;
@@ -346,29 +348,119 @@ static void fb_update_title(HWND hwnd)
 /* Alt+Enter / F11: borderless fullscreen on the window's monitor, and back.
  * (DXGI's own Alt+Enter, exclusive mode at the frame's 640x480, is off --
  * gpu_present.c; both presenters letterbox to any size.) */
+static int  s_full;
+static RECT s_full_saved;               /* the window to go back to */
 static void fb_toggle_fullscreen(HWND h)
 {
-    static int full;
-    static RECT saved;
     static LONG_PTR saved_style;
-    if (!full) {
+    if (!s_full) {
         MONITORINFO mi;
         mi.cbSize = sizeof mi;
         if (!GetMonitorInfoA(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi))
             return;
-        GetWindowRect(h, &saved);
+        GetWindowRect(h, &s_full_saved);
         saved_style = GetWindowLongPtrA(h, GWL_STYLE);
         SetWindowLongPtrA(h, GWL_STYLE, (saved_style & ~WS_OVERLAPPEDWINDOW) | WS_POPUP);
         SetWindowPos(h, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
                      mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
                      SWP_FRAMECHANGED | SWP_SHOWWINDOW);
-        full = 1;
+        s_full = 1;
     } else {
         SetWindowLongPtrA(h, GWL_STYLE, saved_style);
-        SetWindowPos(h, NULL, saved.left, saved.top, saved.right - saved.left,
-                     saved.bottom - saved.top, SWP_FRAMECHANGED | SWP_NOZORDER | SWP_SHOWWINDOW);
-        full = 0;
+        SetWindowPos(h, NULL, s_full_saved.left, s_full_saved.top, s_full_saved.right - s_full_saved.left,
+                     s_full_saved.bottom - s_full_saved.top, SWP_FRAMECHANGED | SWP_NOZORDER | SWP_SHOWWINDOW);
+        s_full = 0;
     }
+}
+
+/* Where the window goes. RECOMP_WINDOW_SCALE (1-8, default 2, as in the SDL
+ * window): the client area is the frame times this, made smaller until the
+ * window fits the desktop work area (the one `h` is on, else the first), and
+ * centred on it. RECOMP_RESOLUTION (<width>x<height>, or <height> for a 4:3
+ * width) asks for that client size instead, shrunk the same way if the
+ * desktop is smaller. */
+static void fb_window_rect(HWND h, RECT *out)
+{
+    const char *e = getenv("RECOMP_WINDOW_SCALE"), *res = getenv("RECOMP_RESOLUTION");
+    int scale = e ? atoi(e) : 2;
+    long rw = 0, rh = 0;
+    MONITORINFO mi;
+    RECT work, r;
+
+    if (scale < 1 || scale > 8)
+        scale = 2;
+    mi.cbSize = sizeof mi;
+    if (h && GetMonitorInfoA(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi)) {
+        work = mi.rcWork;
+    } else if (!SystemParametersInfoA(SPI_GETWORKAREA, 0, &work, 0)) {
+        work.left = work.top = 0; work.right = 1920; work.bottom = 1080;
+    }
+    if (res && *res) {
+        const char *x = strchr(res, 'x');
+        rh = strtol(x ? x + 1 : res, NULL, 10);
+        rw = x ? strtol(res, NULL, 10) : rh * 4 / 3;
+    }
+    for (;; scale--) {
+        r.left = 0; r.top = 0;
+        r.right = (LONG)s_fb_width * scale; r.bottom = (LONG)s_fb_height * scale;
+        if (rw > 0 && rh > 0) {
+            r.right = (LONG)rw; r.bottom = (LONG)rh;
+        }
+        AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
+        if (rw > 0 && rh > 0) {
+            if (r.right - r.left <= work.right - work.left
+                && r.bottom - r.top <= work.bottom - work.top)
+                break;
+            rw = rw * 9 / 10; rh = rh * 9 / 10;   /* desktop too small */
+            continue;
+        }
+        if (scale <= 1 || (r.right - r.left <= work.right - work.left
+                           && r.bottom - r.top <= work.bottom - work.top))
+            break;
+    }
+    out->left = work.left + ((work.right - work.left) - (r.right - r.left)) / 2;
+    out->top = work.top + ((work.bottom - work.top) - (r.bottom - r.top)) / 2;
+    out->right = out->left + (r.right - r.left);
+    out->bottom = out->top + (r.bottom - r.top);
+}
+
+/* The window's own settings, on its thread. Each is acted on only when its own
+ * variable is another one than before: F11 and a window the player pulled to a
+ * size of their own stay when some other setting changes. */
+static void fb_settings(HWND h)
+{
+    static unsigned seen;
+    static int full = -1;               /* -1: not read yet */
+    static char size[32];
+    const char *e;
+    char now[32];
+    int want;
+
+    if (!recomp_settings_new(&seen))
+        return;
+    e = getenv("RECOMP_RESOLUTION");
+    _snprintf(now, sizeof now - 1, "%s", e ? e : "");
+    now[sizeof now - 1] = 0;
+    e = getenv("RECOMP_FULLSCREEN");
+    want = e && *e && *e != '0';
+    if (full < 0) {                     /* the window was made at this size */
+        full = 0;
+    } else if (strcmp(now, size) && !nv2a_d3d9_fullscreen()) {
+        RECT r;
+        fb_window_rect(h, &r);
+        if (s_full) {
+            s_full_saved = r;
+        } else {
+            if (IsZoomed(h))
+                ShowWindow(h, SW_RESTORE);
+            SetWindowPos(h, NULL, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+    strcpy(size, now);
+    if (want != full && want != s_full && !nv2a_d3d9_fullscreen())
+        fb_toggle_fullscreen(h);
+    full = want;
 }
 
 static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
@@ -575,20 +667,90 @@ int xbox_FramebufferDumpBmp(const char *path)
     return 0;
 }
 
+/* The settings menu over the frame, both put together beside the screen: drawn
+ * onto it one after the other they would flicker. */
+static struct {
+    HDC page_dc, menu_dc;
+    HBITMAP page, menu;
+    HGDIOBJ page_was, menu_was;
+    uint32_t *px;                       /* the menu's */
+    LONG cw, ch;
+    int mw, mh;
+    unsigned number;
+} s_gdi_menu;
+
+static void gdi_menu_release(void)
+{
+    if (s_gdi_menu.page_was) SelectObject(s_gdi_menu.page_dc, s_gdi_menu.page_was);
+    if (s_gdi_menu.menu_was) SelectObject(s_gdi_menu.menu_dc, s_gdi_menu.menu_was);
+    if (s_gdi_menu.page) DeleteObject(s_gdi_menu.page);
+    if (s_gdi_menu.menu) DeleteObject(s_gdi_menu.menu);
+    if (s_gdi_menu.page_dc) DeleteDC(s_gdi_menu.page_dc);
+    if (s_gdi_menu.menu_dc) DeleteDC(s_gdi_menu.menu_dc);
+    memset(&s_gdi_menu, 0, sizeof s_gdi_menu);
+}
+
+/* The page to draw the frame on instead of the window; NULL: no memory. */
+static HDC gdi_menu_page(HDC hdc, LONG cw, LONG ch, const SettingsMenuPicture *p)
+{
+    if (!s_gdi_menu.px || cw != s_gdi_menu.cw || ch != s_gdi_menu.ch
+        || p->width != s_gdi_menu.mw || p->height != s_gdi_menu.mh) {
+        BITMAPINFO mi;
+        gdi_menu_release();
+        memset(&mi, 0, sizeof mi);
+        mi.bmiHeader.biSize = sizeof mi.bmiHeader;
+        mi.bmiHeader.biWidth = p->width;
+        mi.bmiHeader.biHeight = -p->height;
+        mi.bmiHeader.biPlanes = 1;
+        mi.bmiHeader.biBitCount = 32;
+        s_gdi_menu.page_dc = CreateCompatibleDC(hdc);
+        s_gdi_menu.menu_dc = CreateCompatibleDC(hdc);
+        s_gdi_menu.page = CreateCompatibleBitmap(hdc, cw, ch);
+        s_gdi_menu.menu = CreateDIBSection(hdc, &mi, DIB_RGB_COLORS, (void **)&s_gdi_menu.px, NULL, 0);
+        if (!s_gdi_menu.page_dc || !s_gdi_menu.menu_dc || !s_gdi_menu.page || !s_gdi_menu.menu) {
+            gdi_menu_release();
+            return NULL;
+        }
+        s_gdi_menu.page_was = SelectObject(s_gdi_menu.page_dc, s_gdi_menu.page);
+        s_gdi_menu.menu_was = SelectObject(s_gdi_menu.menu_dc, s_gdi_menu.menu);
+        s_gdi_menu.cw = cw; s_gdi_menu.ch = ch;
+        s_gdi_menu.mw = p->width; s_gdi_menu.mh = p->height;
+        s_gdi_menu.number = p->number - 1;
+    }
+    if (s_gdi_menu.number != p->number) {
+        GdiFlush();
+        memcpy(s_gdi_menu.px, p->pixels, (size_t)p->width * p->height * 4);
+        s_gdi_menu.number = p->number;
+    }
+    return s_gdi_menu.page_dc;
+}
+
 /* GDI: the frame letterboxed into the client area, like the D3D11
  * presenter; the borders are cleared when the size changes. */
-static void gdi_blit(HWND hwnd, HDC hdc, const BITMAPINFO *bi)
+static void gdi_blit(HWND hwnd, HDC window, const BITMAPINFO *bi)
 {
     static LONG lw, lh;
+    SettingsMenuPicture menu;
+    HDC hdc = window, page = NULL;
     RECT c;
     LONG cw, ch, w, h;
     GetClientRect(hwnd, &c);
     cw = c.right - c.left; ch = c.bottom - c.top;
     if (cw <= 0 || ch <= 0)
         return;
+    if (settings_menu_picture(cw, ch, &menu) && menu.pixels && menu.width > 0 && menu.height > 0) {
+        page = gdi_menu_page(window, cw, ch, &menu);
+        if (page)
+            hdc = page;
+        lw = 0;                         /* it may lie on the borders */
+    } else if (s_gdi_menu.px) {
+        gdi_menu_release();
+    }
     if (cw != lw || ch != lh) {
         FillRect(hdc, &c, (HBRUSH)GetStockObject(BLACK_BRUSH));
-        lw = cw; lh = ch;
+        if (!page) {
+            lw = cw; lh = ch;
+        }
     }
     if ((long long)cw * s_fb_height <= (long long)ch * s_fb_width) {
         w = cw; h = (LONG)((long long)cw * s_fb_height / s_fb_width);
@@ -600,6 +762,12 @@ static void gdi_blit(HWND hwnd, HDC hdc, const BITMAPINFO *bi)
     StretchDIBits(hdc, (cw - w) / 2, (ch - h) / 2, w, h,
                   0, 0, (int)s_fb_width, (int)s_fb_height,
                   s_rgb, bi, DIB_RGB_COLORS, SRCCOPY);
+    if (page) {
+        static const BLENDFUNCTION over = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+        GdiAlphaBlend(page, menu.x, menu.y, menu.width, menu.height,
+                      s_gdi_menu.menu_dc, 0, 0, menu.width, menu.height, over);
+        BitBlt(window, 0, 0, cw, ch, page, 0, 0, SRCCOPY);
+    }
 }
 
 /* The converted frame in s_rgb, on screen: D3D11 when it is up (which waits
@@ -633,48 +801,10 @@ static DWORD WINAPI fb_thread(LPVOID unused)
         RegisterClassA(&wc);
     }
     {
-        /* RECOMP_WINDOW_SCALE (1-8, default 2, as in the SDL window): the
-         * client area is the frame times this, made smaller until the window
-         * fits the desktop work area, and centred on it. RECOMP_RESOLUTION
-         * (<width>x<height>, or <height> for a 4:3 width) asks for that client
-         * size instead, shrunk the same way if the desktop is smaller. */
-        const char *e = getenv("RECOMP_WINDOW_SCALE"), *res = getenv("RECOMP_RESOLUTION");
-        int scale = e ? atoi(e) : 2;
-        long rw = 0, rh = 0;
-        RECT work;
-        if (scale < 1 || scale > 8)
-            scale = 2;
-        if (!SystemParametersInfoA(SPI_GETWORKAREA, 0, &work, 0)) {
-            work.left = work.top = 0; work.right = 1920; work.bottom = 1080;
-        }
-        if (res && *res) {
-            const char *x = strchr(res, 'x');
-            rh = strtol(x ? x + 1 : res, NULL, 10);
-            rw = x ? strtol(res, NULL, 10) : rh * 4 / 3;
-        }
-        for (;; scale--) {
-            r.left = 0; r.top = 0;
-            r.right = (LONG)s_fb_width * scale; r.bottom = (LONG)s_fb_height * scale;
-            if (rw > 0 && rh > 0) {
-                r.right = (LONG)rw; r.bottom = (LONG)rh;
-            }
-            AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
-            if (rw > 0 && rh > 0) {
-                if (r.right - r.left <= work.right - work.left
-                    && r.bottom - r.top <= work.bottom - work.top)
-                    break;
-                rw = rw * 9 / 10; rh = rh * 9 / 10;   /* desktop too small */
-                continue;
-            }
-            if (scale <= 1 || (r.right - r.left <= work.right - work.left
-                               && r.bottom - r.top <= work.bottom - work.top))
-                break;
-        }
+        fb_window_rect(NULL, &r);
         hwnd = CreateWindowExA(0, "XboxRecompFramebuffer", "Xbox Recomp - Framebuffer",
                                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-                               work.left + ((work.right - work.left) - (r.right - r.left)) / 2,
-                               work.top + ((work.bottom - work.top) - (r.bottom - r.top)) / 2,
-                               r.right - r.left, r.bottom - r.top,
+                               r.left, r.top, r.right - r.left, r.bottom - r.top,
                                NULL, NULL, GetModuleHandleA(NULL), NULL);
     }
     if (!hwnd) {
@@ -682,11 +812,7 @@ static DWORD WINAPI fb_thread(LPVOID unused)
         return 0;
     }
     hdc = GetDC(hwnd);
-    {
-        const char *fs = getenv("RECOMP_FULLSCREEN");
-        if (fs && *fs && *fs != '0')
-            fb_toggle_fullscreen(hwnd);
-    }
+    fb_settings(hwnd);                  /* RECOMP_FULLSCREEN */
     {
         /* Keep the display (and the machine) awake while the game's window
          * is open, as games do: a player on a gamepad gives Windows no
@@ -735,9 +861,12 @@ static DWORD WINAPI fb_thread(LPVOID unused)
             TranslateMessage(&msg);
             DispatchMessageA(&msg);
         }
+        fb_settings(hwnd);
         if (nv2a_d3d11_presenting() || nv2a_d3d9_presenting() || nv2a_gl_presenting()
             || nv2a_vk_presenting()) {
             /* The GPU back end presents straight into this window. */
+            if (s_gdi_menu.px)
+                gdi_menu_release();
             if (!above)
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
             above = 1;
@@ -789,6 +918,7 @@ static DWORD WINAPI fb_thread(LPVOID unused)
     }
 
     gpu_present_shutdown();
+    gdi_menu_release();
     ReleaseDC(hwnd, hdc);
     DestroyWindow(hwnd);
     free(s_rgb);

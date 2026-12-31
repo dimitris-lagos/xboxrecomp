@@ -830,6 +830,35 @@ uint32_t tex_pack_find(const char *name)
     return (uint32_t)(s - s_pack.slot) + 1;
 }
 
+int tex_pack_changed(void)
+{
+    const char *p = getenv("RECOMP_TEX_PACK");
+    uint32_t i;
+
+    read_env();
+    if (!strcmp(env_dir(p) ? p : "", s_pack_dir))
+        return 0;
+    if (!tex_pack_stop()) {
+        fprintf(stderr, "  [TEXPACK] an image is still being read: the other pack comes at the next start\n");
+        return 0;
+    }
+    for (i = 0; i < s_pack.cap; i++)
+        free(s_pack.slot[i].path);
+    free(s_pack.slot);
+    free(s_pic);
+    free(s_ring);
+    memset(&s_pack, 0, sizeof s_pack);
+    s_pic = NULL;
+    s_ring = NULL;
+    s_ring_tail = 0;
+    s_ring_head = 0;
+    s_pack_scanned = 0;
+    snprintf(s_pack_dir, sizeof s_pack_dir, "%s", env_dir(p) ? p : "");
+    if (!s_pack_dir[0])
+        fprintf(stderr, "  [TEXPACK] no pack from here on\n");
+    return 1;
+}
+
 int tex_pack_state(uint32_t id)
 {
     LONG st = id && id <= s_pack.cap && s_pic ? s_pic[id - 1].state : PIC_FAILED;

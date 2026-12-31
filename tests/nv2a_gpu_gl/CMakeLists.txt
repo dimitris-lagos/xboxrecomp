@@ -11,6 +11,7 @@ endif()
 add_executable(nv2a-gpu-gl-test nv2a_gpu_gl_test.c
     ../../src/video/frame_times.c ../../src/video/slow_frame.c ../../src/kernel/host_thread_cpu.c ../../src/video/nv2a_gl.c ../../src/video/nv2a_gl_rcfp.c ../../src/video/nv2a_gl_nvemu.c ../../src/video/nv2a_d3d9_verts.c ../../src/video/nv2a_d3d9_vs11.c ../../src/video/nv2a_ffp_vsh.c
     ../../src/kernel/nv2a_vsh_interp.c ../../src/kernel/nv2a_combiner.c
+    ../nv2a_gpu_d3d11/test_menu.c ../../src/platform/recomp_settings.c
     ../../src/platform/host_time.c ../../src/platform/recomp_log.c)
 target_include_directories(nv2a-gpu-gl-test PRIVATE
     ../../src/kernel ../../src ../../src/video)
@@ -63,6 +64,7 @@ add_executable(nv2a-gpu-gl-scenes ../nv2a_gpu_gl/nv2a_gpu_legacy_scenes_test.c
     ${S}/video/slow_frame.c ${S}/kernel/host_thread_cpu.c ${S}/platform/recomp_exit_hook.c
     ${S}/platform/recomp_log.c ${S}/video/nv2a_d3d9_verts.c ${S}/video/nv2a_d3d9_vs11.c
     ${S}/video/nv2a_ffp_vsh.c
+    ../nv2a_gpu_d3d11/test_menu.c ${S}/platform/recomp_settings.c
     ${S}/video/nv2a_gl.c ${S}/video/nv2a_gl_rcfp.c ${S}/video/nv2a_gl_nvemu.c)
 target_include_directories(nv2a-gpu-gl-scenes PRIVATE
     ${S}/kernel ${S} ${S}/video ../nv2a_gpu_d3d11)

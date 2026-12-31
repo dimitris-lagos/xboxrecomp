@@ -22,3 +22,10 @@ set_tests_properties(apu_monitor PROPERTIES ENVIRONMENT
                      "RECOMP_APU_TRACE=1;RECOMP_APU_RING=1;RECOMP_AUDIO_HOST=1")
 set_tests_properties(apu_monitor_off PROPERTIES ENVIRONMENT
                      "RECOMP_APU_TRACE=0;RECOMP_APU_RING=0;RECOMP_AUDIO_HOST=0")
+
+# The real output, changed while it plays (needs an audio device).
+add_executable(apu_follow_test test_follow.c)
+target_include_directories(apu_follow_test PRIVATE ../../src ../../src/apu)
+target_link_libraries(apu_follow_test PRIVATE xboxrecomp)
+add_test(NAME apu_follow COMMAND apu_follow_test)
+set_tests_properties(apu_follow PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 60)

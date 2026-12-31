@@ -41,6 +41,12 @@ extern "C" {
 /* Starts the sampler when RECOMP_SAMPLE is set; does nothing otherwise. */
 void host_sampler_start_from_env(void);
 
+/* RECOMP_SAMPLE set again while the program runs (the settings menu): turned on,
+ * sampling starts at once (no delay) with the other variables as they are now;
+ * turned off, it stops and writes what it has. Waits for a sampler that is
+ * still writing: not on a thread anything waits for. */
+void host_sampler_follow(void);
+
 /* A timestamped event (`tag`) on the timeline while sampling; a load and a
  * branch otherwise. */
 void host_sampler_mark(uint32_t tag);

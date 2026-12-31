@@ -24,6 +24,11 @@ extern "C" {
 void xbox_IncidentInit(void);
 /* 1 when incidents are captured. */
 int xbox_IncidentOn(void);
+/* What the environment asks for now; xbox_IncidentFollow makes it so while the
+ * title runs (the settings menu). It may take a while (old folders are
+ * removed): not on a thread the title waits for. */
+int xbox_IncidentWanted(void);
+void xbox_IncidentFollow(void);
 
 /* A collector writes its part into `dir`; it may defer the work to its own
  * thread (the GPU writes at the next flip). Called on the thread that raised

@@ -299,6 +299,10 @@ struct MCPXAPUState;
  * 2): the GP is kept off and the stage waits for the effects image. */
 void apu_fx_stage_start(unsigned slots);
 void apu_fx_stage_stop(void);
+/* 1 while fx, or the GP it gave the image back to, does the effects. */
+int apu_fx_stage_on(void);
+/* The reverb send's level, 0..1 (the settings menu's effects switch). */
+void apu_fx_wet_level(float level);
 
 /* The DSP loader's doorbell holds `bits` (apu_dsp.c, auto acknowledgement).
  * Returns 1 when the stage has done what the loader would (the caller

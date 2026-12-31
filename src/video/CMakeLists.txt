@@ -32,6 +32,7 @@ if(WIN32)
     # (launcher_pad_win32.c: its Controller tab; tab control from comctl32;
     # the Files tab's folder and file pickers from shell32 and comdlg32;
     # launcher_import_win32.c: the page a title can add to import content).
+    # settings_menu.c: the same settings as a menu over the running title.
     # perf_overlay.cpp: the performance overlay (Direct2D / DirectWrite, C++).
     # XBOXRECOMP_NV2A_D3D9 / XBOXRECOMP_NV2A_GL=OFF leave a back end out: the
     # settings window then does not offer it, and nv2a_backend_absent.c stands
@@ -41,7 +42,7 @@ if(WIN32)
     enable_language(CXX)
     target_sources(xbox_video PRIVATE gpu_present.c frame_times.c slow_frame.c nv2a_d3d11.c
                                        nv2a_backend_absent.c tex_pack.c launcher_win32.c
-                                       launcher_pad_win32.c launcher_import_win32.c
+                                       launcher_pad_win32.c launcher_import_win32.c settings_menu.c
                                        perf_overlay.cpp)
     if(XBOXRECOMP_NV2A_D3D9)
         target_sources(xbox_video PRIVATE nv2a_d3d9.c nv2a_d3d9_ps11.c nv2a_d3d9_ps2x.c

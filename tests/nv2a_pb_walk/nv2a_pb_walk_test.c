@@ -69,7 +69,8 @@ int nv2a_pb_exec_run(uint32_t method, const uint32_t *p, uint32_t n)
 }
 void nv2a_pb_exec_report(void) {}
 void xbox_Nv2aAckBusyBits(void) {}
-void nv2a_pb_exec_walk_begin(void) {}       /* the flip hold's vblank sample */
+static int s_begins;
+void nv2a_pb_exec_walk_begin(void) { s_begins++; }   /* the flip hold's vblank sample */
 
 void nv2a_pb_resync(uint32_t get_phys);
 void nv2a_pb_scan(uint32_t put_phys);
@@ -132,6 +133,7 @@ int main(void)
 
     nv2a_pb_scan(0x408);
     CHECK(s_n == 5);
+    CHECK(s_begins == 1);       /* a flip in it is measured from this walk */
     expect(0, 0x0100, 11);
     expect(1, 0x0104, 12);      /* the count walks the method up by 4 */
     expect(2, 0x0300, 13);      /* inside the CALL ... */

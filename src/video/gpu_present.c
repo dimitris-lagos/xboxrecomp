@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "gpu_present.h"
+#include "settings_menu.h"
 
 static ID3D11Device             *s_dev;
 static ID3D11DeviceContext      *s_ctx;
@@ -36,6 +37,12 @@ static ID3D11ShaderResourceView *s_srv;
 static ID3D11SamplerState       *s_samp;
 static ID3D11VertexShader       *s_vs;
 static ID3D11PixelShader        *s_ps;
+static ID3D11PixelShader        *s_ps_menu;     /* settings_menu.h's picture, as it is */
+static ID3D11BlendState         *s_over;
+static ID3D11Texture2D          *s_menu;
+static ID3D11ShaderResourceView *s_menu_srv;
+static int                       s_menu_w, s_menu_h;
+static unsigned                  s_menu_number;
 static HWND                      s_hwnd;
 static uint32_t                  s_w, s_h;      /* frame size */
 static uint32_t                  s_bw, s_bh;    /* back buffer (client) size */
@@ -47,7 +54,9 @@ static const char s_hlsl[] =
     "struct V { float4 p : SV_Position; float2 uv : TEXCOORD0; };\n"
     "V vs(uint i : SV_VertexID) { V o; float2 q = float2((i << 1) & 2, i & 2);\n"
     "  o.uv = q; o.p = float4(q * float2(2, -2) + float2(-1, 1), 0, 1); return o; }\n"
-    "float4 ps(V i) : SV_Target { return float4(t.Sample(s, i.uv).rgb, 1); }\n";
+    "float4 ps(V i) : SV_Target { return float4(t.Sample(s, i.uv).rgb, 1); }\n"
+    "float4 ps_menu(V i) : SV_Target {\n"
+    "  uint w, h; t.GetDimensions(w, h); return t.Load(int3(i.uv * float2(w, h), 0)); }\n";
 
 int gpu_present_enabled(void)
 {
@@ -171,6 +180,76 @@ int gpu_present_init(HWND hwnd, uint32_t width, uint32_t height)
     return 1;
 }
 
+static void menu_release(void)
+{
+    if (s_menu_srv) { ID3D11ShaderResourceView_Release(s_menu_srv); s_menu_srv = NULL; }
+    if (s_menu)     { ID3D11Texture2D_Release(s_menu);              s_menu = NULL; }
+}
+
+/* The settings menu over the frame, a pixel of it to each of the window's.
+ * After the frame's own draw, whose shaders and target are still set. */
+static void menu_draw(void)
+{
+    SettingsMenuPicture p;
+    D3D11_VIEWPORT vp;
+
+    if (!settings_menu_picture((int)s_bw, (int)s_bh, &p)) {
+        if (s_menu)
+            menu_release();
+        return;
+    }
+    if (!p.pixels || p.width <= 0 || p.height <= 0)
+        return;
+    if (!s_ps_menu) {
+        D3D11_BLEND_DESC bd;
+        ID3DBlob *code = compile("ps_menu", "ps_4_0");
+        if (!code)
+            return;
+        ZeroMemory(&bd, sizeof bd);
+        bd.RenderTarget[0].BlendEnable = TRUE;
+        bd.RenderTarget[0].SrcBlend = bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+        bd.RenderTarget[0].DestBlend = bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+        bd.RenderTarget[0].BlendOp = bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        if (!s_over)
+            ID3D11Device_CreateBlendState(s_dev, &bd, &s_over);
+        ID3D11Device_CreatePixelShader(s_dev, ID3D10Blob_GetBufferPointer(code),
+                                       ID3D10Blob_GetBufferSize(code), NULL, &s_ps_menu);
+        ID3D10Blob_Release(code);
+        if (!s_over || !s_ps_menu)
+            return;
+    }
+    if (!s_menu_srv || s_menu_w != p.width || s_menu_h != p.height) {
+        D3D11_TEXTURE2D_DESC td;
+        menu_release();
+        ZeroMemory(&td, sizeof td);
+        td.Width = (UINT)p.width; td.Height = (UINT)p.height; td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &s_menu))
+            || FAILED(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)s_menu, NULL, &s_menu_srv))) {
+            menu_release();
+            return;
+        }
+        s_menu_w = p.width; s_menu_h = p.height;
+        s_menu_number = p.number - 1;
+    }
+    if (s_menu_number != p.number) {
+        ID3D11DeviceContext_UpdateSubresource(s_ctx, (ID3D11Resource *)s_menu, 0, NULL, p.pixels,
+                                              (UINT)p.width * 4, 0);
+        s_menu_number = p.number;
+    }
+    vp.TopLeftX = (float)p.x; vp.TopLeftY = (float)p.y;
+    vp.Width = (float)p.width; vp.Height = (float)p.height;
+    vp.MinDepth = 0; vp.MaxDepth = 1;
+    ID3D11DeviceContext_RSSetViewports(s_ctx, 1, &vp);
+    ID3D11DeviceContext_OMSetBlendState(s_ctx, s_over, NULL, 0xFFFFFFFFu);
+    ID3D11DeviceContext_PSSetShader(s_ctx, s_ps_menu, NULL, 0);
+    ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 1, &s_menu_srv);
+    ID3D11DeviceContext_Draw(s_ctx, 3, 0);
+    ID3D11DeviceContext_OMSetBlendState(s_ctx, NULL, NULL, 0xFFFFFFFFu);
+}
+
 /* Returns 0 when nothing was shown: the window is occluded or the display
  * is off, and Present does not wait for vsync then -- the caller must pace
  * itself instead of spinning. The pixels are read before this returns. */
@@ -214,6 +293,7 @@ int gpu_present_frame(const uint32_t *pixels)
     ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 1, &s_srv);
     ID3D11DeviceContext_PSSetSamplers(s_ctx, 0, 1, &s_samp);
     ID3D11DeviceContext_Draw(s_ctx, 3, 0);
+    menu_draw();
     /* Paced only when Present waited for the vblank: with RECOMP_PRESENT_VSYNC=0
      * the caller keeps its own 16 ms sleep instead of spinning a core. */
     return IDXGISwapChain_Present(s_chain, (UINT)s_vsync, 0) == S_OK && s_vsync;
@@ -221,6 +301,9 @@ int gpu_present_frame(const uint32_t *pixels)
 
 void gpu_present_shutdown(void)
 {
+    menu_release();
+    if (s_over)    { ID3D11BlendState_Release(s_over);        s_over = NULL; }
+    if (s_ps_menu) { ID3D11PixelShader_Release(s_ps_menu);    s_ps_menu = NULL; }
     if (s_ps)    { ID3D11PixelShader_Release(s_ps);           s_ps = NULL; }
     if (s_vs)    { ID3D11VertexShader_Release(s_vs);          s_vs = NULL; }
     if (s_samp)  { ID3D11SamplerState_Release(s_samp);        s_samp = NULL; }

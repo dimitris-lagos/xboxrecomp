@@ -840,3 +840,27 @@ void launcher_import_apply(void)
     _putenv_s("RECOMP_SAVE_DIR", s_saves);
     fprintf(stderr, "  [LAUNCHER] %s: on\n", s_page->play_label);
 }
+
+/* ---- the same choice while the title runs (launcher_model.h) ------------- */
+
+static int s_with_boot = -1;
+
+const char *launcher_import_model(int *on, int *waits)
+{
+    if (!s_page || !content_there())
+        return NULL;
+    if (s_with_boot < 0)
+        s_with_boot = s_with;
+    *on = s_with;
+    *waits = s_with != s_with_boot;
+    return s_page->play_label;
+}
+
+int launcher_import_model_set(int on, const char *usual_saves)
+{
+    if (!s_page || !content_there() || (on && !make_saves(usual_saves)))
+        return 0;
+    s_with = on;
+    save_paths();
+    return 1;
+}

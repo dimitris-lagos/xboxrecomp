@@ -36,7 +36,7 @@
 extern "C" {
 #endif
 
-/* RECOMP_TEX_DUMP_DIR / RECOMP_TEX_PACK set (read once). */
+/* RECOMP_TEX_DUMP_DIR / RECOMP_TEX_PACK set (read once; tex_pack_changed). */
 int tex_pack_dump_on(void);
 int tex_pack_load_on(void);
 
@@ -92,6 +92,11 @@ void tex_pack_start(TexPackMake make, TexPackDrop drop, void *arg);
 /* Ends the workers and drops what was not taken; requests may follow a new
  * start. 0: a worker is stuck in a read and may still call make. */
 int tex_pack_stop(void);
+
+/* RECOMP_TEX_PACK read again: 1 when it names another pack, or none. The old one
+ * is then gone with every id of it, and tex_pack_start begins the new one. 0:
+ * nothing changed. */
+int tex_pack_changed(void);
 
 /* The pack's image for name, to be used below; 0 when it has none. */
 uint32_t tex_pack_find(const char *name);

@@ -29,10 +29,12 @@
 #include "inc/platform/xr_settings.h"
 #include "video/host_window.h"
 #include "../nv2a_vk.h"
+#include "../nv2a_vk_settings.h"
 #include "nv2a_vk_host.h"
 #include "../../nv2a/nv2a_mmio_hook.h"
 #include "../../video/frame_times.h"
 #include "../../video/pvideo_scanout.h"
+#include "../../platform/recomp_settings.h"
 
 #define CONTIG_BASE 0x80000000u
 extern uint32_t g_xbox_contig_size;
@@ -269,10 +271,15 @@ static void host_clear(const Nv2aGpuSurface *s, const RtRenderState *rs, const N
     s_vk->clear(&target, &state, &r);
 }
 
+static unsigned s_settings_seen;
+static void settings_live(void);
+
 static void host_flip(const Nv2aGpuSurface *front)
 {
     Nv2aPresent p;
 
+    if (recomp_settings_new(&s_settings_seen))
+        settings_live();
     memset(&p, 0, sizeof p);
     p.va = front->color_va;
     p.pitch = front->pitch;
@@ -314,31 +321,87 @@ static void default_env(const char *name, const char *value)
         _putenv_s(name, value);
 }
 
-/* This runtime's settings, where the renderer's own variable is not set. */
+/* This runtime's settings in the renderer's words, for those that have a
+ * variable of its own; NULL: not set. */
+static const struct { int which; const char *env; } s_mapped[] = {
+    { NV2A_VK_SET_SCALE, "RECOMP_NV2A_VK_SCALE" }, { NV2A_VK_SET_AA, "RECOMP_NV2A_VK_AA" },
+    { NV2A_VK_SET_ANISO, "RECOMP_NV2A_VK_ANISO" }, { NV2A_VK_SET_VSYNC, "RECOMP_PRESENT_VSYNC" },
+};
+#define MAPPED (sizeof s_mapped / sizeof s_mapped[0])
+static int s_own[MAPPED];               /* that variable was set at the start: it stays */
+
+static const char *mapped(int which)
+{
+    static const char *const scales[] = { "1", "1", "2", "3", "4" };
+    const char *e, *x;
+    int n;
+
+    switch (which) {
+    case NV2A_VK_SET_SCALE:
+        e = getenv("RECOMP_RESOLUTION");
+        if (!e || !*e)
+            return NULL;
+        n = ((x = strchr(e, 'x')) != NULL ? atoi(x + 1) : atoi(e)) + 240;
+        n = n < 0 ? 0 : n / 480;
+        return scales[n > NV2A_VK_SCALES ? NV2A_VK_SCALES : n];
+    case NV2A_VK_SET_AA:
+        e = getenv("RECOMP_NV2A_D3D11_SSAA");
+        return e ? atoi(e) >= 2 ? "ssaa4" : "off" : NULL;      /* 2x2 samples */
+    case NV2A_VK_SET_ANISO:
+        e = getenv("RECOMP_NV2A_D3D11_ANISO");
+        if (!e || !*e)
+            return NULL;
+        n = atoi(e);
+        return n >= 16 ? "16" : n >= 8 ? "8" : n >= 4 ? "4" : n >= 2 ? "2" : "title";
+    default:
+        e = getenv("RECOMP_NV2A_D3D11_VSYNC");
+        return e && *e == '0' ? "immediate" : "fifo";
+    }
+}
+
+/* Where the renderer's own variable is not set. */
 static void settings_map(void)
 {
-    const char *e = getenv("RECOMP_RESOLUTION"), *x;
-    char word[16];
+    const char *e;
+    size_t i;
 
-    if (e && *e) {
-        int h = (x = strchr(e, 'x')) != NULL ? atoi(x + 1) : atoi(e);
-        int scale = (h + 240) / 480;
-
-        snprintf(word, sizeof word, "%d", scale < 1 ? 1 : scale > NV2A_VK_SCALES ? NV2A_VK_SCALES
-                                                                                 : scale);
-        default_env("RECOMP_NV2A_VK_SCALE", word);
+    recomp_settings_new(&s_settings_seen);
+    for (i = 0; i < MAPPED; i++) {
+        s_own[i] = getenv(s_mapped[i].env) != NULL;
+        if ((e = mapped(s_mapped[i].which)) != NULL)
+            default_env(s_mapped[i].env, e);
     }
-    if ((e = getenv("RECOMP_NV2A_D3D11_SSAA")) != NULL && atoi(e) >= 2)
-        default_env("RECOMP_NV2A_VK_AA", "ssaa4");          /* 2x2 samples */
-    if ((e = getenv("RECOMP_NV2A_D3D11_ANISO")) != NULL && *e) {
-        int n = atoi(e);
-        default_env("RECOMP_NV2A_VK_ANISO", n >= 16 ? "16" : n >= 8 ? "8" : n >= 4 ? "4"
-                                          : n >= 2 ? "2" : "title");
-    }
-    e = getenv("RECOMP_NV2A_D3D11_VSYNC");
-    default_env("RECOMP_PRESENT_VSYNC", e && *e == '0' ? "immediate" : "fifo");
     e = getenv("RECOMP_WIDESCREEN");
     default_env("RECOMP_NV2A_VK_ASPECT", e && *e == '1' ? "16:9" : "4:3");
+}
+
+/* A setting is this word from now on. */
+static void setting_word(int which, const char *word)
+{
+    const char *is;
+    int v;
+
+    for (v = 0; word && (is = nv2a_vk_setting_value(which, v)) != NULL; v++)
+        if (!strcmp(is, word)) {
+            if (v != nv2a_vk_setting_is(which)) {
+                nv2a_vk_setting_choose(which, v);
+                fprintf(stderr, "[NV2A-VK] %s is %s now\n", nv2a_vk_setting_name(which), word);
+            }
+            return;
+        }
+}
+
+/* The settings menu changed something. The renderer takes each up at a flip of
+ * its own. The aspect ratio is not among them: the title reads the console's
+ * widescreen setting when it starts. */
+static void settings_live(void)
+{
+    size_t i;
+
+    for (i = 0; i < MAPPED; i++)
+        if (!s_own[i])
+            setting_word(s_mapped[i].which, mapped(s_mapped[i].which));
+    setting_word(NV2A_VK_SET_SMOOTH, getenv("RECOMP_PRESENT_SMOOTHING"));
 }
 
 int nv2a_vk_install_from_env(void)

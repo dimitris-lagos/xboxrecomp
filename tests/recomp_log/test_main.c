@@ -11,6 +11,10 @@
 
 #include "recomp_log.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 void game_write_lines(void);
 
 static int s_fail;
@@ -71,6 +75,54 @@ static int has(const char *text, const char *needle)
 {
     return strstr(text, needle) != NULL;
 }
+
+#ifdef _WIN32
+static volatile LONG s_stop;
+
+static DWORD WINAPI switch_writer(LPVOID arg)
+{
+    int me = (int)(intptr_t)arg, i;
+    for (i = 0; !s_stop; i++) {
+        fprintf(stderr, "[GPU] writer %d line %06d end\n", me, i);
+        if (i % 16 == 0)
+            Sleep(1);
+    }
+    return 0;
+}
+
+/* `want` ends with a newline; the file has CR LF. */
+static int has_line(const char *text, const char *want)
+{
+    char crlf[80];
+    snprintf(crlf, sizeof crlf, "%.*s\r\n", (int)strlen(want) - 1, want);
+    return has(text, crlf);
+}
+
+/* Every line is one that was written, and each writer's numbers only rise. */
+static int whole_lines(const char *t)
+{
+    int last[3] = { -1, -1, -1 }, n = 0;
+
+    while (*t) {
+        const char *e = strchr(t, '\n');
+        int me, i, used = 0;
+        if (!e) {
+            CHECK(!"a line cut short");
+            break;
+        }
+        if (sscanf(t, "[GPU] writer %d line %d end%n", &me, &i, &used) == 2 && used && t[used] == '\r') {
+            CHECK(me >= 0 && me < 3 && i > last[me]);
+            if (me >= 0 && me < 3)
+                last[me] = i;
+        } else {
+            CHECK(!strncmp(t, "[KERNEL] stretch ", 17));
+        }
+        n++;
+        t = e + 1;
+    }
+    return n;
+}
+#endif
 
 int main(int argc, char **argv)
 {
@@ -270,6 +322,57 @@ int main(int argc, char **argv)
             CHECK(at && !strncmp(at, "[APU] puts\n[APU] write\n[GPU] 000", 32));
         }
         CHECK(has(t, "0007 end"));
+    } else if (!strcmp(c, "switch")) {
+#ifdef _WIN32
+        /* The log stopped and started while threads write through the queue
+         * (recomp_log_to_file): the lines of each stretch are in its file or
+         * nowhere, whole, and none is written twice. */
+        HANDLE th[3];
+        char second[600];
+        int i, n;
+
+        snprintf(second, sizeof second, "%s.second", path);
+        remove(second);
+        recomp_log_async();
+        for (i = 0; i < 3; i++)
+            th[i] = CreateThread(NULL, 0, switch_writer, (LPVOID)(intptr_t)i, 0, NULL);
+        fprintf(stderr, "[KERNEL] first file\n");
+        CHECK(!recomp_log_to_file("no-such-folder\\x.log", 0));
+        fprintf(stderr, "[KERNEL] still the first file\n");
+        for (i = 0; i < 40; i++) {
+            Sleep(2);
+            CHECK(recomp_log_to_file(NULL, 0));
+            fprintf(stderr, "[KERNEL] nowhere\n");
+            Sleep(2);
+            CHECK(recomp_log_to_file(second, i > 0));
+            CHECK(GetStdHandle(STD_ERROR_HANDLE) != NULL);
+            fprintf(stderr, "[KERNEL] stretch %d\n", i);
+        }
+        InterlockedExchange(&s_stop, 1);
+        WaitForMultipleObjects(3, th, TRUE, INFINITE);
+        recomp_log_flush();
+        CHECK(recomp_log_to_file(NULL, 0));
+        t = read_back(path);
+        CHECK(has(t, "[KERNEL] first file") && has(t, "[KERNEL] still the first file"));
+        CHECK(!has(t, "[KERNEL] stretch") && !has(t, "[KERNEL] nowhere"));
+        t = read_back(second);
+        CHECK(!has(t, "[KERNEL] nowhere") && !has(t, "first file"));
+        for (i = 0; i < 40; i++) {
+            char want[40];
+            snprintf(want, sizeof want, "[KERNEL] stretch %d\n", i);
+            CHECK(has_line(t, want));
+        }
+        n = whole_lines(t);
+        CHECK(n > 40);
+        remove(second);
+#else
+        CHECK(recomp_log_to_file(NULL, 0));
+        fprintf(stderr, "[KERNEL] nowhere\n");
+        CHECK(recomp_log_to_file(path, 1));
+        fprintf(stderr, "[KERNEL] back\n");
+        t = read_back(path);
+        CHECK(!has(t, "nowhere") && has(t, "[KERNEL] back"));
+#endif
     } else {
         printf("unknown case %s\n", c);
         return 2;

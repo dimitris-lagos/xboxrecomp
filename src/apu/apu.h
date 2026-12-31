@@ -39,6 +39,11 @@ int apu_env_on(const char *name);
 struct Dsp56k;
 void mcpx_apu_gp_set_compiled(int (*fn)(struct Dsp56k *d, int max));
 
+/* 1 when RECOMP_APU_GP set again while the title runs turns the effects off
+ * and on (the settings menu): they were on at the start. The title loads its
+ * effects image once, so effects that were off need a restart to come on. */
+int mcpx_apu_effects_switchable(void);
+
 /* Play a 440Hz test tone through the APU pipeline to verify audio output.
  * Directly programs a voice without going through DirectSound. */
 void mcpx_apu_play_test_tone(MCPXAPUState *d);

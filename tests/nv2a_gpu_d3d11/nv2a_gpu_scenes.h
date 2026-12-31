@@ -511,6 +511,7 @@ static const uint32_t s_cube_face[6] = { 0xFFC02020u, 0xFF20C020u, 0xFF2020C0u,
 #define CUBE_CROWD 32u                  /* the cube maps a back end may keep */
 #define CUBE_CROWD_VA 0x80000u
 static int s_cube_out;                  /* its faces one on, the draw clipped away */
+static int s_cube_keep;                 /* its faces drawn in an earlier frame, not again */
 static int s_cube_crowd;                /* after 32 others, and with a white one in the next stage */
 static void cube_draw(uint32_t stage, uint32_t format)
 {
@@ -521,7 +522,9 @@ static void cube_draw(uint32_t stage, uint32_t format)
     uint32_t f, i, k, q;
 
     surface_setup();
-    if (format) {
+    if (format && s_cube_keep) {
+        ;
+    } else if (format) {
         memset(s_mem + at, 0x55, 6 * 256);       /* not what the targets hold */
         m(0x0208, 0x0008u | (2u << 4) | (2u << 8) | (3u << 16) | (3u << 24));   /* swizzled 8x8 */
         m(0x0200, 8u << 16);

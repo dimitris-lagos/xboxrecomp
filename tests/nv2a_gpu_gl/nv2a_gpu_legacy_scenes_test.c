@@ -4,14 +4,20 @@
  * OpenGL. 77, skipped, where the driver cannot run it. Synthetic data only. */
 #include "nv2a_gpu_scenes.h"
 #include "guest_dirty.h"
+#include "test_menu.h"
+#include "platform/recomp_settings.h"
 #if defined(SCENES_D3D9)
 #include "nv2a_d3d9.h"
 #define BACKEND()  nv2a_d3d9_backend()
 #define READ(out)  nv2a_d3d9_read_surface(SURF_VA, 0, 0, W, H, out)
+#define SEE(out)   nv2a_d3d9_read_present(out, W, H)
+#define WINDOW(w)  nv2a_d3d9_set_window(w)
 #else
 #include "nv2a_gl.h"
 #define BACKEND()  nv2a_gl_backend()
 #define READ(out)  nv2a_gl_read_surface(SURF_VA, 0, 0, W, H, out)
+#define SEE(out)   nv2a_gl_read_present(out, W, H)
+#define WINDOW(w)  nv2a_gl_set_window(w)
 #endif
 
 /* The rest of the runtime the OpenGL back end reaches. */
@@ -35,6 +41,55 @@ static void run(const char *name, void (*scene)(void), int tol, double edge_shar
     }
     m(0x0130, 0);                                /* FLIP_STALL: the next scene is a new frame */
     compare(name, tol, edge_share);
+    nv2a_gpu_backend_register(NULL);
+}
+
+/* What the window gets at a flip, with the settings menu and without. */
+static void present(const char *what, uint32_t right)
+{
+    static uint32_t px[W * H];
+    int i, wrong = 0;
+
+    surface_setup();
+    clear(0xFF204060u, 0xF3);
+    memset(px, 0, sizeof px);
+    SEE(px);
+    m(0x0130, 0);
+    if (right) {
+        wrong = test_menu_wrong(px, W, H, 0xFF204060u, right, 1);
+    } else {
+        for (i = 0; i < W * H; i++)
+            wrong += ((px[i] ^ 0xFF204060u) & 0xFFFFFFu) != 0;
+    }
+    printf("RESULT %s: %d pixels wrong, menu asked for %dx%d\n", what, wrong, g_test_menu_client_w,
+           g_test_menu_client_h);
+    CHECK(wrong == 0);
+    CHECK(g_test_menu_client_w == W && g_test_menu_client_h == H);
+}
+
+/* The window and the menu stay for the scenes after: they show that a present
+ * with it leaves the back end's state as it was. */
+static void window_and_menu(void)
+{
+    HWND w = CreateWindowExA(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, "STATIC", "nv2a-legacy-scenes", WS_POPUP, 0, 0,
+                             W, H, NULL, NULL, GetModuleHandleA(NULL), NULL);
+
+    CHECK(w != NULL);
+    nv2a_gpu_backend_register(BACKEND());
+    WINDOW(w);
+    m(0x0130, 0);                                /* taken over at a flip */
+    present("window", 0);
+    g_test_menu_on = 1;
+    test_menu_paint(0xFF102030u);
+    present("menu", 0xFF102030u);
+    test_menu_paint(0x40004000u);                /* another picture, green at a quarter */
+    present("menu, painted again", 0x40004000u);
+    g_test_menu_on = 0;
+    present("menu closed", 0);
+    _putenv_s("RECOMP_NV2A_GL_VSYNC", "0");
+    recomp_settings_changed();
+    g_test_menu_on = 1;
+    present("menu, settings changed", 0x40004000u);
     nv2a_gpu_backend_register(NULL);
 }
 
@@ -167,6 +222,8 @@ int main(void)
     run("ffp-lit", scene_ffp_lit, 4, 0.01);
     run("texture-swz", scene_texture, 4, 0.01);
     run_texgen(s_texgen_plain, COUNT(s_texgen_plain));
+    window_and_menu();
+    run("fixed-function, menu on", scene_ffp, 4, 0.01);
     run("perspective", scene_perspective, 4, 0.01);
     run("rtt-a8", scene_rtt_a8, 4, 0.0);
     run("depth", scene_depth, 4, 0.01);

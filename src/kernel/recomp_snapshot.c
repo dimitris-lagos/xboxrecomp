@@ -44,6 +44,7 @@
 #include "kernel.h"
 #include "xbox_memory_layout.h"
 #include "platform/recomp_snapshot_hook.h"
+#include "platform/host_sampler.h"
 #include "recomp_incident.h"
 #include <stdint.h>
 #include <stdio.h>
@@ -127,10 +128,15 @@ typedef struct {
 static snap_thread s_thr[SNAP_THREADS];
 static volatile LONG s_thr_count;
 static RECOMP_TLS snap_thread *t_me;
+/* This thread asked for its place in s_thr while snapshots were off: it takes
+ * it at its next kernel call once they are on. */
+static RECOMP_TLS int t_waiting;
+static RECOMP_TLS char t_role[24];
 
 static volatile LONG s_init;
 static volatile LONG s_on;
 static char s_dir[512];
+static int s_dir_incident;          /* s_dir is the incidents' folder: no files while they are off */
 static unsigned s_stall_min_ms = 3000;
 static LONG s_max = 10;
 static volatile LONG s_seq;
@@ -189,8 +195,12 @@ void xbox_SnapshotRegisterThread(const char *role)
     snap_thread *t;
 
     xbox_SnapshotInit();
-    if (!s_on)
+    if (!s_on) {
+        t_waiting = 1;
+        if (role)
+            snprintf(t_role, sizeof t_role, "%s", role);
         return;
+    }
     t = t_me;
     if (!t) {
         LONG i = InterlockedIncrement(&s_thr_count) - 1;
@@ -241,8 +251,15 @@ void xbox_SnapshotKernelEnter(uint32_t ordinal)
     snap_thread *t = t_me;
     uint32_t caller = 0;
 
-    if (!t)
-        return;
+    if (!t) {
+        if (!t_waiting || !s_on)
+            return;
+        t_waiting = 0;
+        xbox_SnapshotRegisterThread(t_role[0] ? t_role : NULL);
+        t = t_me;
+        if (!t)
+            return;
+    }
     guest_read(g_esp, &caller, 1);
     level_push(t, ordinal ? ordinal : 0xFFFFFFFFu, caller);
     InterlockedIncrement(&t->kcalls);
@@ -551,6 +568,8 @@ static void take_into(const char *dir, const char *reason)
 
 static void take(const char *reason)
 {
+    if (s_dir_incident && !xbox_IncidentOn())
+        return;
     take_into(s_dir, reason);
 }
 
@@ -720,32 +739,32 @@ static DWORD WINAPI watcher_main(LPVOID unused)
     }
 }
 
-void xbox_SnapshotInit(void)
+/* The watcher, when RECOMP_SNAPSHOT or the incidents ask for it. Once. */
+static void watcher_start(void)
 {
+    static int running, collecting;
     const char *dir, *v;
     HANDLE h;
-    int window;
 
-    if (InterlockedCompareExchange(&s_init, 1, 0) != 0)
+    if (running) {
+        if (!collecting && xbox_IncidentOn()) {     /* turned on since */
+            collecting = 1;
+            xbox_IncidentRegister(incident_collect);
+        }
         return;
+    }
     dir = getenv("RECOMP_SNAPSHOT");
-    window = xbox_DebugWindowWanted();
     /* Incidents need the watcher (stalls) and its captures: without
      * RECOMP_SNAPSHOT its own snapshots go under the incident folder. */
     if ((!dir || !*dir || !strcmp(dir, "0")) && xbox_IncidentOn()) {
         static char inc[460];
         snprintf(inc, sizeof inc, "%s/snapshots", getenv("RECOMP_INCIDENT_DIR"));
         dir = inc;
+        s_dir_incident = 1;
     }
-    if (!dir || !*dir || !strcmp(dir, "0")) {
-        /* The debug window reads the same thread registry; without
-         * RECOMP_SNAPSHOT it is on for the window alone: no watcher, no files. */
-        if (window) {
-            InterlockedExchange(&s_on, 1);
-            xbox_DebugWindowStart();
-        }
+    if (!dir || !*dir || !strcmp(dir, "0"))
         return;
-    }
+    running = 1;
     snprintf(s_dir, sizeof s_dir, "%s", strcmp(dir, "1") ? dir : "snapshots");
     v = getenv("RECOMP_SNAPSHOT_STALL_MS");
     if (v && atoi(v) > 0)
@@ -761,8 +780,10 @@ void xbox_SnapshotInit(void)
     s_start_ms = now_ms();
     s_stall_ms = s_stall_min_ms;
     recomp_snapshot_hook_set(request_hook);
-    if (xbox_IncidentOn())
+    if (xbox_IncidentOn()) {
+        collecting = 1;
         xbox_IncidentRegister(incident_collect);
+    }
     InterlockedExchange(&s_on, 1);
     h = CreateThread(NULL, 0, watcher_main, NULL, 0, NULL);
     if (h)
@@ -772,6 +793,46 @@ void xbox_SnapshotInit(void)
                     "xbox_StateSnapshot(); at most %ld, written to RECOMP_SNAPSHOT\n",
             s_stall_min_ms, SNAP_BLOCKED_MS, (long)s_max);
     fflush(stderr);
-    if (window)
+}
+
+void xbox_SnapshotInit(void)
+{
+    if (InterlockedCompareExchange(&s_init, 1, 0) != 0)
+        return;
+    watcher_start();
+    /* The debug window reads the same thread registry; without
+     * RECOMP_SNAPSHOT it is on for the window alone: no watcher, no files. */
+    if (xbox_DebugWindowWanted()) {
+        InterlockedExchange(&s_on, 1);
         xbox_DebugWindowStart();
+    }
+}
+
+/* ---- the settings menu ------------------------------------------------------- */
+
+/* On a thread of its own: old folders are removed, a linker map is read, a
+ * profile is written. */
+static DWORD WINAPI follow_main(LPVOID unused)
+{
+    static volatile LONG busy;
+
+    (void)unused;
+    while (InterlockedCompareExchange(&busy, 1, 0) != 0)
+        Sleep(10);                      /* the last one to run sees the last values */
+    xbox_IncidentFollow();
+    xbox_SnapshotInit();
+    watcher_start();
+    if (xbox_DebugWindowWanted())
+        InterlockedExchange(&s_on, 1);
+    xbox_DebugWindowFollow();
+    host_sampler_follow();
+    InterlockedExchange(&busy, 0);
+    return 0;
+}
+
+void xbox_DiagnosticsFollowSettings(void)
+{
+    HANDLE h = CreateThread(NULL, 0, follow_main, NULL, 0, NULL);
+    if (h)
+        CloseHandle(h);
 }

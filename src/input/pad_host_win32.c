@@ -34,7 +34,8 @@ static PadSlot s_slot[PAD_PORTS];
 static SRWLOCK s_lock = SRWLOCK_INIT;
 static HANDLE s_thread;
 static volatile LONG s_api = PAD_API_AUTO;
-static char s_player1[96];
+static char s_player1[96];                  /* under s_lock */
+static volatile LONG s_reassign;            /* s_player1 is another one: the ports again */
 
 /* Capture: the sources held when it began, and the one pressed since. */
 static uint8_t s_cap_base[PAD_PORTS][INPUT_SRC_COUNT];
@@ -156,6 +157,10 @@ static int load_xinput(void)
     return s_xi_get != NULL;
 }
 
+/* When each port was asked last, and whether it was empty then. */
+static DWORD s_xi_asked[PAD_PORTS];
+static int s_xi_absent[PAD_PORTS];
+
 static void read_xinput(void)
 {
     static const struct { WORD bit; int src; } k[] = {
@@ -169,8 +174,6 @@ static void read_xinput(void)
         { XINPUT_GAMEPAD_DPAD_UP, INPUT_SRC_DPAD_UP }, { XINPUT_GAMEPAD_DPAD_DOWN, INPUT_SRC_DPAD_DOWN },
         { XINPUT_GAMEPAD_DPAD_LEFT, INPUT_SRC_DPAD_LEFT }, { XINPUT_GAMEPAD_DPAD_RIGHT, INPUT_SRC_DPAD_RIGHT },
     };
-    static DWORD asked[PAD_PORTS];
-    static int absent[PAD_PORTS];
     DWORD i;
     size_t j;
 
@@ -185,11 +188,11 @@ static void read_xinput(void)
         /* A port without a controller is asked once a second: XInput then
          * enumerates devices (SetupAPI, RPC), and asking four empty ports
          * 500 times a second took 8 % of an Athlon XP. */
-        if (absent[i] && now - asked[i] < 1000)
+        if (s_xi_absent[i] && now - s_xi_asked[i] < 1000)
             continue;
-        asked[i] = now;
-        absent[i] = s_xi_get(i, &st) != ERROR_SUCCESS;
-        if (absent[i]) {
+        s_xi_asked[i] = now;
+        s_xi_absent[i] = s_xi_get(i, &st) != ERROR_SUCCESS;
+        if (s_xi_absent[i]) {
             s_xi_known[i] = 0;
             publish((int)i, 0, NULL, NULL);
             continue;
@@ -221,6 +224,18 @@ rumble:
 /* ---- SDL3 --------------------------------------------------------------- */
 
 #ifdef XBOX_INPUT_HAVE_SDL3
+/* The other device layer takes over: nothing would send the motors their
+ * stop any more. */
+static void xinput_motors_off(void)
+{
+    XINPUT_VIBRATION v = { 0, 0 };
+    DWORD i;
+
+    for (i = 0; i < PAD_PORTS; i++)
+        if (s_xi_known[i])
+            s_xi_set(i, &v);
+}
+
 static SDL_Gamepad *s_pad[PAD_PORTS];
 static int s_sdl_up;
 
@@ -279,15 +294,20 @@ static void sdl_assign(void)
 {
     SDL_JoystickID *ids;
     SDL_JoystickID order[PAD_PORTS];
+    char player1[sizeof s_player1];
     int n = 0, count = 0, i, k, pref = -1;
+
+    AcquireSRWLockShared(&s_lock);
+    memcpy(player1, s_player1, sizeof player1);
+    ReleaseSRWLockShared(&s_lock);
 
     ids = SDL_GetGamepads(&count);
     if (!ids)
         count = 0;
-    if (s_player1[0])
+    if (player1[0])
         for (i = 0; i < count && pref < 0; i++) {
             const char *nm = SDL_GetGamepadNameForID(ids[i]);
-            if (nm && strstr(nm, s_player1))
+            if (nm && strstr(nm, player1))
                 pref = i;
         }
     if (pref >= 0)
@@ -355,6 +375,8 @@ static void read_sdl(void)
     while (SDL_PollEvent(&ev))
         if (ev.type == SDL_EVENT_GAMEPAD_ADDED || ev.type == SDL_EVENT_GAMEPAD_REMOVED)
             changed = 1;
+    if (s_reassign && InterlockedExchange(&s_reassign, 0))
+        changed = 1;
     if (changed)
         sdl_assign();
     SDL_UpdateGamepads();
@@ -412,12 +434,15 @@ static DWORD WINAPI reader(LPVOID arg)
         int sdl = use_sdl();
 #ifdef XBOX_INPUT_HAVE_SDL3
         if (sdl != was_sdl) {
+            if (sdl)
+                xinput_motors_off();
             if (sdl && sdl_start())
                 sdl_assign();
             else if (!sdl && s_sdl_up)
                 sdl_close_all();
             was_sdl = sdl;
             memset(s_xi_known, 0, sizeof s_xi_known);   /* the ports held SDL's pads */
+            memset(s_xi_absent, 0, sizeof s_xi_absent);
         }
         if (sdl && s_sdl_up)
             read_sdl();
@@ -438,7 +463,10 @@ void xbox_PadHostStart(int api, const char *player1)
 
     InterlockedExchange(&s_api, api);
     AcquireSRWLockExclusive(&s_lock);
-    snprintf(s_player1, sizeof s_player1, "%s", player1 ? player1 : "");
+    if (strncmp(s_player1, player1 ? player1 : "", sizeof s_player1 - 1)) {
+        snprintf(s_player1, sizeof s_player1, "%s", player1 ? player1 : "");
+        InterlockedExchange(&s_reassign, 1);
+    }
     ReleaseSRWLockExclusive(&s_lock);
     if (InitOnceBeginInitialize(&once, 0, &pending, NULL) && pending) {
         s_thread = CreateThread(NULL, 0, reader, NULL, 0, NULL);

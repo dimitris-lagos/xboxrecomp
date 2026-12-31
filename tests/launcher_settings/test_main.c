@@ -18,7 +18,11 @@ void launcher_pad_show(int on) { (void)on; }
 int launcher_pad_command(HWND hwnd, WPARAM wp, LPARAM lp) { (void)hwnd; (void)wp; (void)lp; return 0; }
 int launcher_pad_timer(HWND hwnd, WPARAM id) { (void)hwnd; (void)id; return 0; }
 void launcher_pad_save(const char *ini) { (void)ini; }
+void launcher_pad_model_load(const char *ini) { (void)ini; }
 void recomp_log_reload(void) {}
+int recomp_log_to_file(const char *path, int append) { (void)path; (void)append; return 1; }
+void recomp_exit_hook_run(const char *why) { (void)why; }
+void xbox_cache_leave(void) {}
 
 static int s_failed;
 #define CHECK(c) do { if (!(c)) { s_failed++; printf("FAIL line %d: %s\n", __LINE__, #c); } } while (0)
@@ -281,6 +285,48 @@ static void high_quality(void)
     memset(s_tset, 0, sizeof s_tset);
 }
 
+/* No ini and nothing in the environment: the best this host can show, and no
+ * logging. A saved choice and then the environment go before that. */
+static void defaults(void)
+{
+    static const char *const names[] = { "First", "Second" };
+    static const char *const values[] = { "", "1" };
+    char dir[MAX_PATH];
+    int i;
+
+    GetTempPathA(sizeof dir, dir);
+    snprintf(s_ini, sizeof s_ini, "%slauncher_defaults_%lu.ini", dir, GetCurrentProcessId());
+    CHECK(recomp_launcher_add_title_setting("Detail", "detail", "T_DETAIL", names, values, 2));
+    CHECK(recomp_launcher_add_title_setting("Other", "other", "T_OTHER", names, values, 2));
+    CHECK(recomp_launcher_set_title_default("detail", "1"));
+    CHECK(!recomp_launcher_set_title_default("detail", "2") && !recomp_launcher_set_title_default("none", "1"));
+    fill_resolutions();
+    fill_backends(1, 1);
+    _putenv_s("RECOMP_NV2A_BACKEND", "");
+    load_settings();
+    CHECK(!strcmp(run_value(S_API), "d3d11") && !strcmp(run_value(S_RES), desktop_size()));
+    CHECK(!strcmp(run_value(S_DISPLAY), "borderless") && !strcmp(run_value(S_FPS), "unlocked"));
+    CHECK(!strcmp(run_value(S_AA), "ssaa2") && !strcmp(run_value(S_ANISO), "16"));
+    CHECK(s_set[S_PRESET].sel == 2 && preset_now() == 2);
+    CHECK(setting_at(S_COUNT)->sel == 1 && setting_at(S_COUNT + 1)->sel == 0);
+    for (i = S_RUN_LOG; i <= S_DEBUG_WIN; i++)
+        CHECK(!strcmp(run_value(i), "off"));
+    CHECK(!strcmp(run_value(S_LOG_ALL), "off"));
+
+    _putenv_s("RECOMP_NV2A_D3D11_ANISO", "4");
+    _putenv_s("RECOMP_NV2A_D3D11_VSYNC", "0");
+    WritePrivateProfileStringA("graphics", "vsync", "on", s_ini);
+    WritePrivateProfileStringA("game", "detail", "", s_ini);
+    load_settings();
+    CHECK(!strcmp(run_value(S_ANISO), "4") && !strcmp(run_value(S_VSYNC), "on"));
+    CHECK(setting_at(S_COUNT)->sel == 0);       /* saved as empty is a choice */
+    DeleteFileA(s_ini);
+    _putenv_s("RECOMP_NV2A_D3D11_ANISO", "");
+    _putenv_s("RECOMP_NV2A_D3D11_VSYNC", "");
+    s_tset_n = 0;
+    memset(s_tset, 0, sizeof s_tset);
+}
+
 int main(void)
 {
     static const char *const names[] = { "First", "Second" };
@@ -291,6 +337,7 @@ int main(void)
     api_list();
     backend_rows();
     high_quality();
+    defaults();
 
     /* The runtime alone: the effects' engine only with the effects on. */
     choose("audio_dsp", "off");

@@ -26,6 +26,7 @@
 #include "apu_hwmix.h"
 #include "fpconv.h"
 #include "../kernel/xbox_memory_layout.h"   /* XBOX_WORKER_STACK_TOP */
+#include "../platform/recomp_settings.h"
 #if defined(__APPLE__)
 #include <pthread.h>
 #include <pthread/qos.h>
@@ -589,6 +590,34 @@ static void apu_incident(const char *dir, const char *reason)
         fprintf(stderr, "[INCIDENT] audio -> %s\n", path);
 }
 
+/* Incidents (recomp_incident.h) get the last 30 s of the output. They may be
+ * turned on while the title runs. */
+static int s_incident_ring;
+
+static void monitor_incidents(void)
+{
+    static int registered;
+
+    if (s_incident_ring || !xbox_IncidentOn())
+        return;
+    s_incident_ring = 1;
+    if (apu_wav_ring_enable(30) && !registered) {
+        registered = 1;
+        xbox_IncidentRegister(apu_incident);
+    }
+}
+
+/* Pacing marks in samples (xa2_pacing_marks): high is all the device
+ * buffers, capped so a period submitted below it never fills a buffer the
+ * voice has no slot for; low is half of it. */
+static void monitor_marks(MCPXAPUState *d, int *low, int *high)
+{
+    xa2_pacing_marks(xa2_get_buffer_size(), xa2_get_buffer_count(),
+                     MIXER_FRAME_SAMPLES, low, high);
+    d->monitor.queued_bytes_low  = *low * SAMPLE_BYTES;
+    d->monitor.queued_bytes_high = *high * SAMPLE_BYTES;
+}
+
 void mcpx_apu_monitor_init(MCPXAPUState *d, Error **errp)
 {
     (void)errp;
@@ -604,9 +633,8 @@ void mcpx_apu_monitor_init(MCPXAPUState *d, Error **errp)
         if (wav && *wav)
             apu_wav_open(wav, secs ? atof(secs) : 0.0);
     }
-    /* Incidents (recomp_incident.h) get the last 30 s of the same output. */
-    if (xbox_IncidentOn() && apu_wav_ring_enable(30))
-        xbox_IncidentRegister(apu_incident);
+    s_incident_ring = 0;
+    monitor_incidents();
 
     /* RECOMP_APU_HWMIX: voices on the sound card's mixer (apu_openal.c).
      * Unset, this does nothing. */
@@ -614,14 +642,8 @@ void mcpx_apu_monitor_init(MCPXAPUState *d, Error **errp)
 
     /* Try XAudio2 first (lower latency) */
     if (xa2_init()) {
-        /* Pacing marks in samples (xa2_pacing_marks): high is all the
-         * device buffers, capped so a period submitted below it never
-         * fills a buffer the voice has no slot for; low is half of it. */
         int low, high;
-        xa2_pacing_marks(xa2_get_buffer_size(), xa2_get_buffer_count(),
-                         MIXER_FRAME_SAMPLES, &low, &high);
-        d->monitor.queued_bytes_low  = low * SAMPLE_BYTES;
-        d->monitor.queued_bytes_high = high * SAMPLE_BYTES;
+        monitor_marks(d, &low, &high);
         fprintf(stderr, "[APU] Using %s audio backend (pacing: %d..%d samples queued)\n",
                 XA2_BACKEND_NAME, low, high);
         if (high < 2 * MIXER_FRAME_SAMPLES)
@@ -784,13 +806,23 @@ static struct {
     unsigned trap_spells, trap_long;        /* long: > 20 ms */
     int64_t  next_report_us;
     int64_t  first_submit_us;               /* for the rate lines */
+    uint64_t first_submitted;               /* what was submitted before it */
 } g_hs = { -1 };
 
+/* RECOMP_AUDIO_HOST may be turned on and off while the title runs. */
 static int hs_on(void)
 {
-    if (g_hs.on < 0)
-        g_hs.on = apu_env_on("RECOMP_APU_TRACE") ||
-                  apu_env_on("RECOMP_AUDIO_HOST");
+    static unsigned seen;
+
+    if (recomp_settings_new(&seen) || g_hs.on < 0) {
+        int on = apu_env_on("RECOMP_APU_TRACE") || apu_env_on("RECOMP_AUDIO_HOST");
+        if (on != g_hs.on) {
+            g_hs.acct.t0_us = 0;            /* what passed meanwhile is unknown */
+            g_hs.trap_start_us = 0;
+            g_hs.first_submit_us = 0;
+        }
+        g_hs.on = on;
+    }
     return g_hs.on;
 }
 
@@ -850,8 +882,12 @@ static void hs_submit(int n, int ok, int q)
     uint64_t played;
     unsigned u;
 
-    if (!hs_on() || !xa2_is_active())
+    if (!xa2_is_active())
         return;
+    if (!hs_on()) {
+        g_hs.submitted += (uint64_t)n;      /* stays the WAV's index */
+        return;
+    }
     now = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
     played = xa2_samples_played();
 
@@ -860,6 +896,7 @@ static void hs_submit(int n, int ok, int q)
      * at, pauses included. */
     if (!g_hs.first_submit_us) {
         g_hs.first_submit_us = now;
+        g_hs.first_submitted = g_hs.submitted;
         fprintf(stderr, "[APU] first submit t=%.6f\n", now / 1e6);
     }
     if (g_hs.acct.t0_us == 0) {
@@ -904,7 +941,7 @@ static void hs_submit(int n, int ok, int q)
                 g_hs.trap_spells, g_hs.trap_long, g_hs.trap_max_us / 1000.0,
                 xa2_underruns());
         fprintf(stderr, "[APU] last submit t=%.6f samples=%llu\n", now / 1e6,
-                (unsigned long long)(g_hs.submitted - (uint64_t)n));
+                (unsigned long long)(g_hs.submitted - (uint64_t)n - g_hs.first_submitted));
         g_hs.gap_max_us = 0;
         g_hs.trap_max_us = 0;
         g_hs.q_min = q;
@@ -1498,6 +1535,28 @@ void mcpx_apu_seq_tick(MCPXAPUState *d)
     }
 }
 
+/* Between two periods, d->lock not held (an output change waits for the
+ * device, and the title's voice calls need the lock). The GP is idle here:
+ * the period's last frame was flushed before it was handed over. */
+static void monitor_follow_settings(MCPXAPUState *d)
+{
+    int low, high;
+
+    monitor_incidents();
+    if (!xa2_follow_settings())
+        return;
+    qemu_mutex_lock(&d->lock);
+    if (xa2_is_active()) {
+        monitor_marks(d, &low, &high);
+        fprintf(stderr, "[APU] pacing: %d..%d samples queued\n", low, high);
+    }
+    d->pace_stalled = false;
+    d->pace_drain_us = 0;
+    d->pace_q_seen = 0;
+    hs_rebase();
+    qemu_mutex_unlock(&d->lock);
+}
+
 static void *mcpx_apu_frame_thread(void *arg)
 {
     MCPXAPUState *d = MCPX_APU_DEVICE(arg);
@@ -1640,6 +1699,8 @@ static void *mcpx_apu_frame_thread(void *arg)
          * select, blocked in voice_lock at raised IRQL, which in turn held
          * off every USB interrupt. */
         qemu_mutex_unlock(&d->lock);
+        if (d->ep_frame_div % 8 == 0)
+            monitor_follow_settings(d);
         SwitchToThread();
         qemu_mutex_lock(&d->lock);
         if (fe_trapped &&

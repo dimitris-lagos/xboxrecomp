@@ -29,6 +29,7 @@ typedef struct {
     /* After every event, for a title that writes while the walk is running. */
     void   (*on_event)(void *user, const PbpEvent *e, uint32_t index);
     void    *user;
+    int      switched;              /* --switch: one side's pipeline comes and goes */
 } PbpHost;
 
 typedef struct {
@@ -46,6 +47,9 @@ typedef struct {
      * draws that were one list, and how many of them, or of the uses, were wrong. */
     uint32_t (*list)(const uint16_t *indices, uint32_t count);
     uint32_t (*lists_drawn)(uint32_t *bad);
+    /* A variable set again as the settings menu does it. Returns whether the
+     * pipeline is on now, before the change. */
+    int (*setting)(const char *name, const char *value);
 } PbpApi;
 
 #define PBP_API_NAME "pbp_api"

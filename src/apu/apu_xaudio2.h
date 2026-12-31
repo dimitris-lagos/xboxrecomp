@@ -40,6 +40,16 @@ int xa2_queued_samples(void);
  * the dry spell that follows is not an underrun. */
 void xa2_expect_drain(void);
 
+/* RECOMP_AUDIO_BACKEND set again while the title plays (the settings menu):
+ * the output fades out, plays to its end, is closed, and the other one opens
+ * and fades in. An output that does not open leaves the one that was there.
+ * Only on the thread that submits, between two periods and with no lock held
+ * that the title may want: a change takes a tenth to half a second, no change
+ * one compare. Returns 1 after a change: the buffers have other sizes (read
+ * the pacing marks again) and xa2_samples_played starts at 0. The OpenAL
+ * output of RECOMP_APU_HWMIX=fx stays as it is. */
+int xa2_follow_settings(void);
+
 /* Pacing marks in samples for count buffers of buf_samples, fed one period
  * (period samples) at a time. A period is submitted only while queued <
  * high, so high is capped where that period could fill a buffer the voice

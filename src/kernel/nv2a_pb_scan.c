@@ -395,8 +395,11 @@ void nv2a_pb_scan(uint32_t put_phys)
         s_get = put, s_pend_left = 0;
         return;
     }
-    if (s_exec_enabled)
+    if (s_exec_enabled) {
+        extern void nv2a_pb_exec_walk_begin(void);
+        nv2a_pb_exec_walk_begin();      /* the flip hold's vblank */
         get_reg = xbox_Nv2aRegPtr(NV2A_USER_DMA_GET);
+    }
 
     pb_consume(mem, put, &words);             /* the method PUT stalled inside */
 

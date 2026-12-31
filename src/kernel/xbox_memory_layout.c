@@ -25,6 +25,7 @@
 #include "../platform/host_thread_name.h"
 #include "platform/host_time.h"   /* xbox_HostNowNs */
 #include "platform/recomp_log.h"  /* recomp_log_on: who reads the timing */
+#include "platform/recomp_settings.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2548,8 +2549,15 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
 {
     host_thread_name(GetCurrentThread(), L"nv2a-exec");
     volatile uint32_t *regs = (volatile uint32_t *)param;
+    unsigned settings_seen = g_recomp_settings_number;
     while (!InterlockedCompareExchange(&g_nv2a_ack_stop, 0, 0)) {
         int worked = 0;
+        if (recomp_settings_new(&settings_seen)) {
+            /* This thread is the executor; the rest takes longer. */
+            extern void nv2a_pb_exec_settings_changed(void);
+            nv2a_pb_exec_settings_changed();
+            xbox_DiagnosticsFollowSettings();
+        }
         /* A flip held for its vblank (nv2a_flip_hold.h): this pass walks
          * nothing, leaves DMA_GET where it is and acknowledges no PFB flush,
          * which is how the title feels the console's FLIP_STALL. Nothing is

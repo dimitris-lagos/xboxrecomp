@@ -27,6 +27,7 @@
 #include "apu_fx.h"
 #include "fpconv.h"
 #include "../kernel/xbox_memory_layout.h"   /* xbox_GetMemoryOffset */
+#include "../platform/recomp_settings.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -418,6 +419,8 @@ void mcpx_apu_dsp_ack_poll(MCPXAPUState *d)
     }
 }
 
+static void effects_reset(void);
+
 void mcpx_apu_dsp_init(MCPXAPUState *d)
 {
     /* The doorbell ack's state is file-static, so it outlives an instance:
@@ -433,6 +436,7 @@ void mcpx_apu_dsp_init(MCPXAPUState *d)
      * reset, so one the last instance left running does too, and restarts. */
     s_gp_boot.running = s_ep_boot.running = 0;
     s_gp_boot.loads = s_ep_boot.loads = 0;
+    effects_reset();
 
     /* Allocate minimal DSP state for GP and EP.
      * We need these to exist so reset doesn't crash,
@@ -536,8 +540,105 @@ static void gp_out_write(MCPXAPUState *d, float gp_out[2][NUM_SAMPLES_PER_FRAME]
  * its output goes, and its bins for the mixdown should the GP not run. */
 static struct {
     int pending, off;
+    float mix0, mix1;       /* effects_mix's level over the frame */
     float bins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
 } s_gp_pend;
+
+/* RECOMP_APU_GP while the title plays (the settings menu). Effects that were
+ * on at the start can be turned off and on again; the change fades over
+ * FX_FADE frames between the effects' output and the plain mixdown.
+ *
+ * Off, the GP is parked: its program is run only for what the title asks of
+ * it -- a command in the doorbell, a reset -- and one frame in FX_IDLE, so the
+ * state the title reads back is never old. Its delay lines go stale
+ * meanwhile. Turned on, it runs FX_WARM frames unheard before the fade. */
+#define FX_FADE 64          /* 43 ms */
+#define FX_WARM 750         /* 0.5 s */
+#define FX_IDLE 64
+static struct {
+    unsigned seen;          /* 0: the setting was not read yet */
+    int      env, off, warm, idle;
+    uint32_t resets;
+    float    mix;           /* 1: the effects' output, 0: the plain mixdown */
+} s_fxsw = { 0, 0, 0, 0, 0, 0, 1.0f };
+
+static void effects_reset(void)
+{
+    memset(&s_fxsw, 0, sizeof s_fxsw);
+    s_fxsw.mix = 1.0f;
+}
+
+int mcpx_apu_effects_switchable(void)
+{
+    return apu_fx_stage_on() || mcpx_apu_gp_modelled();
+}
+
+/* The level at the frame's start and end. Once per frame. */
+static void effects_mix(float *m0, float *m1)
+{
+    if (s_fxsw.seen != g_recomp_settings_number) {
+        const char *e = getenv("RECOMP_APU_GP");
+        int env = e && *e == '1', first = s_fxsw.seen == 0;
+
+        s_fxsw.seen = g_recomp_settings_number;
+        if (!first && env != s_fxsw.env) {
+            s_fxsw.off = !env;
+            if (env && s_fxsw.mix <= 0.0f)
+                s_fxsw.warm = FX_WARM;
+            if (mcpx_apu_effects_switchable())
+                fprintf(stderr, "[APU] audio effects %s\n", env ? "on" : "off");
+        }
+        s_fxsw.env = env;
+    }
+    *m0 = s_fxsw.mix;
+    if (s_fxsw.off) {
+        if (s_fxsw.mix > 0.0f)
+            s_fxsw.mix -= 1.0f / FX_FADE;       /* a power of two: ends at 0 exactly */
+    } else if (s_fxsw.mix < 1.0f) {
+        if (s_fxsw.warm > 0)
+            s_fxsw.warm--;
+        else
+            s_fxsw.mix += 1.0f / FX_FADE;
+    }
+    *m1 = s_fxsw.mix;
+}
+
+/* Parked: whether the GP has to run this frame all the same. */
+static int gp_wanted(MCPXAPUState *d)
+{
+    uint32_t resets = mcpx_apu_dsp_gp_reset_state();
+    const uint32_t *slot = s_dsp_ack_auto ? dsp_ack_auto_slot(d) : NULL;
+
+    if (mcpx_apu_gp_running() && resets == s_fxsw.resets && slot && !*slot
+            && ++s_fxsw.idle < FX_IDLE)
+        return 0;
+    s_fxsw.resets = resets;
+    s_fxsw.idle = 0;
+    return 1;
+}
+
+/* The frame at `off`: the effects' output, the bins mixed down, or both on
+ * the way from one to the other. */
+static void effects_write(MCPXAPUState *d, float bins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME],
+                          float fx_out[2][NUM_SAMPLES_PER_FRAME], int off, float m0, float m1)
+{
+    int16_t (*o)[2] = &d->monitor.frame_buf[off];
+    int16_t plain[NUM_SAMPLES_PER_FRAME][2];
+
+    if (m0 < 1.0f || m1 < 1.0f)
+        dsp_mixdown(d, bins, off);
+    if (m0 <= 0.0f && m1 <= 0.0f)
+        return;
+    memcpy(plain, o, sizeof plain);
+    gp_out_write(d, fx_out, off);
+    if (m0 >= 1.0f && m1 >= 1.0f)
+        return;
+    for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+        float m = m0 + (m1 - m0) * (float)(i + 1) / NUM_SAMPLES_PER_FRAME;
+        for (int c = 0; c < 2; c++)
+            o[i][c] = (int16_t)(plain[i][c] + (float)(o[i][c] - plain[i][c]) * m);
+    }
+}
 
 void mcpx_apu_dsp_flush(MCPXAPUState *d)
 {
@@ -546,7 +647,7 @@ void mcpx_apu_dsp_flush(MCPXAPUState *d)
         return;
     s_gp_pend.pending = 0;
     if (mcpx_apu_gp_collect(gp_out))
-        gp_out_write(d, gp_out, s_gp_pend.off);
+        effects_write(d, s_gp_pend.bins, gp_out, s_gp_pend.off, s_gp_pend.mix0, s_gp_pend.mix1);
     else
         dsp_mixdown(d, s_gp_pend.bins, s_gp_pend.off);
 }
@@ -564,20 +665,31 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
      * while the VP mixes the next; mcpx_apu_monitor_frame flushes the last
      * frame of a period before handing the period to the device. */
     if (d->monitor.point != MCPX_APU_DEBUG_MON_VP) {
+        float mix0, mix1;
+
+        effects_mix(&mix0, &mix1);
         /* RECOMP_APU_HWMIX=fx: the image's fold and reverb send, no GP. */
+        if (apu_fx_stage_on())
+            apu_fx_wet_level(mix1);
         if (apu_fx_frame(d, mixbins, (unsigned)(off / NUM_SAMPLES_PER_FRAME), gp_out)) {
-            gp_out_write(d, gp_out, off);
+            effects_write(d, mixbins, gp_out, off, mix0, mix1);
             return;
         }
         mcpx_apu_dsp_flush(d);
+        if (s_fxsw.off && mix0 <= 0.0f && !gp_wanted(d)) {
+            dsp_mixdown(d, mixbins, off);
+            return;
+        }
         if (mcpx_apu_gp_submit(d, mixbins)) {
             s_gp_pend.pending = 1;
+            s_gp_pend.mix0 = mix0;
+            s_gp_pend.mix1 = mix1;
             s_gp_pend.off = off;
             memcpy(s_gp_pend.bins, mixbins, sizeof s_gp_pend.bins);
             return;
         }
         if (mcpx_apu_gp_frame(d, mixbins, gp_out)) {
-            gp_out_write(d, gp_out, off);
+            effects_write(d, mixbins, gp_out, off, mix0, mix1);
             return;
         }
     }

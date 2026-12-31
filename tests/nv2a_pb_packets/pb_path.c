@@ -303,7 +303,9 @@ static void rec_draw(const Nv2aGpuSurface *surf, const Nv2aGpuDraw *d)
     e->part[PBP_COMBINER] = mix(hash(1, d->combiner, sizeof *d->combiner), d->combiner_active);
     e->part[PBP_STATE] = hash(1, d->state, sizeof *d->state);
     e->part[PBP_MISC] = same_gens(d);
-    if (h.piped)
+    if (h.switched)         /* a record leaves the vertex data methods out (pl_reg_delta) */
+        e->part[PBP_REGS] = hash(hash(1, d->regs, 0x1500), d->regs + 0x1B00 / 4, 0x2000 - 0x1B00);
+    else if (h.piped)
         e->part[PBP_REGS] = hash(1, d->regs, sizeof s_reg);
     event_end(e);
 }
@@ -370,10 +372,17 @@ static void pbp_forget(void) { s_ev_n = 0; }
 static uint32_t pbp_acks(void) { return s_ack_n; }
 static uint32_t pbp_narrow(void) { return s_narrow_draws; }
 
+static int pbp_setting(const char *name, const char *value)
+{
+    _putenv_s(name, value);             /* this DLL's C library has its own copy */
+    nv2a_pb_exec_settings_changed();
+    return pl_active();
+}
+
 __declspec(dllexport) const PbpApi *pbp_api(void)
 {
     static const PbpApi api = { pbp_init, pbp_set, nv2a_pb_exec_method, nv2a_pb_resync, pbp_walk,
                                 pbp_segment, pbp_events, pbp_forget, pbp_acks, pbp_narrow,
-                                pbp_list, pbp_lists_drawn };
+                                pbp_list, pbp_lists_drawn, pbp_setting };
     return &api;
 }

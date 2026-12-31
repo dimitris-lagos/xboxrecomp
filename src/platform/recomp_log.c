@@ -8,7 +8,10 @@
 #include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
+#include <io.h>
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 #if defined(_MSC_VER)
@@ -316,6 +319,49 @@ void recomp_log_async(void) {}
 void recomp_log_flush(void)
 {
     recomp_log_queue_flush(s_err_q, 2000);
+}
+
+/* The descriptor under stderr is replaced, not the stream closed and opened
+ * again (freopen): the queue's thread and direct writers always find an open
+ * stream, and a file that cannot be opened changes nothing. */
+int recomp_log_to_file(const char *path, int append)
+{
+    const char *mode = append ? "a" : "w";
+    FILE *f;
+    int ok;
+
+#ifdef _WIN32
+    if (!path)
+        path = "NUL";
+#else
+    if (!path)
+        path = "/dev/null";
+#endif
+    f = fopen(path, mode);
+    if (!f)
+        return 0;
+    recomp_log_flush();
+    fflush(stderr);
+#ifdef _WIN32
+    /* The stream's lock keeps writers out: _dup2 closes the old descriptor
+     * first, and a write that finds it closed ends the process. */
+    _lock_file(stderr);
+    if (_fileno(stderr) >= 0)
+        ok = _dup2(_fileno(f), _fileno(stderr)) == 0;
+    else                                /* a window program without a console: no descriptor yet */
+        ok = freopen(path, "a", stderr) != NULL;
+    if (ok) {
+        setvbuf(stderr, NULL, _IONBF, 0);
+        SetStdHandle(STD_ERROR_HANDLE, (HANDLE)_get_osfhandle(_fileno(stderr)));
+    }
+    _unlock_file(stderr);
+#else
+    ok = dup2(fileno(f), fileno(stderr)) >= 0;
+    if (ok)
+        setvbuf(stderr, NULL, _IONBF, 0);
+#endif
+    fclose(f);
+    return ok;
 }
 
 static int put_v(FILE *f, const char *fmt, va_list ap)

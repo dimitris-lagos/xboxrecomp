@@ -28,6 +28,7 @@
 #include <wchar.h>
 
 #include "../platform/host_thread_name.h"
+#include "../platform/recomp_settings.h"
 
 #define HISTORY 240
 
@@ -47,11 +48,13 @@ static volatile LONG s_cpu_x10, s_gpu_x10, s_threads, s_vram_mb, s_budget_mb;
 static volatile LONG s_sysmem_mb;   /* the process's GPU allocations in system memory */
 static IDXGIAdapter3 *s_adapter;
 static HANDLE s_sampler;
+static volatile LONG s_asked;            /* frames that wanted the figures */
 
 int perf_overlay_enabled(void)
 {
-    static int on = -1;
-    if (on < 0) {
+    static unsigned seen;
+    static int on;
+    if (recomp_settings_new(&seen)) {
         const char *e = getenv("RECOMP_PERF_OVERLAY");
         on = e && *e == '1';
     }
@@ -162,6 +165,7 @@ static DWORD WINAPI sampler_proc(void *arg)
     SYSTEM_INFO si;
     DWORD pid = GetCurrentProcessId();
     unsigned tick = 0;
+    LONG asked = 0;
     const char *ge = getenv("RECOMP_PERF_OVERLAY_GPU");   /* diagnosis: 0 = no GPU counters */
     int gpu_on = !(ge && *ge == '0');
     (void)arg;
@@ -173,6 +177,9 @@ static DWORD WINAPI sampler_proc(void *arg)
         FILETIME cr, ex, k, u, now;
         ULONGLONG cpu, wall;
 
+        while (s_asked == asked)               /* switched off, or no frames */
+            Sleep(500);
+        asked = s_asked;
         if (gpu_on && tick % 15 == 0)          /* every 30 s */
             gpu_query_build(&gq, pid);
         Sleep(2000);
@@ -310,8 +317,11 @@ void perf_overlay_frame(ID3D11Device *dev, IDXGISwapChain *chain)
     wchar_t buf[128];
     int i, n;
 
-    if (!perf_overlay_enabled() || !init_once(dev))
+    if (!perf_overlay_enabled() || !init_once(dev)) {
+        s_last.QuadPart = 0;            /* switched on later, that gap is no frame */
         return;
+    }
+    InterlockedIncrement(&s_asked);
     QueryPerformanceCounter(&now);
     if (s_last.QuadPart) {
         ms = (double)(now.QuadPart - s_last.QuadPart) * 1000.0 / (double)s_freq.QuadPart;

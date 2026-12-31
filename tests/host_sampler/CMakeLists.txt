@@ -16,3 +16,12 @@ endif()
 
 enable_testing()
 add_test(NAME host_sampler COMMAND host_sampler_test)
+
+# The sampler turned on and off while the program runs.
+add_executable(host_sampler_follow_test
+    test_follow.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../src/platform/host_sampler.c)
+target_include_directories(host_sampler_follow_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../src/platform)
+target_link_libraries(host_sampler_follow_test PRIVATE winmm)
+add_test(NAME host_sampler_follow COMMAND host_sampler_follow_test)

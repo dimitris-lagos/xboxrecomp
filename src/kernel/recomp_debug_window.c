@@ -57,6 +57,8 @@ static struct {
 } w;
 
 static volatile LONG s_started;
+static volatile LONG s_close;       /* asked for before the window was there */
+static int s_asked;                 /* what RECOMP_DEBUG_WINDOW said last */
 
 int xbox_DebugWindowWanted(void)
 {
@@ -269,14 +271,13 @@ static HWND button(const char *label, int id)
     return b;
 }
 
-static DWORD WINAPI window_main(LPVOID unused)
+static DWORD window_run(void)
 {
     WNDCLASSA wc;
     HINSTANCE inst = GetModuleHandleA(NULL);
     MSG m;
     const char *v = getenv("RECOMP_DEBUG_WINDOW_MS");
 
-    (void)unused;
     w.start_ms = now_ms();
     w.period_ms = v && atoi(v) >= 100 ? (unsigned)atoi(v) : 1000u;
     w.thr = (XBOX_THREAD_VIEW *)calloc(DBGWIN_THREADS, sizeof *w.thr);
@@ -322,6 +323,8 @@ static DWORD WINAPI window_main(LPVOID unused)
             w.period_ms, recomp_symbols_count(w.sym), recomp_symbols_name_count(w.sym), w.load_note);
     fflush(stderr);
 
+    if (s_close)
+        PostMessageA(w.wnd, WM_CLOSE, 0, 0);
     while (GetMessageA(&m, NULL, 0, 0) > 0) {
         /* F12 reaches the focused child (the text), not the window. */
         if (m.message == WM_KEYDOWN && m.wParam == VK_F12) {
@@ -341,15 +344,48 @@ static DWORD WINAPI window_main(LPVOID unused)
     return 0;
 }
 
+static DWORD WINAPI window_main(LPVOID unused)
+{
+    DWORD r = window_run();
+
+    (void)unused;
+    InterlockedExchange(&s_started, 0);
+    return r;
+}
+
 void xbox_DebugWindowStart(void)
 {
     HANDLE h;
 
     if (!xbox_DebugWindowWanted() || InterlockedCompareExchange(&s_started, 1, 0) != 0)
         return;
+    s_asked = 1;
+    InterlockedExchange(&s_close, 0);
     h = CreateThread(NULL, 0, window_main, NULL, 0, NULL);
     if (h)
         CloseHandle(h);
+    else
+        InterlockedExchange(&s_started, 0);
+}
+
+void xbox_DebugWindowFollow(void)
+{
+    int want = xbox_DebugWindowWanted(), i;
+
+    if (want == s_asked)
+        return;
+    s_asked = want;
+    if (want) {
+        for (i = 0; s_started && i < 300; i++)
+            Sleep(10);
+        xbox_DebugWindowStart();
+    } else if (s_started) {
+        HWND wnd;
+        InterlockedExchange(&s_close, 1);
+        wnd = w.wnd;
+        if (wnd)
+            PostMessageA(wnd, WM_CLOSE, 0, 0);
+    }
 }
 
 #else /* !_WIN32 */
@@ -361,6 +397,10 @@ int xbox_DebugWindowWanted(void)
 }
 
 void xbox_DebugWindowStart(void)
+{
+}
+
+void xbox_DebugWindowFollow(void)
 {
 }
 

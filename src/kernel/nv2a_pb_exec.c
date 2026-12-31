@@ -1997,12 +1997,28 @@ static DWORD WINAPI pl_watch_thread(LPVOID unused)
     }
 }
 
+/* The pipeline may not be turned on while the title runs: this back end cannot
+ * be driven from a second thread, or the pipeline could not be set up. */
+static int s_pl_never;
+
 /* The pipeline in front of `real`, when RECOMP_PB_PIPELINE=1. */
 static const Nv2aGpuBackend *pl_wrap(const Nv2aGpuBackend *real)
 {
     if (s_pl_on < 0) {
         const char *e = getenv("RECOMP_PB_PIPELINE");
         s_pl_on = e && (e[0] == '1' || e[0] == 'a');
+    }
+    if (real) {
+        /* The Direct3D 9 and OpenGL back ends turn the variable off when they
+         * are installed (they run vertex programs on the executor's thread);
+         * the settings menu may set it again. */
+        static int asked;
+        if (!asked) {
+            const char *e = getenv("RECOMP_NV2A_BACKEND");
+            asked = 1;
+            s_pl_never |= e && (!_stricmp(e, "d3d9") || !_stricmp(e, "gl"));
+        }
+        s_pl_never |= real->narrow_indices;
     }
     if (!s_pl_on || !real || !real->draw)
         return real;
@@ -2014,12 +2030,14 @@ static const Nv2aGpuBackend *pl_wrap(const Nv2aGpuBackend *real)
         if (!s_pl_ring || !s_pl_ev_data || !s_pl_ev_space) {
             fprintf(stderr, "  [PB-PIPE] could not set up the pipeline; the executor drives the back end itself\n");
             s_pl_on = 0;
+            s_pl_never = 1;
             return real;
         }
         s_pl_real = real;
         t = CreateThread(NULL, 0, pl_submit_thread, NULL, 0, &s_pl_sub_tid);
         if (!t) {
             s_pl_on = 0;
+            s_pl_never = 1;
             return real;
         }
         SetThreadPriority(t, THREAD_PRIORITY_ABOVE_NORMAL);
@@ -2060,16 +2078,16 @@ static int pl_active(void)
  * switched at a flip after the ring has drained; each switch is logged so
  * the [PERF] lines between can be told apart. Called at every flip. */
 static void pl_drain(void);
+static int s_pl_alt = -1;
 static void pl_alt_tick(void)
 {
-    static int alt = -1;
     static ULONGLONG next;
     ULONGLONG now;
-    if (alt < 0) {
+    if (s_pl_alt < 0) {
         const char *e = getenv("RECOMP_PB_PIPELINE");
-        alt = e && e[0] == 'a';
+        s_pl_alt = e && e[0] == 'a';
     }
-    if (!alt || !s_pl_ring)
+    if (!s_pl_alt || !s_pl_ring)
         return;
     now = GetTickCount64();
     if (now < next)
@@ -2083,6 +2101,34 @@ static void pl_alt_tick(void)
         s_gpu_backend = &s_pl_proxy;
         fprintf(stderr, "[PB-PIPE] alt: on\n");
     }
+}
+
+/* RECOMP_PB_PIPELINE set again by the settings menu: on or off from the next
+ * record. At a flip, like pl_alt_tick. */
+static void pl_follow_setting(void)
+{
+    const char *e = getenv("RECOMP_PB_PIPELINE");
+    const int want = e && (e[0] == '1' || e[0] == 'a');
+    const Nv2aGpuBackend *real;
+
+    if (s_pl_never || !s_gpu_backend || !s_gpu_backend->draw)
+        return;
+    s_pl_alt = want && e[0] == 'a';
+    if (want == pl_active())
+        return;
+    if (want) {
+        real = s_gpu_backend;
+        s_pl_on = 1;
+        s_pl_regs_sent = 0;             /* the submit thread's file starts from the whole one */
+        s_gpu_backend = pl_wrap(real);
+        if (s_gpu_backend == real)
+            return;
+    } else {
+        pl_drain();
+        s_gpu_backend = s_pl_real;
+        s_pl_on = 0;
+    }
+    fprintf(stderr, "[PB-PIPE] %s by the settings menu\n", want ? "on" : "off");
 }
 
 /* Waits until the submit thread has played every record. */
@@ -6859,20 +6905,64 @@ uint32_t nv2a_pb_exec_flip_count(void)
  * variable and store the same values, the edge flag before the mode, so the
  * race costs at most a second log line. No Interlocked: tests link the
  * executor without the platform layer (tests/nv2a_ffp_backend). */
+static volatile int s_pacing = -1;
+
+static int flip_pacing_asked(void)
+{
+    const char *e = getenv("RECOMP_FLIP_PACING");
+    return (!e || !*e || !strcmp(e, "0")) ? 0 : !strcmp(e, "edge") ? 2 : 1;
+}
+
 int nv2a_pb_exec_flip_pacing(void)
 {
-    static volatile int mode = -1;
-    if (mode < 0) {
+    if (s_pacing < 0) {
         const char *e = getenv("RECOMP_FLIP_PACING");
-        int m = (!e || !*e || !strcmp(e, "0")) ? 0
-                : !strcmp(e, "edge") ? 2 : 1;
+        int m = flip_pacing_asked();
         s_flip_hold.edge = m == 2;
-        mode = m;
+        s_pacing = m;
         if (e)
             fprintf(stderr, "  [GPU] flip pacing %s (RECOMP_FLIP_PACING=%s)\n",
                     m == 0 ? "off" : m == 2 ? "edge" : "on", e);
     }
-    return mode;
+    return s_pacing;
+}
+
+/* RECOMP_PB_UPLOAD_RUN=0: program and constant words one at a time
+ * (nv2a_pb_exec_fast_run). -1: not read yet. */
+static int s_upload_run = -1;
+
+/* The settings menu set the environment again (recomp_settings.h). Told by
+ * the ack loop, on the executor's thread; what cannot change in the middle of
+ * a frame waits for the next FLIP_STALL. */
+static int s_settings_new;
+
+void nv2a_pb_exec_settings_changed(void)
+{
+    s_settings_new = 1;
+}
+
+static void settings_at_flip(void)
+{
+    const int was = nv2a_pb_exec_flip_pacing(), m = flip_pacing_asked();
+
+    s_upload_run = -1;
+    if (m == was)
+        return;
+    if (m && !was) {
+        /* The hold needs the vblanks' 60 Hz schedule, chosen once at the
+         * start (kernel_vblank_mode): the older tick runs at about 50. */
+        const char *v = getenv("RECOMP_VBLANK");
+        if (v && *v && strcmp(v, "0") && strcmp(v, "paced")) {
+            fprintf(stderr, "  [GPU] flip pacing stays off until the next start:"
+                            " the vblanks run without the 60 Hz schedule\n");
+            return;
+        }
+        s_flip_hold.have_last = 0;      /* measured from the next flip on */
+        s_flip_hold.have_swap = 0;
+    }
+    s_flip_hold.edge = m == 2;
+    s_pacing = m;
+    fprintf(stderr, "  [GPU] flip pacing %s by the settings menu\n", m == 0 ? "off" : m == 2 ? "edge" : "on");
 }
 
 /* The guest vblank count, and whether it is a running clock: vblanks are on
@@ -7133,14 +7223,13 @@ int nv2a_pb_exec_fast_word(uint32_t method, uint32_t param)
 uint32_t nv2a_pb_exec_fast_run(uint32_t method, uint32_t step,
                                const uint32_t *p, uint32_t n)
 {
-    static int on = -1;
     uint32_t k, c, i;
 
-    if (on < 0) {
+    if (s_upload_run < 0) {
         const char *e = getenv("RECOMP_PB_UPLOAD_RUN");
-        on = !(e && e[0] == '0');
+        s_upload_run = !(e && e[0] == '0');
     }
-    if (!on || n < 2) {
+    if (!s_upload_run || n < 2) {
         for (i = 0; i < n && nv2a_pb_exec_fast_word(method, p[i]); i++, method += step)
             ;
         return i;
@@ -7655,6 +7744,11 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         uint64_t stall_ns = xbox_HostNowNs();
         int clock_ok;
         uint32_t stall_vbl;
+        const int settings_new = s_settings_new;
+        if (settings_new) {
+            s_settings_new = 0;
+            settings_at_flip();
+        }
         (void)flip_clock(stall_ns, &clock_ok);
         stall_vbl = s_walk_vbl;
         if (s_ftrace == 2)
@@ -7729,6 +7823,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             front.scanout_va = s_gpu.scanout_va;
             s_gpu_backend->flip(&front);
 #ifdef PL_HAVE_ALT
+            if (settings_new)
+                pl_follow_setting();
             pl_alt_tick();
 #endif
         }

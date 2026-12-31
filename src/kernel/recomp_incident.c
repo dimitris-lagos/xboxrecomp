@@ -30,7 +30,7 @@
 #define QUIET_MS       20000
 
 static volatile LONG s_init;
-static int s_on;
+static volatile int s_on;
 static char s_base[400];
 static CRITICAL_SECTION s_lock;
 static xbox_incident_fn s_fn[MAX_COLLECTORS];
@@ -141,30 +141,54 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep)
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-void xbox_IncidentInit(void)
+int xbox_IncidentWanted(void)
 {
-    const char *dir, *off;
-    HMODULE dbghelp;
+    const char *dir = getenv("RECOMP_INCIDENT_DIR"), *off = getenv("RECOMP_INCIDENT");
+    return dir && *dir && !(off && *off == '0');
+}
 
-    if (InterlockedCompareExchange(&s_init, 1, 0) != 0)
-        return;
-    InitializeCriticalSection(&s_lock);
-    dir = getenv("RECOMP_INCIDENT_DIR");
-    off = getenv("RECOMP_INCIDENT");
-    if (!dir || !*dir || (off && *off == '0'))
-        return;
-    snprintf(s_base, sizeof s_base, "%s", dir);
-    CreateDirectoryA(s_base, NULL);
-    prune();
-    /* Loaded now: a crash is no time to load a library. */
-    dbghelp = LoadLibraryA("dbghelp.dll");
-    if (dbghelp)
-        s_minidump = (minidump_fn)(void *)GetProcAddress(dbghelp, "MiniDumpWriteDump");
-    SetUnhandledExceptionFilter(crash_filter);
+static void turn_on(void)
+{
+    static int ready;
+
+    if (!ready) {
+        HMODULE dbghelp;
+        ready = 1;
+        snprintf(s_base, sizeof s_base, "%s", getenv("RECOMP_INCIDENT_DIR"));
+        CreateDirectoryA(s_base, NULL);
+        prune();
+        /* Loaded now: a crash is no time to load a library. */
+        dbghelp = LoadLibraryA("dbghelp.dll");
+        if (dbghelp)
+            s_minidump = (minidump_fn)(void *)GetProcAddress(dbghelp, "MiniDumpWriteDump");
+        SetUnhandledExceptionFilter(crash_filter);
+    }
     s_on = 1;
     fprintf(stderr, "[INCIDENT] on: a crash, a stall, a lost GPU device or F10 writes a folder "
                     "of evidence to %s (the %d newest are kept)\n", s_base, KEEP_FOLDERS);
     fflush(stderr);
+}
+
+void xbox_IncidentInit(void)
+{
+    if (InterlockedCompareExchange(&s_init, 1, 0) != 0)
+        return;
+    InitializeCriticalSection(&s_lock);
+    if (xbox_IncidentWanted())
+        turn_on();
+}
+
+void xbox_IncidentFollow(void)
+{
+    int want = xbox_IncidentWanted();
+
+    xbox_IncidentInit();
+    if (want && !s_on) {
+        turn_on();
+    } else if (!want && s_on) {
+        s_on = 0;
+        fprintf(stderr, "[INCIDENT] off\n");
+    }
 }
 
 int xbox_IncidentOn(void)
@@ -240,6 +264,8 @@ const char *xbox_Incident(const char *reason)
 
 void xbox_IncidentInit(void) {}
 int xbox_IncidentOn(void) { return 0; }
+int xbox_IncidentWanted(void) { return 0; }
+void xbox_IncidentFollow(void) {}
 void xbox_IncidentRegister(xbox_incident_fn fn) { (void)fn; }
 const char *xbox_Incident(const char *reason) { (void)reason; return NULL; }
 

@@ -9,6 +9,7 @@ if(NOT WIN32)
 endif()
 add_executable(nv2a-gpu-d3d9-test nv2a_gpu_d3d9_test.c
     ../../src/video/frame_times.c ../../src/video/slow_frame.c ../../src/kernel/host_thread_cpu.c ../../src/video/nv2a_d3d9.c ../../src/video/nv2a_d3d9_verts.c ../../src/video/nv2a_d3d9_vs11.c ../../src/video/nv2a_ffp_vsh.c ../../src/video/nv2a_d3d9_ps11.c
+    ../nv2a_gpu_d3d11/test_menu.c ../../src/platform/recomp_settings.c
     no_overlay.c ../../src/video/nv2a_d3d9_ps2x.c ../../src/video/nv2a_gl_rcfp.c
     ../../src/kernel/nv2a_vsh_interp.c ../../src/kernel/nv2a_combiner.c
     ../../src/kernel/guest_dirty.c)
@@ -33,6 +34,7 @@ set(RUNTIME
     ${S}/platform/recomp_log.c ${S}/video/nv2a_d3d9_verts.c ${S}/video/nv2a_d3d9_vs11.c
     ${S}/video/nv2a_ffp_vsh.c
     ${S}/video/nv2a_d3d9.c ${S}/video/nv2a_d3d9_ps11.c
+    ../nv2a_gpu_d3d11/test_menu.c ${S}/platform/recomp_settings.c
     no_overlay.c ${S}/video/nv2a_d3d9_ps2x.c ${S}/video/nv2a_gl_rcfp.c)
 add_executable(nv2a-gpu-d3d9-scenes ../nv2a_gpu_gl/nv2a_gpu_legacy_scenes_test.c ${RUNTIME})
 target_include_directories(nv2a-gpu-d3d9-scenes PRIVATE

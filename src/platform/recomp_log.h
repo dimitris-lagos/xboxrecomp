@@ -71,6 +71,13 @@ void recomp_log_queue_flush(RecompLogQueue *q, unsigned ms);
 void recomp_log_async(void);
 void recomp_log_flush(void);
 
+/* stderr into another file while the title runs, or into nothing (path NULL).
+ * What is queued goes to the old file first. append: go on at the file's end
+ * (a log this run already wrote) instead of starting it anew. 0 when the file
+ * cannot be opened: stderr then stays where it was. Any thread, one at a
+ * time; other threads may write meanwhile. */
+int recomp_log_to_file(const char *path, int append);
+
 /* Whether a line of this category would be written now. */
 int recomp_log_on(int cat);
 

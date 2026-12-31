@@ -180,5 +180,7 @@ int main(int argc, char **argv)
     one(out, argv[1], "smaa_weights.comp", "nv2a_vk_smaa_weights_comp_spv",
         GLSLANG_STAGE_COMPUTE, "");
     one(out, argv[1], "smaa_blend.comp", "nv2a_vk_smaa_blend_comp_spv", GLSLANG_STAGE_COMPUTE, "");
+    one(out, argv[1], "rearrange.vert", "nv2a_vk_whole_vert_spv", GLSLANG_STAGE_VERTEX, "");
+    one(out, argv[1], "menu.frag", "nv2a_vk_menu_frag_spv", GLSLANG_STAGE_FRAGMENT, "");
     return fclose(out) != 0;
 }

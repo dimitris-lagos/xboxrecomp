@@ -13,7 +13,7 @@ set(CMAKE_C_STANDARD 11)
 enable_testing()
 function(launcher_settings_test name)
     add_executable(${name} test_main.c ../../src/video/nv2a_backend_absent.c
-                   ../../src/video/launcher_import_win32.c)
+                   ../../src/video/launcher_import_win32.c ../../src/platform/recomp_settings.c)
     target_include_directories(${name} PRIVATE
         ../../src/video ../../src ../../src/platform ../../src/kernel)
     target_compile_definitions(${name} PRIVATE _CRT_SECURE_NO_WARNINGS
@@ -40,3 +40,17 @@ if(MSVC)
 endif()
 add_test(NAME launcher_import COMMAND launcher_import ${CMAKE_CURRENT_SOURCE_DIR}/fake_converter.py
          ${CMAKE_CURRENT_BINARY_DIR}/import_work)
+# settings_menu: the same settings as a menu over the running title
+# (settings_menu.c), driven by a pad that is made up; with a folder as its
+# argument it writes each page there as a picture.
+add_executable(settings_menu test_menu.c ../../src/video/launcher_win32.c
+               ../../src/video/launcher_import_win32.c ../../src/platform/recomp_settings.c)
+target_include_directories(settings_menu PRIVATE
+    ../../src/video ../../src ../../src/platform ../../src/kernel ../../src/input)
+target_compile_definitions(settings_menu PRIVATE _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN NOMINMAX
+                           XBOXRECOMP_NV2A_VK=1 XBOXRECOMP_NV2A_D3D9=1)
+target_link_libraries(settings_menu PRIVATE user32 gdi32 comctl32 comdlg32 shell32 ole32)
+if(MSVC)
+    target_compile_options(settings_menu PRIVATE /W4)
+endif()
+add_test(NAME settings_menu COMMAND settings_menu)

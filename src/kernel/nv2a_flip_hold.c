@@ -160,6 +160,8 @@ int xbox_FrameCounterBump(XboxFrameCounterBump *b, volatile uint32_t *word,
     if (pacing && xbox_FrameCounterOwned(&b->watch, b->seeded,
                                          b->last_written, cur, now_ms))
         return was ? XBOX_FRAME_COUNTER_TITLES : XBOX_FRAME_COUNTER_HANDED_OVER;
+    /* pacing turned off while the counter was the title's: handed back once. */
+    b->watch.owned = 0;
     *word = cur + 1;
     b->last_written = cur + 1;
     b->seeded = 1;

@@ -25,14 +25,20 @@
  * flip hands the window the frame it rendered, and on the GPU alone which mip
  * level is read: with RECOMP_NV2A_D3D11_TITLE_LOD=1 the title's, which has a
  * run of its own, as has the combiners' interpreter. A texture pack has one too
- * ("pack"): the title's texture is drawn until its image has been loaded.
+ * ("pack"): the title's texture is drawn until its image has been loaded. And
+ * the settings that change while a title runs ("live"): what was drawn before
+ * stays, what is drawn after is right, and the settings menu lies over the
+ * picture the window gets.
  *
  * Guest memory is a buffer addressed by the offsets the title would use (the
  * executor treats a DMA offset below the image as a plain address when the
  * image bounds are 0). Synthetic data only. */
 #include "nv2a_gpu_scenes.h"
 #include "nv2a_d3d11.h"
+#include <process.h>
 #include "tex_pack.h"
+#include "test_menu.h"
+#include "../platform/recomp_settings.h"
 
 static void run(const char *name, void (*scene)(void), int tol, double edge_share)
 {
@@ -469,6 +475,20 @@ static int pack_run(int ahead)
     pt_flip();
     pt_check("volume", pt_combined(PT_VA(5), 3, 1), PT_PACK(5));
     pt_small_check();
+
+    /* The settings menu takes the pack away and brings it back. */
+    _putenv_s("RECOMP_TEX_PACK", "off");
+    recomp_settings_changed();
+    pt_flip();
+    pt_check("switched off", pt_draw(PT_VA(0), 4, 0), PT_OWN(0));
+    CHECK(!tex_pack_load_on());
+    _putenv_s("RECOMP_TEX_PACK", s_pack_dir);
+    recomp_settings_changed();
+    pt_flip();
+    pt_check("switched on, first frame", pt_draw(PT_VA(0), 4, 0), PT_OWN(0));
+    CHECK(tex_pack_wait(10000));
+    pt_flip();
+    pt_check("switched on", pt_draw(PT_VA(0), 4, 0), PT_PACK(0));
 done:
     nv2a_gpu_backend_register(NULL);
     nv2a_d3d11_shutdown();
@@ -509,6 +529,266 @@ static int cube_wide(void)
     return s_fail;
 }
 
+/* ---- settings that change while the title runs ------------------------------- */
+
+static void live_set(const char *name, const char *value)
+{
+    _putenv_s(name, value);
+    recomp_settings_changed();
+    m(0x0130, 0);                                /* the flip is where they are taken */
+}
+
+/* What the surface held before the change, and how much of it differs now, but
+ * for the triangles' edges: a stretched picture is softer there. */
+static uint32_t s_before[W * H];
+static uint32_t live_moved(void)
+{
+    uint32_t x, y, c, n = 0;
+    int k;
+
+    CHECK(nv2a_d3d11_read_surface(SURF_VA, 0, 0, W, H, s_gpu));
+    for (y = 1; y < H - 1; y++)
+        for (x = 1; x < W - 1; x++) {
+            const uint32_t at = y * W + x, was = s_before[at];
+            int edge = 0;
+            for (k = 0; k < 9; k++)
+                edge |= s_before[at + (uint32_t)(k / 3) * W - W + (uint32_t)(k % 3) - 1] != was;
+            for (c = 0; !edge && c < 24; c += 8)
+                if (abs((int)(s_gpu[at] >> c & 0xFF) - (int)(was >> c & 0xFF)) > 1) {
+                    n++;
+                    break;
+                }
+        }
+    return n;
+}
+
+/* Scenes drawn at the scale there is. */
+static void (*const s_live_scene[])(void) = { scene_ffp, scene_texture, scene_depth, scene_blend,
+                                              scene_rtt_x8, scene_view_inside, scene_strip_culled };
+static uint32_t s_live_px[COUNT(s_live_scene)][W * H];
+#define LIVE_FILE "nv2a-gpu-d3d11-live.bin"
+
+static void live_scenes(void)
+{
+    int i;
+
+    nv2a_gpu_backend_register(nv2a_d3d11_backend());
+    for (i = 0; i < COUNT(s_live_scene); i++) {
+        s_live_scene[i]();
+        CHECK(nv2a_d3d11_read_surface(SURF_VA, 0, 0, W, H, s_live_px[i]));
+    }
+    nv2a_gpu_backend_register(NULL);
+}
+
+/* "live-scenes": the same in a process that starts at that scale. */
+static int live_child(void)
+{
+    FILE *f;
+
+    if (!nv2a_d3d11_init(1))
+        return 1;
+    live_scenes();
+    nv2a_d3d11_shutdown();
+    f = fopen(LIVE_FILE, "wb");
+    CHECK(f && fwrite(s_live_px, sizeof s_live_px, 1, f) == 1);
+    if (f)
+        fclose(f);
+    return s_fail;
+}
+
+static void live_compare(const char *what)
+{
+    static uint32_t want[COUNT(s_live_scene)][W * H];
+    char exe[MAX_PATH];
+    FILE *f;
+    int i, same = 0;
+
+    live_scenes();
+    remove(LIVE_FILE);
+    GetModuleFileNameA(NULL, exe, sizeof exe);
+    CHECK(_spawnl(_P_WAIT, exe, "child", "live-scenes", NULL) == 0);
+    f = fopen(LIVE_FILE, "rb");
+    CHECK(f && fread(want, sizeof want, 1, f) == 1);
+    if (f)
+        fclose(f);
+    remove(LIVE_FILE);
+    for (i = 0; i < COUNT(s_live_scene); i++)
+        same += !memcmp(want[i], s_live_px[i], sizeof want[i]);
+    printf("RESULT live %s: %d of %d scenes as after a start at that scale\n", what, same,
+           COUNT(s_live_scene));
+    CHECK(same == COUNT(s_live_scene));
+}
+
+/* A scene drawn at the scale of before, then the change: its colours and its
+ * depth have to be there still, and new scenes to be right. */
+static void live_scale(const char *what, const char *resolution, const char *ssaa)
+{
+    uint32_t n, red, green;
+
+    nv2a_gpu_backend_register(nv2a_d3d11_backend());
+    scene_depth();
+    CHECK(nv2a_d3d11_read_surface(SURF_VA, 0, 0, W, H, s_before));
+
+    _putenv_s("RECOMP_NV2A_D3D11_SSAA", ssaa);
+    live_set("RECOMP_RESOLUTION", resolution);
+    n = live_moved();
+    printf("RESULT live %s: %u of %u pixels moved\n", what, n, W * H);
+    CHECK(n == 0);
+
+    /* In front of the blue one (0.75), behind the red one (0.25). */
+    surface_setup();
+    ffp_setup();
+    m(0x030C, 1);
+    m(0x0354, 0x201);
+    vertex(0, -1.0f,  1.0f, 0.5f, 0xFF00FF00u, 0, 0);
+    vertex(1,  1.0f,  1.0f, 0.5f, 0xFF00FF00u, 0, 0);
+    vertex(2,  1.0f, -1.0f, 0.5f, 0xFF00FF00u, 0, 0);
+    vertex(3, -1.0f, -1.0f, 0.5f, 0xFF00FF00u, 0, 0);
+    arrays(0, 0);
+    draw(8, 0, 4);
+    m(0x030C, 0);
+    CHECK(nv2a_d3d11_read_surface(SURF_VA, 0, 0, W, H, s_gpu));
+    red = s_gpu[32 * W + 32] & 0xFFFFFFu;
+    green = s_gpu[2 * W + 32] & 0xFFFFFFu;
+    printf("RESULT live %s: depth kept: %06X in front, %06X behind\n", what, red, green);
+    CHECK(red == 0xFF0000u && green == 0x00FF00u);
+
+    /* What is drawn at the new scale, against a back end that started with it. */
+    live_compare(what);
+}
+
+/* A cube map whose faces were drawn in an earlier frame, read after the change. */
+static void live_cube(const char *resolution)
+{
+    int k;
+
+    nv2a_gpu_backend_register(nv2a_d3d11_backend());
+    combiner_program_wait(scene_cube_target_x8, 16 * W + 16, 0xFFC02020u);
+    for (k = 0; k < 3; k++)
+        m(0x0130, 0);                            /* from here on they are in the cube alone */
+    live_set("RECOMP_RESOLUTION", resolution);
+    s_cube_keep = 1;
+    scene_cube_target_x8();
+    s_cube_keep = 0;
+    CHECK(nv2a_d3d11_read_surface(SURF_VA, 0, 0, W, H, s_gpu));
+    printf("RESULT live %s: cube map kept: %u quads wrong\n", resolution, cube_wrong(s_gpu, 1));
+    CHECK(cube_wrong(s_gpu, 1) == 0);
+    scene_cube_target_x8();
+    CHECK(nv2a_d3d11_read_surface(SURF_VA, 0, 0, W, H, s_gpu));
+    CHECK(cube_wrong(s_gpu, 1) == 0);
+}
+
+#define CLIENT_W 80
+#define CLIENT_H W                               /* the frame is square: bars of 8 */
+#define LIVE_UNDER 0xFF204060u
+
+/* The picture the window got at the last flip. */
+static void live_present(const char *what, uint32_t right)
+{
+    static uint32_t px[CLIENT_W * CLIENT_H], in[W * H];
+    int y, wrong;
+
+    surface_setup();
+    clear(LIVE_UNDER, 0xF3);
+    memset(px, 0, sizeof px);
+    nv2a_d3d11_read_present(px, CLIENT_W, CLIENT_H);
+    m(0x0130, 0);
+    /* The bars are black: what is checked is the frame, with the menu moved to
+     * its coordinates by the caller (it starts at TEST_MENU_X of the client). */
+    for (y = 0; y < CLIENT_H; y++) {
+        int x;
+        for (x = 0; x < 8; x++)
+            CHECK((px[y * CLIENT_W + x] & 0xFFFFFFu) == 0 && (px[y * CLIENT_W + 79 - x] & 0xFFFFFFu) == 0);
+        for (x = 0; x < 64; x++)
+            in[y * 64 + x] = px[y * CLIENT_W + 8 + x];
+    }
+    if (!right) {
+        for (y = wrong = 0; y < W * H; y++)
+            wrong += (in[y] ^ LIVE_UNDER) & 0xFFFFFFu ? 1 : 0;
+    } else {
+        /* The columns left of the frame hold none of it (TEST_MENU_X > 8). */
+        static uint32_t whole[CLIENT_W * CLIENT_H];
+        for (y = 0; y < CLIENT_W * CLIENT_H; y++)
+            whole[y] = y % CLIENT_W < 8 || y % CLIENT_W >= 72 ? LIVE_UNDER : px[y];
+        wrong = test_menu_wrong(whole, CLIENT_W, CLIENT_H, LIVE_UNDER, right, 1);
+    }
+    printf("RESULT live %s: %d pixels wrong, menu asked for %dx%d\n", what, wrong,
+           g_test_menu_client_w, g_test_menu_client_h);
+    CHECK(wrong == 0);
+    CHECK(g_test_menu_client_w == CLIENT_W && g_test_menu_client_h == CLIENT_H);
+}
+
+static void live_window(void)
+{
+    HWND w = CreateWindowExA(0, "STATIC", "nv2a-d3d11-live", WS_POPUP, 0, 0, CLIENT_W, CLIENT_H, NULL, NULL,
+                             GetModuleHandleA(NULL), NULL);
+
+    CHECK(w != NULL);
+    nv2a_gpu_backend_register(nv2a_d3d11_backend());
+    nv2a_d3d11_set_window(w);
+    live_present("window", 0);
+    CHECK(nv2a_d3d11_presenting());
+    g_test_menu_on = 1;
+    test_menu_paint(0xFF102030u);
+    live_present("menu", 0xFF102030u);
+    test_menu_paint(0x40004000u);                /* another picture, green at a quarter */
+    live_present("menu, painted again", 0x40004000u);
+    live_set("RECOMP_NV2A_D3D11_VSYNC", "0");
+    CHECK(nv2a_d3d11_presenting());
+    live_present("menu, no vsync", 0x40004000u);
+    live_set("RECOMP_RESOLUTION", "1280x960");
+    live_present("menu, twice the scale", 0x40004000u);
+    live_set("RECOMP_NV2A_D3D11_VSYNC", "1");
+    g_test_menu_on = 0;
+    live_present("menu closed, vsync", 0);
+    /* The scenes after a present with the menu, the state filter included. */
+    g_test_menu_on = 1;
+    m(0x0130, 0);
+    live_compare("after the menu");
+    g_test_menu_on = 0;
+    nv2a_d3d11_set_window(NULL);
+}
+
+static int live_run(void)
+{
+    _putenv("RECOMP_RESOLUTION=");
+    if (!nv2a_d3d11_init(1)) {
+        printf("FAIL: no WARP device\n");
+        return 1;
+    }
+    live_scale("640x480 to 1280x960", "1280x960", "1");
+    live_scale("with 2x2 samples", "1280x960", "2");
+    live_scale("down to 800x600", "800x600", "1");
+    live_scale("back to 640x480", "640x480", "1");
+    run("live, back to 640x480", scene_depth, 4, 0.01);
+
+    /* Only how textures are read, and how many are kept. */
+    live_set("RECOMP_NV2A_D3D11_ANISO", "16");
+    run("live, aniso 16", scene_texture, 4, 0.01);
+    live_set("RECOMP_NV2A_D3D11_TEX_CACHE", "8192");
+    run("live, 8192 textures", scene_texture, 4, 0.01);
+    live_set("RECOMP_NV2A_D3D11_TEX_CACHE", "2048");
+    live_set("RECOMP_NV2A_D3D11_ANISO", "0");
+    live_set("RECOMP_NV2A_D3D11_SPIKES", "1");
+    run("live, spike log", scene_texture, 4, 0.01);
+    m(0x0130, 0);
+    live_window();
+    live_set("RECOMP_NV2A_D3D11_SPIKES", "0");
+    live_compare("spike log off");
+
+    /* Through the combiners, last: once sent, they stay on. */
+    live_cube("640x480");
+    live_cube("1920x1080");
+    live_cube("800x600");
+    live_cube("640x480");
+
+    nv2a_gpu_backend_register(NULL);
+    nv2a_d3d11_shutdown();
+    if (!s_fail)
+        printf("nv2a D3D11 live settings: ok\n");
+    return s_fail;
+}
+
 int main(int argc, char **argv)
 {
     g_xbox_mem_offset = xbox_GetMemoryOffset();
@@ -519,6 +799,10 @@ int main(int argc, char **argv)
 
     if (argc > 1 && !strcmp(argv[1], "wide"))
         return cube_wide();
+    if (argc > 1 && !strcmp(argv[1], "live"))
+        return live_run();
+    if (argc > 1 && !strcmp(argv[1], "live-scenes"))
+        return live_child();
     if (argc > 1 && (!strcmp(argv[1], "pack") || !strcmp(argv[1], "pack-ahead")))
         return pack_run(argv[1][4] != 0);
     if (title_lod)

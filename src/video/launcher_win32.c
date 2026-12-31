@@ -11,6 +11,7 @@
  * file, each a text box with a Browse button ([paths] section). A title can add
  * a fifth, on which content of another game is imported
  * (launcher_import_win32.c).
+ * The same settings while the title runs are launcher_model.h's, at the end.
  * Play and Exit buttons on a band below. The settings are read from and saved to an
  * ini file ([graphics], [paths] and [controller] sections); the graphics ones are
  * applied as environment variables through _putenv_s, which updates both the
@@ -19,8 +20,12 @@
  */
 #include "launcher.h"
 #include "launcher_import.h"
+#include "launcher_model.h"
 #include "launcher_pad.h"
+#include "cache_keep.h"
+#include "recomp_exit_hook.h"
 #include "recomp_log.h"
+#include "recomp_settings.h"
 
 #include <windows.h>
 #include <commctrl.h>
@@ -52,6 +57,11 @@ typedef struct {
     int hidden;              /* the title has no use for it: never listed, held at
                                 sel, and neither read from the ini nor written */
     const char *high;        /* as low_pc, in High quality (NULL: left as it is) */
+    const char *def;         /* a title's: its default (NULL: the first entry) */
+    const char *live;        /* the back ends with which a running title takes a new
+                                value ("*": all); NULL: it needs a restart */
+    int menu;                /* a title's: 1 + its page in the menu (0: menu_page) */
+    int boot;                /* the entry the title was started with */
 } Setting;
 
 enum { PAGE_VIDEO, PAGE_PAD, PAGE_DIAG, PAGE_FILES, PAGE_IMPORT, PAGE_COUNT };
@@ -65,6 +75,8 @@ typedef struct {
     const char *must;          /* a file the folder must hold, or NULL */
     char value[MAX_PATH];
     HWND edit, browse;
+    char first[MAX_PATH];      /* what the title starts with when none is chosen */
+    char boot[MAX_PATH];
 } PathSetting;
 
 static PathSetting s_paths[] = {
@@ -110,7 +122,7 @@ static Setting s_set[S_COUNT] = {
      * setting), so a title that supports it draws a 16:9 picture, which the
      * window then shows at 16:9. A title without widescreen support keeps
      * drawing 4:3 and is shown stretched. */
-    { "Aspect ratio", "aspect", { "4:3 (original)", "16:9 widescreen (titles that support it)" },
+    { "Aspect ratio", "aspect", { "4:3 (original)", "16:9 widescreen" },
       { "4:3", "16:9" }, 2, 0, NULL },
     { "Display mode", "display", { "Windowed", "Fullscreen (borderless)" },
       { "windowed", "borderless" }, 2, 0, NULL },
@@ -251,6 +263,35 @@ static const char *const s_low_pc[S_COUNT] = {
 static const char *const s_high[S_COUNT] = {
     [S_API] = "d3d11", [S_AA] = "ssaa2", [S_ANISO] = "16", [S_ATEST] = "screen",
     [S_TEXCACHE] = "8192", [S_PRECACHE] = "on", [S_PIPELINE] = "1",
+};
+
+/* The first start, and "Default" in the settings menu: the best this host can
+ * show, on the whole screen, with nothing logged. The Graphics API's first
+ * entry is the default, and resolution and aspect ratio are the desktop's
+ * (default_value). */
+static const char *const s_default[S_COUNT] = {
+    [S_PRESET] = "high", [S_DISPLAY] = "borderless", [S_AA] = "ssaa2", [S_SMOOTH] = "smaa",
+    [S_ANISO] = "16", [S_ATEST] = "screen", [S_TEXCACHE] = "8192", [S_FPS] = "unlocked",
+    [S_VSYNC] = "on", [S_PRECACHE] = "on", [S_AUDIO] = "on", [S_AUDIO_MIX] = "auto",
+    [S_AUDIO_OUTPUT] = "auto", [S_LOG_ALL] = "off", [S_RUN_LOG] = "off", [S_LOG_GFX] = "off",
+    [S_LOG_AUDIO] = "off", [S_LOG_SYS] = "off", [S_LOG_GAME] = "off", [S_OVERLAY] = "off",
+    [S_SPIKES] = "off", [S_INCIDENT] = "off", [S_SAMPLE] = "off", [S_AUDIO_HOST] = "off",
+    [S_DEBUG_WIN] = "off", [S_PIPELINE] = "1", [S_PACKET_RUN] = "1",
+};
+
+/* Setting.live of the runtime's own: who reads the variable again
+ * (recomp_settings_new). */
+static const char *const s_live[S_COUNT] = {
+    [S_PRESET] = "*",
+    [S_RES] = "d3d11|vk", [S_AA] = "d3d11|vk", [S_ANISO] = "d3d11|vk", [S_VSYNC] = "d3d11|vk",
+    [S_SMOOTH] = "vk",
+    [S_ATEST] = "d3d11", [S_TEXCACHE] = "d3d11", [S_PRECACHE] = "d3d11", [S_SPIKES] = "d3d11",
+    [S_OVERLAY] = "d3d11",
+    [S_DISPLAY] = "*", [S_FPS] = "*",
+    [S_AUDIO_OUTPUT] = "*",
+    [S_LOG_ALL] = "*", [S_RUN_LOG] = "*", [S_LOG_GFX] = "*", [S_LOG_AUDIO] = "*", [S_LOG_SYS] = "*",
+    [S_LOG_GAME] = "*", [S_INCIDENT] = "*", [S_SAMPLE] = "*", [S_AUDIO_HOST] = "*", [S_DEBUG_WIN] = "*",
+    [S_PIPELINE] = "d3d11|vk", [S_PACKET_RUN] = "*",
 };
 
 /* The title's own settings (recomp_launcher_add_title_setting), listed after
@@ -511,6 +552,26 @@ static void select_value(Setting *s, const char *value)
         }
 }
 
+/* The desktop's size, and its shape as an aspect ratio of the list. */
+static const char *desktop_size(void)
+{
+    static char desk[24];
+    snprintf(desk, sizeof desk, "%dx%d", GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+    return desk;
+}
+
+static const char *default_value(int i)
+{
+    const Setting *s = setting_at(i);
+    if (i == S_RES)
+        return desktop_size();
+    if (i == S_ASPECT)
+        return GetSystemMetrics(SM_CXSCREEN) * 3 > GetSystemMetrics(SM_CYSCREEN) * 4 ? "16:9" : "4:3";
+    if (i < S_COUNT && s_default[i])
+        return s_default[i];
+    return s->def ? s->def : s->values[0];
+}
+
 static void select_low_pc(void)
 {
     int i;
@@ -558,6 +619,40 @@ static int set_title_preset(const char *key, const char *value, int high)
                 return 1;
             }
     }
+    return 0;
+}
+
+int recomp_launcher_set_title_live(const char *key)
+{
+    const int i = find_setting(key, S_COUNT, ALL_COUNT);
+    if (i < 0)
+        return 0;
+    setting_at(i)->live = "*";
+    return 1;
+}
+
+int recomp_launcher_set_title_default(const char *key, const char *value)
+{
+    const int i = find_setting(key, S_COUNT, ALL_COUNT);
+    int k;
+    for (k = 0; i >= 0 && value && k < setting_at(i)->count; k++)
+        if (!strcmp(setting_at(i)->values[k], value)) {
+            setting_at(i)->def = setting_at(i)->values[k];
+            return 1;
+        }
+    return 0;
+}
+
+int recomp_launcher_set_title_page(const char *key, const char *page)
+{
+    static const char *const names[MODEL_PAGES] = { "system", "graphics", "audio", "diagnostics" };
+    const int i = find_setting(key, S_COUNT, ALL_COUNT);
+    int k;
+    for (k = 0; i >= 0 && page && k < MODEL_PAGES; k++)
+        if (!strcmp(names[k], page)) {
+            setting_at(i)->menu = 1 + k;
+            return 1;
+        }
     return 0;
 }
 
@@ -676,97 +771,115 @@ static void ini_path(void)
     }
 }
 
-/* The saved choice, else what the environment already asks for, else the
- * first entry (for the resolution: the desktop's own size if listed). */
-static void load(void)
+/* What the environment asks for, as the value of the list; NULL: nothing. */
+static const char *env_value(int i)
 {
-    int i, k;
-    for (i = 0; i < S_COUNT; i++) {
-        Setting *s = &s_set[i];
-        char v[64] = "";
+    static const struct { int set; const char *env, *off, *on; } of[] = {
+        { S_DISPLAY, "RECOMP_FULLSCREEN", "windowed", "borderless" },
+        { S_VSYNC, "RECOMP_NV2A_D3D11_VSYNC", "off", "on" },
+        { S_SPIKES, "RECOMP_NV2A_D3D11_SPIKES", "off", "on" },
+        { S_ASPECT, "RECOMP_WIDESCREEN", "4:3", "16:9" },
+        { S_INCIDENT, "RECOMP_INCIDENT", "off", "on" },
+        { S_AUDIO, "RECOMP_APU_GP", "off", "on" },
+        { S_OVERLAY, "RECOMP_PERF_OVERLAY", "off", "on" },
+        { S_AUDIO_HOST, "RECOMP_AUDIO_HOST", "off", "on" },
+        { S_DEBUG_WIN, "RECOMP_DEBUG_WINDOW", "off", "on" },
+        { S_PACKET_RUN, "RECOMP_PB_UPLOAD_RUN", "0", "1" },
+        { S_RUN_LOG, "RECOMP_RUN_LOG", "off", "on" },
+        { S_PRECACHE, "RECOMP_SHADER_PRECACHE", "off", "on" },
+        { S_LOG_ALL, "RECOMP_LOG", "off", "on" },
+        { S_LOG_GFX, "RECOMP_LOG_GRAPHICS", "off", "on" },
+        { S_LOG_AUDIO, "RECOMP_LOG_AUDIO", "off", "on" },
+        { S_LOG_SYS, "RECOMP_LOG_SYSTEM", "off", "on" },
+        { S_LOG_GAME, "RECOMP_LOG_GAME", "off", "on" },
+    };
+    const char *e;
+    size_t k;
+
+    if (i >= S_COUNT)
+        return getenv(s_tset_env[i - S_COUNT]);
+    for (k = 0; k < sizeof of / sizeof of[0]; k++)
+        if (of[k].set == i)
+            return (e = getenv(of[k].env)) == NULL || !*e ? NULL : *e == '0' ? of[k].off : of[k].on;
+    switch (i) {
+    case S_API:    return getenv("RECOMP_NV2A_BACKEND");
+    case S_RES:    return getenv("RECOMP_RESOLUTION");
+    case S_SMOOTH: return getenv("RECOMP_PRESENT_SMOOTHING");
+    case S_ANISO:  return getenv("RECOMP_NV2A_D3D11_ANISO");
+    case S_FPS:    return getenv("FZ_TIME_STEP") ? "unlocked" : NULL;
+    case S_AA:
+        return (e = getenv("RECOMP_NV2A_D3D11_SSAA")) != NULL ? atoi(e) >= 2 ? "ssaa2" : "off" : NULL;
+    case S_TEXCACHE:
+        return (e = getenv("RECOMP_NV2A_D3D11_TEX_CACHE")) == NULL ? NULL
+             : atoi(e) >= 8192 ? "8192" : atoi(e) >= 4096 ? "4096" : "2048";
+    case S_ATEST:
+        return (e = getenv("RECOMP_NV2A_D3D11_ATEST_LOD")) == NULL ? NULL
+             : _stricmp(e, "console") ? "screen" : "console";
+    case S_SAMPLE:
+        return (e = getenv("RECOMP_SAMPLE")) == NULL ? NULL : atoi(e) > 0 ? "on" : "off";
+    case S_PIPELINE:
+        return (e = getenv("RECOMP_PB_PIPELINE")) == NULL ? NULL : *e == 'a' ? "alt" : *e == '1' ? "1" : "0";
+    case S_AUDIO_MIX:
+        return (e = getenv("RECOMP_APU_HWMIX")) == NULL ? NULL : _stricmp(e, "fx") ? "auto" : "fx";
+    case S_AUDIO_OUTPUT:
+        return (e = getenv("RECOMP_AUDIO_BACKEND")) == NULL ? NULL
+             : _stricmp(e, "waveout") ? "auto" : "waveout";
+    }
+    return NULL;
+}
+
+static int value_index(const Setting *s, const char *value)
+{
+    int k;
+    for (k = 0; value && k < s->count; k++)
+        if (!_stricmp(s->values[k], value))
+            return k;
+    return -1;
+}
+
+/* The saved choice, else what the environment already asks for, else the
+ * default. A value the list does not have counts as none. */
+static void load_settings(void)
+{
+    int i;
+    for (i = 0; i < ALL_COUNT; i++) {
+        Setting *s = setting_at(i);
+        char v[MAX_PATH] = "";
+        int k;
         if (s->hidden)
             continue;
-        GetPrivateProfileStringA("graphics", s->key, "", v, sizeof v, s_ini);
-        if (!*v) {
-            const char *e = NULL;
-            if (i == S_RES) e = getenv("RECOMP_RESOLUTION");
-            if (i == S_VSYNC && (e = getenv("RECOMP_NV2A_D3D11_VSYNC")) != NULL)
-                e = *e == '0' ? "off" : "on";
-            if (i == S_FPS && getenv("FZ_TIME_STEP")) e = "unlocked";
-            if (i == S_SPIKES && (e = getenv("RECOMP_NV2A_D3D11_SPIKES")) != NULL)
-                e = *e == '1' ? "on" : "off";
-            if (i == S_ASPECT && (e = getenv("RECOMP_WIDESCREEN")) != NULL)
-                e = *e == '1' ? "16:9" : "4:3";
-            if (i == S_INCIDENT && (e = getenv("RECOMP_INCIDENT")) != NULL)
-                e = *e == '0' ? "off" : "on";
-            if (i == S_SMOOTH) e = getenv("RECOMP_PRESENT_SMOOTHING");
-            if (i == S_TEXCACHE && (e = getenv("RECOMP_NV2A_D3D11_TEX_CACHE")) != NULL)
-                e = atoi(e) >= 8192 ? "8192" : atoi(e) >= 4096 ? "4096" : "2048";
-            if (i == S_ATEST && (e = getenv("RECOMP_NV2A_D3D11_ATEST_LOD")) != NULL)
-                e = _stricmp(e, "console") ? "screen" : "console";
-            if (i == S_OVERLAY && (e = getenv("RECOMP_PERF_OVERLAY")) != NULL)
-                e = *e && *e != '0' ? "on" : "off";
-            if (i == S_SAMPLE && (e = getenv("RECOMP_SAMPLE")) != NULL)
-                e = atoi(e) > 0 ? "on" : "off";
-            if (i == S_AUDIO_HOST && (e = getenv("RECOMP_AUDIO_HOST")) != NULL)
-                e = *e && *e != '0' ? "on" : "off";
-            if (i == S_DEBUG_WIN && (e = getenv("RECOMP_DEBUG_WINDOW")) != NULL)
-                e = *e && *e != '0' ? "on" : "off";
-            if (i == S_PIPELINE && (e = getenv("RECOMP_PB_PIPELINE")) != NULL)
-                e = *e == 'a' ? "alt" : *e == '1' ? "1" : "0";
-            if (i == S_PACKET_RUN && (e = getenv("RECOMP_PB_UPLOAD_RUN")) != NULL)
-                e = *e == '0' ? "0" : "1";
-            if (i == S_AUDIO_OUTPUT && (e = getenv("RECOMP_AUDIO_BACKEND")) != NULL)
-                e = !_stricmp(e, "waveout") ? "waveout" : "auto";
-            if (i == S_RUN_LOG && (e = getenv("RECOMP_RUN_LOG")) != NULL)
-                e = *e == '0' ? "off" : "on";
-            if (i == S_PRECACHE && (e = getenv("RECOMP_SHADER_PRECACHE")) != NULL)
-                e = *e == '0' ? "off" : "on";
-            if (i == S_LOG_ALL && (e = getenv("RECOMP_LOG")) != NULL)
-                e = *e == '0' ? "off" : "on";
-            if (i == S_LOG_GFX && (e = getenv("RECOMP_LOG_GRAPHICS")) != NULL)
-                e = *e == '0' ? "off" : "on";
-            if (i == S_LOG_AUDIO && (e = getenv("RECOMP_LOG_AUDIO")) != NULL)
-                e = *e == '0' ? "off" : "on";
-            if (i == S_LOG_SYS && (e = getenv("RECOMP_LOG_SYSTEM")) != NULL)
-                e = *e == '0' ? "off" : "on";
-            if (i == S_LOG_GAME && (e = getenv("RECOMP_LOG_GAME")) != NULL)
-                e = *e == '0' ? "off" : "on";
-            if (i == S_RES && !e) {
-                static char desk[16];
-                snprintf(desk, sizeof desk, "%dx%d", GetSystemMetrics(SM_CXSCREEN),
-                         GetSystemMetrics(SM_CYSCREEN));
-                e = desk;
-            }
-            if (e)
-                snprintf(v, sizeof v, "%s", e);
-        }
-        s->sel = 0;
-        for (k = 0; k < s->count; k++)
-            if (!_stricmp(s->values[k], v))
-                s->sel = k;
+        GetPrivateProfileStringA(i < S_COUNT ? "graphics" : "game", s->key, "\x01", v, sizeof v, s_ini);
+        k = value_index(s, v);
+        if (k < 0)
+            k = value_index(s, env_value(i));
+        if (k < 0)
+            k = value_index(s, default_value(i));
+        s->sel = k < 0 ? 0 : k;
     }
-    for (i = 0; i < s_tset_n; i++) {
-        Setting *s = &s_tset[i];
-        char v[64] = "";
-        GetPrivateProfileStringA("game", s->key, "", v, sizeof v, s_ini);
-        if (!*v) {
-            const char *e = getenv(s_tset_env[i]);
-            if (e)
-                snprintf(v, sizeof v, "%s", e);
-        }
-        s->sel = 0;
-        for (k = 0; k < s->count; k++)
-            if (!_stricmp(s->values[k], v))
-                s->sel = k;
-    }
+}
+
+/* saved: the ini's, else the environment's; else what a script runs with. */
+static void load_paths(int saved)
+{
+    int i;
     for (i = 0; i < PATH_COUNT; i++) {
         PathSetting *p = &s_paths[i];
-        const char *e;
-        GetPrivateProfileStringA("paths", p->key, "", p->value, sizeof p->value, s_ini);
-        if (!p->value[0] && (e = getenv(p->env)) != NULL)
-            GetFullPathNameA(e, sizeof p->value, p->value, NULL);
+        const char *e = getenv(p->env);
+        p->first[0] = 0;
+        if (e && *e)
+            GetFullPathNameA(e, sizeof p->first, p->first, NULL);
+        p->value[0] = 0;
+        if (saved)
+            GetPrivateProfileStringA("paths", p->key, "", p->value, sizeof p->value, s_ini);
+        if (!p->value[0])
+            snprintf(p->value, sizeof p->value, "%s", p->first);
     }
+}
+
+static void load(void)
+{
+    load_settings();
+    load_paths(1);
     launcher_import_load(s_ini);
     launcher_pad_load(s_ini);
 }
@@ -804,27 +917,38 @@ void launcher_path_for_ini(const char *v, char *out, size_t n)
     }
 }
 
+static void save_path(int i)
+{
+    char v[MAX_PATH];
+    launcher_path_for_ini(s_paths[i].value, v, sizeof v);
+    WritePrivateProfileStringA("paths", s_paths[i].key, v, s_ini);
+}
+
+static void save_setting(int i)
+{
+    const Setting *s = setting_at(i);
+    if (!s->hidden)
+        WritePrivateProfileStringA(i < S_COUNT ? "graphics" : "game", s->key, s->values[s->sel], s_ini);
+}
+
 static void save(void)
 {
     int i;
-    for (i = 0; i < PATH_COUNT; i++) {
-        char v[MAX_PATH];
-        launcher_path_for_ini(s_paths[i].value, v, sizeof v);
-        WritePrivateProfileStringA("paths", s_paths[i].key, v, s_ini);
-    }
-    for (i = 0; i < S_COUNT; i++)
-        if (!s_set[i].hidden)
-            WritePrivateProfileStringA("graphics", s_set[i].key,
-                                       s_set[i].values[s_set[i].sel], s_ini);
-    for (i = 0; i < s_tset_n; i++)
-        WritePrivateProfileStringA("game", s_tset[i].key,
-                                   s_tset[i].values[s_tset[i].sel], s_ini);
+    for (i = 0; i < PATH_COUNT; i++)
+        save_path(i);
+    for (i = 0; i < ALL_COUNT; i++)
+        save_setting(i);
 }
 
 /* "Run log file": stderr to %TEMP%\<exe name>_last.log (or RECOMP_RUN_LOG_FILE),
  * the previous run's log first copied into RECOMP_RUN_LOG_KEEP (when set) as
  * <its time>.log, the newest 15 kept there. Nothing happens when stderr
- * already goes somewhere (a script's redirection), or with the setting off. */
+ * already goes somewhere (a script's redirection), or with the setting off.
+ * The settings menu starts and stops it while the title runs; started again it
+ * goes on at the end of this run's file. */
+enum { LOG_NONE, LOG_OPEN, LOG_STOPPED, LOG_NOT_OURS };
+static int s_log_state;
+
 static int keep_cmp(const void *a, const void *b)
 {
     return strcmp((const char *)b, (const char *)a);     /* newest first */
@@ -837,9 +961,16 @@ static void run_log_start(void)
     char path[MAX_PATH], exe[MAX_PATH], *base, *dot;
     WIN32_FILE_ATTRIBUTE_DATA fa;
 
-    if (h && h != INVALID_HANDLE_VALUE && GetFileType(h) != FILE_TYPE_UNKNOWN)
-        return;                            /* already redirected */
-    if (!on || *on != '1')
+    if (s_log_state == LOG_NONE && h && h != INVALID_HANDLE_VALUE && GetFileType(h) != FILE_TYPE_UNKNOWN)
+        s_log_state = LOG_NOT_OURS;        /* already redirected */
+    if (s_log_state == LOG_NOT_OURS)
+        return;
+    if (!on || *on != '1') {
+        if (s_log_state == LOG_OPEN && recomp_log_to_file(NULL, 0))
+            s_log_state = LOG_STOPPED;
+        return;
+    }
+    if (s_log_state == LOG_OPEN)
         return;
     if ((e = getenv("RECOMP_RUN_LOG_FILE")) != NULL && *e) {
         snprintf(path, sizeof path, "%s", e);
@@ -855,7 +986,7 @@ static void run_log_start(void)
         snprintf(path, sizeof path, "%s%s_last.log", tmp, base);
     }
     e = getenv("RECOMP_RUN_LOG_KEEP");
-    if (e && *e && GetFileAttributesExA(path, GetFileExInfoStandard, &fa) && fa.nFileSizeLow) {
+    if (s_log_state == LOG_NONE && e && *e && GetFileAttributesExA(path, GetFileExInfoStandard, &fa) && fa.nFileSizeLow) {
         SYSTEMTIME st;
         FILETIME lt;
         char dst[MAX_PATH], pat[MAX_PATH];
@@ -883,93 +1014,142 @@ static void run_log_start(void)
             DeleteFileA(dst);
         }
     }
-    if (freopen(path, "w", stderr)) {
-        setvbuf(stderr, NULL, _IONBF, 0);
-        SetStdHandle(STD_ERROR_HANDLE, (HANDLE)_get_osfhandle(_fileno(stderr)));
+    if (recomp_log_to_file(path, s_log_state == LOG_STOPPED)) {
+        s_log_state = LOG_OPEN;
         fprintf(stderr, "  [LAUNCHER] run log %s\n", path);
     }
 }
 
-static void apply(void)
+/* The variables as they were set last. Setting one again only when its value
+ * is another one keeps what the title and the import page put over it. */
+static struct { const char *name; char value[MAX_PATH]; } s_put[96];
+static int s_put_n;
+static int s_put_note;                     /* only write down what would be set */
+
+static void put(const char *name, const char *value)
 {
-    const char *res = s_set[S_RES].values[s_set[S_RES].sel];
-    int unlocked = s_set[S_FPS].sel != 0;
-    int log_all = s_set[S_LOG_ALL].sel == 0;
+    int i;
+    for (i = 0; i < s_put_n && strcmp(s_put[i].name, name); i++)
+        ;
+    if (i < s_put_n && !strcmp(s_put[i].value, value))
+        return;
+    if (i == s_put_n && s_put_n < (int)(sizeof s_put / sizeof s_put[0]))
+        s_put[s_put_n++].name = name;
+    if (i < s_put_n)
+        snprintf(s_put[i].value, sizeof s_put[i].value, "%s", value);
+    if (!s_put_note)
+        _putenv_s(name, value);
+}
+
+/* The entry the run gets: with "All logging and captures" Off, every log and
+ * capture its Off one. The choices stay for when it is On again. */
+static int run_sel(int i)
+{
+    const Setting *s = setting_at(i);
+    return s->log_off && s_set[S_LOG_ALL].sel != 0 ? s->log_off - 1 : s->sel;
+}
+
+/* Set while the settings menu applies a change (launcher_model_apply). */
+static int s_applying;
+
+/* The entry the variables get. In a run that has started, a setting that takes
+ * effect at the next start keeps the one it started with: whoever reads its
+ * variable again would otherwise follow it alone (the window a resolution the
+ * renderer does not draw at yet). */
+static int put_sel(int i)
+{
+    return s_applying && launcher_model_at_restart(i) ? setting_at(i)->boot : run_sel(i);
+}
+
+static const char *run_value(int i)
+{
+    return setting_at(i)->values[put_sel(i)];
+}
+
+static void put_flag(const char *name, int on)
+{
+    put(name, on ? "1" : "0");
+}
+
+/* Every setting as the variable the runtime or the title reads. */
+static void put_settings(void)
+{
+    static char pacing[16];                /* before a frame rate took it away */
+    static int pacing_known;
+    const int unlocked = put_sel(S_FPS) != 0, log_all = put_sel(S_LOG_ALL) == 0;
+    int i;
 
     if (!log_all) {
-        /* Every log and capture to its Off entry, for this run only: the
-         * ini (saved before this) keeps the choices for when it is On. */
-        int i;
-        for (i = 0; i < ALL_COUNT; i++)
-            if (setting_at(i)->log_off)
-                setting_at(i)->sel = setting_at(i)->log_off - 1;
-        _putenv_s("RECOMP_SNAPSHOT", "");
-        _putenv_s("RECOMP_NV2A_D3D11_DUMP", "");
-        _putenv_s("RECOMP_INPUT_RECORD", "");
-        _putenv_s("RECOMP_AUDIO_WAV", "");
+        /* The captures without a switch of their own. */
+        put("RECOMP_SNAPSHOT", "");
+        put("RECOMP_NV2A_D3D11_DUMP", "");
+        put("RECOMP_INPUT_RECORD", "");
+        put("RECOMP_AUDIO_WAV", "");
     }
-    _putenv_s("RECOMP_LOG", log_all ? "1" : "0");
-    _putenv_s("RECOMP_LOG_GRAPHICS", s_set[S_LOG_GFX].sel == 0 ? "1" : "0");
-    _putenv_s("RECOMP_LOG_AUDIO", s_set[S_LOG_AUDIO].sel == 0 ? "1" : "0");
-    _putenv_s("RECOMP_LOG_SYSTEM", s_set[S_LOG_SYS].sel == 0 ? "1" : "0");
-    _putenv_s("RECOMP_LOG_GAME", s_set[S_LOG_GAME].sel == 0 ? "1" : "0");
-    recomp_log_reload();
+    put_flag("RECOMP_LOG", log_all);
+    put_flag("RECOMP_LOG_GRAPHICS", put_sel(S_LOG_GFX) == 0);
+    put_flag("RECOMP_LOG_AUDIO", put_sel(S_LOG_AUDIO) == 0);
+    put_flag("RECOMP_LOG_SYSTEM", put_sel(S_LOG_SYS) == 0);
+    put_flag("RECOMP_LOG_GAME", put_sel(S_LOG_GAME) == 0);
 
-    _putenv_s("RECOMP_SETTINGS", s_ini);      /* the input layer reads [controller] */
-    _putenv_s("RECOMP_NV2A_BACKEND", s_set[S_API].values[s_set[S_API].sel]);
-    _putenv_s("RECOMP_RESOLUTION", res);
-    _putenv_s("RECOMP_WIDESCREEN", s_set[S_ASPECT].sel == 1 ? "1" : "0");
-    _putenv_s("RECOMP_FULLSCREEN", s_set[S_DISPLAY].sel == 1 ? "1" : "0");
-    _putenv_s("RECOMP_NV2A_D3D11_SSAA", s_set[S_AA].sel == 1 ? "2" : "1");
-    _putenv_s("RECOMP_PRESENT_SMOOTHING", s_set[S_SMOOTH].values[s_set[S_SMOOTH].sel]);
-    _putenv_s("RECOMP_NV2A_D3D11_ANISO", s_set[S_ANISO].values[s_set[S_ANISO].sel]);
-    _putenv_s("RECOMP_NV2A_D3D11_ATEST_LOD", s_set[S_ATEST].values[s_set[S_ATEST].sel]);
-    _putenv_s("RECOMP_NV2A_D3D11_TEX_CACHE", s_set[S_TEXCACHE].values[s_set[S_TEXCACHE].sel]);
-    _putenv_s("RECOMP_NV2A_D3D11_VSYNC", s_set[S_VSYNC].sel == 0 ? "1" : "0");
-    _putenv_s("RECOMP_SHADER_PRECACHE", s_set[S_PRECACHE].sel == 0 ? "1" : "0");
-    _putenv_s("RECOMP_APU_GP", s_set[S_AUDIO].sel == 1 ? "1" : "0");
+    put("RECOMP_SETTINGS", s_ini);         /* the input layer reads [controller] */
+    put("RECOMP_NV2A_BACKEND", run_value(S_API));
+    put("RECOMP_RESOLUTION", run_value(S_RES));
+    put_flag("RECOMP_WIDESCREEN", put_sel(S_ASPECT) == 1);
+    put_flag("RECOMP_FULLSCREEN", put_sel(S_DISPLAY) == 1);
+    put("RECOMP_NV2A_D3D11_SSAA", put_sel(S_AA) == 1 ? "2" : "1");
+    put("RECOMP_PRESENT_SMOOTHING", run_value(S_SMOOTH));
+    put("RECOMP_NV2A_D3D11_ANISO", run_value(S_ANISO));
+    put("RECOMP_NV2A_D3D11_ATEST_LOD", run_value(S_ATEST));
+    put("RECOMP_NV2A_D3D11_TEX_CACHE", run_value(S_TEXCACHE));
+    put_flag("RECOMP_NV2A_D3D11_VSYNC", put_sel(S_VSYNC) == 0);
+    put_flag("RECOMP_SHADER_PRECACHE", put_sel(S_PRECACHE) == 0);
+    put_flag("RECOMP_APU_GP", put_sel(S_AUDIO) == 1);
     /* Its own row is not listed with the effects off, and fx would play them. */
-    _putenv_s("RECOMP_APU_HWMIX", s_set[S_AUDIO].sel == 1
-                                  ? s_set[S_AUDIO_MIX].values[s_set[S_AUDIO_MIX].sel] : "auto");
-    _putenv_s("RECOMP_AUDIO_BACKEND", s_set[S_AUDIO_OUTPUT].values[s_set[S_AUDIO_OUTPUT].sel]);
-    _putenv_s("RECOMP_PERF_OVERLAY", s_set[S_OVERLAY].sel == 1 ? "1" : "0");
-    _putenv_s("RECOMP_NV2A_D3D11_SPIKES", s_set[S_SPIKES].sel == 1 ? "1" : "0");
-    _putenv_s("RECOMP_INCIDENT", s_set[S_INCIDENT].sel == 0 ? "1" : "0");
-    _putenv_s("RECOMP_SAMPLE", s_set[S_SAMPLE].sel == 1 ? "1" : "0");
-    _putenv_s("RECOMP_AUDIO_HOST", s_set[S_AUDIO_HOST].sel == 1 ? "1" : "0");
-    _putenv_s("RECOMP_DEBUG_WINDOW", s_set[S_DEBUG_WIN].sel == 1 ? "1" : "0");
-    _putenv_s("RECOMP_PB_PIPELINE", s_set[S_PIPELINE].values[s_set[S_PIPELINE].sel]);
-    _putenv_s("RECOMP_PB_UPLOAD_RUN", s_set[S_PACKET_RUN].values[s_set[S_PACKET_RUN].sel]);
-    _putenv_s("RECOMP_RUN_LOG", s_set[S_RUN_LOG].sel == 0 ? "1" : "0");
-    run_log_start();
-    {
-        int i;
-        for (i = 0; i < PATH_COUNT; i++)
-            if (s_paths[i].value[0])
-                _putenv_s(s_paths[i].env, s_paths[i].value);
+    put("RECOMP_APU_HWMIX", (s_applying ? s_set[S_AUDIO].boot : put_sel(S_AUDIO)) == 1 ? run_value(S_AUDIO_MIX) : "auto");
+    put("RECOMP_AUDIO_BACKEND", run_value(S_AUDIO_OUTPUT));
+    put_flag("RECOMP_PERF_OVERLAY", put_sel(S_OVERLAY) == 1);
+    put_flag("RECOMP_NV2A_D3D11_SPIKES", put_sel(S_SPIKES) == 1);
+    put_flag("RECOMP_INCIDENT", put_sel(S_INCIDENT) == 0);
+    put_flag("RECOMP_SAMPLE", put_sel(S_SAMPLE) == 1);
+    put_flag("RECOMP_AUDIO_HOST", put_sel(S_AUDIO_HOST) == 1);
+    put_flag("RECOMP_DEBUG_WINDOW", put_sel(S_DEBUG_WIN) == 1);
+    put("RECOMP_PB_PIPELINE", run_value(S_PIPELINE));
+    put("RECOMP_PB_UPLOAD_RUN", run_value(S_PACKET_RUN));
+    put_flag("RECOMP_RUN_LOG", put_sel(S_RUN_LOG) == 0);
+
+    if (!pacing_known) {
+        const char *e = getenv("RECOMP_FLIP_PACING");
+        snprintf(pacing, sizeof pacing, "%s", e && *e ? e : "1");
+        pacing_known = 1;
     }
-    if (unlocked)
-        _putenv_s("RECOMP_FLIP_PACING", "0");
-    _putenv_s("RECOMP_FPS_CAP", unlocked && strcmp(s_set[S_FPS].values[s_set[S_FPS].sel], "unlocked")
-                                ? s_set[S_FPS].values[s_set[S_FPS].sel] : "0");
+    if (unlocked != s_unlocked || unlocked)
+        put("RECOMP_FLIP_PACING", unlocked ? "0" : pacing[0] == '0' ? "1" : pacing);
+    put("RECOMP_FPS_CAP", unlocked && strcmp(run_value(S_FPS), "unlocked") ? run_value(S_FPS) : "0");
     s_unlocked = unlocked;
-    {
-        int i;
-        for (i = 0; i < s_tset_n; i++) {
-            _putenv_s(s_tset_env[i], s_tset[i].values[s_tset[i].sel]);
-            fprintf(stderr, "  [LAUNCHER] %s: %s (%s)\n", s_tset[i].label,
-                    s_tset[i].values[s_tset[i].sel], s_tset_env[i]);
-        }
-    }
+    for (i = 0; i < s_tset_n; i++)
+        put(s_tset_env[i], run_value(S_COUNT + i));
+}
+
+static void apply(void)
+{
+    int i;
+
+    put_settings();
+    recomp_log_reload();
+    run_log_start();
+    for (i = 0; i < PATH_COUNT; i++)
+        if (s_paths[i].value[0])
+            _putenv_s(s_paths[i].env, s_paths[i].value);
+    for (i = 0; i < s_tset_n; i++)
+        fprintf(stderr, "  [LAUNCHER] %s: %s (%s)\n", s_tset[i].label, run_value(S_COUNT + i), s_tset_env[i]);
     launcher_import_apply();               /* over the paths and the title's settings */
-    if (!strcmp(s_set[S_API].values[s_set[S_API].sel], "vk"))
-        fprintf(stderr, "  [LAUNCHER] edge smoothing %s\n", s_set[S_SMOOTH].values[s_set[S_SMOOTH].sel]);
+    if (!strcmp(run_value(S_API), "vk"))
+        fprintf(stderr, "  [LAUNCHER] edge smoothing %s\n", run_value(S_SMOOTH));
     fprintf(stderr, "  [LAUNCHER] %s %s %s, %s, AA %s, anisotropic %s, %s, vsync %s (%s)\n",
-            s_set[S_API].values[s_set[S_API].sel], res, s_set[S_ASPECT].values[s_set[S_ASPECT].sel],
-            s_set[S_DISPLAY].values[s_set[S_DISPLAY].sel], s_set[S_AA].values[s_set[S_AA].sel],
-            s_set[S_ANISO].values[s_set[S_ANISO].sel],
-            s_set[S_FPS].hidden ? "the title's own rate" : s_set[S_FPS].values[s_set[S_FPS].sel],
-            s_set[S_VSYNC].values[s_set[S_VSYNC].sel], s_ini);
+            run_value(S_API), run_value(S_RES), run_value(S_ASPECT), run_value(S_DISPLAY),
+            run_value(S_AA), run_value(S_ANISO),
+            s_set[S_FPS].hidden ? "the title's own rate" : run_value(S_FPS), run_value(S_VSYNC), s_ini);
 }
 
 /* The logs and captures are greyed while "All logging and captures" is Off. */
@@ -998,30 +1178,28 @@ static int CALLBACK browse_init(HWND hwnd, UINT msg, LPARAM lp, LPARAM data)
     return 0;
 }
 
-void launcher_browse(HWND owner, HWND edit, int folder, const char *title, const char *filter)
+/* The picker, opened at `path`; 1 when one was chosen, which is then in it. */
+static int pick_path(HWND owner, char path[MAX_PATH], int folder, const char *title, const char *filter)
 {
-    char cur[MAX_PATH];
+    char out[MAX_PATH];
+    int ok = 0;
 
-    GetWindowTextA(edit, cur, sizeof cur);
     if (folder) {
         BROWSEINFOA bi;
         PIDLIST_ABSOLUTE id;
-        char out[MAX_PATH];
         ZeroMemory(&bi, sizeof bi);
         bi.hwndOwner = owner;
         bi.lpszTitle = title;
         bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
         bi.lpfn = browse_init;
-        bi.lParam = (LPARAM)cur;
+        bi.lParam = (LPARAM)path;
         if ((id = SHBrowseForFolderA(&bi)) != NULL) {
-            if (SHGetPathFromIDListA(id, out))
-                SetWindowTextA(edit, out);
+            ok = SHGetPathFromIDListA(id, out);
             CoTaskMemFree(id);
         }
     } else {
         OPENFILENAMEA of;
-        char out[MAX_PATH];
-        snprintf(out, sizeof out, "%s", cur);
+        snprintf(out, sizeof out, "%s", path);
         ZeroMemory(&of, sizeof of);
         of.lStructSize = sizeof of;
         of.hwndOwner = owner;
@@ -1030,17 +1208,52 @@ void launcher_browse(HWND owner, HWND edit, int folder, const char *title, const
         of.nMaxFile = sizeof out;
         of.lpstrTitle = title;
         of.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
-        if (GetOpenFileNameA(&of))
-            SetWindowTextA(edit, out);
+        ok = GetOpenFileNameA(&of);
     }
+    if (ok)
+        snprintf(path, MAX_PATH, "%s", out);
+    return ok;
 }
+
+void launcher_browse(HWND owner, HWND edit, int folder, const char *title, const char *filter)
+{
+    char path[MAX_PATH];
+
+    GetWindowTextA(edit, path, sizeof path);
+    if (pick_path(owner, path, folder, title, filter))
+        SetWindowTextA(edit, path);
+}
+
+static const char s_key_files[] = "Key files (*.txt, *.bin)\0*.txt;*.bin\0All files (*.*)\0*.*\0";
 
 static void browse(HWND owner, int i)
 {
     const PathSetting *p = &s_paths[i];
 
-    launcher_browse(owner, p->edit, p->folder, p->hint,
-                    "Key files (*.txt, *.bin)\0*.txt;*.bin\0All files (*.*)\0*.*\0");
+    launcher_browse(owner, p->edit, p->folder, p->hint, s_key_files);
+}
+
+/* Whether the path is there and holds what it must; 0 and why if not. */
+static int path_ok(const PathSetting *p, const char *v, char *msg, size_t size)
+{
+    DWORD a;
+    char f[MAX_PATH + 32];
+
+    if (!v[0])
+        return 1;
+    a = GetFileAttributesA(v);
+    if (a == INVALID_FILE_ATTRIBUTES || !!(a & FILE_ATTRIBUTE_DIRECTORY) != p->folder) {
+        snprintf(msg, size, "%s: %s not found:\n%s", p->label, p->folder ? "folder" : "file", v);
+        return 0;
+    }
+    if (p->must) {
+        snprintf(f, sizeof f, "%s\\%s", v, p->must);
+        if (GetFileAttributesA(f) == INVALID_FILE_ATTRIBUTES) {
+            snprintf(msg, size, "%s: the folder has no %s:\n%s", p->label, p->must, v);
+            return 0;
+        }
+    }
+    return 1;
 }
 
 /* The Files tab on Play: each box into its setting; 0 (and a message, the
@@ -1051,24 +1264,10 @@ static int paths_take(HWND owner)
     for (i = 0; i < PATH_COUNT; i++) {
         PathSetting *p = &s_paths[i];
         char v[MAX_PATH], msg[MAX_PATH + 160];
-        DWORD a;
         GetWindowTextA(p->edit, v, sizeof v);
-        if (v[0]) {
-            a = GetFileAttributesA(v);
-            if (a == INVALID_FILE_ATTRIBUTES || !!(a & FILE_ATTRIBUTE_DIRECTORY) != p->folder) {
-                snprintf(msg, sizeof msg, "%s: %s not found:\n%s", p->label, p->folder ? "folder" : "file", v);
-                MessageBoxA(owner, msg, "Settings", MB_ICONWARNING);
-                return 0;
-            }
-            if (p->must) {
-                char f[MAX_PATH];
-                snprintf(f, sizeof f, "%s\\%s", v, p->must);
-                if (GetFileAttributesA(f) == INVALID_FILE_ATTRIBUTES) {
-                    snprintf(msg, sizeof msg, "%s: the folder has no %s:\n%s", p->label, p->must, v);
-                    MessageBoxA(owner, msg, "Settings", MB_ICONWARNING);
-                    return 0;
-                }
-            }
+        if (!path_ok(p, v, msg, sizeof msg)) {
+            MessageBoxA(owner, msg, "Settings", MB_ICONWARNING);
+            return 0;
         }
         snprintf(p->value, sizeof p->value, "%s", v);
     }
@@ -1649,6 +1848,8 @@ static int show(const char *title)
     }
     launcher_import_close();
     s_pane = NULL;
+    for (i = 0; i < ALL_COUNT; i++)
+        setting_at(i)->combo = NULL;       /* gone: from here on sel is the choice */
     DeleteObject(font);
     DeleteObject(s_font_title);
     DeleteObject(s_font_head);
@@ -1661,41 +1862,402 @@ static int show(const char *title)
     return s_result;
 }
 
+static WCHAR *s_first_env;                 /* the environment block at the start */
+static int s_ran, s_skipped, s_loaded;
+
+static void keep_first_env(void)
+{
+    WCHAR *e = GetEnvironmentStringsW(), *p;
+    size_t n;
+
+    if (!e)
+        return;
+    for (p = e; *p; p += wcslen(p) + 1)
+        ;
+    n = (size_t)(p - e) + 1;
+    if ((s_first_env = (WCHAR *)malloc(n * sizeof *s_first_env)) != NULL)
+        memcpy(s_first_env, e, n * sizeof *s_first_env);
+    FreeEnvironmentStringsW(e);
+}
+
+/* The lists that depend on the host; 1 when Direct3D 11 is there. */
+static int fill_lists(void)
+{
+    HMODULE d3d11 = LoadLibraryA("d3d11.dll");
+    HMODULE vulkan = LoadLibraryA("vulkan-1.dll");      /* the graphics driver installs it */
+
+    fill_resolutions();
+    fill_backends(d3d11 != NULL, vulkan != NULL);
+    if (vulkan)
+        FreeLibrary(vulkan);
+    if (d3d11)
+        FreeLibrary(d3d11);
+    return d3d11 != NULL;
+}
+
+static void note_boot(void)
+{
+    int i;
+    for (i = 0; i < ALL_COUNT; i++)
+        setting_at(i)->boot = run_sel(i);
+    for (i = 0; i < PATH_COUNT; i++)
+        snprintf(s_paths[i].boot, sizeof s_paths[i].boot, "%s", s_paths[i].value);
+    s_loaded = 1;
+}
+
+/* Started again from the settings menu: the program before this one has the
+ * saves, the log and the screen until it is gone. */
+static void wait_for_the_one_before(void)
+{
+    const char *e = getenv("RECOMP_RESTART_PID");
+    HANDLE h;
+
+    if (!e || !*e)
+        return;
+    if ((h = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)strtoul(e, NULL, 10))) != NULL) {
+        WaitForSingleObject(h, 15000);
+        CloseHandle(h);
+    }
+    _putenv_s("RECOMP_RESTART_PID", "");
+}
+
 int recomp_launcher_run(const char *title)
 {
     const char *skip = getenv("RECOMP_LAUNCHER");
-    HMODULE d3d11, vulkan;
+    const int saved = skip && !_stricmp(skip, "saved");
 
+    wait_for_the_one_before();
+    keep_first_env();
+    s_ran = 1;
     if (skip && *skip == '0') {
         /* Scripts and tests set the variables themselves (RECOMP_RUN_LOG=1
          * included: the run log as the window would start it). */
         const char *ts = getenv("RECOMP_FLIP_PACING");
         s_unlocked = ts && *ts == '0';
+        s_skipped = 1;
         run_log_start();
         return 1;
     }
     SetProcessDPIAware();
     ini_path();
-    fill_resolutions();
-    d3d11 = LoadLibraryA("d3d11.dll");
-    vulkan = LoadLibraryA("vulkan-1.dll");      /* the graphics driver installs it */
-    fill_backends(d3d11 != NULL, vulkan != NULL);
-    if (vulkan)
-        FreeLibrary(vulkan);
-    load();
-    if (d3d11)
-        FreeLibrary(d3d11);
-    else if (!s_set[S_PRESET].hidden && GetFileAttributesA(s_ini) == INVALID_FILE_ATTRIBUTES)
-        s_set[S_PRESET].sel = 1;            /* an old PC's first start */
+    {
+        const int have_d3d11 = fill_lists();
+        load();
+        if (!have_d3d11 && !s_set[S_PRESET].hidden && GetFileAttributesA(s_ini) == INVALID_FILE_ATTRIBUTES)
+            s_set[S_PRESET].sel = 1;        /* an old PC's first start */
+    }
     select_preset(s_set[S_PRESET].sel);
-    if (!show(title))
-        return 0;
-    save();
+    if (!saved) {
+        if (!show(title))
+            return 0;
+        save();
+    }
     apply();
+    note_boot();
     return 1;
 }
 
 int recomp_launcher_unlocked(void)
 {
     return s_unlocked;
+}
+
+/* The first environment with RECOMP_LAUNCHER=saved and this process's id. */
+static WCHAR *restart_env(void)
+{
+    static const WCHAR *const ours[] = { L"RECOMP_LAUNCHER=", L"RECOMP_RESTART_PID=" };
+    const WCHAR *p;
+    WCHAR *out, *q;
+    size_t n = 0;
+    int k;
+
+    if (!s_first_env)
+        return NULL;
+    for (p = s_first_env; *p; p += wcslen(p) + 1)
+        n += wcslen(p) + 1;
+    if ((out = (WCHAR *)malloc((n + 80) * sizeof *out)) == NULL)
+        return NULL;
+    q = out;
+    for (p = s_first_env; *p; p += wcslen(p) + 1) {
+        for (k = 0; k < 2 && _wcsnicmp(p, ours[k], wcslen(ours[k])); k++)
+            ;
+        if (k < 2)
+            continue;
+        wcscpy(q, p);
+        q += wcslen(q) + 1;
+    }
+    q += swprintf(q, 40, L"RECOMP_LAUNCHER=saved") + 1;
+    q += swprintf(q, 40, L"RECOMP_RESTART_PID=%lu", GetCurrentProcessId()) + 1;
+    *q = 0;
+    return out;
+}
+
+void recomp_launcher_restart(void)
+{
+    WCHAR exe[MAX_PATH], *line = _wcsdup(GetCommandLineW()), *env = restart_env();
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    int ok;
+
+    ZeroMemory(&si, sizeof si);
+    ZeroMemory(&pi, sizeof pi);
+    si.cb = sizeof si;
+    ok = env && line && GetModuleFileNameW(NULL, exe, MAX_PATH)
+      && CreateProcessW(exe, line, NULL, NULL, FALSE, CREATE_UNICODE_ENVIRONMENT, env, NULL, &si, &pi);
+    free(env);
+    free(line);
+    if (!ok) {
+        fprintf(stderr, "  [LAUNCHER] cannot start again (error %lu)\n", GetLastError());
+        return;
+    }
+    AllowSetForegroundWindow(pi.dwProcessId);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    fprintf(stderr, "  [LAUNCHER] starting again with the saved settings\n");
+    xbox_cache_leave();
+    recomp_exit_hook_run("restart");
+    fflush(stderr);
+    /* As when the window is closed (fb_present.c): the title's threads run on. */
+    TerminateProcess(GetCurrentProcess(), 0);
+}
+
+/* ---- the settings while the title runs (launcher_model.h) ---------------- */
+
+int launcher_model_ready(void)
+{
+    if (!s_ran)
+        return 0;
+    if (!s_loaded) {
+        /* No window: a script set the variables, and the saved settings are
+         * not what runs. What it left out is what the runtime does by itself,
+         * the lists' first entries. */
+        int i;
+        ini_path();
+        fill_lists();
+        for (i = 0; i < ALL_COUNT; i++) {
+            Setting *s = setting_at(i);
+            const char *e = i == S_FPS ? s_unlocked ? "unlocked" : "30" : env_value(i);
+            int k = value_index(s, e);
+            if (i == S_FPS && s_unlocked && value_index(s, getenv("RECOMP_FPS_CAP")) > 0)
+                k = value_index(s, getenv("RECOMP_FPS_CAP"));
+            if (!s->hidden)
+                s->sel = k < 0 ? 0 : k;
+        }
+        load_paths(0);
+        s_put_note = 1;
+        put_settings();
+        s_put_note = 0;
+        note_boot();
+    }
+    launcher_pad_model_load(s_ini);
+    return 1;
+}
+
+/* The page of the menu a setting is on. */
+static int menu_page(int i)
+{
+    const Setting *s = setting_at(i);
+
+    if (i >= S_COUNT) {
+        if (s->menu)
+            return s->menu - 1;
+        if (!s->before)
+            return s->page == PAGE_DIAG ? MODEL_DIAG : MODEL_GRAPHICS;
+        i = s->before - 1;
+    }
+    switch (i) {
+    case S_PRESET: case S_TEXCACHE: case S_PRECACHE: case S_PIPELINE: case S_PACKET_RUN:
+        return MODEL_SYSTEM;
+    case S_AUDIO: case S_AUDIO_MIX: case S_AUDIO_OUTPUT:
+        return MODEL_AUDIO;
+    }
+    return s_set[i].page == PAGE_DIAG ? MODEL_DIAG : MODEL_GRAPHICS;
+}
+
+int launcher_model_rows(int page, int *ids, int max)
+{
+    int order[S_COUNT + TITLE_SET_MAX], n = setting_order(order), k, rows = 0;
+    for (k = 0; k < n && rows < max; k++)
+        if (!setting_at(order[k])->hidden && menu_page(order[k]) == page)
+            ids[rows++] = order[k];
+    return rows;
+}
+
+const char *launcher_model_label(int id) { return setting_at(id)->label; }
+const char *launcher_model_key(int id) { return setting_at(id)->key; }
+int launcher_model_count(int id) { return setting_at(id)->count; }
+int launcher_model_sel(int id) { return setting_at(id)->sel; }
+
+const char *launcher_model_name(int id, int value)
+{
+    const Setting *s = setting_at(id);
+    return value >= 0 && value < s->count ? s->names[value] : "";
+}
+
+int launcher_model_blocked_by(int id)
+{
+    const Setting *s = setting_at(id);
+    int n;
+
+    if (s->log_off && s_set[S_LOG_ALL].sel != 0)
+        return S_LOG_ALL;
+    if (setting_listed(id))
+        return -1;
+    /* the first one on the way up that does not hold what is asked for */
+    for (n = 0; n < ALL_COUNT && s->on; n++) {
+        const Setting *o = setting_at(s->on - 1);
+        if (!one_of(s->on_value, o->values[o->sel]))
+            return s->on - 1;
+        s = o;
+    }
+    return -1;
+}
+
+int launcher_model_enabled(int id)
+{
+    return setting_at(id)->count > 1 && launcher_model_blocked_by(id) < 0;
+}
+
+int launcher_model_at_restart(int id)
+{
+    const char *live = id < S_COUNT ? s_live[id] : setting_at(id)->live;
+    const Setting *api = &s_set[S_API];
+    /* The title loads the DSP's program at its start, into a DSP that runs:
+     * one that did can be switched off and on again. */
+    if (id == S_AUDIO)
+        return s_set[S_AUDIO].boot != 1;
+    return !live || (*live != '*' && !one_of(live, api->values[api->boot]));
+}
+
+int launcher_model_waits(int id)
+{
+    return launcher_model_at_restart(id) && setting_listed(id) && run_sel(id) != setting_at(id)->boot;
+}
+
+/* The preset the choices make: the one all of whose values are chosen. */
+static int preset_now(void)
+{
+    int p, i;
+    for (p = 2; p > 0; p--) {
+        for (i = 1; i < ALL_COUNT; i++) {
+            const Setting *s = setting_at(i);
+            const char *v = p == 2 ? i < S_COUNT ? s_high[i] : s->high : i < S_COUNT ? s_low_pc[i] : s->low_pc;
+            if (p == 1 && !v)
+                v = s->values[s->log_off ? s->log_off - 1 : 0];
+            if (v && !s->hidden && value_index(s, v) >= 0 && value_index(s, v) != s->sel)
+                break;
+        }
+        if (i == ALL_COUNT)
+            return p;
+    }
+    return 0;
+}
+
+void launcher_model_choose(int id, int value)
+{
+    int i;
+
+    if (value < 0 || value >= setting_at(id)->count || setting_at(id)->hidden)
+        return;
+    setting_at(id)->sel = value;
+    if (id == S_PRESET) {
+        select_preset(value);
+        for (i = 0; value && i < ALL_COUNT; i++)
+            save_setting(i);
+    } else {
+        s_set[S_PRESET].sel = preset_now();
+        save_setting(id);
+    }
+    save_setting(S_PRESET);
+}
+
+void launcher_model_default(int page)
+{
+    int ids[S_COUNT + TITLE_SET_MAX], n = launcher_model_rows(page, ids, S_COUNT + TITLE_SET_MAX), k;
+
+    for (k = 0; k < n; k++) {
+        Setting *s = setting_at(ids[k]);
+        const int v = value_index(s, default_value(ids[k]));
+        s->sel = v < 0 ? 0 : v;
+        save_setting(ids[k]);
+    }
+    s_set[S_PRESET].sel = preset_now();    /* what it is with the other pages' */
+    save_setting(S_PRESET);
+}
+
+void launcher_model_apply(void)
+{
+    s_applying = 1;
+    put_settings();
+    s_applying = 0;
+    recomp_log_reload();
+    run_log_start();
+    recomp_settings_changed();
+}
+
+int launcher_model_pending(char *text, size_t size)
+{
+    int i, n = 0;
+    size_t at = 0;
+
+    if (size)
+        text[0] = 0;
+    for (i = 0; i < ALL_COUNT + PATH_COUNT; i++) {
+        const int path = i - ALL_COUNT;
+        if (path < 0 ? !launcher_model_waits(i) : !launcher_path_waits(path))
+            continue;
+        if (at < size)
+            at += (size_t)snprintf(text + at, size - at, "%s%s", n ? ", " : "",
+                                   path < 0 ? setting_at(i)->label : s_paths[path].label);
+        n++;
+    }
+    {
+        int on, waits;
+        const char *import = launcher_import_model(&on, &waits);
+        if (import && waits) {
+            if (at < size)
+                snprintf(text + at, size - at, "%s%s", n ? ", " : "", import);
+            n++;
+        }
+    }
+    return n;
+}
+
+int launcher_path_count(void) { return PATH_COUNT; }
+const char *launcher_path_label(int i) { return s_paths[i].label; }
+const char *launcher_path_hint(int i) { return s_paths[i].hint; }
+const char *launcher_path_value(int i) { return s_paths[i].value; }
+int launcher_path_waits(int i) { return _stricmp(s_paths[i].value, s_paths[i].boot) != 0; }
+
+int launcher_path_browse(int i, void *owner, char *path, size_t size)
+{
+    char v[MAX_PATH];
+    int ok;
+    const int com = SUCCEEDED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED));
+
+    snprintf(v, sizeof v, "%s", path);
+    ok = pick_path((HWND)owner, v, s_paths[i].folder, s_paths[i].hint, s_key_files);
+    if (ok)
+        snprintf(path, size, "%s", v);
+    if (com)
+        CoUninitialize();
+    return ok;
+}
+
+int launcher_path_set(int i, const char *path, char *error, size_t size)
+{
+    if (!path_ok(&s_paths[i], path, error, size))
+        return 0;
+    snprintf(s_paths[i].value, sizeof s_paths[i].value, "%s", path);
+    save_path(i);
+    return 1;
+}
+
+void launcher_path_defaults(void)
+{
+    int i;
+    for (i = 0; i < PATH_COUNT; i++) {
+        snprintf(s_paths[i].value, sizeof s_paths[i].value, "%s", s_paths[i].first);
+        WritePrivateProfileStringA("paths", s_paths[i].key, "", s_ini);
+    }
 }

@@ -16,11 +16,19 @@
 #include "../../src/nv2a_vk/nv2a_vk_spirv.h"
 #include "../../src/nv2a_vk/nv2a_vk_unroll.h"
 #include "guest_dirty.h"
+#include "platform/recomp_settings.h"
+#include "test_menu.h"
 
 const Nv2aGpuBackend *nv2a_vk_backend(void);
 uint32_t nv2a_vk_peek(uint32_t va, uint32_t bytes, uint8_t *out);
 void nv2a_vk_wait(void);
 void nv2a_vk_host_table(const VkrBackend *backend);
+/* Of headers that need Vulkan's: nv2a_vk_present.h, nv2a_vk.h. */
+void nv2a_vk_present_watch(void (*fn)(const uint32_t *px, uint32_t w, uint32_t h), unsigned every);
+int nv2a_vk_present_vsync_is(void);
+int nv2a_vk_present_smooth_is(void);
+int nv2a_vk_scale_is(void);
+int nv2a_vk_anisotropy_is(void);
 
 static const Nv2aGpuBackend *s_vk_backend;
 
@@ -147,6 +155,135 @@ static void flip_shows_the_framebuffer(void)
     CHECK(s_shown.va == wide.color_va && s_shown.pitch == 5120);
 }
 
+/* ---- settings changed while it runs, and the settings menu ---- */
+
+static void live_set(const char *name, const char *value)
+{
+    _putenv_s(name, value);
+    recomp_settings_changed();
+}
+
+/* The title's surface: guest memory, and over it what was drawn and not stored. */
+static void surface_now(uint32_t *out)
+{
+    read_guest(out);
+    nv2a_vk_peek(SURF_VA, W * H * 4, (uint8_t *)out);
+}
+
+/* A surface the title does not draw again keeps its picture through a change of
+ * the internal resolution or of its anti-aliasing, and what is drawn afterwards
+ * is right. */
+static void live_scale(const char *setting, const char *value, int scale)
+{
+    static uint32_t before[W * H];
+    char name[64];
+    int i, moved = 0;
+
+    nv2a_gpu_backend_register(s_vk_backend);
+    fill_guest(0xFFFF00FFu);
+    scene_ffp();
+    surface_now(before);
+    live_set(setting, value);
+    m(0x0130, 0);
+    CHECK(nv2a_vk_scale_is() == scale);
+    surface_now(s_gpu);
+    for (i = 0; i < W * H; i++)
+        moved += ((before[i] ^ s_gpu[i]) & 0xFFFFFFu) != 0;
+    printf("RESULT live %s %s: scale %d, %d of %d pixels moved\n", setting, value, nv2a_vk_scale_is(),
+           moved, W * H);
+    CHECK(moved == 0);
+    nv2a_gpu_backend_register(NULL);
+    snprintf(name, sizeof name, "fixed-function at %s", value);
+    run(name, scene_ffp, 4, 0.06);
+    snprintf(name, sizeof name, "texture-swz at %s", value);
+    run(name, scene_texture, 4, 0.06);
+}
+
+/* The window is 4:3 as the screen: the surface's 64 rows of 480 are its first 32. */
+#define WIN_W 320
+#define WIN_H 240
+#define WIN_ROWS 30                     /* the last one is filtered with what is below */
+#define WIN_UNDER 0xFF204060u
+static uint32_t s_win[WIN_W * WIN_H];
+static SRWLOCK s_win_lock = SRWLOCK_INIT;
+
+static void window_got(const uint32_t *px, uint32_t w, uint32_t h)
+{
+    AcquireSRWLockExclusive(&s_win_lock);
+    if (w == WIN_W && h == WIN_H)
+        memcpy(s_win, px, sizeof s_win);
+    ReleaseSRWLockExclusive(&s_win_lock);
+}
+
+/* Until the window shows it: another thread presents. */
+static void window_shows(const char *what, uint32_t right)
+{
+    static uint32_t px[WIN_W * WIN_H];
+    int i, wrong = -1, tries;
+
+    for (tries = 0; tries < 300 && wrong; tries++) {
+        AcquireSRWLockExclusive(&s_win_lock);
+        memcpy(px, s_win, sizeof px);
+        ReleaseSRWLockExclusive(&s_win_lock);
+        for (i = wrong = 0; i < WIN_W * WIN_ROWS; i++)
+            wrong += ((px[i] ^ WIN_UNDER) & 0xFFFFFFu) != 0;
+        if (right && wrong)             /* else no menu is there at all */
+            wrong = tries < 299 ? test_menu_wrong_quiet(px, WIN_W, WIN_ROWS, WIN_UNDER, right, 1)
+                                : test_menu_wrong(px, WIN_W, WIN_ROWS, WIN_UNDER, right, 1);
+        else if (right)
+            wrong = WIN_W * WIN_ROWS;
+        if (wrong)
+            Sleep(10);
+    }
+    printf("RESULT %s: %d pixels wrong, menu asked for %dx%d\n", what, wrong, g_test_menu_client_w,
+           g_test_menu_client_h);
+    CHECK(wrong == 0);
+}
+
+static void window_frame(void)
+{
+    surface_setup();
+    clear(WIN_UNDER, 0xF3);
+    m(0x0130, 0);
+}
+
+static void window_and_menu(void)
+{
+    HWND w = CreateWindowExA(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, "STATIC", "nv2a-gpu-vk", WS_POPUP, 0, 0,
+                             WIN_W, WIN_H, NULL, NULL, GetModuleHandleA(NULL), NULL);
+    int i;
+
+    CHECK(w != NULL);
+    nv2a_vk_present_watch(window_got, 1);
+    nv2a_gpu_backend_register(s_vk_backend);
+    nv2a_vk_set_window(w);
+    for (i = 0; i < 300 && !s_win[0]; i++) {    /* it opens on a thread of its own */
+        window_frame();
+        Sleep(10);
+    }
+    window_shows("window", 0);
+    test_menu_paint(0xFF102030u);
+    g_test_menu_on = 1;
+    window_frame();
+    window_shows("menu", 0xFF102030u);
+    CHECK(g_test_menu_client_w == WIN_W && g_test_menu_client_h == WIN_H);
+    test_menu_paint(0x40004000u);               /* green at a quarter, and no picture from the title */
+    window_shows("menu, painted again", 0x40004000u);
+    live_set("RECOMP_NV2A_D3D11_VSYNC", "0");
+    window_frame();
+    window_shows("menu, no vsync", 0x40004000u);
+    CHECK(nv2a_vk_present_vsync_is() == 3);
+    live_set("RECOMP_PRESENT_SMOOTHING", "fxaa");
+    live_set("RECOMP_NV2A_D3D11_ANISO", "8");
+    window_frame();
+    window_shows("menu, smoothing", 0x40004000u);
+    CHECK(nv2a_vk_present_smooth_is() == 1 && nv2a_vk_anisotropy_is() == 8);
+    g_test_menu_on = 0;
+    window_shows("menu closed", 0);
+    nv2a_gpu_backend_register(NULL);
+    run("fixed-function after the menu", scene_ffp, 4, 0.06);
+}
+
 /* The interpreter is still as the unroller knows it, in all three shaders: else the
  * programs would quietly be interpreted, which costs the card twice the time. */
 static void programs_unroll(void)
@@ -228,6 +365,11 @@ int main(void)
     CHECK(view_inside_wrong(s_cpu) == 0);
     CHECK(view_inside_wrong(s_gpu) == 0);
     pixels_over_a_clear();
+    live_scale("RECOMP_RESOLUTION", "1920x1440", 3);
+    live_scale("RECOMP_NV2A_D3D11_SSAA", "2", 3);
+    live_scale("RECOMP_NV2A_D3D11_SSAA", "1", 3);
+    live_scale("RECOMP_RESOLUTION", "640x480", 1);
+    window_and_menu();
     /* Through the combiners, the last scenes: once sent, they stay on. */
     run("self-read-combiners", scene_self_read_rc, 4, 0.02);
     CHECK(self_read_wrong(s_cpu) == 0);

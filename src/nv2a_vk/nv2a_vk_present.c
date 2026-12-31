@@ -110,6 +110,7 @@ int nv2a_vk_present_smooth_is(void) { return s_smooth; }
 #include "platform/recomp_exit_hook.h"
 #include "../video/host_window.h"
 #include "../nv2a/nv2a_mmio_hook.h"     /* the display palette */
+#include "../video/settings_menu.h"
 #include "nv2a_vk_present_spirv.h"
 #if defined(XBOXRECOMP_IMGUI)
 #include "../input/pad_hold.h"
@@ -558,6 +559,7 @@ static VkPipelineStageFlags2 stage_of(VkAccessFlags2 access)
 {
     return access & VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
          ? VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
+         : access & VK_ACCESS_2_SHADER_READ_BIT ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT   /* the menu */
          : access & (VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)
          ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
 }
@@ -584,9 +586,9 @@ static void barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkIm
     vkCmdPipelineBarrier2(cmd, &d);
 }
 
-#if defined(XBOXRECOMP_IMGUI)
 #define DRAWN (VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT)
 
+#if defined(XBOXRECOMP_IMGUI)
 #define MENU 0x100
 
 /* the menu or a note: drawn again every MENU_MS */
@@ -633,7 +635,6 @@ static void panel_stop(void)
     nv2a_vk_panel_stop();
 }
 #else
-#define DRAWN 0
 #define MENU  0
 
 static int panel_mode(void) { return 0; }
@@ -1132,8 +1133,284 @@ static int smooth_now(Slot *s, const Picture *pic, int pal)
                                   pic->w, pic->h, slots_wait);
 }
 
+/* ---- the settings menu (src/video/settings_menu.h) ------------------------ */
+
+static struct {
+    int made;                           /* the pipeline; -1: cannot be */
+    VkDescriptorSetLayout set_layout;
+    VkPipelineLayout layout;
+    VkPipeline pipe;
+    VkDescriptorPool pool;
+    VkDescriptorSet set;
+    Picture pic;                        /* its image and what is written into it */
+    VkImageView view;
+    VkBuffer buffer;
+    VkDeviceMemory mem;
+    uint32_t *px;
+    int fresh;                          /* the buffer is ahead of the image */
+    int on, x, y;                       /* as last asked for */
+    unsigned number;
+} s_menu;
+
+static int menu_make(void)
+{
+    VkDescriptorSetLayoutBinding b = { 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1,
+                                       VK_SHADER_STAGE_FRAGMENT_BIT, NULL };
+    VkDescriptorPoolSize size = { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1 };
+    VkPushConstantRange push = { VK_SHADER_STAGE_FRAGMENT_BIT, 0, 2 * sizeof(int32_t) };
+    VkDescriptorSetLayoutCreateInfo li = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+    VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+    VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    VkShaderModuleCreateInfo mi = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+    VkPipelineShaderStageCreateInfo st[2];
+    VkPipelineVertexInputStateCreateInfo vi = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+    VkPipelineInputAssemblyStateCreateInfo ia = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
+    VkPipelineViewportStateCreateInfo vp = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
+    VkPipelineRasterizationStateCreateInfo rs = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
+    VkPipelineMultisampleStateCreateInfo ms = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
+    VkPipelineColorBlendAttachmentState over = {0};
+    VkPipelineColorBlendStateCreateInfo cb = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
+    static const VkDynamicState dynamic[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+    VkPipelineDynamicStateCreateInfo dy = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+    VkPipelineRenderingCreateInfo ri = { VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO };
+    VkGraphicsPipelineCreateInfo ci = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
+    VkShaderModule vert = VK_NULL_HANDLE, frag = VK_NULL_HANDLE;
+    int ok;
+
+    if (s_menu.made)
+        return s_menu.made > 0;
+    s_menu.made = -1;
+    li.bindingCount = 1;
+    li.pBindings = &b;
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &s_menu.set_layout;
+    pli.pushConstantRangeCount = 1;
+    pli.pPushConstantRanges = &push;
+    dpi.maxSets = 1;
+    dpi.poolSizeCount = 1;
+    dpi.pPoolSizes = &size;
+    ok = vkCreateDescriptorSetLayout(p.dev, &li, NULL, &s_menu.set_layout) == VK_SUCCESS
+      && vkCreatePipelineLayout(p.dev, &pli, NULL, &s_menu.layout) == VK_SUCCESS
+      && vkCreateDescriptorPool(p.dev, &dpi, NULL, &s_menu.pool) == VK_SUCCESS;
+    ai.descriptorPool = s_menu.pool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &s_menu.set_layout;
+    mi.codeSize = sizeof nv2a_vk_whole_vert_spv;
+    mi.pCode = nv2a_vk_whole_vert_spv;
+    ok = ok && vkAllocateDescriptorSets(p.dev, &ai, &s_menu.set) == VK_SUCCESS
+      && vkCreateShaderModule(p.dev, &mi, NULL, &vert) == VK_SUCCESS;
+    mi.codeSize = sizeof nv2a_vk_menu_frag_spv;
+    mi.pCode = nv2a_vk_menu_frag_spv;
+    ok = ok && vkCreateShaderModule(p.dev, &mi, NULL, &frag) == VK_SUCCESS;
+    memset(st, 0, sizeof st);
+    st[0].sType = st[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    st[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    st[0].module = vert;
+    st[1].module = frag;
+    st[0].pName = st[1].pName = "main";
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    vp.viewportCount = vp.scissorCount = 1;
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.lineWidth = 1.0f;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    over.blendEnable = VK_TRUE;
+    over.srcColorBlendFactor = over.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    over.dstColorBlendFactor = over.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    over.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT
+                        | VK_COLOR_COMPONENT_A_BIT;
+    cb.attachmentCount = 1;
+    cb.pAttachments = &over;
+    dy.dynamicStateCount = 2;
+    dy.pDynamicStates = dynamic;
+    ri.colorAttachmentCount = 1;
+    ri.pColorAttachmentFormats = &p.format.format;
+    ci.pNext = &ri;
+    ci.stageCount = 2;
+    ci.pStages = st;
+    ci.pVertexInputState = &vi;
+    ci.pInputAssemblyState = &ia;
+    ci.pViewportState = &vp;
+    ci.pRasterizationState = &rs;
+    ci.pMultisampleState = &ms;
+    ci.pColorBlendState = &cb;
+    ci.pDynamicState = &dy;
+    ci.layout = s_menu.layout;
+    ok = ok && vkCreateGraphicsPipelines(p.dev, VK_NULL_HANDLE, 1, &ci, NULL, &s_menu.pipe) == VK_SUCCESS;
+    if (vert)
+        vkDestroyShaderModule(p.dev, vert, NULL);
+    if (frag)
+        vkDestroyShaderModule(p.dev, frag, NULL);
+    if (!ok) {
+        fprintf(stderr, "[NV2A-VK] the settings menu is not shown: no pipeline\n");
+        return 0;
+    }
+    s_menu.made = 1;
+    return 1;
+}
+
+static void menu_release(void)
+{
+    if (!s_menu.pic.image && !s_menu.buffer)
+        return;
+    slots_wait();
+    if (s_menu.view)
+        vkDestroyImageView(p.dev, s_menu.view, NULL);
+    if (s_menu.pic.image) {
+        vkDestroyImage(p.dev, s_menu.pic.image, NULL);
+        vkFreeMemory(p.dev, s_menu.pic.mem, NULL);
+    }
+    if (s_menu.buffer)
+        vkDestroyBuffer(p.dev, s_menu.buffer, NULL);
+    if (s_menu.mem)
+        vkFreeMemory(p.dev, s_menu.mem, NULL);      /* unmaps it too */
+    memset(&s_menu.pic, 0, sizeof s_menu.pic);
+    s_menu.view = VK_NULL_HANDLE;
+    s_menu.buffer = VK_NULL_HANDLE;
+    s_menu.mem = VK_NULL_HANDLE;
+    s_menu.px = NULL;
+}
+
+/* An image and a buffer of this size, none there. */
+static int menu_image(uint32_t w, uint32_t h)
+{
+    VkImageViewCreateInfo vi = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+    VkBufferCreateInfo bi = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+    VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+    VkMemoryRequirements req;
+    VkDescriptorImageInfo in = {0};
+    VkWriteDescriptorSet to = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+
+    if (!image_make(&s_menu.pic, VK_FORMAT_B8G8R8A8_UNORM, w, h,
+                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT))
+        return 0;
+    vi.image = s_menu.pic.image;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = VK_FORMAT_B8G8R8A8_UNORM;
+    vi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    vi.subresourceRange.levelCount = vi.subresourceRange.layerCount = 1;
+    bi.size = (VkDeviceSize)w * h * 4;
+    bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    if (vkCreateImageView(p.dev, &vi, NULL, &s_menu.view) != VK_SUCCESS
+        || vkCreateBuffer(p.dev, &bi, NULL, &s_menu.buffer) != VK_SUCCESS)
+        return 0;
+    vkGetBufferMemoryRequirements(p.dev, s_menu.buffer, &req);
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = memory_for(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                                                      | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (ai.memoryTypeIndex == UINT32_MAX
+        || vkAllocateMemory(p.dev, &ai, NULL, &s_menu.mem) != VK_SUCCESS
+        || vkBindBufferMemory(p.dev, s_menu.buffer, s_menu.mem, 0) != VK_SUCCESS
+        || vkMapMemory(p.dev, s_menu.mem, 0, VK_WHOLE_SIZE, 0, (void **)&s_menu.px) != VK_SUCCESS)
+        return 0;
+    in.imageView = s_menu.view;
+    in.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    to.dstSet = s_menu.set;
+    to.descriptorCount = 1;
+    to.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    to.pImageInfo = &in;
+    vkUpdateDescriptorSets(p.dev, 1, &to, 0, NULL);
+    return 1;
+}
+
+/* Another menu than the window shows, or none any more. */
+static int menu_another(void)
+{
+    SettingsMenuPicture m;
+    int on = p.chain && settings_menu_picture((int)p.size.width, (int)p.size.height, &m);
+
+    return on != s_menu.on || (on && (m.number != s_menu.number || m.x != s_menu.x || m.y != s_menu.y));
+}
+
+/* The menu for the window's size, ready for menu_record(); 0: none. After the
+ * slot's fence, before it is reset. */
+static int menu_now(void)
+{
+    SettingsMenuPicture m;
+
+    s_menu.on = settings_menu_picture((int)p.size.width, (int)p.size.height, &m);
+    if (!s_menu.on) {
+        menu_release();
+        return 0;
+    }
+    s_menu.x = m.x;
+    s_menu.y = m.y;
+    if (!m.pixels || m.width <= 0 || m.height <= 0 || !menu_make()) {
+        s_menu.number = m.number;
+        return 0;
+    }
+    if (!s_menu.px || s_menu.pic.w != (uint32_t)m.width || s_menu.pic.h != (uint32_t)m.height) {
+        menu_release();
+        if (!menu_image((uint32_t)m.width, (uint32_t)m.height)) {
+            menu_release();
+            s_menu.number = m.number;
+            return 0;
+        }
+        s_menu.number = m.number - 1;
+    }
+    if (s_menu.number != m.number) {
+        slots_wait();                   /* the buffer may still be read */
+        memcpy(s_menu.px, m.pixels, (size_t)m.width * m.height * 4);
+        s_menu.number = m.number;
+        s_menu.fresh = 1;
+    }
+    return 1;
+}
+
+/* Over the window's image, left in COLOR_ATTACHMENT_OPTIMAL. */
+static void menu_record(VkCommandBuffer cmd, uint32_t i, VkImageLayout now, VkAccessFlags2 wrote)
+{
+    VkRenderingAttachmentInfo a = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
+    VkRenderingInfo ri = { VK_STRUCTURE_TYPE_RENDERING_INFO };
+    VkViewport vp = { 0, 0, (float)p.size.width, (float)p.size.height, 0.0f, 1.0f };
+    const int32_t at[2] = { s_menu.x, s_menu.y };
+    const int32_t x0 = s_menu.x > 0 ? s_menu.x : 0, y0 = s_menu.y > 0 ? s_menu.y : 0;
+    const int32_t x1 = min(s_menu.x + (int32_t)s_menu.pic.w, (int32_t)p.size.width);
+    const int32_t y1 = min(s_menu.y + (int32_t)s_menu.pic.h, (int32_t)p.size.height);
+    VkRect2D part;
+
+    if (s_menu.fresh) {
+        VkBufferImageCopy c = {0};
+
+        barrier(cmd, s_menu.pic.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_ACCESS_2_SHADER_READ_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        c.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        c.imageSubresource.layerCount = 1;
+        c.imageExtent.width = s_menu.pic.w;
+        c.imageExtent.height = s_menu.pic.h;
+        c.imageExtent.depth = 1;
+        vkCmdCopyBufferToImage(cmd, s_menu.buffer, s_menu.pic.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+        barrier(cmd, s_menu.pic.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                VK_ACCESS_2_SHADER_READ_BIT);
+        s_menu.fresh = 0;
+    }
+    barrier(cmd, p.image[i], now, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, wrote, DRAWN);
+    a.imageView = p.view[i];
+    a.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    a.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    ri.renderArea.extent = p.size;
+    ri.layerCount = 1;
+    ri.colorAttachmentCount = 1;
+    ri.pColorAttachments = &a;
+    part.offset.x = x0;
+    part.offset.y = y0;
+    part.extent.width = x1 > x0 ? (uint32_t)(x1 - x0) : 0;
+    part.extent.height = y1 > y0 ? (uint32_t)(y1 - y0) : 0;
+    vkCmdBeginRendering(cmd, &ri);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_menu.pipe);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_menu.layout, 0, 1, &s_menu.set, 0, NULL);
+    vkCmdPushConstants(cmd, s_menu.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof at, at);
+    vkCmdSetViewport(cmd, 0, 1, &vp);
+    vkCmdSetScissor(cmd, 0, 1, &part);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    vkCmdEndRendering(cmd);
+}
+
 static void record(Slot *s, const Picture *pic, uint32_t image, int panel, Read *read, int pal,
-                   int smooth)
+                   int smooth, int menu)
 {
     VkImage to = p.image[image];
     static const VkClearColorValue black = { { 0, 0, 0, 1 } };
@@ -1178,6 +1455,11 @@ static void record(Slot *s, const Picture *pic, uint32_t image, int panel, Read 
         now = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         wrote = DRAWN;
     }
+    if (menu) {
+        menu_record(s->cmd, image, now, wrote);
+        now = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        wrote = DRAWN;
+    }
     if (read) {
         VkBufferImageCopy c = {0};
 
@@ -1213,7 +1495,7 @@ static int show(Picture *pic, int panel, int overlay, int watched)
     VkResult r;
     const Picture *from = pic;
     Read read;
-    int reading, pal, smooth;
+    int reading, pal, smooth, menu;
 
     step(STEP_WINDOW);
     vkWaitForFences(p.dev, 1, &s->fence, VK_TRUE, UINT64_MAX);
@@ -1244,8 +1526,9 @@ static int show(Picture *pic, int panel, int overlay, int watched)
     smooth = smooth_now(s, from, pal);
     if (pal || smooth)                  /* a pass reads the picture */
         stages[1] |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    menu = menu_now();
     vkResetFences(p.dev, 1, &s->fence);
-    record(s, from, i, panel, reading ? &read : NULL, pal, smooth);
+    record(s, from, i, panel, reading ? &read : NULL, pal, smooth, menu);
     waits[0] = s->acquired;
     waits[1] = p.timeline;
     ti.waitSemaphoreValueCount = 2;
@@ -1386,7 +1669,8 @@ static DWORD WINAPI present_thread(LPVOID unused)
                  && still)
              || overlay == 2 || !p.chain
              || aspect != nv2a_vk_aspect_is() || filter != nv2a_vk_present_filter_is()
-             || crop != nv2a_vk_present_overscan_is() || smooth != nv2a_vk_present_smooth_is();
+             || crop != nv2a_vk_present_overscan_is() || smooth != nv2a_vk_present_smooth_is()
+             || (!pic && menu_another());
         nv2a_vk_settings_poll();
         shot_poll();
         if (s_shot.pending && !p.can_read && p.chain) {

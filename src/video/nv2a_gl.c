@@ -39,8 +39,10 @@
 #include <string.h>
 #include "nv2a_gl.h"
 #include "frame_times.h"
+#include "settings_menu.h"
 #include "platform/host_time.h"
 #include "platform/recomp_log.h"     /* recomp_log_on: who reads the timing */
+#include "platform/recomp_settings.h"
 #include "nv2a_d3d9_verts.h"     /* the CPU vertex path (API independent) */
 #include "nv2a_combiner.h"       /* nv2a_rc_eval: stage 0 from the combiners */
 #include "nv2a_ffp_vsh.h"       /* the fixed-function unit as one of them */
@@ -6927,6 +6929,89 @@ static void frame_shot(GlTarget *t, int ov)
     fclose(f);
 }
 
+/* The settings menu (settings_menu.h) over the frame, a pixel of it to each of
+ * the window's. In the window's context, with the state the frame's own quad
+ * was drawn with. */
+static void menu_draw(int cw, int ch)
+{
+    static GLuint tex;
+    static uint32_t tw, th;
+    static int w, h;
+    static unsigned number;
+    SettingsMenuPicture p;
+    float x0, y0, x1, y1, u, v;
+
+    if (!settings_menu_picture(cw, ch, &p)) {
+        if (tex) {
+            glDeleteTextures(1, &tex);
+            tex = 0;
+        }
+        return;
+    }
+    if (!p.pixels || p.width <= 0 || p.height <= 0)
+        return;
+    if (!tex || w != p.width || h != p.height) {
+        GLint most = 0;
+        glGetIntegerv(GL_MAX_TEXTURE_SIZE, &most);
+        for (tw = 1; tw < (uint32_t)p.width; tw <<= 1) {}
+        for (th = 1; th < (uint32_t)p.height; th <<= 1) {}
+        if (tw > (uint32_t)most || th > (uint32_t)most)
+            return;
+        if (!tex)
+            glGenTextures(1, &tex);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)tw, (GLsizei)th, 0, GL_BGRA, GL_UNSIGNED_BYTE, NULL);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        w = p.width; h = p.height;
+        number = p.number - 1;
+    }
+    glBindTexture(GL_TEXTURE_2D, tex);
+    if (number != p.number) {
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, p.width, p.height, GL_BGRA, GL_UNSIGNED_BYTE, p.pixels);
+        number = p.number;
+    }
+    x0 = (float)p.x * 2.0f / (float)cw - 1.0f;
+    x1 = (float)(p.x + p.width) * 2.0f / (float)cw - 1.0f;
+    y0 = 1.0f - (float)p.y * 2.0f / (float)ch;
+    y1 = 1.0f - (float)(p.y + p.height) * 2.0f / (float)ch;
+    u = (float)p.width / (float)tw;
+    v = (float)p.height / (float)th;
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glBegin(GL_QUADS);
+    glTexCoord2f(0.0f, v);    glVertex2f(x0, y1);
+    glTexCoord2f(u, v);       glVertex2f(x1, y1);
+    glTexCoord2f(u, 0.0f);    glVertex2f(x1, y0);
+    glTexCoord2f(0.0f, 0.0f); glVertex2f(x0, y0);
+    glEnd();
+    glDisable(GL_BLEND);
+}
+
+static uint32_t *s_seen_px;             /* nv2a_gl_read_present */
+static uint32_t s_seen_w, s_seen_h;
+
+void nv2a_gl_read_present(uint32_t *argb, uint32_t w, uint32_t h)
+{
+    s_seen_px = argb;
+    s_seen_w = w;
+    s_seen_h = h;
+}
+
+static void present_read(int cw, int ch)
+{
+    uint32_t y;
+
+    if (s_seen_w == (uint32_t)cw && s_seen_h == (uint32_t)ch) {
+        glPixelStorei(GL_PACK_ALIGNMENT, 4);
+        for (y = 0; y < s_seen_h; y++)          /* GL's row 0 is the window's last */
+            glReadPixels(0, (GLint)(s_seen_h - 1 - y), cw, 1, GL_BGRA, GL_UNSIGNED_BYTE,
+                         s_seen_px + (size_t)y * s_seen_w);
+    }
+    s_seen_px = NULL;
+}
+
 static void gl_flip(const Nv2aGpuSurface *front)
 {
     GlTarget *t;
@@ -6993,8 +7078,9 @@ static void gl_flip(const Nv2aGpuSurface *front)
     }
     if (win_ok) {
         float u1 = (float)t->width / (float)t->pw, v1 = (float)t->height / (float)t->ph;
-        static int interval_set;
-        if (!interval_set) {
+        static unsigned seen;
+        static int interval = -1;
+        if (recomp_settings_new(&seen)) {
             /* Swaps wait for the vertical blank (the default). Without the
              * wait (RECOMP_NV2A_GL_VSYNC=0) menus on a GeForce4 under
              * Windows XP ran faster, but on its single processor the intro
@@ -7002,14 +7088,16 @@ static void gl_flip(const Nv2aGpuSurface *front)
              * disc: the blocking swap was where the other threads ran. */
             typedef BOOL (WINAPI *PFNSWAPINTERVAL)(int);
             const char *e = getenv("RECOMP_NV2A_GL_VSYNC");
-            PFNSWAPINTERVAL p = (PFNSWAPINTERVAL)wglGetProcAddress("wglSwapIntervalEXT");
             const int want = !(e && *e == '0');
-            interval_set = 1;
-            if (p)
-                p(want);
-            fprintf(stderr, "  [NV2A-GL] window swaps %s (RECOMP_NV2A_GL_VSYNC=%d)%s\n",
-                    want ? "wait for the vertical blank" : "do not wait for the vertical blank", want,
-                    p ? "" : ": the driver cannot choose, its own setting holds");
+            if (want != interval) {
+                PFNSWAPINTERVAL p = (PFNSWAPINTERVAL)wglGetProcAddress("wglSwapIntervalEXT");
+                interval = want;
+                if (p)
+                    p(want);
+                fprintf(stderr, "  [NV2A-GL] window swaps %s (RECOMP_NV2A_GL_VSYNC=%d)%s\n",
+                        want ? "wait for the vertical blank" : "do not wait for the vertical blank", want,
+                        p ? "" : ": the driver cannot choose, its own setting holds");
+            }
         }
         s_current = NULL;
         GetClientRect(s_window, &rc);
@@ -7058,7 +7146,10 @@ static void gl_flip(const Nv2aGpuSurface *front)
         glTexCoord2f(u1, 0.0f);   glVertex2f(1.0f, 1.0f);
         glTexCoord2f(0.0f, 0.0f); glVertex2f(-1.0f, 1.0f);
         glEnd();
+        menu_draw(rc.right - rc.left, rc.bottom - rc.top);
         glDisable(GL_TEXTURE_2D);
+        if (s_seen_px)
+            present_read(rc.right - rc.left, rc.bottom - rc.top);
         {
             GLC_BEGIN();
             SwapBuffers(s_wdc);

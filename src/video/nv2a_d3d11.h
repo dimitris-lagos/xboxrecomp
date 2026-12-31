@@ -41,6 +41,10 @@ void nv2a_d3d11_shutdown(void);
 int nv2a_d3d11_read_surface(uint32_t color_va, uint32_t x, uint32_t y,
                             uint32_t w, uint32_t h, uint32_t *argb);
 
+/* The next picture presented to the window, as it leaves for it (overlay and
+ * settings menu included): its first w x h pixels into argb. For tests. */
+void nv2a_d3d11_read_present(uint32_t *argb, uint32_t w, uint32_t h);
+
 /* Run `n` random register-combiner configurations through the GPU combiner
  * shader and through nv2a_rc_eval; returns how many differ (-1: not run).
  * Prints the first `verbose` mismatches. */

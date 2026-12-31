@@ -6,8 +6,9 @@
  * (RECOMP_RESOLUTION, RECOMP_NV2A_BACKEND, ...), so it must run before
  * anything else reads them.
  *
- * RECOMP_LAUNCHER=0 skips the window (scripts and tests) and applies the
- * saved settings; RECOMP_SETTINGS=<file> chooses the ini file (default:
+ * RECOMP_LAUNCHER=0 skips the window (scripts and tests): the variables are
+ * what the script set. RECOMP_LAUNCHER=saved skips it and applies the saved
+ * settings. RECOMP_SETTINGS=<file> chooses the ini file (default:
  * recomp_settings.ini next to the executable).
  */
 #pragma once
@@ -85,6 +86,27 @@ int recomp_launcher_add_title_diagnostic(const char *label, const char *key, con
 int recomp_launcher_add_title_log(const char *label, const char *key, const char *env,
                                   const char *const *names, const char *const *values,
                                   int count);
+
+/* What the settings menu over the running title (settings_menu.h) does with a
+ * title's setting: applied at once (the title reads its variable again when
+ * recomp_settings_new says so), instead of after a restart. Returns 0 if the
+ * key is unknown. */
+int recomp_launcher_set_title_live(const char *key);
+
+/* A title setting's value in the defaults (the first start, and "Default" in
+ * the settings menu), instead of its first entry. Returns 0 if the key or
+ * value is unavailable. */
+int recomp_launcher_set_title_default(const char *key, const char *value);
+
+/* The page of the settings menu a title setting is on: "system", "graphics",
+ * "audio" or "diagnostics" (without it: graphics, or audio for one placed
+ * beside the sound's, or diagnostics). Returns 0 if either is unknown. */
+int recomp_launcher_set_title_page(const char *key, const char *page);
+
+/* Ends the program and starts it again with the saved settings and without the
+ * window (RECOMP_LAUNCHER=saved), in the environment it had when it started.
+ * The title has saved what it wants to. Returns only when it cannot start. */
+void recomp_launcher_restart(void);
 
 /* A page of its own on which the user brings content of another game into this
  * one: a file (a disc image) and, if wanted, a folder, and Start runs a Python

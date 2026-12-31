@@ -1546,6 +1546,15 @@ int xbox_SnapshotThreads(XBOX_THREAD_VIEW *out, int max);
 int  xbox_DebugWindowWanted(void);
 /* Starts the window's thread; idempotent. xbox_SnapshotInit calls it. */
 void xbox_DebugWindowStart(void);
+/* RECOMP_DEBUG_WINDOW set again while the title runs: opens the window when it
+ * was turned on, closes it when it was turned off. A window the user closed
+ * stays closed until then. Waits for a window that is closing. */
+void xbox_DebugWindowFollow(void);
+
+/* The settings menu set the environment again: incidents, the debug window
+ * and the sampler follow it, on a thread of their own. RECOMP_SNAPSHOT is
+ * read at the start only. */
+void xbox_DiagnosticsFollowSettings(void);
 
 #ifdef __cplusplus
 }

@@ -33,6 +33,11 @@ target_include_directories(recomp_exit_hook PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 add_library(recomp_snapshot_hook STATIC recomp_snapshot_hook.c)
 target_include_directories(recomp_snapshot_hook PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
+# recomp_settings: the number that changes when the settings menu set the
+# environment variables again (recomp_settings.h).
+add_library(recomp_settings STATIC recomp_settings.c)
+target_include_directories(recomp_settings PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
 # host_time: the host's monotonic clock and the timer thread's sleep
 # (host_time.h). A real library on every host, carried by platform to every
 # library of the runtime.
@@ -78,7 +83,7 @@ if(WIN32)
     add_library(platform INTERFACE)
     target_link_libraries(platform INTERFACE host_time host_sampler)
     target_include_directories(platform INTERFACE ${XBOXRECOMP_SRC_DIR})
-    target_link_libraries(platform INTERFACE recomp_exit_hook recomp_snapshot_hook recomp_log)
+    target_link_libraries(platform INTERFACE recomp_exit_hook recomp_snapshot_hook recomp_settings recomp_log)
     target_compile_options(platform INTERFACE ${RECOMP_LOG_GATE_OPT})
     if(XBOXRECOMP_HOST_CV_EVENTS)
         target_compile_definitions(platform INTERFACE HOST_CV_EVENTS=1)
@@ -90,7 +95,7 @@ else()
         ${CMAKE_CURRENT_SOURCE_DIR}
     )
     find_package(Threads REQUIRED)
-    target_link_libraries(platform PUBLIC Threads::Threads recomp_exit_hook recomp_snapshot_hook host_time host_sampler recomp_log)
+    target_link_libraries(platform PUBLIC Threads::Threads recomp_exit_hook recomp_snapshot_hook recomp_settings host_time host_sampler recomp_log)
     target_compile_options(platform PUBLIC ${RECOMP_LOG_GATE_OPT})
     if(NOT APPLE)
         target_link_libraries(platform PUBLIC m)   # feclearexcept etc.; libSystem has them on macOS

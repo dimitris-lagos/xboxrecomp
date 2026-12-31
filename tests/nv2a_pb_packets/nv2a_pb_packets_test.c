@@ -14,6 +14,8 @@
  *     --frames N      only the first N frames of the file
  *     --lists         some of B's indices by name (nv2a_index_lists.h)
  *     --piped         through the pipeline's submit thread (random streams)
+ *     --switch        A through the pipeline all the time, B's turned on and off at
+ *                     flips, as the settings menu does it (random streams)
  *   --a DLL, --b DLL, --a-env NAME=VALUE, --b-env NAME=VALUE: other builds or
  *     switches; as it is, A is this build with RECOMP_PB_PACKETS=0.
  */
@@ -627,11 +629,13 @@ static int random_stream(uint32_t seed)
     return 1;
 }
 
+static int s_switch;                    /* B's pipeline is turned on and off as it goes */
 static int s_narrow_b;                  /* B is this build, as it is */
 
 static int random_streams(uint32_t from, uint32_t seeds, int piped)
 {
-    uint32_t i, bad = 0;
+    uint32_t i, bad = 0, turns = 0;
+    int on = 1;
 
     for (i = 0; i < 2; i++) {
         Side *s = &s_side[i];
@@ -644,15 +648,27 @@ static int random_streams(uint32_t from, uint32_t seeds, int piped)
         s->host.piped = piped;
         s->host.deep = !piped;
         s->host.lists = s_lists;
+        s->host.switched = s_switch;
         s->api->init(&s->host);
         s->get = 0x1000;
     }
     bad = !fixed_streams();
-    for (i = from; i < from + seeds && bad < 1; i++)
+    for (i = from; i < from + seeds && bad < 1; i++) {
+        if (s_switch) {                 /* done at the stream's first flip, if it has one */
+            int now = s_side[1].api->setting("RECOMP_PB_PIPELINE", i & 1 ? "1" : "0");
+            s_side[1].api->setting("RECOMP_PB_UPLOAD_RUN", i & 2 ? "1" : "0");
+            turns += now != on;
+            on = now;
+        }
         bad += !random_stream(i + 1);
+    }
+    if (s_switch) {
+        printf("    the pipeline of B changed %u times\n", turns);
+        bad += turns < seeds / 4;
+    }
     printf("%s: %u streams, %u events, %u draws, %u differ; DMA_GET at most %u bytes behind\n",
            bad ? "FAIL" : "ok", i - from, s_events, s_draws, bad, s_lag_max);
-    if (s_narrow_b) {
+    if (s_narrow_b && !s_switch) {
         uint32_t narrow = s_side[1].api->narrow();
         printf("    %u draws of B with 16-bit indices\n", narrow);
         bad += !narrow != piped;                        /* the pipeline takes none */
@@ -985,6 +1001,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--frames")) { frames = (uint32_t)atoi(v); i++; }
         else if (!strcmp(argv[i], "--cpu")) cpu = 1;
         else if (!strcmp(argv[i], "--piped")) piped = 1;
+        else if (!strcmp(argv[i], "--switch")) piped = s_switch = 1;
         else if (!strcmp(argv[i], "--lists")) s_lists = 1;
         else if (!strcmp(argv[i], "--lines")) s_by_line = 1;
         else if (!strcmp(argv[i], "--time")) { pairs = atoi(v); i++; }
@@ -995,6 +1012,8 @@ int main(int argc, char **argv)
         a_env[a_n++] = "RECOMP_PB_PACKETS=0";
     if (piped)
         SetEnvironmentVariableA("RECOMP_PB_PIPELINE", "1");
+    if (s_switch)
+        SetEnvironmentVariableA("PBP_WIDE", "1");       /* a back end that may have the pipeline */
     SetProcessAffinityMask(GetCurrentProcess(), 4);     /* one core: the timings, and the XP's case */
     if (!load(&s_side[0], a, a_env, a_n, "a"))
         return 2;

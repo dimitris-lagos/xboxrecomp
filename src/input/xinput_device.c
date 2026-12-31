@@ -78,15 +78,18 @@ static BOOL  g_controller_connected[XBOX_MAX_CONTROLLERS] = { FALSE };
  *   deadzone_left, deadzone_right, trigger_threshold   percent
  */
 static InputPadMap g_map;
+static SRWLOCK s_map_lock = SRWLOCK_INIT;       /* g_map, read and replaced whole */
+static SRWLOCK s_load_lock = SRWLOCK_INIT;      /* one load at a time, the last one stays */
 
 static void load_pad_settings(void)
 {
     const char *ini = getenv("RECOMP_SETTINGS");
     char v[96], key[48];
     int i, api = PAD_API_AUTO;
+    InputPadMap m;
 
-    xbox_InputMap_PadMapDefaults(&g_map);
-    g_map.deadzone_left = g_map.deadzone_right = 10;
+    xbox_InputMap_PadMapDefaults(&m);
+    m.deadzone_left = m.deadzone_right = 10;
     v[0] = 0;
     if (ini && *ini) {
         GetPrivateProfileStringA("controller", "api", "auto", v, sizeof v, ini);
@@ -97,39 +100,56 @@ static void load_pad_settings(void)
             snprintf(key, sizeof key, "map_%s", xbox_InputMap_ControlName(i));
             GetPrivateProfileStringA("controller", key, "", v, sizeof v, ini);
             if (v[0] && (s = xbox_InputMap_SourceFromName(v)) >= 0)
-                g_map.source[i] = (uint8_t)s;
+                m.source[i] = (uint8_t)s;
         }
         for (i = 0; i < 2; i++) {
             GetPrivateProfileStringA("controller", i ? "right_stick" : "left_stick", "", v, sizeof v, ini);
             if (v[0]) {
                 uint8_t st = !_stricmp(v, "left") ? INPUT_STICK_LEFT
                            : !_stricmp(v, "right") ? INPUT_STICK_RIGHT : INPUT_STICK_NONE;
-                if (i) g_map.right_stick = st; else g_map.left_stick = st;
+                if (i) m.right_stick = st; else m.left_stick = st;
             }
         }
-        g_map.deadzone_left = (uint8_t)GetPrivateProfileIntA("controller", "deadzone_left",
-                                                             g_map.deadzone_left, ini);
-        g_map.deadzone_right = (uint8_t)GetPrivateProfileIntA("controller", "deadzone_right",
-                                                              g_map.deadzone_right, ini);
-        g_map.trigger_threshold = (uint8_t)GetPrivateProfileIntA("controller", "trigger_threshold",
-                                                                 g_map.trigger_threshold, ini);
+        m.deadzone_left = (uint8_t)GetPrivateProfileIntA("controller", "deadzone_left",
+                                                             m.deadzone_left, ini);
+        m.deadzone_right = (uint8_t)GetPrivateProfileIntA("controller", "deadzone_right",
+                                                              m.deadzone_right, ini);
+        m.trigger_threshold = (uint8_t)GetPrivateProfileIntA("controller", "trigger_threshold",
+                                                                 m.trigger_threshold, ini);
         GetPrivateProfileStringA("controller", "player1", "", v, sizeof v, ini);
     }
+    AcquireSRWLockExclusive(&s_map_lock);
+    g_map = m;
+    ReleaseSRWLockExclusive(&s_map_lock);
     xbox_PadHostStart(api, v);
 }
 
 void xbox_InputInit(void)
 {
-    static int done;
+    static volatile LONG done;
+
+    if (done)
+        return;
+    AcquireSRWLockExclusive(&s_load_lock);
     if (!done) {
-        done = 1;
         load_pad_settings();
+        InterlockedExchange(&done, 1);
     }
+    ReleaseSRWLockExclusive(&s_load_lock);
+}
+
+void xbox_InputReloadSettings(void)
+{
+    xbox_InputInit();
+    AcquireSRWLockExclusive(&s_load_lock);
+    load_pad_settings();
+    ReleaseSRWLockExclusive(&s_load_lock);
 }
 
 DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
 {
     InputRaw raw;
+    InputPadMap map;
     unsigned long packet;
 
     if (dwPort >= XBOX_MAX_CONTROLLERS || !pState)
@@ -156,7 +176,10 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
     g_controller_connected[dwPort] = TRUE;
     memset(pState, 0, sizeof(XBOX_INPUT_STATE));
     pState->dwPacketNumber = (DWORD)packet;
-    xbox_InputMap_PadMap(&g_map, &raw, &pState->Gamepad);
+    AcquireSRWLockShared(&s_map_lock);
+    map = g_map;
+    ReleaseSRWLockShared(&s_map_lock);
+    xbox_InputMap_PadMap(&map, &raw, &pState->Gamepad);
 
     if (dwPort == 0)
         keyboard_merge(pState);
@@ -505,6 +528,8 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
 }
 
 #include "input_latch.h"
+
+void xbox_InputReloadSettings(void) {}
 
 /* The press counter is fed by the Windows pad thread and window only. */
 void xbox_InputLatchEvent(void) {}

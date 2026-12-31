@@ -150,12 +150,20 @@ NTSTATUS __stdcall xbox_XeUnloadSection(PXBE_SECTION_HEADER Section)
 ULONG xbox_EepromVideoSetting(void)
 {
     /* RECOMP_VIDEO_WIDESCREEN / RECOMP_VIDEO_480P (video_flags), and
-     * RECOMP_WIDESCREEN as the older name of the first. */
-    const char *e = getenv("RECOMP_WIDESCREEN");
-    ULONG v = video_flags();
+     * RECOMP_WIDESCREEN as the older name of the first. Kept from the first
+     * read on: a title asks once, when it chooses its display mode, and a
+     * console's setting does not change under it. The settings menu's new
+     * value is for the next start. */
+    static volatile ULONG kept;         /* never 0: the 60 Hz flag is always in it */
+    ULONG v = kept;
 
-    if (e && e[0] == '1')
-        v |= XC_VIDEO_FLAGS_WIDESCREEN;
+    if (!v) {
+        const char *e = getenv("RECOMP_WIDESCREEN");
+        v = video_flags();
+        if (e && e[0] == '1')
+            v |= XC_VIDEO_FLAGS_WIDESCREEN;
+        kept = v;
+    }
     return v;
 }
 

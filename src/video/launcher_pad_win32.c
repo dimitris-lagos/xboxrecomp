@@ -9,8 +9,10 @@
  * [controller] section of the settings file.
  */
 #include "launcher_pad.h"
+#include "launcher_model.h"
 #include "pad_host.h"
 #include "input_map.h"
+#include "xinput_xbox.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -67,7 +69,7 @@ static int s_capturing = -1;            /* the control being bound by a press */
 static DWORD s_capture_start;
 static char s_last_list[4][128];
 
-void launcher_pad_load(const char *ini)
+static void read_ini(const char *ini)
 {
     char v[96], key[48];
     int i;
@@ -102,6 +104,11 @@ void launcher_pad_load(const char *ini)
     }
     if (!xbox_PadHostHasSdl())
         s_api = PAD_API_XINPUT;
+}
+
+void launcher_pad_load(const char *ini)
+{
+    read_ini(ini);
     xbox_PadHostStart(s_api, s_player1);
 }
 
@@ -358,9 +365,29 @@ int launcher_pad_timer(HWND hwnd, WPARAM id)
     return 0;
 }
 
-void launcher_pad_save(const char *ini)
+static void write_ini(const char *ini)
 {
     char key[48], v[16];
+    int i;
+
+    WritePrivateProfileStringA("controller", "api", s_api == PAD_API_XINPUT ? "xinput" : "auto", ini);
+    WritePrivateProfileStringA("controller", "player1", s_player1, ini);
+    for (i = 0; i < INPUT_PAD_CONTROL_COUNT; i++) {
+        snprintf(key, sizeof key, "map_%s", xbox_InputMap_ControlName(i));
+        WritePrivateProfileStringA("controller", key, xbox_InputMap_SourceName(s_map.source[i]), ini);
+    }
+    WritePrivateProfileStringA("controller", "left_stick", k_stick_value[s_map.left_stick % 3], ini);
+    WritePrivateProfileStringA("controller", "right_stick", k_stick_value[s_map.right_stick % 3], ini);
+    snprintf(v, sizeof v, "%d", s_map.deadzone_left);
+    WritePrivateProfileStringA("controller", "deadzone_left", v, ini);
+    snprintf(v, sizeof v, "%d", s_map.deadzone_right);
+    WritePrivateProfileStringA("controller", "deadzone_right", v, ini);
+    snprintf(v, sizeof v, "%d", s_map.trigger_threshold);
+    WritePrivateProfileStringA("controller", "trigger_threshold", v, ini);
+}
+
+void launcher_pad_save(const char *ini)
+{
     int i, sel;
 
     if (!s_api_cb)
@@ -379,19 +406,142 @@ void launcher_pad_save(const char *ini)
     s_player1[0] = 0;
     if (sel > 0)
         SendMessageA(s_player_cb, CB_GETLBTEXT, sel, (LPARAM)s_player1);
+    write_ini(ini);
+}
 
-    WritePrivateProfileStringA("controller", "api", s_api == PAD_API_XINPUT ? "xinput" : "auto", ini);
-    WritePrivateProfileStringA("controller", "player1", s_player1, ini);
-    for (i = 0; i < INPUT_PAD_CONTROL_COUNT; i++) {
-        snprintf(key, sizeof key, "map_%s", xbox_InputMap_ControlName(i));
-        WritePrivateProfileStringA("controller", key, xbox_InputMap_SourceName(s_map.source[i]), ini);
+/* ---- the page while the title runs (launcher_model.h) --------------------- */
+
+enum { ROW_API, ROW_PLAYER1, ROW_MAP, ROW_LSTICK = ROW_MAP + INPUT_PAD_CONTROL_COUNT, ROW_RSTICK,
+       ROW_DZL, ROW_DZR, ROW_TRIG, ROW_COUNT };
+static char s_model_ini[MAX_PATH];
+
+void launcher_pad_model_load(const char *ini)
+{
+    snprintf(s_model_ini, sizeof s_model_ini, "%s", ini);
+    read_ini(ini);
+}
+
+int launcher_pad_model_rows(void) { return ROW_COUNT; }
+
+const char *launcher_pad_model_label(int row)
+{
+    static const char *const after[] = { "Xbox left stick", "Xbox right stick", "Left deadzone",
+                                         "Right deadzone", "Trigger threshold" };
+    return row == ROW_API ? "Controller API" : row == ROW_PLAYER1 ? "Player 1"
+         : row < ROW_LSTICK ? k_control_label[row - ROW_MAP] : after[row - ROW_LSTICK];
+}
+
+const char *launcher_pad_model_value(int row)
+{
+    static char v[16];
+
+    switch (row) {
+    case ROW_API:
+        return s_api == PAD_API_XINPUT ? "XInput only (Xbox pads)" : "Auto - SDL3 (all controllers)";
+    case ROW_PLAYER1: return s_player1[0] ? s_player1 : "The first one connected";
+    case ROW_LSTICK:  return k_stick_label[s_map.left_stick % 3];
+    case ROW_RSTICK:  return k_stick_label[s_map.right_stick % 3];
+    case ROW_DZL:     snprintf(v, sizeof v, "%d%%", s_map.deadzone_left); return v;
+    case ROW_DZR:     snprintf(v, sizeof v, "%d%%", s_map.deadzone_right); return v;
+    case ROW_TRIG:    snprintf(v, sizeof v, "%d%%", s_map.trigger_threshold); return v;
     }
-    WritePrivateProfileStringA("controller", "left_stick", k_stick_value[s_map.left_stick % 3], ini);
-    WritePrivateProfileStringA("controller", "right_stick", k_stick_value[s_map.right_stick % 3], ini);
-    snprintf(v, sizeof v, "%d", s_map.deadzone_left);
-    WritePrivateProfileStringA("controller", "deadzone_left", v, ini);
-    snprintf(v, sizeof v, "%d", s_map.deadzone_right);
-    WritePrivateProfileStringA("controller", "deadzone_right", v, ini);
-    snprintf(v, sizeof v, "%d", s_map.trigger_threshold);
-    WritePrivateProfileStringA("controller", "trigger_threshold", v, ini);
+    return k_source_label[s_map.source[row - ROW_MAP]];
+}
+
+int launcher_pad_model_enabled(int row)
+{
+    return row != ROW_API || xbox_PadHostHasSdl();
+}
+
+static void model_changed(void)
+{
+    write_ini(s_model_ini);
+    xbox_InputReloadSettings();
+}
+
+static uint8_t step_percent(const int *vals, int n, int v, int by)
+{
+    return (uint8_t)vals[(index_of(vals, n, v) + by + n) % n];
+}
+
+/* "1: Name (SDL)" -> "Name"; 0 when there is none in it. */
+static int pad_name(const char *listed, char *out, size_t size)
+{
+    const char *p = strchr(listed, ':');
+    char *q;
+    if (!p || !p[1])
+        return 0;
+    snprintf(out, size, "%s", p + 2);
+    if ((q = strrchr(out, '(')) != NULL && q > out)
+        q[-1] = 0;
+    return out[0] != 0;
+}
+
+/* The first one connected, each connected one, and round again. */
+static void step_player1(int by)
+{
+    char list[4][128], names[5][96];
+    int n = xbox_PadHostList(&list[0][0], sizeof list[0], 4), count = 1, at = 0, i;
+
+    names[0][0] = 0;
+    for (i = 0; i < n; i++)
+        if (pad_name(list[i], names[count], sizeof names[0])) {
+            if (!strcmp(names[count], s_player1))
+                at = count;
+            count++;
+        }
+    snprintf(s_player1, sizeof s_player1, "%s", names[(at + by + count) % count]);
+}
+
+void launcher_pad_model_step(int row, int by)
+{
+    switch (row) {
+    case ROW_API:
+        if (!xbox_PadHostHasSdl())
+            return;
+        s_api = s_api == PAD_API_XINPUT ? PAD_API_AUTO : PAD_API_XINPUT;
+        break;
+    case ROW_PLAYER1: step_player1(by); break;
+    case ROW_LSTICK:  s_map.left_stick = (uint8_t)((s_map.left_stick + by + 3) % 3); break;
+    case ROW_RSTICK:  s_map.right_stick = (uint8_t)((s_map.right_stick + by + 3) % 3); break;
+    case ROW_DZL:     s_map.deadzone_left = step_percent(k_deadzones, 7, s_map.deadzone_left, by); break;
+    case ROW_DZR:     s_map.deadzone_right = step_percent(k_deadzones, 7, s_map.deadzone_right, by); break;
+    case ROW_TRIG:    s_map.trigger_threshold = step_percent(k_triggers, 5, s_map.trigger_threshold, by); break;
+    default:
+        s_map.source[row - ROW_MAP] =
+            (uint8_t)((s_map.source[row - ROW_MAP] + by + INPUT_SRC_COUNT) % INPUT_SRC_COUNT);
+    }
+    model_changed();
+}
+
+int launcher_pad_model_capture_row(int row)
+{
+    return row >= ROW_MAP && row < ROW_LSTICK;
+}
+
+int launcher_pad_model_capture(int row)
+{
+    if (!launcher_pad_model_capture_row(row))
+        return 0;
+    xbox_PadHostCaptureBegin();
+    return 1;
+}
+
+int launcher_pad_model_captured(int row)
+{
+    int src;
+    if (!xbox_PadHostCapturePoll(&src))
+        return 0;
+    s_map.source[row - ROW_MAP] = (uint8_t)src;
+    model_changed();
+    return 1;
+}
+
+void launcher_pad_model_default(void)
+{
+    xbox_InputMap_PadMapDefaults(&s_map);
+    s_map.deadzone_left = s_map.deadzone_right = 10;
+    s_api = xbox_PadHostHasSdl() ? PAD_API_AUTO : PAD_API_XINPUT;
+    s_player1[0] = 0;
+    model_changed();
 }

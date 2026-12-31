@@ -19,6 +19,7 @@ target_include_directories(vk PRIVATE ${S}/nv2a_vk/host/inc ${S}/nv2a_vk/host
     ${S}/nv2a_vk ${S} ${S}/kernel ${XBOXRECOMP_VULKAN_INCLUDE})
 target_compile_definitions(vk PRIVATE _CRT_SECURE_NO_WARNINGS)
 add_executable(nv2a-gpu-vk-test nv2a_gpu_vk_test.c $<TARGET_OBJECTS:vk>
+    ../nv2a_gpu_d3d11/test_menu.c ${S}/platform/recomp_settings.c
     ${S}/kernel/nv2a_pb_exec.c ${S}/kernel/nv2a_vsh_interp.c ${S}/kernel/nv2a_combiner.c
     ${S}/kernel/nv2a_flip_hold.c ${S}/kernel/guest_dirty.c ${S}/video/frame_times.c
     ${S}/video/slow_frame.c ${S}/kernel/host_thread_cpu.c ${S}/platform/recomp_exit_hook.c

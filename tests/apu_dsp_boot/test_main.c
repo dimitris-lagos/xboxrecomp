@@ -13,6 +13,8 @@
 #include "apu_shim.h"
 #include "kernel.h"
 #include "xbox_memory_layout.h"
+#include "apu.h"
+#include "platform/recomp_settings.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -319,6 +321,102 @@ static void modelled_gp_gets_its_first_command(void)
           "code its loader put into P stays");
 }
 
+/* ---- the effects turned off and on while it plays -------------------------- */
+
+/* A frame as the frame thread runs it, a signal on bin 6 only: the plain
+ * mixdown hears it on the left, this program's front pair does not. *ran is
+ * set when the GP ran the frame. Returns the biggest step between samples. */
+static int play_frame(int *first, int *last, int *ran)
+{
+    volatile uint32_t *mix = guest(gp.window + NV_PAPU_GPMIXBUF);
+    static int before;
+    int i, step = 0, off = (apu->ep_frame_div % 8) * NUM_SAMPLES_PER_FRAME;
+
+    for (i = 0; i < NUM_SAMPLES_PER_FRAME; i++) bins[6][i] = 0.5f;
+    mix[6 * NUM_SAMPLES_PER_FRAME] = 0x555;
+    pass();
+    mcpx_apu_dsp_frame(apu, bins);
+    mcpx_apu_dsp_flush(apu);
+    *ran = mix[6 * NUM_SAMPLES_PER_FRAME] != 0x555;
+    for (i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+        int v = apu->monitor.frame_buf[off + i][0];
+        if (abs(v - before) > step) step = abs(v - before);
+        before = v;
+    }
+    *first = apu->monitor.frame_buf[off][0];
+    *last = before;
+    apu->ep_frame_div++;
+    return step;
+}
+
+static void effects(const char *v)
+{
+#ifdef _WIN32
+    _putenv_s("RECOMP_APU_GP", v);
+#else
+    setenv("RECOMP_APU_GP", v, 1);
+#endif
+    recomp_settings_changed();
+}
+
+static void effects_follow_the_setting(int threaded)
+{
+    const int plain = (int)(0.5f * 32767.0f);
+    int i, a, b, ran, n, step = 0;
+
+    printf(" the GP %s:\n", threaded ? "on its own thread" : "on the frame thread");
+    mcpx_apu_dsp_init(apu);
+    run_program(&gp, 1);
+    guest(gp.scratch)[DOORBELL] = 0;
+    for (i = n = 0; i < 40; i++) play_frame(&a, &b, &ran), n += ran && !a && !b;
+    check(n == 40 && mcpx_apu_effects_switchable(), &gp, "on: every frame is the GP's");
+    recomp_settings_changed();
+    play_frame(&a, &b, &ran);
+    check(ran && !b, &gp, "another setting changes nothing");
+
+    effects("0");
+    for (i = 0; i < 64; i++) {
+        int s = play_frame(&a, &b, &ran);
+        if (s > step) step = s;
+    }
+    check(b == plain && step <= plain / (64 * 32) + 2, &gp, "off: fades to the plain mixdown without a step");
+    for (i = n = step = 0; i < 640; i++) {
+        int s = play_frame(&a, &b, &ran);
+        if (s > step) step = s;
+        n += ran;
+    }
+    check(n >= 9 && n <= 11 && !step, &gp, "  the GP then runs one frame in 64");
+    guest(gp.scratch)[DOORBELL] = 3;
+    for (i = n = 0; i < 20; i++) play_frame(&a, &b, &ran), n += ran;
+    check(n == 20 && guest(gp.scratch)[DOORBELL] == 3, &gp, "  every frame while a command waits for it");
+    guest(gp.scratch)[DOORBELL] = 0;
+    play_frame(&a, &b, &ran);
+    set_reset(&gp, HELD);
+    put_program(&gp, 2);
+    pass();
+    set_reset(&gp, RUNNING);
+    play_frame(&a, &b, &ran);
+    check(gp_started() == 2 && b == plain, &gp, "  a reset reaches it at once");
+
+    effects("1");
+    for (i = n = 0; i < 750; i++) play_frame(&a, &b, &ran), n += ran && b == plain;
+    check(n == 750, &gp, "on: it warms up unheard");
+    for (i = step = 0; i < 64; i++) {
+        int s = play_frame(&a, &b, &ran);
+        if (s > step) step = s;
+    }
+    check(!b && step <= plain / (64 * 32) + 2, &gp, "  then fades in without a step");
+    effects("0");
+    for (i = 0; i < 20; i++) play_frame(&a, &b, &ran);
+    effects("1");
+    for (i = step = 0; i < 20; i++) {
+        int s = play_frame(&a, &b, &ran);
+        if (s > step) step = s;
+    }
+    check(!b && step <= plain / (64 * 32) + 2, &gp, "changed back in the middle of the fade: it turns round");
+    mcpx_apu_dsp_finalize(apu);
+}
+
 /* --------------------------------------------------------------------------- */
 
 static unsigned char *load_file(const char *path, size_t *len)
@@ -374,7 +472,9 @@ int main(int argc, char **argv)
     g_apu_ram_ptr = (uint8_t *)(uintptr_t)xbox_GetMemoryOffset();
     apu->ram_ptr = g_apu_ram_ptr;
 
-    if (!strcmp(mode, "start")) {
+    if (!strcmp(mode, "switch")) {
+        effects_follow_the_setting(!getenv("RECOMP_APU_GP_THREAD"));
+    } else if (!strcmp(mode, "start")) {
         modelled_gp_gets_its_first_command();
     } else if (!strcmp(mode, "gp")) {
         modelled_gp_restarts_in_the_new_program();

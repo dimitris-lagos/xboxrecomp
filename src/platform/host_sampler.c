@@ -99,6 +99,9 @@ static uint32_t s_nstacks;
 static SampleMark *s_marks;
 static volatile LONG s_nmarks;
 static volatile LONG s_running;     /* between the first sample and the write */
+static volatile LONG s_thread_on;   /* the sampler's thread runs */
+static volatile LONG s_stop;        /* it shall end and write */
+static int s_asked;                 /* what RECOMP_SAMPLE said last */
 static LARGE_INTEGER s_t0, s_freq;
 /* Spike mode: rings, and a file per spike. */
 static int s_ring;
@@ -617,7 +620,13 @@ static DWORD WINAPI sampler_thread(LPVOID arg)
 {
     ULONGLONG start, next_refresh = 0, next_write;
     (void)arg;
-    Sleep(s_delay_s * 1000);
+    start = GetTickCount64();
+    while (!s_stop && GetTickCount64() - start < (ULONGLONG)s_delay_s * 1000)
+        Sleep(s_delay_s ? 50 : 0);
+    if (s_stop) {
+        InterlockedExchange(&s_thread_on, 0);
+        return 0;
+    }
     timeBeginPeriod(1);
     QueryPerformanceFrequency(&s_freq);
     QueryPerformanceCounter(&s_t0);
@@ -627,7 +636,7 @@ static DWORD WINAPI sampler_thread(LPVOID arg)
     fprintf(stderr, "[SAMPLE] sampling every %lu ms for %lu s%s%s\n",
             (unsigned long)s_period_ms, (unsigned long)s_secs,
             s_stack_name[0] ? ", stacks of threads named *" : "", s_stack_name);
-    while (s_ring || GetTickCount64() - start < (ULONGLONG)s_secs * 1000) {
+    while (!s_stop && (s_ring || GetTickCount64() - start < (ULONGLONG)s_secs * 1000)) {
         int t = -1, found = 0;
         if (GetTickCount64() >= next_refresh) {
             sampler_refresh_threads();
@@ -710,7 +719,10 @@ static DWORD WINAPI sampler_thread(LPVOID arg)
     }
     InterlockedExchange(&s_running, 0);
     timeEndPeriod(1);
-    sampler_write(s_secs);
+    if (s_ran && s_stop)                /* stopped from the menu: the title plays on */
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+    sampler_write(s_stop ? (DWORD)((GetTickCount64() - start) / 1000) : s_secs);
+    InterlockedExchange(&s_thread_on, 0);
     return 0;
 }
 
@@ -735,20 +747,48 @@ static void *sampler_alloc(size_t bytes)
     return VirtualAlloc(NULL, bytes, MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN, PAGE_READWRITE);
 }
 
-void host_sampler_start_from_env(void)
+/* The tables of the run before, empty again. They are never given back:
+ * host_sampler_mark may be writing. */
+static void sampler_reset(void)
+{
+    int t;
+
+    memset(s_table, 0, SAMPLER_TABLE_SIZE * sizeof(SampleEntry));
+    for (t = 0; t < s_nthr; t++)
+        CloseHandle(s_thr[t].h);
+    memset(s_thr, 0, sizeof s_thr);
+    s_nthr = 0;
+    s_dropped = 0;
+    s_rounds = s_idle = s_nstacks = 0;
+    InterlockedExchange(&s_nmarks, 0);
+    InterlockedExchange(&s_spike_pending, 0);
+    s_spike_last_us = 0;
+}
+
+static int sampler_wanted(void)
+{
+    const char *e = getenv("RECOMP_SAMPLE");
+    return e && *e && *e != '0';
+}
+
+static void sampler_start(int delay)
 {
     const char *e = getenv("RECOMP_SAMPLE");
     const char *v;
     HANDLE h;
 
-    if (!e || !*e || *e == '0' || s_table)
+    if (!sampler_wanted() || InterlockedCompareExchange(&s_thread_on, 1, 0) != 0)
         return;
+    if (s_table)
+        sampler_reset();
+    InterlockedExchange(&s_stop, 0);
+    s_delay_s = 0;
     s_ran = strcmp(e, "ran") == 0;
     if (s_ran)
         sampler_exe_range();
     v = getenv("RECOMP_SAMPLE_OUT");
     snprintf(s_out, sizeof s_out, "%s", v && *v ? v : "host_samples.txt");
-    if ((v = getenv("RECOMP_SAMPLE_DELAY_S")) && *v)
+    if (delay && (v = getenv("RECOMP_SAMPLE_DELAY_S")) && *v)
         s_delay_s = (DWORD)strtoul(v, NULL, 10);
     if ((v = getenv("RECOMP_SAMPLE_SECS")) && *v)
         s_secs = (DWORD)strtoul(v, NULL, 10);
@@ -763,17 +803,46 @@ void host_sampler_start_from_env(void)
     if ((v = getenv("RECOMP_SAMPLE_SPIKE_FILES")) && *v)
         s_spike_max = (DWORD)strtoul(v, NULL, 10);
     s_ring = !s_ran && (s_spike_ms || s_low_fps) && s_stack_name[0];
-    s_table = (SampleEntry *)sampler_alloc(SAMPLER_TABLE_SIZE * sizeof(SampleEntry));
     if (!s_table)
+        s_table = (SampleEntry *)sampler_alloc(SAMPLER_TABLE_SIZE * sizeof(SampleEntry));
+    if (!s_table) {
+        fprintf(stderr, "[SAMPLE] no memory for the samples\n");
+        InterlockedExchange(&s_thread_on, 0);
         return;
-    s_marks = (SampleMark *)sampler_alloc(SAMPLER_MARKS * sizeof(SampleMark));
-    if (s_stack_name[0])
+    }
+    if (!s_marks)
+        s_marks = (SampleMark *)sampler_alloc(SAMPLER_MARKS * sizeof(SampleMark));
+    if (s_stack_name[0] && !s_stacks)
         s_stacks = (StackSample *)sampler_alloc(SAMPLER_STACKS * sizeof(StackSample));
     h = CreateThread(NULL, 0, sampler_thread, NULL, 0, NULL);
     if (h) {
         SetThreadPriority(h, s_ran ? THREAD_PRIORITY_TIME_CRITICAL : THREAD_PRIORITY_HIGHEST);
         CloseHandle(h);
+    } else {
+        InterlockedExchange(&s_thread_on, 0);
     }
+}
+
+void host_sampler_start_from_env(void)
+{
+    s_asked = sampler_wanted();
+    sampler_start(1);
+}
+
+void host_sampler_follow(void)
+{
+    int want = sampler_wanted(), i;
+
+    if (want == s_asked)
+        return;
+    s_asked = want;
+    if (!want) {
+        InterlockedExchange(&s_stop, 1);
+        return;
+    }
+    for (i = 0; s_thread_on && i < 1000; i++)       /* stopped a moment ago: it writes its file */
+        Sleep(10);
+    sampler_start(0);
 }
 
 #ifdef _MSC_VER
@@ -894,6 +963,10 @@ void host_stacks_log(const char *tag, unsigned long focus_tid, int all)
 }
 
 void host_sampler_start_from_env(void)
+{
+}
+
+void host_sampler_follow(void)
 {
 }
 

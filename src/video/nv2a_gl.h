@@ -34,6 +34,10 @@ int nv2a_gl_presenting(void);
 int nv2a_gl_read_surface(uint32_t color_va, uint32_t x, uint32_t y,
                          uint32_t w, uint32_t h, uint32_t *argb);
 
+/* The next picture presented to the window, as it leaves for it (settings menu
+ * included), into argb: w x h is the client area's size. For tests. */
+void nv2a_gl_read_present(uint32_t *argb, uint32_t w, uint32_t h);
+
 /* Tests: decode textures with `fn` instead of the executor's sampler. */
 typedef int (*Nv2aGlTexDecoder)(const Nv2aGpuTexture *tex, uint32_t *argb_out);
 void nv2a_gl_set_texture_decoder(Nv2aGlTexDecoder fn);

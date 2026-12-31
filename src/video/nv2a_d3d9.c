@@ -23,6 +23,7 @@
 #include "nv2a_vertex_pack.h"
 #include "nv2a_d3d9.h"
 #include "nv2a_d3d9_overlay.h" /* the title's movies */
+#include "settings_menu.h"
 #include "frame_times.h"
 #include "nv2a_combiner.h"   /* nv2a_rc_eval: stage 0 from the title's combiners */
 #include "nv2a_ffp_vsh.h"      /* the fixed-function unit as one of them */
@@ -843,6 +844,8 @@ static void d3d9_host_class(int on)
     }
 }
 
+static void menu_release(void);
+
 static void d3d9_present_params(D3DPRESENT_PARAMETERS *pp, uint32_t w, uint32_t h, int exclusive)
 {
     uint32_t hz = 0;
@@ -1028,6 +1031,7 @@ void nv2a_d3d9_shutdown(void)
     s_num_targets = 0;
     depths_trim(0);
     d3d9_cubes_release();
+    menu_release();
     nv2a_d3d9_overlay_release();
 
     if (s_zero_tex) {
@@ -4676,6 +4680,170 @@ static int d3d9_overlay_frame(void *ctx, uint32_t w, uint32_t h, uint32_t *argb)
     return ok;
 }
 
+/* ---- The settings menu (settings_menu.h) over the frame -------------------
+ * Its texture is managed: a Reset leaves it. */
+static IDirect3DTexture9 *s_menu_tex;
+static UINT s_menu_tw, s_menu_th;       /* the texture's size, */
+static int s_menu_w, s_menu_h;          /* and the picture's in it */
+static unsigned s_menu_number;
+static uint32_t *s_seen_px;             /* nv2a_d3d9_read_present */
+static uint32_t s_seen_w, s_seen_h;
+
+static void menu_release(void)
+{
+    if (s_menu_tex)
+        IDirect3DTexture9_Release(s_menu_tex);
+    s_menu_tex = NULL;
+}
+
+/* The picture on the card; 0: it is not. */
+static int menu_texture(const SettingsMenuPicture *p)
+{
+    D3DLOCKED_RECT lr;
+    int y;
+
+    if (!s_menu_tex || s_menu_w != p->width || s_menu_h != p->height) {
+        D3DCAPS9 caps;
+        UINT w = (UINT)p->width, h = (UINT)p->height;
+        menu_release();
+        if (FAILED(IDirect3DDevice9_GetDeviceCaps(s_device, &caps)))
+            return 0;
+        if ((caps.TextureCaps & D3DPTEXTURECAPS_POW2) && !(caps.TextureCaps & D3DPTEXTURECAPS_NONPOW2CONDITIONAL)) {
+            UINT a = 1, b = 1;
+            while (a < w) a <<= 1;
+            while (b < h) b <<= 1;
+            w = a; h = b;
+        }
+        if (caps.TextureCaps & D3DPTEXTURECAPS_SQUAREONLY)
+            w = h = max(w, h);
+        if (FAILED(IDirect3DDevice9_CreateTexture(s_device, w, h, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED,
+                                                  &s_menu_tex, NULL))) {
+            s_menu_tex = NULL;
+            return 0;
+        }
+        s_menu_tw = w; s_menu_th = h;
+        s_menu_w = p->width; s_menu_h = p->height;
+        s_menu_number = p->number - 1;
+    }
+    if (s_menu_number == p->number)
+        return 1;
+    if (FAILED(IDirect3DTexture9_LockRect(s_menu_tex, 0, &lr, NULL, 0)))
+        return 0;
+    for (y = 0; y < p->height; y++)
+        memcpy((uint8_t *)lr.pBits + (size_t)y * lr.Pitch, p->pixels + (size_t)y * p->width, (size_t)p->width * 4);
+    IDirect3DTexture9_UnlockRect(s_menu_tex, 0);
+    s_menu_number = p->number;
+    return 1;
+}
+
+/* Over the back buffer, a pixel of it to each of the window's. A state block
+ * puts back all that the draw set, so what the state cache and the kept draw
+ * set-up remember stays true; it costs only while the menu is open. */
+static void menu_draw(void)
+{
+    static const struct { D3DRENDERSTATETYPE s; DWORD v; } rs[] = {
+        { D3DRS_ZENABLE, FALSE }, { D3DRS_ZWRITEENABLE, FALSE }, { D3DRS_ALPHATESTENABLE, FALSE },
+        { D3DRS_ALPHABLENDENABLE, TRUE }, { D3DRS_SRCBLEND, D3DBLEND_ONE }, { D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA },
+        { D3DRS_BLENDOP, D3DBLENDOP_ADD }, { D3DRS_SEPARATEALPHABLENDENABLE, FALSE }, { D3DRS_CULLMODE, D3DCULL_NONE },
+        { D3DRS_FILLMODE, D3DFILL_SOLID }, { D3DRS_SHADEMODE, D3DSHADE_GOURAUD }, { D3DRS_FOGENABLE, FALSE },
+        { D3DRS_STENCILENABLE, FALSE }, { D3DRS_SCISSORTESTENABLE, FALSE }, { D3DRS_LIGHTING, FALSE },
+        { D3DRS_SPECULARENABLE, FALSE }, { D3DRS_CLIPPLANEENABLE, 0 }, { D3DRS_COLORWRITEENABLE, 0xF },
+        { D3DRS_SRGBWRITEENABLE, FALSE }, { D3DRS_WRAP0, 0 }, { D3DRS_TEXTUREFACTOR, 0xFFFFFFFFu },
+    };
+    static const struct { D3DTEXTURESTAGESTATETYPE s; DWORD v; } ts[] = {
+        { D3DTSS_COLOROP, D3DTOP_SELECTARG1 }, { D3DTSS_COLORARG1, D3DTA_TEXTURE }, { D3DTSS_COLORARG2, D3DTA_CURRENT },
+        { D3DTSS_ALPHAOP, D3DTOP_SELECTARG1 }, { D3DTSS_ALPHAARG1, D3DTA_TEXTURE }, { D3DTSS_ALPHAARG2, D3DTA_CURRENT },
+        { D3DTSS_TEXCOORDINDEX, 0 }, { D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE }, { D3DTSS_RESULTARG, D3DTA_CURRENT },
+    };
+    static const struct { D3DSAMPLERSTATETYPE s; DWORD v; } ss[] = {
+        { D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP }, { D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP },
+        { D3DSAMP_MINFILTER, D3DTEXF_POINT }, { D3DSAMP_MAGFILTER, D3DTEXF_POINT },
+        { D3DSAMP_MIPFILTER, D3DTEXF_NONE }, { D3DSAMP_SRGBTEXTURE, 0 },
+    };
+    SettingsMenuPicture p;
+    IDirect3DStateBlock9 *was = NULL;
+    IDirect3DSurface9 *rt = NULL, *ds = NULL, *back = NULL;
+    uint32_t i;
+
+    if (!settings_menu_picture((int)s_bb_w, (int)s_bb_h, &p)) {
+        if (s_menu_tex)
+            menu_release();
+        return;
+    }
+    if (!p.pixels || p.width <= 0 || p.height <= 0 || !menu_texture(&p)
+        || FAILED(IDirect3DDevice9_GetBackBuffer(s_device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &back)))
+        return;
+    if (SUCCEEDED(IDirect3DDevice9_CreateStateBlock(s_device, D3DSBT_ALL, &was))) {
+        /* a pixel's centre is at its whole number here, the texel's half a texel in */
+        const float x0 = (float)p.x - 0.5f, y0 = (float)p.y - 0.5f, x1 = x0 + (float)p.width, y1 = y0 + (float)p.height;
+        const float u = (float)p.width / (float)s_menu_tw, v = (float)p.height / (float)s_menu_th;
+        const float quad[4][6] = { { x0, y0, 0.0f, 1.0f, 0.0f, 0.0f }, { x1, y0, 0.0f, 1.0f, u, 0.0f },
+                                   { x0, y1, 0.0f, 1.0f, 0.0f, v },    { x1, y1, 0.0f, 1.0f, u, v } };
+        IDirect3DDevice9_GetRenderTarget(s_device, 0, &rt);
+        IDirect3DDevice9_GetDepthStencilSurface(s_device, &ds);
+        IDirect3DDevice9_SetDepthStencilSurface(s_device, NULL);
+        IDirect3DDevice9_SetRenderTarget(s_device, 0, back);
+        for (i = 0; i < sizeof rs / sizeof rs[0]; i++)
+            IDirect3DDevice9_SetRenderState(s_device, rs[i].s, rs[i].v);
+        for (i = 0; i < sizeof ts / sizeof ts[0]; i++)
+            IDirect3DDevice9_SetTextureStageState(s_device, 0, ts[i].s, ts[i].v);
+        for (i = 0; i < sizeof ss / sizeof ss[0]; i++)
+            IDirect3DDevice9_SetSamplerState(s_device, 0, ss[i].s, ss[i].v);
+        IDirect3DDevice9_SetTextureStageState(s_device, 1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+        IDirect3DDevice9_SetTextureStageState(s_device, 1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+        for (i = 1; i < 4; i++)
+            IDirect3DDevice9_SetTexture(s_device, i, NULL);
+        IDirect3DDevice9_SetTexture(s_device, 0, (IDirect3DBaseTexture9 *)s_menu_tex);
+        IDirect3DDevice9_SetPixelShader(s_device, NULL);
+        IDirect3DDevice9_SetVertexShader(s_device, NULL);
+        IDirect3DDevice9_SetFVF(s_device, D3DFVF_XYZRHW | D3DFVF_TEX1);
+        d3d9_scene_begin();
+        IDirect3DDevice9_DrawPrimitiveUP(s_device, D3DPT_TRIANGLESTRIP, 2, quad, sizeof quad[0]);
+        d3d9_scene_end();
+        if (rt)                         /* before the block: it sets the viewport to the target's size */
+            IDirect3DDevice9_SetRenderTarget(s_device, 0, rt);
+        IDirect3DDevice9_SetDepthStencilSurface(s_device, ds);
+        IDirect3DStateBlock9_Apply(was);
+        IDirect3DStateBlock9_Release(was);
+        if (rt)
+            IDirect3DSurface9_Release(rt);
+        if (ds)
+            IDirect3DSurface9_Release(ds);
+    }
+    IDirect3DSurface9_Release(back);
+}
+
+/* The next presented picture, before the window has it, into argb (tests). */
+void nv2a_d3d9_read_present(uint32_t *argb, uint32_t w, uint32_t h)
+{
+    s_seen_px = argb;
+    s_seen_w = w;
+    s_seen_h = h;
+}
+
+static void present_read(void)
+{
+    IDirect3DSurface9 *back = NULL, *sys = NULL;
+    D3DLOCKED_RECT lr;
+    uint32_t y;
+
+    if (s_seen_w == s_bb_w && s_seen_h == s_bb_h
+        && SUCCEEDED(IDirect3DDevice9_GetBackBuffer(s_device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &back))
+        && SUCCEEDED(IDirect3DDevice9_CreateOffscreenPlainSurface(s_device, s_bb_w, s_bb_h, D3DFMT_X8R8G8B8,
+                                                                  D3DPOOL_SYSTEMMEM, &sys, NULL))
+        && SUCCEEDED(IDirect3DDevice9_GetRenderTargetData(s_device, back, sys))
+        && SUCCEEDED(IDirect3DSurface9_LockRect(sys, &lr, NULL, D3DLOCK_READONLY))) {
+        for (y = 0; y < s_seen_h; y++)
+            memcpy(s_seen_px + (size_t)y * s_seen_w, (uint8_t *)lr.pBits + (size_t)y * lr.Pitch, (size_t)s_seen_w * 4);
+        IDirect3DSurface9_UnlockRect(sys);
+    }
+    if (sys)
+        IDirect3DSurface9_Release(sys);
+    if (back)
+        IDirect3DSurface9_Release(back);
+    s_seen_px = NULL;
+}
+
 static void work_flip(int tell)
 {
     static const char *const name[WORK_N] = { "meshes packed", "textures read", "shaders made",
@@ -4855,6 +5023,10 @@ static void nv2a_d3d9_flip_internal(const Nv2aGpuSurface *front)
         uint32_t ew, eh, ehz;
         HWND dest = (s_window && s_window != s_hidden_window) ? s_window : NULL;
         HRESULT hr;
+        if (dest)
+            menu_draw();
+        if (s_seen_px)
+            present_read();
         d3d9_yield_to_card();
         const uint64_t t0 = work_now();
         PROBE(PC_PRESENT, hr = IDirect3DDevice9_Present(s_device, NULL, NULL,

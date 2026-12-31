@@ -13,7 +13,7 @@ set(RUNTIME ${S}/kernel/nv2a_cpu_read.c
     ${S}/kernel/nv2a_pb_exec.c ${S}/kernel/nv2a_vsh_interp.c ${S}/kernel/nv2a_combiner.c
     ${S}/kernel/nv2a_flip_hold.c ${S}/kernel/guest_dirty.c ${S}/video/frame_times.c
     ${S}/video/slow_frame.c ${S}/kernel/host_thread_cpu.c ${S}/platform/recomp_exit_hook.c
-    ${S}/platform/recomp_log.c)
+    ${S}/platform/recomp_log.c ${S}/platform/recomp_settings.c ../nv2a_gpu_d3d11/test_menu.c)
 set(LEGACY ${S}/video/nv2a_d3d9_verts.c ${S}/video/nv2a_d3d9_vs11.c ${S}/video/nv2a_ffp_vsh.c
     ${S}/video/nv2a_gl_rcfp.c)
 

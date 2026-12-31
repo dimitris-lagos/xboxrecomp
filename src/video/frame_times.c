@@ -12,6 +12,7 @@
 
 #include "../platform/host_sampler.h"
 #include "../platform/host_thread_name.h"
+#include "../platform/recomp_settings.h"
 
 #include <windows.h>
 #include <stdio.h>
@@ -120,31 +121,44 @@ typedef struct {
     HANDLE timer;
     int    timer_asked;
 } CapClock;
-static double s_cap_period, s_cap_from, s_cap_per_ms;       /* ms, ms, ticks */
-static volatile LONG s_cap_state;          /* 0 not read, 1 being read, 2 known */
+static volatile double s_cap_period;       /* ms; 0: no limit */
+static double s_cap_from, s_cap_per_ms;    /* ms, ticks */
+static volatile LONG s_cap_seen;           /* the settings it was read from (recomp_settings.h); 0: none yet */
+static volatile LONG s_cap_reading;
 static volatile LONG s_cap_title_at;       /* tick count of the title's last wait */
 static volatile LONG s_cap_title;          /* the title holds the limit itself */
 
+/* Asked by two threads: one reads the variable, the other goes on with the
+ * limit there was, or the first time waits. */
 int frame_cap_on(void)
 {
-    if (s_cap_state != 2) {
-        if (InterlockedCompareExchange(&s_cap_state, 1, 0) == 0) {
-            const char *e = getenv("RECOMP_FPS_CAP"), *a = getenv("RECOMP_FPS_CAP_AFTER");
+    const LONG now = (LONG)g_recomp_settings_number;
+
+    while (s_cap_seen != now) {
+        if (InterlockedCompareExchange(&s_cap_reading, 1, 0) == 0) {
+            const char *e = getenv("RECOMP_FPS_CAP");
             const int n = e ? atoi(e) : 0;
-            LARGE_INTEGER q;
-            QueryPerformanceFrequency(&q);
-            s_cap_per_ms = (double)q.QuadPart / 1000.0;
-            QueryPerformanceCounter(&q);
-            s_cap_from = (double)q.QuadPart / s_cap_per_ms + (a ? atof(a) * 1000.0 : 0.0);
-            if (n > 0) {
-                s_cap_period = 1000.0 / n;
-                fprintf(stderr, "  [FPS-CAP] %d frames a second, %s s after the first\n", n, a ? a : "0");
+            const double period = n > 0 ? 1000.0 / n : 0.0;
+            if (!s_cap_seen) {
+                const char *a = getenv("RECOMP_FPS_CAP_AFTER");
+                LARGE_INTEGER q;
+                QueryPerformanceFrequency(&q);
+                s_cap_per_ms = (double)q.QuadPart / 1000.0;
+                QueryPerformanceCounter(&q);
+                s_cap_from = (double)q.QuadPart / s_cap_per_ms + (a ? atof(a) * 1000.0 : 0.0);
+                if (n > 0)
+                    fprintf(stderr, "  [FPS-CAP] %d frames a second, %s s after the first\n", n, a ? a : "0");
+            } else if (period != s_cap_period) {
+                fprintf(stderr, n > 0 ? "  [FPS-CAP] now %d frames a second\n" : "  [FPS-CAP] no limit now\n", n);
             }
-            InterlockedExchange(&s_cap_state, 2);
-        } else {
-            while (s_cap_state != 2)
-                Sleep(0);
+            s_cap_period = period;
+            InterlockedExchange(&s_cap_seen, now);
+            InterlockedExchange(&s_cap_reading, 0);
+            break;
         }
+        if (s_cap_seen)
+            break;
+        Sleep(0);
     }
     return s_cap_period > 0.0;
 }
@@ -160,6 +174,7 @@ static double cap_now(void)
  * more than one period late starts the clock again: the next do not hurry. */
 static void cap_wait(CapClock *c)
 {
+    const double period = s_cap_period;     /* the other thread may read a new one */
     double now = cap_now();
 
     if (now < s_cap_from)
@@ -173,7 +188,7 @@ static void cap_wait(CapClock *c)
         if (make)
             c->timer = make(NULL, NULL, 0x00000002 /* HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
     }
-    if (c->next <= 0.0 || now - c->next > s_cap_period)
+    if (c->next <= 0.0 || now - c->next > period || c->next - now > 2.0 * period)
         c->next = now;
     if (c->timer && c->next - now > 1.5) {
         LARGE_INTEGER due;
@@ -189,7 +204,7 @@ static void cap_wait(CapClock *c)
             Sleep(c->next - now > 2.0 ? (DWORD)(c->next - now - 1.0) : 0);
         now = cap_now();
     }
-    c->next += s_cap_period;
+    c->next += period;
 }
 
 void frame_cap_title(void)

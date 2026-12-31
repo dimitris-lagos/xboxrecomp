@@ -26,6 +26,10 @@ static const BYTE *queued[8];
 static BYTE snapshots[8][4096 * 4];
 static UINT32 queued_bytes[8], queue_count;
 static UINT32 max_queue = 3;   /* the buffer count the backend was given */
+/* What XAudio2 was given, in order. */
+static short taken[16384][2];
+static int taken_n;
+static int drains;             /* the device plays: a look at the queue finds a buffer less */
 
 #define CHECK(test) do { if (!(test)) { \
     fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #test); failures++; \
@@ -78,6 +82,12 @@ static void fake_state(XAUDIO2_VOICE_STATE *state)
 {
     memset(state, 0, sizeof(*state));
     state->BuffersQueued = queue_count;
+    if (drains && queue_count) {            /* the oldest one is played by the next look */
+        queue_count--;
+        memmove((void *)queued, queued + 1, sizeof queued - sizeof queued[0]);
+        memmove(queued_bytes, queued_bytes + 1, sizeof queued_bytes - sizeof queued_bytes[0]);
+        memmove(snapshots, snapshots + 1, sizeof snapshots - sizeof snapshots[0]);
+    }
 }
 
 static HRESULT fake_submit(const XAUDIO2_BUFFER *buffer)
@@ -89,6 +99,10 @@ static HRESULT fake_submit(const XAUDIO2_BUFFER *buffer)
     queued[queue_count] = buffer->pAudioData;
     queued_bytes[queue_count] = buffer->AudioBytes;
     memcpy(snapshots[queue_count], buffer->pAudioData, buffer->AudioBytes);
+    if (taken_n + (int)buffer->AudioBytes / 4 <= 16384) {
+        memcpy(taken[taken_n], buffer->pAudioData, buffer->AudioBytes);
+        taken_n += (int)buffer->AudioBytes / 4;
+    }
     queue_count++;
     return S_OK;
 }
@@ -97,6 +111,10 @@ static HRESULT fake_submit(const XAUDIO2_BUFFER *buffer)
 #define CoInitializeEx(...) fake_com_init()
 #define CoUninitialize() ((void)--com_refs)
 #define XAudio2Create(out, ...) fake_create(out)
+
+/* Whether this system has XAudio2 (the backend's library look-up). */
+static int have_library = 1;
+static HMODULE xa2_library(void) { return have_library ? (HMODULE)&have_library : NULL; }
 #undef IXAudio2_CreateMasteringVoice
 #define IXAudio2_CreateMasteringVoice(engine, out, ...) fake_master(out)
 #undef IXAudio2_CreateSourceVoice
@@ -114,6 +132,31 @@ static HRESULT fake_submit(const XAUDIO2_BUFFER *buffer)
 #undef IXAudio2SourceVoice_SubmitSourceBuffer
 #define IXAudio2SourceVoice_SubmitSourceBuffer(source, buffer, ...) fake_submit(buffer)
 #include "../../src/apu/apu_xaudio2.c"
+#include "../../src/platform/recomp_settings.c"
+
+/* waveOut's place behind the same contract: 4 buffers of 256, played one at a
+ * time when `drains` is set. */
+static int wo_open, wo_opens, wo_closes, wo_fails, wo_held, wo_calls;
+static int16_t wo_first[256][2], wo_final[2];
+static int  wo_init_(void)     { if (wo_fails) return 0; wo_opens++; wo_held = wo_calls = 0; return wo_open = 1; }
+static void wo_shutdown_(void) { wo_open = 0; wo_closes++; }
+static int  wo_active_(void)   { return wo_open; }
+static int  wo_submit_(const int16_t *s, int n)
+{
+    CHECK(wo_open && wo_held + n <= 5 * 256);
+    if (!wo_calls++ && n == 256) memcpy(wo_first, s, sizeof wo_first);
+    memcpy(wo_final, s + 2 * (n - 1), sizeof wo_final);
+    wo_held += n;
+    return 1;
+}
+static int  wo_size_(void)     { return 256; }
+static int  wo_count_(void)    { return 4; }
+static int  wo_queued_(void)   { int q = wo_held; if (drains && wo_held >= 256) wo_held -= 256; return q; }
+static void wo_drain_(void)    {}
+static unsigned wo_dry_(void)  { return 0; }
+static uint64_t wo_played_(void) { return 0; }
+const Xa2Backend g_waveout_backend = { wo_init_, wo_shutdown_, wo_active_, wo_submit_, wo_size_,
+                                       wo_count_, wo_queued_, wo_drain_, wo_dry_, wo_played_ };
 
 /* xa2_init reads the buffer variables on each call. */
 static void put_env(const char *assignment)
@@ -154,6 +197,86 @@ static void check_init_failures(HRESULT com_hr)
         xa2_shutdown();
         CHECK(releases == (stage >= 1));
     }
+}
+
+static void change_output(const char *assignment)
+{
+    put_env(assignment);
+    recomp_settings_changed();
+}
+
+/* RECOMP_AUDIO_BACKEND set again while the title plays. */
+static void check_follow(void)
+{
+    int16_t tone[256][2];
+    int i, big = 0;
+
+    for (i = 0; i < 256; i++) tone[i][0] = 8000, tone[i][1] = -8000;
+    put_env("RECOMP_AUDIO_BACKEND=auto");
+    put_env("RECOMP_AUDIO_BUF_SAMPLES=512");
+    put_env("RECOMP_AUDIO_BUF_COUNT=6");
+    reset();
+    max_queue = 6;
+    recomp_settings_changed();
+    CHECK(xa2_init() == 1);
+    CHECK(xa2_follow_settings() == 0);              /* the start's value */
+    taken_n = 0;
+    for (i = 0; i < 9; i++) CHECK(xa2_submit_samples(&tone[0][0], 256) == 1);
+    recomp_settings_changed();                      /* some other setting */
+    CHECK(xa2_follow_settings() == 0 && !wo_opens && xa2_queued_samples() == 9 * 256);
+
+    /* To waveOut: faded out to the last buffer, closed, the other one open. */
+    drains = 1;
+    change_output("RECOMP_AUDIO_BACKEND=waveout");
+    CHECK(xa2_follow_settings() == 1);
+    CHECK(source_destroys == 1 && master_destroys == 1 && releases == 1 && queue_count == 0);
+    CHECK(wo_opens == 1 && xa2_is_active() && xa2_get_buffer_size() == 256 && xa2_get_buffer_count() == 4);
+    CHECK(taken_n == 6 * 512);                      /* 9 periods, the fade, silence to a whole buffer, one more */
+    for (i = 1; i < taken_n; i++) {
+        if (abs(taken[i][0] - taken[i - 1][0]) > 40 || abs(taken[i][1] - taken[i - 1][1]) > 40) big++;
+    }
+    CHECK(big == 0 && taken[9 * 256 - 1][0] == 8000 && taken[10 * 256 - 1][0] == 0 && taken[taken_n - 1][0] == 0);
+    CHECK(xa2_follow_settings() == 0);
+    CHECK(xa2_submit_samples(&tone[0][0], 256) == 1 && xa2_submit_samples(&tone[0][0], 256) == 1);
+    CHECK(wo_first[0][0] == 0 && wo_first[255][0] > 7900 && wo_first[128][1] == -4000 && wo_final[0] == 8000);
+
+    /* Back, while XAudio2 does not open: waveOut stays. */
+    create_result = E_FAIL;
+    change_output("RECOMP_AUDIO_BACKEND=auto");
+    CHECK(xa2_follow_settings() == 1);
+    CHECK(wo_final[0] == 0 && wo_closes == 1 && wo_opens == 2 && xa2_get_buffer_count() == 4 && xa2_is_active());
+    CHECK(xa2_follow_settings() == 0);              /* one try a change */
+
+    /* Neither opens: no output, and the next change tries again. */
+    wo_fails = 1;
+    recomp_settings_changed();
+    CHECK(xa2_follow_settings() == 1 && !xa2_is_active());
+    CHECK(xa2_submit_samples(&tone[0][0], 256) == 0 && xa2_queued_samples() == 0);
+    create_result = S_OK;
+    CHECK(xa2_follow_settings() == 0);
+    recomp_settings_changed();
+    CHECK(xa2_follow_settings() == 1 && xa2_is_active() && xa2_get_buffer_size() == 512);
+    wo_fails = 0;
+
+    /* A device that takes nothing any more holds a change up only so long. */
+    drains = 0;
+    for (i = 0; i < 12; i++) xa2_submit_samples(&tone[0][0], 256);
+    {
+        ULONGLONG t = GetTickCount64();
+        change_output("RECOMP_AUDIO_BACKEND=waveout");
+        max_queue = 100;                            /* what cannot be placed is dropped, not a fault here */
+        CHECK(xa2_follow_settings() == 1 && GetTickCount64() - t < 1500);
+        max_queue = 6;
+    }
+    /* A system without XAudio2 has waveOut whatever is chosen. */
+    have_library = 0;
+    change_output("RECOMP_AUDIO_BACKEND=auto");
+    CHECK(xa2_follow_settings() == 0 && wo_open);
+    have_library = 1;
+    xa2_shutdown();
+    g_xa2_alt = NULL;
+    put_env("RECOMP_AUDIO_BACKEND=");
+    max_queue = 8;
 }
 
 int main(void)
@@ -384,6 +507,8 @@ int main(void)
         }
         max_queue = 8;
     }
+
+    check_follow();
 
     /* The init line names the sizes (last, since stderr is redirected). */
     {

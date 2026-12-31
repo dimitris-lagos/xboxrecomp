@@ -48,7 +48,7 @@ static struct {
     ApuFxRoute route;
     uint32_t   seen[APU_FX_MAX_REVERBS], applied[APU_FX_MAX_REVERBS];
     int        have_applied;
-    float      wet_scale, trim;
+    float      wet_scale, trim, level;
     float      wet[FX_PERIOD];
     unsigned   poll, param_lines;
     /* since the last line */
@@ -74,7 +74,7 @@ void apu_fx_stage_start(unsigned slots)
     memset(&s_fx, 0, sizeof(s_fx));
     s_fx.state = FX_WAIT;
     s_fx.slots = slots ? (slots > APU_FX_MAX_REVERBS ? APU_FX_MAX_REVERBS : slots) : 1;
-    s_fx.wet_scale = 1.0f;
+    s_fx.wet_scale = s_fx.level = 1.0f;
     s_fx.trim = trim && *trim ? powf(10.0f, (float)atof(trim) / 20.0f) : 1.0f;
     mcpx_apu_gp_set_bypass(1);
     fprintf(stderr, "[APU-FX] fx: the GP stays off; waiting for the effects image"
@@ -87,6 +87,16 @@ void apu_fx_stage_stop(void)
     if (s_fx.state == FX_WAIT || s_fx.state == FX_ON)
         mcpx_apu_gp_set_bypass(0);
     s_fx.state = FX_OFF;
+}
+
+int apu_fx_stage_on(void)
+{
+    return s_fx.state != FX_OFF;
+}
+
+void apu_fx_wet_level(float level)
+{
+    s_fx.level = level;
 }
 
 static void give_gp_back(const char *why)
@@ -332,7 +342,7 @@ int apu_fx_frame(MCPXAPUState *d, float bins[APU_FX_BINS][APU_FX_FRAME],
         for (int i = 0; i < APU_FX_FRAME; i++) {
             s_fx.dry_e += (double)out[0][i] * out[0][i] + (double)out[1][i] * out[1][i];
             s_fx.wet_e += (double)wet[i] * wet[i];
-            s_fx.wet[(slice % 8) * APU_FX_FRAME + i] = wet[i] * s_fx.wet_scale;
+            s_fx.wet[(slice % 8) * APU_FX_FRAME + i] = wet[i] * s_fx.wet_scale * s_fx.level;
         }
         s_fx.fx_frames++;
     }

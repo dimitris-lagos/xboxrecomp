@@ -5,6 +5,7 @@
  * stopped asking. Bounds are wide: a busy machine must not fail it.
  */
 #include "frame_times.h"
+#include "platform/recomp_settings.h"
 
 #include <windows.h>
 #include <stdint.h>
@@ -72,6 +73,34 @@ int main(void)
         frame_cap_wait();
     t = now_ms() - begin;
     check(t > 180.0 && t < 400.0, "a title that stopped asking is held at the present");
+
+    _putenv("RECOMP_FPS_CAP=200");
+    recomp_settings_changed();
+    frame_cap_wait();
+    begin = now_ms();
+    for (i = 0; i < 40; i++)
+        frame_cap_wait();
+    t = now_ms() - begin;
+    check(t > 180.0 && t < 400.0, "a new limit while it runs: 200 a second");
+    _putenv("RECOMP_FPS_CAP=0");
+    recomp_settings_changed();
+    check(!frame_cap_on(), "no limit any more");
+    begin = now_ms();
+    for (i = 0; i < 40; i++) {
+        frame_cap_title();
+        frame_cap_wait();
+    }
+    check(now_ms() - begin < 50.0, "nothing waits then");
+    _putenv("RECOMP_FPS_CAP=10");
+    recomp_settings_changed();
+    frame_cap_wait();
+    _putenv("RECOMP_FPS_CAP=100");
+    recomp_settings_changed();
+    begin = now_ms();
+    for (i = 0; i < 20; i++)
+        frame_cap_wait();
+    t = now_ms() - begin;
+    check(t > 180.0 && t < 400.0, "a shorter step does not wait out the longer one");
 
     printf("%s\n", failures ? "FAILED" : "all passed");
     return failures != 0;

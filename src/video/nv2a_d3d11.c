@@ -50,8 +50,10 @@
 #include "nv2a_vsh_interp.h"
 #include "../platform/host_thread_name.h"
 #include "../platform/recomp_log.h"    /* recomp_log_on: who reads the timing */
+#include "../platform/recomp_settings.h"
 #include "perf_overlay.h"
 #include "pvideo_scanout.h"            /* the PVIDEO register layout */
+#include "settings_menu.h"
 #include "tex_pack.h"                  /* RECOMP_TEX_DUMP_DIR / RECOMP_TEX_PACK */
 #include "../nv2a/nv2a_mmio_hook.h"    /* nv2a_hook_pvideo_snapshot / _consume */
 #include "../d3d/d3d8_swizzle.h"      /* d3d8_dxt_decode_texel (the BC volume self-test) */
@@ -1088,7 +1090,9 @@ typedef struct {
 } CbRc;
 
 static ID3D11Buffer *s_cb_frame, *s_cb_consts, *s_cb_ffp, *s_cb_pix, *s_cb_clear, *s_cb_rc, *s_cb_attr;
-static void scale_init(void);
+static int scale_init(int again);
+static unsigned s_settings_seen;        /* recomp_settings.h */
+static int s_warp;                      /* the device is the software one */
 static void gpu_incident(const char *dir, const char *reason);
 static void vs_worker_start(int warp);
 static void shader_cache_init(void);
@@ -1354,8 +1358,9 @@ static ID3D11PixelShader *rc_compile(const uint32_t k[RC_KEY_WORDS], int cache_o
 /* RECOMP_NV2A_D3D11_SPIKES: shader creations that took long, by step. */
 static void shader_time_note(const char *what, double compile_ms, double create_ms)
 {
-    static int on = -1;
-    if (on < 0) {
+    static unsigned seen;
+    static int on;
+    if (recomp_settings_new(&seen)) {
         const char *e = getenv("RECOMP_NV2A_D3D11_SPIKES");
         on = e && *e == '1';
     }
@@ -1745,15 +1750,21 @@ static DWORD WINAPI precache_thread(LPVOID unused)
     return 0;
 }
 
+/* At start, or when the setting is switched on later (settings_update).
+ * Switched off it changes nothing until the next start: what is made is made. */
 static void precache_start(void)
 {
     const char *e = getenv("RECOMP_SHADER_PRECACHE");
+    PrecacheEntry *pc;
 
     if (!s_shader_cache[0] || (e && *e == '0') || s_pc)
         return;
-    if (!(s_pc = (PrecacheEntry *)calloc(PRECACHE_SLOTS, sizeof *s_pc)))
+    if (!(pc = (PrecacheEntry *)calloc(PRECACHE_SLOTS, sizeof *pc)))
         return;
+    AcquireSRWLockExclusive(&s_pc_lock);        /* the workers look in it */
     s_pc_n = 0;
+    s_pc = pc;
+    ReleaseSRWLockExclusive(&s_pc_lock);
     s_pc_stop = 0;
     s_pc_thread = CreateThread(NULL, 0, precache_thread, NULL, 0, NULL);
 }
@@ -2116,7 +2127,9 @@ int nv2a_d3d11_init(int warp)
             fprintf(stderr, "  [NV2A-D3D11] the driver cannot append to a buffer the GPU is reading:"
                             " vertex data discarded per draw\n");
     }
-    scale_init();
+    recomp_settings_new(&s_settings_seen);      /* what is read from here on is new */
+    s_warp = warp;
+    scale_init(0);
     if (xbox_IncidentOn())
         xbox_IncidentRegister(gpu_incident);
     shader_cache_init();
@@ -2180,14 +2193,29 @@ static int s_scale_axes = 1;
  * scissors and the polygon offset's slope (bind_targets). */
 static float s_rt_rx = 1.0f, s_rt_ry = 1.0f;
 
-static void scale_init(void)
+/* again: the settings may have changed (be_flip). Returns whether the scale
+ * did; the targets then have to follow (targets_rescale). The console's own
+ * widescreen setting is read by the title when it starts, so that one stays. */
+static int scale_init(int again)
 {
     const char *e = getenv("RECOMP_RESOLUTION"), *x;
     const char *ss = getenv("RECOMP_NV2A_D3D11_SSAA"), *an = getenv("RECOMP_NV2A_D3D11_ANISO");
-    const char *ws = getenv("RECOMP_WIDESCREEN");
+    const char *at = getenv("RECOMP_NV2A_D3D11_ATEST_LOD");
+    const float old = s_scale, old_x = s_scale_x, old_y = s_scale_y, old_lod = s_atest_lod_bias;
+    const UINT old_aniso = s_aniso;
+    float over = 0.0f, cap;
+    int changed;
     long h;
 
-    s_widescreen = ws && ws[0] == '1';
+    if (!again) {
+        const char *ws = getenv("RECOMP_WIDESCREEN");
+        s_widescreen = ws && ws[0] == '1';
+    }
+    s_scale = s_scale_x = s_scale_y = 1.0f;
+    s_scale_axes = 1;
+    s_ssaa = 1;
+    s_aniso = 0;
+    s_atest_lod_bias = 0.0f;
 
     if (ss && atoi(ss) >= 2)
         s_ssaa = 2;
@@ -2221,29 +2249,31 @@ static void scale_init(void)
      * texture limit: x9 is 11520. RECOMP_NV2A_D3D11_SCALE_MAX lowers it. */
     {
         const char *mx = getenv("RECOMP_NV2A_D3D11_SCALE_MAX");
-        float cap = mx && atof(mx) > 0.0 ? (float)atof(mx) : 9.0f;
-        if (cap > 0.0f && s_scale > cap) {
-            fprintf(stderr, "  [NV2A-D3D11] internal scale %.2f limited to %.2f (GPU memory)%s\n",
-                    s_scale, cap, s_ssaa > 1 ? "; SSAA reduced" : "");
+        cap = mx && atof(mx) > 0.0 ? (float)atof(mx) : 9.0f;
+        if (s_scale > cap) {
+            over = s_scale;
             s_scale = cap;
         }
-        if (cap > 0.0f && s_scale_x > cap) s_scale_x = cap;
-        if (cap > 0.0f && s_scale_y > cap) s_scale_y = cap;
+        if (s_scale_x > cap) s_scale_x = cap;
+        if (s_scale_y > cap) s_scale_y = cap;
     }
-    if (s_scale == 1.0f && !s_aniso)
-        return;
+    if (at && _stricmp(at, "console") == 0)
+        s_atest_lod_bias = s_scale > 1.0f ? log2f(s_scale) : 0.0f;
+    else if (!(at && at[0] == '0'))
+        s_atest_lod_bias = log2f((float)s_ssaa);
+    changed = s_scale != old || s_scale_x != old_x || s_scale_y != old_y;
+    if (again ? !changed && s_aniso == old_aniso && s_atest_lod_bias == old_lod
+              : s_scale == 1.0f && !s_aniso)
+        return changed;
+    if (over > 0.0f)
+        fprintf(stderr, "  [NV2A-D3D11] internal scale %.2f limited to %.2f (GPU memory)%s\n",
+                over, cap, s_ssaa > 1 ? "; SSAA reduced" : "");
     fprintf(stderr, "  [NV2A-D3D11] internal resolution: guest sizes x %.3f wide, x %.3f high,"
                     " halved on an axis the title anti-aliases itself%s (RECOMP_RESOLUTION=%s%s%s),"
                     " anisotropic filtering %ux\n",
             s_scale_x, s_scale_y, s_scale_axes ? "" : " -- off (RECOMP_NV2A_D3D11_SCALE_AXES=0)",
             e ? e : "-", s_ssaa > 1 ? ", SSAA 2x2" : "", s_widescreen ? ", 16:9" : "", s_aniso);
-    {
-        const char *a = getenv("RECOMP_NV2A_D3D11_ATEST_LOD");
-        if (a && _stricmp(a, "console") == 0)
-            s_atest_lod_bias = s_scale > 1.0f ? log2f(s_scale) : 0.0f;
-        else if (!(a && a[0] == '0'))
-            s_atest_lod_bias = log2f((float)s_ssaa);
-    }
+    return changed;
 }
 
 /* A guest length on one axis of a target (scale s_scale_x or s_scale_y) of
@@ -2603,13 +2633,51 @@ static void target_release(Target *t)
     memset(t, 0, sizeof *t);
 }
 
-/* The target standing for guest surface `va`, at least w x h, for a surface
- * the title anti-aliases aax x aay times (px_len_axis). Growing one keeps
- * what it held (a title narrows and widens the clip on one surface). */
-static Target *target_get(Target *set, int depth, uint32_t va, uint32_t w,
-                          uint32_t h, const Nv2aGpuSurface *s, uint32_t aax, uint32_t aay)
+/* An empty texture and its view for `t`: pw x ph real pixels, a colour target
+ * or a depth buffer (cleared). */
+static int target_make(Target *t, int depth, uint32_t pw, uint32_t ph)
 {
     D3D11_TEXTURE2D_DESC td;
+
+    ZeroMemory(&td, sizeof td);
+    td.Width = pw; td.Height = ph;
+    td.MipLevels = 1; td.ArraySize = 1;
+    /* Depth is typeless so a later pass can sample it: a shadow map is the
+     * depth buffer of the pass that drew it (shadow_texture). */
+    td.Format = depth ? DXGI_FORMAT_R24G8_TYPELESS : DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = depth ? D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE
+                         : D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &t->tex)))
+        return 0;
+    if (depth) {
+        D3D11_DEPTH_STENCIL_VIEW_DESC dv;
+        ZeroMemory(&dv, sizeof dv);
+        dv.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        dv.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+        if (FAILED(ID3D11Device_CreateDepthStencilView(s_dev, (ID3D11Resource *)t->tex, &dv, &t->dsv)))
+            return 0;
+        ID3D11DeviceContext_ClearDepthStencilView(s_ctx, t->dsv,
+            D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+    } else if (FAILED(ID3D11Device_CreateRenderTargetView(s_dev, (ID3D11Resource *)t->tex, NULL, &t->rtv))) {
+        return 0;
+    }
+    t->pw = pw;
+    t->ph = ph;
+    return 1;
+}
+
+/* The target standing for guest surface `va`, at least w x h, for a surface
+ * the title anti-aliases aax x aay times (px_len_axis). Growing one keeps
+ * what it held (a title narrows and widens the clip on one surface). A depth
+ * buffer (set s_depth) has the real size of `pair`, the colour target it is
+ * bound with. */
+static Target *target_get(Target *set, const Target *pair, uint32_t va, uint32_t w,
+                          uint32_t h, const Nv2aGpuSurface *s, uint32_t aax, uint32_t aay)
+{
+    const int depth = pair != NULL;
+    uint32_t pw, ph;
     Target *t = NULL, *old = NULL, fresh;
     int i;
 
@@ -2629,7 +2697,8 @@ static Target *target_get(Target *set, int depth, uint32_t va, uint32_t w,
     for (i = 0; i < MAX_TARGETS; i++)
         if (set[i].tex && set[i].va == va
             && (!depth || (set[i].w == w && set[i].h == h
-                           && set[i].aax == aax && set[i].aay == aay))) { t = &set[i]; break; }
+                           && set[i].aax == aax && set[i].aay == aay
+                           && set[i].pw == pair->pw && set[i].ph == pair->ph))) { t = &set[i]; break; }
     /* A colour surface the title uses with more than one anti-aliasing mode
      * (Forza draws its 1280x480 race surface 2x1 and also sets it up 2x2)
      * keeps the target it has as long as it is large enough: made for the
@@ -2665,43 +2734,19 @@ static Target *target_get(Target *set, int depth, uint32_t va, uint32_t w,
     }
 
     memset(&fresh, 0, sizeof fresh);
-    ZeroMemory(&td, sizeof td);
-    td.Width = px_len_axis(w, s_scale_x, aax);
-    td.Height = px_len_axis(h, s_scale_y, aay);
-    td.MipLevels = 1; td.ArraySize = 1;
-    /* Depth is typeless so a later pass can sample it: a shadow map is the
-     * depth buffer of the pass that drew it (shadow_texture). */
-    td.Format = depth ? DXGI_FORMAT_R24G8_TYPELESS : DXGI_FORMAT_B8G8R8A8_UNORM;
-    td.SampleDesc.Count = 1;
-    td.Usage = D3D11_USAGE_DEFAULT;
-    td.BindFlags = depth ? D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE
-                         : D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &fresh.tex)))
+    pw = pair ? pair->pw : px_len_axis(w, s_scale_x, aax);
+    ph = pair ? pair->ph : px_len_axis(h, s_scale_y, aay);
+    if (!target_make(&fresh, depth, pw, ph)) {
+        target_release(&fresh);
         return NULL;
-    if (depth) {
-        D3D11_DEPTH_STENCIL_VIEW_DESC dv;
-        ZeroMemory(&dv, sizeof dv);
-        dv.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
-        dv.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
-        if (FAILED(ID3D11Device_CreateDepthStencilView(s_dev, (ID3D11Resource *)fresh.tex,
-                                                       &dv, &fresh.dsv))) {
-            target_release(&fresh);
-            return NULL;
-        }
-        ID3D11DeviceContext_ClearDepthStencilView(s_ctx, fresh.dsv,
-            D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
-    } else {
-        if (FAILED(ID3D11Device_CreateRenderTargetView(s_dev, (ID3D11Resource *)fresh.tex,
-                                                       NULL, &fresh.rtv))) {
-            target_release(&fresh);
-            return NULL;
-        }
+    }
+    if (!depth) {
         if (old) {
             D3D11_BOX box;
             box.left = 0; box.top = 0; box.front = 0;
             /* An old target made for other anti-aliasing can be larger. */
-            box.right = old->pw < td.Width ? old->pw : td.Width;
-            box.bottom = old->ph < td.Height ? old->ph : td.Height;
+            box.right = old->pw < pw ? old->pw : pw;
+            box.bottom = old->ph < ph ? old->ph : ph;
             box.back = 1;
             ID3D11DeviceContext_CopySubresourceRegion(s_ctx, (ID3D11Resource *)fresh.tex, 0,
                 0, 0, 0, (ID3D11Resource *)old->tex, 0, &box);
@@ -2709,15 +2754,13 @@ static Target *target_get(Target *set, int depth, uint32_t va, uint32_t w,
             /* Whatever the title (or the CPU) put there before the first
              * draw: a splash written by the CPU is not lost. */
             const uint8_t *src = (const uint8_t *)xbox_GetMemoryOffset() + va;
-            upload_scaled(src, s->pitch, w, h, (ID3D11Resource *)fresh.tex, 0, fresh.rtv,
-                          td.Width, td.Height);
+            upload_scaled(src, s->pitch, w, h, (ID3D11Resource *)fresh.tex, 0, fresh.rtv, pw, ph);
         }
     }
     if (old)
         target_release(old);
     s_st.tgt_new[depth ? 1 : 0]++;
     fresh.va = va; fresh.w = w; fresh.h = h; fresh.depth = (uint32_t)depth;
-    fresh.pw = td.Width; fresh.ph = td.Height;
     fresh.aax = aax; fresh.aay = aay;
     if (s) {
         fresh.pitch = s->pitch; fresh.swizzled = s->swizzled;
@@ -2792,13 +2835,13 @@ static int bind_targets(const Nv2aGpuSurface *s, Target **color, Target **depth)
     static const Target *seg_c;
     uint32_t made = s_st.tgt_new[0] + s_st.tgt_new[1];
 
-    c = target_get(s_color, 0, s->color_va, surface_w(s), surface_h(s), s, s->aa_sx, s->aa_sy);
+    c = target_get(s_color, NULL, s->color_va, surface_w(s), surface_h(s), s, s->aa_sx, s->aa_sy);
     if (!c)
         return 0;
     /* A depth target exactly the colour target's size: D3D11 binds them as
      * a pair. Keyed by the zeta address, 0 included, as the CPU path keys
      * its depth buffers. */
-    d = target_get(s_depth, 1, s->zeta_va, c->w, c->h, NULL, c->aax, c->aay);
+    d = target_get(s_depth, c, s->zeta_va, c->w, c->h, NULL, c->aax, c->aay);
     if (!d)
         return 0;
     s_rt_rx = (float)c->pw / (float)c->w;
@@ -3143,18 +3186,28 @@ static TexEntry s_tex[MAX_TEXTURES];
 static int16_t s_tex_head[TEX_BUCKETS], s_tex_next[MAX_TEXTURES];
 static int s_tex_index_stale = 1;
 
+/* Returns whether the number is another one. */
+static int tex_cache_read(void)
+{
+    const char *e = getenv("RECOMP_NV2A_D3D11_TEX_CACHE");
+    const int old = s_tex_max, n = e && *e ? atoi(e) : 2048;
+    s_tex_max = n >= 8192 ? 8192 : n >= 4096 ? 4096 : 2048;
+    return s_tex_max != old;
+}
+
+static void tex_cache_say(void)
+{
+    fprintf(stderr, "  [TEX-CACHE] %d texture entries (RECOMP_NV2A_D3D11_TEX_CACHE)\n", s_tex_max);
+}
+
 static void tex_cache_init(void)
 {
     static int done;
-    const char *e;
-    int n;
     if (done)
         return;
     done = 1;
-    e = getenv("RECOMP_NV2A_D3D11_TEX_CACHE");
-    n = e && *e ? atoi(e) : 2048;
-    s_tex_max = n >= 8192 ? 8192 : n >= 4096 ? 4096 : 2048;
-    fprintf(stderr, "  [TEX-CACHE] %d texture entries (RECOMP_NV2A_D3D11_TEX_CACHE)\n", s_tex_max);
+    tex_cache_read();
+    tex_cache_say();
 }
 
 /* For the [PERF] line's companion: entries in use, and evictions since the
@@ -4113,6 +4166,33 @@ static void cube_release(CubeEntry *e)
     memset(e, 0, sizeof *e);
 }
 
+/* The texture of cube `e` and its view: faces of n x n pixels, to be drawn into
+ * (blit) with `drawn`. */
+static int cube_make(CubeEntry *e, uint32_t n, int drawn)
+{
+    D3D11_TEXTURE2D_DESC td;
+    D3D11_SHADER_RESOURCE_VIEW_DESC vd;
+
+    ZeroMemory(&td, sizeof td);
+    td.Width = td.Height = n; td.MipLevels = 1; td.ArraySize = 6;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE | (drawn ? D3D11_BIND_RENDER_TARGET : 0);
+    td.MiscFlags = D3D11_RESOURCE_MISC_TEXTURECUBE;
+    ZeroMemory(&vd, sizeof vd);
+    vd.Format = td.Format;
+    vd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
+    vd.TextureCube.MipLevels = 1;
+    if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &e->tex)))
+        return 0;
+    if (FAILED(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)e->tex, &vd, &e->srv))) {
+        ID3D11Texture2D_Release(e->tex);
+        e->tex = NULL;
+        return 0;
+    }
+    return 1;
+}
+
 /* Face `f` as a render target; NULL when it cannot be one (a cube of the
  * guest's size has no such use: cube_get). */
 static ID3D11RenderTargetView *cube_face_rtv(CubeEntry *e, uint32_t f)
@@ -4153,8 +4233,6 @@ static ID3D11ShaderResourceView *cube_get(const Nv2aGpuTexture *t)
         return e->srv;
     }
     if (!e) {
-        D3D11_TEXTURE2D_DESC td;
-        D3D11_SHADER_RESOURCE_VIEW_DESC vd;
         /* The one unused for longest, but none of the draw's other stages. */
         for (i = 0; i < MAX_CUBES; i++) {
             if (!s_cube[i].srv) { e = &s_cube[i]; break; }
@@ -4162,25 +4240,10 @@ static ID3D11ShaderResourceView *cube_get(const Nv2aGpuTexture *t)
                 e = &s_cube[i];
         }
         cube_release(e);
-        ZeroMemory(&td, sizeof td);
         /* Faces the title renders come from targets at the internal
          * resolution: the cube is that size too, on the finer axis. */
-        td.Width = td.Height = n; td.MipLevels = 1; td.ArraySize = 6;
-        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1;
-        td.Usage = D3D11_USAGE_DEFAULT;
-        td.BindFlags = D3D11_BIND_SHADER_RESOURCE | (s_scale != 1.0f ? D3D11_BIND_RENDER_TARGET : 0);
-        td.MiscFlags = D3D11_RESOURCE_MISC_TEXTURECUBE;
-        ZeroMemory(&vd, sizeof vd);
-        vd.Format = td.Format;
-        vd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
-        vd.TextureCube.MipLevels = 1;
-        if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &e->tex)))
+        if (!cube_make(e, n, s_scale != 1.0f))
             return NULL;
-        if (FAILED(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)e->tex, &vd, &e->srv))) {
-            ID3D11Texture2D_Release(e->tex);
-            e->tex = NULL;
-            return NULL;
-        }
         e->offset = t->offset; e->color = t->color; e->width = t->width;
         e->pitch = t->pitch; e->palette = t->palette;
         e->hash = CUBE_UNREAD;
@@ -7401,9 +7464,328 @@ static void capture_frames(Target *t)
     }
 }
 
+/* ---- the settings menu over the frame, and what it changes -------------- */
+
+/* Few runs need it, so it is made at its first use (depth_blit). */
+static const char s_depth_src[] =
+    "Texture2D<float4> from : register(t0);\n"
+    "float ps_depth(float4 p : SV_Position, float2 uv : TEXCOORD0) : SV_Depth {\n"
+    "    uint w, h; from.GetDimensions(w, h);\n"
+    "    return from.Load(int3(min(uint2(uv * float2(w, h)), uint2(w - 1, h - 1)), 0)).r;\n"
+    "}\n";
+static ID3D11PixelShader *s_ps_depth;
+static ID3D11Texture2D *s_menu_tex;
+static ID3D11ShaderResourceView *s_menu_srv;
+static UINT s_menu_w, s_menu_h;
+static unsigned s_menu_number;
+static uint32_t *s_seen_px;             /* nv2a_d3d11_read_present */
+static uint32_t s_seen_w, s_seen_h;
+static int s_vsync = -1;
+
+static void menu_release(void)
+{
+    if (s_menu_srv) ID3D11ShaderResourceView_Release(s_menu_srv);
+    if (s_menu_tex) ID3D11Texture2D_Release(s_menu_tex);
+    s_menu_srv = NULL;
+    s_menu_tex = NULL;
+}
+
+/* settings_menu.h's picture over the finished frame, a pixel of it to each of
+ * the window's. */
+static void menu_draw(void)
+{
+    SettingsMenuPicture p;
+    D3D11_BLEND_DESC bd;
+    D3D11_VIEWPORT vp;
+    ID3D11ShaderResourceView *none = NULL;
+
+    if (!settings_menu_picture((int)s_chain_w, (int)s_chain_h, &p)) {
+        if (s_menu_tex)
+            menu_release();
+        return;
+    }
+    if (!p.pixels || p.width <= 0 || p.height <= 0 || !s_vs_blit || !s_ps_blit)
+        return;
+    if (!s_menu_srv || s_menu_w != (UINT)p.width || s_menu_h != (UINT)p.height) {
+        D3D11_TEXTURE2D_DESC td;
+        menu_release();
+        ZeroMemory(&td, sizeof td);
+        td.Width = (UINT)p.width; td.Height = (UINT)p.height; td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &s_menu_tex))
+            || FAILED(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)s_menu_tex, NULL,
+                                                            &s_menu_srv))) {
+            menu_release();
+            return;
+        }
+        s_menu_w = td.Width; s_menu_h = td.Height;
+        s_menu_number = p.number - 1;
+    }
+    if (s_menu_number != p.number) {
+        ID3D11DeviceContext_UpdateSubresource(s_ctx, (ID3D11Resource *)s_menu_tex, 0, NULL, p.pixels,
+                                              (UINT)p.width * 4, 0);
+        s_menu_number = p.number;
+    }
+    sc_forget();                        /* the performance overlay drew through Direct2D */
+    ZeroMemory(&bd, sizeof bd);
+    bd.RenderTarget[0].BlendEnable = TRUE;
+    bd.RenderTarget[0].SrcBlend = bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    bd.RenderTarget[0].DestBlend = bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    bd.RenderTarget[0].BlendOp = bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    vp.TopLeftX = (float)p.x; vp.TopLeftY = (float)p.y;
+    vp.Width = (float)p.width; vp.Height = (float)p.height;
+    vp.MinDepth = 0.0f; vp.MaxDepth = 1.0f;
+    ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 1, &s_chain_rtv, NULL);
+    ID3D11DeviceContext_RSSetViewports(s_ctx, 1, &vp);
+    ID3D11DeviceContext_OMSetBlendState(s_ctx, get_blend(&bd), NULL, 0xFFFFFFFFu);
+    ID3D11DeviceContext_OMSetDepthStencilState(s_ctx, NULL, 0);
+    ID3D11DeviceContext_RSSetState(s_ctx, NULL);
+    ID3D11DeviceContext_IASetInputLayout(s_ctx, NULL);
+    ID3D11DeviceContext_IASetPrimitiveTopology(s_ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D11DeviceContext_VSSetShader(s_ctx, s_vs_blit, NULL, 0);
+    ID3D11DeviceContext_PSSetShader(s_ctx, s_ps_blit, NULL, 0);
+    ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 1, &s_menu_srv);
+    ID3D11DeviceContext_PSSetSamplers(s_ctx, 0, 1, &s_smp_linear);
+    ID3D11DeviceContext_Draw(s_ctx, 3, 0);
+    ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 1, &none);
+}
+
+/* The next presented picture, before the window has it, into argb (tests). */
+void nv2a_d3d11_read_present(uint32_t *argb, uint32_t w, uint32_t h)
+{
+    s_seen_px = argb;
+    s_seen_w = w;
+    s_seen_h = h;
+}
+
+static void present_read(void)
+{
+    D3D11_TEXTURE2D_DESC td;
+    D3D11_MAPPED_SUBRESOURCE m;
+    ID3D11Texture2D *bb = NULL, *st = NULL;
+    uint32_t y;
+
+    if (FAILED(IDXGISwapChain_GetBuffer(s_chain, 0, &IID_ID3D11Texture2D, (void **)&bb)))
+        return;
+    ID3D11Texture2D_GetDesc(bb, &td);
+    td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.MiscFlags = 0;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (SUCCEEDED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &st))) {
+        ID3D11DeviceContext_CopyResource(s_ctx, (ID3D11Resource *)st, (ID3D11Resource *)bb);
+        if (SUCCEEDED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)st, 0, D3D11_MAP_READ, 0, &m))) {
+            for (y = 0; y < s_seen_h && y < td.Height; y++)
+                memcpy(s_seen_px + (size_t)y * s_seen_w, (const uint8_t *)m.pData + (size_t)y * m.RowPitch,
+                       (size_t)(s_seen_w < td.Width ? s_seen_w : td.Width) * 4);
+            ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)st, 0);
+        }
+        ID3D11Texture2D_Release(st);
+    }
+    ID3D11Texture2D_Release(bb);
+    s_seen_px = NULL;
+}
+
+/* The depth of `src` over all of `dst`, nearest pixels. The stencil stays 0:
+ * a shader cannot write one, and titles clear it with the depth. */
+static int depth_blit(ID3D11ShaderResourceView *src, const Target *dst)
+{
+    D3D11_DEPTH_STENCIL_DESC dd;
+    D3D11_VIEWPORT vp;
+    ID3D11ShaderResourceView *none = NULL;
+
+    if (!s_ps_depth) {
+        ID3DBlob *b = compile(s_depth_src, sizeof s_depth_src - 1, "ps_depth", "ps_4_0", NULL);
+        if (b) {
+            ID3D11Device_CreatePixelShader(s_dev, ID3D10Blob_GetBufferPointer(b),
+                                           ID3D10Blob_GetBufferSize(b), NULL, &s_ps_depth);
+            ID3D10Blob_Release(b);
+        }
+    }
+    if (!s_ps_depth || !s_vs_blit || !src)
+        return 0;
+    ZeroMemory(&dd, sizeof dd);
+    dd.DepthEnable = TRUE;
+    dd.DepthFunc = D3D11_COMPARISON_ALWAYS;
+    dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+    vp.TopLeftX = 0.0f; vp.TopLeftY = 0.0f; vp.Width = (float)dst->pw; vp.Height = (float)dst->ph;
+    vp.MinDepth = 0.0f; vp.MaxDepth = 1.0f;
+    ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 0, NULL, dst->dsv);
+    ID3D11DeviceContext_RSSetViewports(s_ctx, 1, &vp);
+    ID3D11DeviceContext_OMSetBlendState(s_ctx, NULL, NULL, 0xFFFFFFFFu);
+    ID3D11DeviceContext_OMSetDepthStencilState(s_ctx, get_dss(&dd), 0);
+    ID3D11DeviceContext_RSSetState(s_ctx, NULL);
+    ID3D11DeviceContext_IASetInputLayout(s_ctx, NULL);
+    ID3D11DeviceContext_IASetPrimitiveTopology(s_ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D11DeviceContext_VSSetShader(s_ctx, s_vs_blit, NULL, 0);
+    ID3D11DeviceContext_PSSetShader(s_ctx, s_ps_depth, NULL, 0);
+    ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 1, &src);
+    ID3D11DeviceContext_Draw(s_ctx, 3, 0);
+    ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 1, &none);
+    return 1;
+}
+
+/* Target `t` made again for the scale there is now, with its picture. A colour
+ * target there is no memory for stays as it is, and its depth buffers with it
+ * (target_get pairs them by their real size). */
+static void target_rescale(Target *t)
+{
+    const int depth = t->dsv != NULL;
+    const uint32_t pw = px_len_axis(t->w, s_scale_x, t->aax), ph = px_len_axis(t->h, s_scale_y, t->aay);
+    D3D11_SHADER_RESOURCE_VIEW_DESC vd;
+    Target n = *t;
+
+    if (pw == t->pw && ph == t->ph)
+        return;
+    n.tex = n.self_tex = NULL;
+    n.rtv = NULL;
+    n.dsv = NULL;
+    n.srv = n.self_srv = NULL;
+    ZeroMemory(&vd, sizeof vd);
+    vd.Format = depth ? DXGI_FORMAT_R24_UNORM_X8_TYPELESS : DXGI_FORMAT_B8G8R8A8_UNORM;
+    vd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    vd.Texture2D.MipLevels = 1;
+    if ((!t->srv && FAILED(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)t->tex, &vd,
+                                                                 &t->srv)))
+        || !target_make(&n, depth, pw, ph)
+        || !(depth ? depth_blit(t->srv, &n)
+                   : blit(t->srv, n.rtv, 0.0f, 0.0f, (float)pw, (float)ph))) {
+        target_release(&n);
+        if (depth)                      /* found by its address when sampled: no second one */
+            target_release(t);
+        return;
+    }
+    target_release(t);
+    *t = n;
+}
+
+/* The same for a cube map: a face drawn once is nowhere else. */
+static void cube_rescale(CubeEntry *e)
+{
+    const uint32_t n = px_len(e->width);
+    CubeEntry c = *e;
+    D3D11_TEXTURE2D_DESC td;
+    ID3D11Texture2D *one = NULL;
+    ID3D11ShaderResourceView *srv = NULL;
+    uint32_t f;
+    int ok;
+
+    ID3D11Texture2D_GetDesc(e->tex, &td);
+    if (td.Width == n)
+        return;
+    c.tex = NULL;
+    c.srv = NULL;
+    memset(c.rtv, 0, sizeof c.rtv);
+    td.ArraySize = 1;
+    td.MiscFlags = 0;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    ok = SUCCEEDED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &one))
+         && SUCCEEDED(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)one, NULL, &srv))
+         && cube_make(&c, n, 1);
+    for (f = 0; ok && f < 6; f++) {
+        ID3D11DeviceContext_CopySubresourceRegion(s_ctx, (ID3D11Resource *)one, 0, 0, 0, 0,
+                                                  (ID3D11Resource *)e->tex, f, NULL);
+        ok = blit(srv, cube_face_rtv(&c, f), 0.0f, 0.0f, (float)n, (float)n);
+    }
+    if (srv) ID3D11ShaderResourceView_Release(srv);
+    if (one) ID3D11Texture2D_Release(one);
+    cube_release(ok ? e : &c);
+    if (ok)
+        *e = c;
+    else
+        cube_release(e);                /* read from guest memory when it is next drawn with */
+}
+
+/* Every surface at the new scale. The title draws most of them again within a
+ * frame, but not all (a thumbnail, a picture of a car), so all keep their
+ * contents. */
+static void targets_rescale(void)
+{
+    const double t0 = qpc_ms();
+    size_t made = 0;
+    int i, set, n = 0;
+
+    for (set = 0; set < 2; set++)
+        for (i = 0; i < MAX_TARGETS; i++) {
+            Target *t = set ? &s_depth[i] : &s_color[i];
+            if (!t->tex)
+                continue;
+            target_rescale(t);
+            n++;
+            /* What was released goes when its commands have been sent. */
+            if ((made += (size_t)t->pw * t->ph * 4) > (64u << 20)) {
+                ID3D11DeviceContext_Flush(s_ctx);
+                made = 0;
+            }
+        }
+    for (i = 0; i < MAX_CUBES; i++)
+        if (s_cube[i].tex) {
+            cube_rescale(&s_cube[i]);
+            n++;
+        }
+    ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 0, NULL, NULL);
+    ID3D11DeviceContext_Flush(s_ctx);
+    fprintf(stderr, "  [NV2A-D3D11] %d surfaces made again at the new scale in %.0f ms\n", n, qpc_ms() - t0);
+}
+
+static void spikes_read(void)
+{
+    const char *e = getenv("RECOMP_NV2A_D3D11_SPIKES");
+    const int on = e && *e == '1';
+    int i;
+
+    if (s_spike_on == 1 && !on) {
+        frame_timer(0);                 /* ends the open frame's queries */
+        for (i = 0; i < FRAME_TIMER_N; i++)
+            s_ft[i].open = 0;
+    }
+    s_spike_on = on;
+}
+
+static void vsync_read(void)
+{
+    const char *e = getenv("RECOMP_NV2A_D3D11_VSYNC");
+    s_vsync = !(e && e[0] == '0');
+}
+
+/* The settings menu changed something: what this back end keeps of it. Between
+ * two frames, on the thread that draws; nothing is bound then that the filter
+ * or the next draw counts on. */
+static void settings_update(void)
+{
+    int i;
+
+    if (scale_init(1))
+        targets_rescale();
+    if (tex_cache_read()) {
+        tex_cache_say();
+        for (i = s_tex_max; i < MAX_TEXTURES; i++)
+            if (s_tex[i].srv)
+                tex_slot_free(&s_tex[i]);
+        s_tex_index_stale = 1;
+    }
+    vsync_read();
+    if (s_spike_on >= 0)
+        spikes_read();
+    if (!s_warp)
+        precache_start();
+    if (tex_pack_changed()) {
+        /* Every texture is looked at again: it may have an image now, or no
+         * longer have one. */
+        for (i = 0; i < (int)s_packed_n; i++)
+            ID3D11ShaderResourceView_Release(s_packed[i].srv);
+        s_packed_n = s_packed_old = 0;
+        for (i = 0; i < MAX_TEXTURES; i++)
+            if (s_tex[i].srv)
+                tex_slot_free(&s_tex[i]);
+        s_tex_failed_n = 0;
+        tex_pack_start(pack_make, pack_drop, s_dev);
+    }
+}
+
 static int present_target(Target *t, uint32_t lw, uint32_t lh)
 {
-    static int on = -1, vsync = 1;
+    static int on = -1;
     static const float black[4] = { 0, 0, 0, 1 };
     HWND hwnd = s_present_hwnd;
     RECT r;
@@ -7411,10 +7793,11 @@ static int present_target(Target *t, uint32_t lw, uint32_t lh)
     float x, y, w, h;
 
     if (on < 0) {
-        const char *e = getenv("RECOMP_NV2A_D3D11_PRESENT"), *v = getenv("RECOMP_NV2A_D3D11_VSYNC");
+        const char *e = getenv("RECOMP_NV2A_D3D11_PRESENT");
         on = !(e && e[0] == '0');
-        vsync = !(v && v[0] == '0');
     }
+    if (s_vsync < 0)
+        vsync_read();
     if (!on || !hwnd || s_chain_failed || !lw || !lh)
         return 0;
     if (!GetClientRect(hwnd, &r))
@@ -7444,11 +7827,13 @@ static int present_target(Target *t, uint32_t lw, uint32_t lh)
              * stopped at the display's refresh rate. Tearing has to be asked
              * for (swap chain flag and Present flag) where the system
              * supports it (Windows 10 1607 and later with a WDDM 2.1+
-             * driver); elsewhere it stays as before. */
+             * driver); elsewhere it stays as before. The chain has the flag
+             * with VSync on too, where it does nothing: switching needs no
+             * other chain. */
             static const IID iid_factory5 =
                 { 0x7632e1f5, 0xee65, 0x4dca, { 0x87, 0xfd, 0x84, 0xcd, 0x75, 0xf8, 0x83, 0x8d } };
             IDXGIFactory5 *f5 = NULL;
-            if (!vsync && SUCCEEDED(IDXGIFactory_QueryInterface(f, &iid_factory5, (void **)&f5))) {
+            if (SUCCEEDED(IDXGIFactory_QueryInterface(f, &iid_factory5, (void **)&f5))) {
                 BOOL ok = FALSE;
                 if (SUCCEEDED(IDXGIFactory5_CheckFeatureSupport(f5, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
                                                                 &ok, sizeof ok)) && ok) {
@@ -7485,8 +7870,8 @@ static int present_target(Target *t, uint32_t lw, uint32_t lh)
         }
         s_chain_w = cw; s_chain_h = ch;
         fprintf(stderr, "  [NV2A-D3D11] presenting through a swap chain (%ux%u window, vsync %s%s)\n",
-                cw, ch, vsync ? "on" : "off",
-                vsync ? "" : s_chain_tearing ? ", tearing allowed" : ", held to the refresh rate");
+                cw, ch, s_vsync ? "on" : "off",
+                s_vsync ? "" : s_chain_tearing ? ", tearing allowed" : ", held to the refresh rate");
     }
     if (cw != s_chain_w || ch != s_chain_h) {
         if (s_chain_rtv) ID3D11RenderTargetView_Release(s_chain_rtv);
@@ -7527,12 +7912,15 @@ static int present_target(Target *t, uint32_t lw, uint32_t lh)
     blit(t->srv, s_chain_rtv, x, y, w, h);
     overlay_draw(t->srv, lw, lh, x, y, w, h);
     perf_overlay_frame(s_dev, s_chain);
+    menu_draw();
+    if (s_seen_px)
+        present_read();
     frame_timer(0);
     frame_cap_wait();
     {
         double p0 = qpc_ms();
-        HRESULT hr = IDXGISwapChain_Present(s_chain, (UINT)vsync,
-                                            !vsync && s_chain_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
+        HRESULT hr = IDXGISwapChain_Present(s_chain, (UINT)s_vsync,
+                                            !s_vsync && s_chain_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
         s_st.t_present += qpc_ms() - p0;
         if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
             /* The driver reset the GPU (a TDR, Event 4101): every later call
@@ -7559,7 +7947,6 @@ static int present_target(Target *t, uint32_t lw, uint32_t lh)
  * title's own thread (a long flip with none of these). */
 static void spike_log(void)
 {
-    static int on = -1;
     static double prev, avg, pb0, draw0;
     static uint32_t draws0, dec0, bc0, bytes0, vs0, rc0, tg0, ri0, rw0, frames;
     static double tw0, th0, td0, tc0, tu0, tm0, tp0;
@@ -7570,12 +7957,13 @@ static void spike_log(void)
     extern double g_nv2a_pb_busy_ms;
     double now, ms;
 
-    if (on < 0) {
-        const char *e = getenv("RECOMP_NV2A_D3D11_SPIKES");
-        on = s_spike_on = e && *e == '1';
-    }
-    if (!on)
+    if (s_spike_on < 0)
+        spikes_read();
+    if (!s_spike_on) {
+        prev = 0.0;                     /* switched on again, it starts anew */
+        frames = 0;
         return;
+    }
     now = qpc_ms();
     ms = prev ? now - prev : 0.0;
     prev = now;
@@ -7636,7 +8024,8 @@ static void spike_log(void)
             const char *e = getenv("RECOMP_PERF_LOW");
             low = e ? atoi(e) : 140;
         }
-        if (!w0) {
+        if (!w0 || ms <= 0.0) {
+            wn = 0; wmax = 0.0;
             w0 = now; ex0 = g_nv2a_pb_busy_ms; dr0 = s_st.draw_ms; pr0 = s_st.t_present; wd0 = s_st.draws;
         }
         wn++;
@@ -7690,6 +8079,8 @@ static void be_flip(const Nv2aGpuSurface *front)
 {
     sc_forget();
     be_flip_body(front);
+    if (s_dev && recomp_settings_new(&s_settings_seen))
+        settings_update();
     sc_forget();
 }
 
@@ -8414,7 +8805,8 @@ void nv2a_d3d11_shutdown(void)
     RELP(s_chain_rtv, ID3D11RenderTargetView); RELP(s_chain, IDXGISwapChain);
     s_chain_failed = 0;
     RELP(s_vs_blit, ID3D11VertexShader); RELP(s_ps_blit, ID3D11PixelShader);
-    RELP(s_ps_blitz, ID3D11PixelShader);
+    RELP(s_ps_blitz, ID3D11PixelShader); RELP(s_ps_depth, ID3D11PixelShader);
+    menu_release();
     RELP(s_ps_ov, ID3D11PixelShader); RELP(s_cb_ov, ID3D11Buffer);
     RELP(s_ov_srv, ID3D11ShaderResourceView); RELP(s_ov_tex, ID3D11Texture2D);
     s_ov_live = s_ov_failed = 0; s_ov_tw = s_ov_th = 0;
