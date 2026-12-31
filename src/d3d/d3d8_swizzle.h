@@ -247,6 +247,26 @@ static inline uint32_t xbox_swizzle_offset_3d(uint32_t x, uint32_t y, uint32_t z
 }
 
 /**
+ * The index bits xbox_swizzle_offset_3d gives each of X, Y and Z, so that
+ * offset(x, y, z) = deposit(x, mask_x) | deposit(y, mask_y) | deposit(z, mask_z).
+ */
+static inline void xbox_swizzle_masks_3d(uint32_t width, uint32_t height,
+                                          uint32_t depth, uint32_t *mask_x,
+                                          uint32_t *mask_y, uint32_t *mask_z)
+{
+    uint32_t bit = 1, mx = 0, my = 0, mz = 0;
+    uint32_t w = width, h = height, d = depth;
+    while (w > 1 || h > 1 || d > 1) {
+        if (w > 1) { mx |= bit; bit <<= 1; w >>= 1; }
+        if (h > 1) { my |= bit; bit <<= 1; h >>= 1; }
+        if (d > 1) { mz |= bit; bit <<= 1; d >>= 1; }
+    }
+    *mask_x = mx;
+    *mask_y = my;
+    *mask_z = mz;
+}
+
+/**
  * Unswizzle a volume texture (swizzled Z-order layout) into linear,
  * z-slice-major order: dst is (z*slices + linear_2d(y,x)).
  */

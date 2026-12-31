@@ -48,6 +48,7 @@
 #include "video_player.h"
 #include "keyboard_sdl.h"     /* src/input: keys into the pad stand-in */
 #include "xinput_xbox.h"
+#include "../platform/recomp_log.h"    /* recomp_log_on: who reads the frame statistics */
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 
@@ -165,7 +166,8 @@ void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
     __atomic_sub_fetch(&s_in_present, 1, __ATOMIC_SEQ_CST);
 }
 
-/* Title bar: "<XBE title> | FPS: n | draws: n", as the GDI window shows it.
+/* Title bar: "<XBE title>", with the graphics log on "<XBE title> | FPS: n |
+ * draws: n" (nothing is counted otherwise), as the GDI window shows it.
  * Written by the loader and the flip, read once a second by the main
  * thread; a torn read shows one stale value for a second. */
 static char s_title[128] = "Xbox Recomp";
@@ -204,6 +206,8 @@ void xbox_FramebufferWindowSetTitle(const uint16_t *name, int max_chars)
 
 void xbox_FramebufferWindowFrameStats(uint32_t draws)
 {
+    if (!recomp_log_on(RECOMP_LOG_GRAPHICS))
+        return;
     __atomic_add_fetch(&s_flips, 1, __ATOMIC_RELAXED);
     __atomic_store_n(&s_frame_draws, draws, __ATOMIC_RELAXED);
 }
@@ -276,6 +280,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
     SDL_Texture *tex = NULL;
     uint32_t tex_bpp = 0;
     uint64_t shown_seq = 0, t_title = 0, flips_title = 0;
+    char shown[sizeof s_title] = "";       /* the name last set without the statistics */
     const char *e;
     int vsync, scale, quit = 0, guest_done = 0, dirty = 1;
 
@@ -423,8 +428,14 @@ int xbox_HostWindowMain(int (*guest_main)(void))
             SDL_RenderPresent(ren);
         }
 
-        now = now_ms();
-        if (now - t_title >= 1000) {
+        if (!recomp_log_on(RECOMP_LOG_GRAPHICS)) {
+            if (strcmp(shown, s_title)) {
+                /* A copy first: the loader may be writing the name. */
+                memcpy(shown, s_title, sizeof shown);
+                shown[sizeof shown - 1] = 0;
+                SDL_SetWindowTitle(win, shown);
+            }
+        } else if ((now = now_ms()) - t_title >= 1000) {
             uint64_t f = __atomic_load_n(&s_flips, __ATOMIC_RELAXED);
             char tb[192];
             snprintf(tb, sizeof tb, "%s | FPS: %.1f | draws: %u", s_title,
@@ -432,6 +443,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
                              : 0.0,
                      (unsigned)__atomic_load_n(&s_frame_draws, __ATOMIC_RELAXED));
             SDL_SetWindowTitle(win, tb);
+            shown[0] = 0;
             t_title = now;
             flips_title = f;
         }

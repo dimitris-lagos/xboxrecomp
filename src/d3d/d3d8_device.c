@@ -16,9 +16,11 @@
  */
 
 #include "d3d8_internal.h"
+#include "../platform/host_dll.h"   /* optional DLLs on older Windows */
 #include <stdio.h>
 #include <string.h>
 #include "recomp_exit_hook.h"
+#include "recomp_snapshot_hook.h"
 
 /* ================================================================
  * Internal device state
@@ -130,6 +132,7 @@ static HRESULT d3d8_present(void)
     }
     hr = IDXGISwapChain_Present(g_device_state.swap_chain, 1, 0);
     d3d8_gamma_end(g_device_state.default_rtv);
+    recomp_snapshot_note_frame();       /* progress, for the stall snapshot */
     return hr;
 }
 
@@ -225,6 +228,9 @@ static HRESULT d3d11_create_device_and_swap_chain(
     scd.Windowed = pp->Windowed;
     scd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
 
+    if (!host_dll_present("d3d11.dll") || !host_dll_present("d3dcompiler_47.dll"))
+        hr = E_FAIL;
+    else
     hr = D3D11CreateDeviceAndSwapChain(
         NULL,
         D3D_DRIVER_TYPE_HARDWARE,

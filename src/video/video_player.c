@@ -17,6 +17,7 @@
 #if defined(_WIN32)
 #define COBJMACROS
 #include <windows.h>
+#include "../platform/host_dll.h"   /* optional DLLs on older Windows */
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
@@ -97,6 +98,11 @@ static uint32_t next_pot(uint32_t v)
 int video_init(void)
 {
     if (g_vp.initialized) return 0;
+
+    if (!host_dll_present("mfplat.dll") || !host_dll_present("mfreadwrite.dll")) {
+        fprintf(stderr, "  [VIDEO] Media Foundation not present: videos are skipped\n");
+        return -1;
+    }
 
     /* COM must be initialized for Media Foundation */
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);

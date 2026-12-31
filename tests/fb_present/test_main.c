@@ -10,8 +10,35 @@
 #include <string.h>
 
 #define xbox_GetMemoryOffset present_test_memory_offset
+#define settings_menu_picture present_test_menu
+#define SetWindowPos present_test_set_window_pos    /* the test shows no window */
+static BOOL present_test_set_window_pos(HWND h, HWND after, int x, int y, int w, int ht, UINT flags);
 #include "../../src/video/fb_present.c"
 #undef xbox_GetMemoryOffset
+#undef settings_menu_picture
+#undef SetWindowPos
+
+static int moves;
+static BOOL present_test_set_window_pos(HWND h, HWND after, int x, int y, int w, int ht, UINT flags)
+{
+    moves++;
+    return SetWindowPos(h, after, x, y, w, ht, (flags & ~(UINT)SWP_SHOWWINDOW) | SWP_NOACTIVATE);
+}
+
+static uint32_t menu_px[32 * 8];
+static unsigned menu_number;            /* 0: no menu */
+int present_test_menu(int client_w, int client_h, SettingsMenuPicture *out)
+{
+    if (!menu_number || client_w != 640 || client_h != 480)
+        return 0;
+    out->pixels = menu_px;
+    out->width = 32;
+    out->height = 8;
+    out->x = 100;
+    out->y = 50;
+    out->number = menu_number;
+    return 1;
+}
 
 #define FRAME_VA 0x1000u
 #define FRAME_PIXELS (640u * 480u)
@@ -205,6 +232,171 @@ static int test_concurrent_frames(void)
     return ok;
 }
 
+static void set_graphics_log(const char *on)
+{
+    _putenv_s("RECOMP_LOG", on);
+    _putenv_s("RECOMP_LOG_GRAPHICS", on);
+    recomp_log_reload();
+}
+
+/* Without the graphics log no flip is counted and the caption is the name
+ * alone, set once; with it the statistics follow the name. */
+static int test_title_statistics(void)
+{
+    static const uint16_t name[] = { 'A', ' ', 't', 'i', 't', 'l', 'e', 0 };
+    wchar_t tb[128];
+    HWND h = CreateWindowExW(0, L"STATIC", L"", WS_OVERLAPPEDWINDOW, 0, 0, 64, 64,
+                             NULL, NULL, GetModuleHandleW(NULL), NULL);
+    LONG flips = s_flips;
+    int ok;
+
+    if (!h)
+        return 0;
+    xbox_FramebufferWindowSetTitle(name, 40);
+    set_graphics_log("0");
+    xbox_FramebufferWindowFrameStats(123);
+    fb_update_title(h);
+    GetWindowTextW(h, tb, 128);
+    ok = s_flips == flips && s_frame_draws == 0 && !wcscmp(tb, L"A title");
+    SetWindowTextW(h, L"untouched");
+    fb_update_title(h);
+    GetWindowTextW(h, tb, 128);
+    ok = ok && !wcscmp(tb, L"untouched");
+
+    set_graphics_log("1");
+    xbox_FramebufferWindowFrameStats(123);
+    fb_update_title(h);
+    GetWindowTextW(h, tb, 128);
+    ok = ok && s_flips == flips + 1 && !wcsncmp(tb, L"A title | FPS: ", 15)
+         && wcsstr(tb, L"| draws: 123") != NULL;
+
+    set_graphics_log("0");
+    fb_update_title(h);
+    GetWindowTextW(h, tb, 128);
+    ok = ok && !wcscmp(tb, L"A title");
+    DestroyWindow(h);
+    return ok;
+}
+
+static int near_to(COLORREF got, int r, int g, int b)
+{
+    return abs(GetRValue(got) - r) < 3 && abs(GetGValue(got) - g) < 3 && abs(GetBValue(got) - b) < 3;
+}
+
+/* The settings menu over a frame shown with GDI: half red, another picture, none. */
+static int test_gdi_menu(void)
+{
+    HWND h = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 640, 480, NULL, NULL,
+                             GetModuleHandleW(NULL), NULL);
+    HDC screen = GetDC(NULL), page = CreateCompatibleDC(screen);
+    HBITMAP map = CreateCompatibleBitmap(screen, 640, 480);
+    HGDIOBJ was = SelectObject(page, map);
+    BITMAPINFO bi;
+    int i, ok;
+
+    memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+    bi.bmiHeader.biWidth = 640;
+    bi.bmiHeader.biHeight = -480;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    s_rgb = (uint32_t *)malloc(FRAME_BYTES);
+    for (i = 0; i < (int)FRAME_PIXELS; i++)
+        s_rgb[i] = 0x00204060u;
+    gdi_blit(h, page, &bi);
+    ok = near_to(GetPixel(page, 110, 54), 0x20, 0x40, 0x60);
+    for (i = 0; i < 32 * 8; i++)
+        menu_px[i] = 0x80800000u;
+    menu_number = 1;
+    gdi_blit(h, page, &bi);
+    ok = ok && near_to(GetPixel(page, 100, 50), 0x90, 0x20, 0x30) && near_to(GetPixel(page, 131, 57), 0x90, 0x20, 0x30)
+         && near_to(GetPixel(page, 99, 50), 0x20, 0x40, 0x60) && near_to(GetPixel(page, 132, 57), 0x20, 0x40, 0x60);
+    for (i = 0; i < 32 * 8; i++)
+        menu_px[i] = 0xFF00FF00u;
+    menu_number = 2;
+    gdi_blit(h, page, &bi);
+    ok = ok && near_to(GetPixel(page, 110, 54), 0, 0xFF, 0);
+    menu_number = 0;
+    gdi_blit(h, page, &bi);
+    ok = ok && near_to(GetPixel(page, 110, 54), 0x20, 0x40, 0x60) && !s_gdi_menu.px;
+    free(s_rgb);
+    s_rgb = NULL;
+    SelectObject(page, was);
+    DeleteObject(map);
+    DeleteDC(page);
+    ReleaseDC(NULL, screen);
+    DestroyWindow(h);
+    return ok;
+}
+
+static void change(const char *name, const char *value)
+{
+    _putenv_s(name, value);
+    recomp_settings_changed();
+}
+
+static int client_is(HWND h, LONG w, LONG ht)
+{
+    RECT c;
+    GetClientRect(h, &c);
+    return c.right == w && c.bottom == ht;
+}
+
+/* RECOMP_RESOLUTION and RECOMP_FULLSCREEN changed while the window is there:
+ * each only when it is another one, so F11 and a resize by hand stay. */
+static int test_live_window(void)
+{
+    MONITORINFO mi;
+    LONG fw, fh;
+    RECT r;
+    HWND h;
+    int ok;
+
+    _putenv_s("RECOMP_RESOLUTION", "640x480");
+    _putenv_s("RECOMP_FULLSCREEN", "0");
+    fb_window_rect(NULL, &r);
+    h = CreateWindowExW(0, L"STATIC", L"", WS_OVERLAPPEDWINDOW, r.left, r.top, r.right - r.left,
+                        r.bottom - r.top, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    mi.cbSize = sizeof mi;
+    if (!h || !GetMonitorInfoA(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi))
+        return 0;
+    fw = mi.rcMonitor.right - mi.rcMonitor.left;
+    fh = mi.rcMonitor.bottom - mi.rcMonitor.top;
+    moves = 0;
+    fb_settings(h);
+    ok = client_is(h, 640, 480) && !s_full && !moves;
+    change("RECOMP_RESOLUTION", "800x600");
+    fb_settings(h);
+    ok = ok && client_is(h, 800, 600) && moves == 1;
+    SetWindowPos(h, NULL, 10, 10, 500, 400, SWP_NOZORDER | SWP_NOACTIVATE);
+    change("RECOMP_FPS_CAP", "60");                 /* some other setting */
+    fb_settings(h);
+    ok = ok && moves == 1;
+    change("RECOMP_FULLSCREEN", "1");
+    fb_settings(h);
+    ok = ok && s_full && client_is(h, fw, fh);
+    change("RECOMP_RESOLUTION", "640x480");         /* for when it is a window again */
+    fb_settings(h);
+    ok = ok && s_full && client_is(h, fw, fh);
+    fb_toggle_fullscreen(h);                        /* F11 */
+    ok = ok && !s_full && client_is(h, 640, 480);
+    change("RECOMP_FPS_CAP", "0");
+    fb_settings(h);
+    ok = ok && !s_full;                             /* F11's choice stays */
+    change("RECOMP_FULLSCREEN", "0");
+    fb_settings(h);
+    ok = ok && !s_full;
+    fb_toggle_fullscreen(h);
+    change("RECOMP_FULLSCREEN", "1");               /* there already */
+    fb_settings(h);
+    ok = ok && s_full;
+    change("RECOMP_FULLSCREEN", "0");
+    fb_settings(h);
+    ok = ok && !s_full && client_is(h, 640, 480);
+    DestroyWindow(h);
+    return ok;
+}
+
 int main(void)
 {
     int ok;
@@ -228,6 +420,12 @@ int main(void)
         fprintf(stderr, "Presentation reader did not respect the snapshot lock\n");
     if (ok && !(ok = test_concurrent_frames()))
         fprintf(stderr, "Concurrent presentation produced a torn frame\n");
+    if (ok && !(ok = test_title_statistics()))
+        fprintf(stderr, "Title bar: statistics counted or shown with the graphics log off\n");
+    if (ok && !(ok = test_gdi_menu()))
+        fprintf(stderr, "The settings menu over a GDI frame is wrong\n");
+    if (ok && !(ok = test_live_window()))
+        fprintf(stderr, "The window did not follow its settings\n");
 
     InterlockedExchange(&s_fb_running, 0);
     CloseHandle(started);
