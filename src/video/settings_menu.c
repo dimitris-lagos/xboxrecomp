@@ -436,6 +436,10 @@ int settings_menu_pad(const struct XBOX_GAMEPAD *pad)
         apply_now();
         s_dirty = 1;
     }
+    if (launcher_model_look()) {
+        snprintf(s_message, sizeof s_message, "This PC cannot do that. The run log says why, if it is on.");
+        s_dirty = 1;
+    }
     if (s_capture >= 0) {
         if (launcher_pad_model_captured(s_capture) || now - s_capture_at > CAPTURE_FOR) {
             s_capture = -1;

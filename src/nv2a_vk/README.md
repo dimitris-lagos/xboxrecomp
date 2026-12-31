@@ -74,7 +74,11 @@ the card has no DLSS, FSR is used.
 - The scene's textures use the finer levels that belong to the larger size.
 - A frame it cannot do this for (a cut, no scene, the picture read back) is
   stretched as without it. The log says why for the first eight, and counts them.
-- Supersampling has to be off.
+- The scene has one sample while an upscaler is on, whatever anti-aliasing is
+  chosen; that comes back with the upscaler off.
+- The menu over the running title has the same choice, and it takes effect at
+  the next frame; only DLSS has to be on when the program starts. An upscaler
+  that cannot start is off again, there too, and the log says why.
 
 `RECOMP_NV2A_VK_UPSCALE=plain` goes the same way without an upscaler and
 `RECOMP_NV2A_VK_SCENE_DUMP=<file name's start>` writes every picture on the way:

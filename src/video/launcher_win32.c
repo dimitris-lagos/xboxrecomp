@@ -310,7 +310,7 @@ static const char *const s_default[S_COUNT] = {
 static const char *const s_live[S_COUNT] = {
     [S_PRESET] = "*",
     [S_RES] = "d3d11|vk", [S_AA] = "d3d11|vk", [S_ANISO] = "d3d11|vk", [S_VSYNC] = "d3d11|vk",
-    [S_SMOOTH] = "vk",
+    [S_SMOOTH] = "vk", [S_UPSCALE] = "vk",
     [S_ATEST] = "d3d11", [S_TEXCACHE] = "d3d11", [S_PRECACHE] = "d3d11", [S_SPIKES] = "d3d11",
     [S_OVERLAY] = "d3d11",
     [S_DISPLAY] = "*", [S_FPS] = "*",
@@ -2056,6 +2056,7 @@ int launcher_model_ready(void)
 {
     if (!s_ran)
         return 0;
+    launcher_model_look();
     if (!s_loaded) {
         /* No window: a script set the variables, and the saved settings are
          * not what runs. What it left out is what the runtime does by itself,
@@ -2123,10 +2124,46 @@ const char *launcher_model_name(int id, int value)
     return value >= 0 && value < s->count ? s->names[value] : "";
 }
 
+/* The graphics device has to be made for DLSS (nv2a_vk.c wants_dlss); from FSR to none and
+ * back it is the same one. */
+static int dlss_waits(void)
+{
+    const Setting *s = &s_set[S_UPSCALE];
+
+    return !strcmp(s->values[s->sel], "dlss") && strcmp(s->values[s->boot], "dlss");
+}
+
+int launcher_model_look(void)
+{
+    static const char name[] = "RECOMP_NV2A_VK_UPSCALE";
+    Setting *s = &s_set[S_UPSCALE];
+    char e[16];                             /* the renderer's thread sets it */
+    size_t size;
+    int i, is, moved;
+
+    if (getenv_s(&size, e, sizeof e, name) || !size)
+        return 0;
+    is = value_index(s, e);
+    for (i = 0; i < s_put_n && strcmp(s_put[i].name, name); i++)
+        ;
+    if (!s_loaded || i == s_put_n || is < 0 || !strcmp(s_put[i].value, e))
+        return 0;
+    moved = value_index(s, s_put[i].value) == s->sel;       /* else another is chosen already */
+    snprintf(s_put[i].value, sizeof s_put[i].value, "%s", e);
+    if (moved)
+        s->sel = is;
+    return moved;
+}
+
 int launcher_model_blocked_by(int id)
 {
     const Setting *s = setting_at(id);
     int n;
+
+    /* The scene has one sample while it is made larger (nv2a_vk.c samples_wanted). */
+    if (id == S_AA && setting_listed(S_UPSCALE)
+        && (dlss_waits() ? s_set[S_UPSCALE].boot : s_set[S_UPSCALE].sel) > 0)
+        return S_UPSCALE;
 
     if (s->log_off && s_set[S_LOG_ALL].sel != 0)
         return S_LOG_ALL;
@@ -2155,6 +2192,8 @@ int launcher_model_at_restart(int id)
      * one that did can be switched off and on again. */
     if (id == S_AUDIO)
         return s_set[S_AUDIO].boot != 1;
+    if (id == S_UPSCALE && dlss_waits())
+        return 1;
     return !live || (*live != '*' && !one_of(live, api->values[api->boot]));
 }
 

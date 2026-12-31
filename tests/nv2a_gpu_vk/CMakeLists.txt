@@ -19,12 +19,12 @@ add_library(vk OBJECT ${VK} ${S}/nv2a_vk/host/nv2a_vk_host.c
 target_include_directories(vk PRIVATE ${S}/nv2a_vk/host/inc ${S}/nv2a_vk/host
     ${S}/nv2a_vk ${S} ${S}/kernel ${XBOXRECOMP_VULKAN_INCLUDE})
 target_compile_definitions(vk PRIVATE _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN)
-add_executable(nv2a-gpu-vk-test nv2a_gpu_vk_test.c $<TARGET_OBJECTS:vk>
-    ../nv2a_gpu_d3d11/test_menu.c ${S}/platform/recomp_settings.c
+set(EXEC ../nv2a_gpu_d3d11/test_menu.c ${S}/platform/recomp_settings.c
     ${S}/kernel/nv2a_pb_exec.c ${S}/kernel/nv2a_vsh_interp.c ${S}/kernel/nv2a_combiner.c
     ${S}/kernel/nv2a_flip_hold.c ${S}/kernel/guest_dirty.c ${S}/video/frame_times.c
     ${S}/video/slow_frame.c ${S}/kernel/host_thread_cpu.c ${S}/platform/recomp_exit_hook.c
     ${S}/platform/recomp_log.c)
+add_executable(nv2a-gpu-vk-test nv2a_gpu_vk_test.c $<TARGET_OBJECTS:vk> ${EXEC})
 target_include_directories(nv2a-gpu-vk-test PRIVATE ${S}/kernel ${S} ${S}/video
     ${CMAKE_CURRENT_SOURCE_DIR}/../nv2a_gpu_d3d11)
 target_compile_definitions(nv2a-gpu-vk-test PRIVATE _CRT_SECURE_NO_WARNINGS
@@ -42,6 +42,28 @@ foreach(run "async 1 async" "sync 1 sync" "untracked 0 sync")
     set_tests_properties(nv2a-gpu-vk-${name} PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT
         "RECOMP_NV2A_BACKEND=vk;RECOMP_RESOLUTION=640x480;RECOMP_GUEST_DIRTY=${dirty};RECOMP_NV2A_VK_SHADER_COMPILE=${how};RECOMP_NV2A_VK_PIPELINE_CACHE=${CMAKE_CURRENT_BINARY_DIR}/pipelines-${name}.cache")
 endforeach()
+# An upscaler switched on and off while a scene is drawn. With
+# -DXBOXRECOMP_FSR_SDK=<FidelityFX SDK>/Kits/FidelityFX FSR itself too, through its signed
+# DLLs; without, only the way there ("plain").
+add_executable(nv2a-vk-upscaler-test nv2a_vk_upscaler_test.c $<TARGET_OBJECTS:vk> ${EXEC})
+target_include_directories(nv2a-vk-upscaler-test PRIVATE ${S}/kernel ${S} ${S}/video
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nv2a_gpu_d3d11 ${XBOXRECOMP_VULKAN_INCLUDE})
+target_compile_definitions(nv2a-vk-upscaler-test PRIVATE _CRT_SECURE_NO_WARNINGS
+    WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(nv2a-vk-upscaler-test PRIVATE user32 gdi32)
+add_test(NAME nv2a-vk-upscaler COMMAND nv2a-vk-upscaler-test)
+set(fsr_dir "")
+if(XBOXRECOMP_FSR_SDK)
+    enable_language(CXX)
+    target_sources(vk PRIVATE ${S}/nv2a_vk/nv2a_vk_fsr.cpp)
+    target_include_directories(vk PRIVATE ${XBOXRECOMP_FSR_SDK}/api/include
+        ${XBOXRECOMP_FSR_SDK}/upscalers/include)
+    target_compile_definitions(vk PRIVATE NV2A_VK_FSR NOMINMAX)
+    target_compile_definitions(nv2a-vk-upscaler-test PRIVATE NV2A_VK_FSR)
+    set(fsr_dir ";RECOMP_NV2A_VK_FSR_DIR=${XBOXRECOMP_FSR_SDK}/signedbin")
+endif()
+set_tests_properties(nv2a-vk-upscaler PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT
+    "RECOMP_NV2A_BACKEND=vk;RECOMP_RESOLUTION=640x480;RECOMP_NV2A_VK_SHADER_COMPILE=sync;RECOMP_NV2A_VK_UPSCALE_OUT=1280x960;RECOMP_NV2A_VK_PIPELINE_CACHE=${CMAKE_CURRENT_BINARY_DIR}/pipelines-upscaler.cache${fsr_dir}")
 # The renderer's parts that need no Vulkan device.
 foreach(part projection shrink quirks tex motion)
     add_executable(nv2a-vk-${part}-test nv2a_vk_${part}_test.c ${S}/nv2a_vk/nv2a_vk_${part}.c)

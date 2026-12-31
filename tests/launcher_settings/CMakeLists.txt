@@ -48,9 +48,12 @@ add_executable(settings_menu test_menu.c ../../src/video/launcher_win32.c
 target_include_directories(settings_menu PRIVATE
     ../../src/video ../../src ../../src/platform ../../src/kernel ../../src/input)
 target_compile_definitions(settings_menu PRIVATE _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN NOMINMAX
-                           XBOXRECOMP_NV2A_VK=1 XBOXRECOMP_NV2A_D3D9=1)
+                           XBOXRECOMP_NV2A_VK=1 XBOXRECOMP_NV2A_D3D9=1 NV2A_VK_FSR NV2A_VK_DLSS)
 target_link_libraries(settings_menu PRIVATE user32 gdi32 comctl32 comdlg32 shell32 ole32)
 if(MSVC)
     target_compile_options(settings_menu PRIVATE /W4)
 endif()
 add_test(NAME settings_menu COMMAND settings_menu)
+# Its row for what makes the scene larger, in a run with Vulkan.
+add_test(NAME settings_menu_upscaling COMMAND settings_menu --upscaling)
+add_test(NAME settings_menu_upscaling_script COMMAND settings_menu --upscaling-script)

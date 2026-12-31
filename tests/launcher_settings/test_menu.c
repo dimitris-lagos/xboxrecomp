@@ -132,6 +132,116 @@ static void write_picture(const char *dir, const char *name, int w, int h)
     }
 }
 
+static int env_is(const char *name, const char *value)
+{
+    const char *e = getenv(name);
+    return e && !strcmp(e, value);
+}
+
+/* As the player does it: the row, a direction, and the wait. */
+static void upscaling_to(int right, const char *word, const char *ini)
+{
+    char v[32];
+
+    to_row("upscaling");
+    if (right)
+        RIGHT;
+    else
+        LEFT;
+    GetPrivateProfileStringA("graphics", "upscaling", "", v, sizeof v, ini);
+    CHECK(!strcmp(v, word));
+    Sleep(APPLY_AFTER + 50);
+    pad(0, -1);
+}
+
+/* "Upscaling" in a run with Vulkan: from the saved settings; `script`: started by a script,
+ * whose variable wins over the file. */
+static int upscaling(int script, const char *dir)
+{
+    static const char name[] = "RECOMP_NV2A_VK_UPSCALE";
+    char ini[MAX_PATH], temp[MAX_PATH], v[32];
+    unsigned seen = 0;
+    int row, aa, dlss;
+
+    setvbuf(stdout, NULL, _IONBF, 0);
+    GetTempPathA(sizeof temp, temp);
+    snprintf(ini, sizeof ini, "%ssettings_menu_up_%lu.ini", temp, GetCurrentProcessId());
+    _putenv_s("RECOMP_SETTINGS", ini);
+    WritePrivateProfileStringA("graphics", "preset", "custom", ini);
+    WritePrivateProfileStringA("graphics", "api", "vk", ini);
+    WritePrivateProfileStringA("graphics", "upscaling", "fsr", ini);
+    WritePrivateProfileStringA("graphics", "antialiasing", "ssaa2", ini);
+    if (script) {
+        WritePrivateProfileStringA("graphics", "upscaling", "off", ini);
+        _putenv_s("RECOMP_LAUNCHER", "0");
+        _putenv_s("RECOMP_NV2A_BACKEND", "vk");
+        _putenv_s(name, "fsr");
+        CHECK(recomp_launcher_run("Test") == 1 && env_is(name, "fsr"));
+        CHECK(settings_menu_open(1));
+        CHECK(launcher_model_sel(id_of("upscaling")) == 1);
+        DeleteFileA(ini);
+        printf(s_failed ? "%d checks failed\n" : "ok\n", s_failed);
+        return s_failed != 0;
+    }
+    _putenv_s("RECOMP_LAUNCHER", "saved");
+    CHECK(recomp_launcher_run("Test") == 1);
+    CHECK(env_is("RECOMP_NV2A_BACKEND", "vk") && env_is(name, "fsr"));
+    CHECK(settings_menu_open(1));
+    pad(0, -1);
+    NEXT;
+    row = id_of("upscaling");
+    aa = id_of("antialiasing");
+
+    dlss = launcher_model_count(row) - 1;
+    CHECK(dlss >= 2 && strstr(launcher_model_name(row, dlss), "DLSS") != NULL);
+    CHECK(!strcmp(launcher_model_name(row, 0), "Off") && !strcmp(launcher_model_name(row, 1), "AMD FSR 3.1"));
+    CHECK(launcher_model_sel(row) == 1 && !launcher_model_at_restart(row));
+    CHECK(launcher_model_blocked_by(aa) == row);
+
+    /* Off and on: the file and the variable, at once, and the renderer is told. */
+    recomp_settings_new(&seen);
+    upscaling_to(0, "off", ini);
+    CHECK(env_is(name, "off") && recomp_settings_new(&seen) && launcher_model_enabled(aa));
+    upscaling_to(1, "fsr", ini);
+    CHECK(env_is(name, "fsr") && recomp_settings_new(&seen) && !launcher_model_enabled(aa));
+    CHECK(!launcher_model_waits(row));
+
+    /* The renderer could not: the row says what is on, and that it is so. */
+    _putenv_s(name, "off");
+    pad(0, -1);
+    CHECK(launcher_model_sel(row) == 0 && s_message[0] && launcher_model_enabled(aa));
+    write_picture(dir, "Refused", 1920, 1080);
+    pad(0, -1);
+    CHECK(!launcher_model_look());
+    upscaling_to(1, "fsr", ini);                    /* asked for again, told again */
+    CHECK(env_is(name, "fsr") && !s_message[0]);
+    write_picture(dir, "Upscaling", 1920, 1080);
+    /* Another choice is on its way already: that one stays. */
+    upscaling_to(0, "off", ini);
+    launcher_model_choose(row, 1);
+    launcher_model_apply();
+    launcher_model_choose(row, 0);
+    _putenv_s(name, "off");
+    CHECK(!launcher_model_look() && launcher_model_sel(row) == 0);
+    launcher_model_apply();
+    CHECK(env_is(name, "off"));
+
+    /* DLSS needs a device made for it: until then what the run started with. */
+    launcher_model_choose(row, dlss);
+    launcher_model_apply();
+    CHECK(launcher_model_at_restart(row) && launcher_model_waits(row) && env_is(name, "fsr"));
+    CHECK(launcher_model_blocked_by(aa) == row);
+    launcher_model_choose(row, 0);
+    launcher_model_apply();
+    CHECK(!launcher_model_waits(row) && env_is(name, "off"));
+
+    GetPrivateProfileStringA("graphics", "antialiasing", "", v, sizeof v, ini);
+    CHECK(!strcmp(v, "ssaa2"));                     /* the choice stays while it is grey */
+    DeleteFileA(ini);
+    printf(s_failed ? "%d checks failed\n" : "ok\n", s_failed);
+    return s_failed != 0;
+}
+
 int main(int argc, char **argv)
 {
     static const char *const names[] = { "All detail levels (original)", "High detail only" };
@@ -142,6 +252,8 @@ int main(int argc, char **argv)
     unsigned seen = 0, number;
     int k;
 
+    if (dir && !strncmp(dir, "--upscaling", 11))
+        return upscaling(!strcmp(dir, "--upscaling-script"), argc > 2 ? argv[2] : NULL);
     setvbuf(stdout, NULL, _IONBF, 0);
     SetStdHandle(STD_ERROR_HANDLE, NULL);           /* no script took the messages: the log is ours */
     GetTempPathA(sizeof temp, temp);

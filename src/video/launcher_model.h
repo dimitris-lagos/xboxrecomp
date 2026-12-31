@@ -39,6 +39,10 @@ void launcher_model_choose(int id, int value);
 void launcher_model_default(int page);
 void launcher_model_apply(void);
 
+/* "Upscaling" as the renderer has it: what the card cannot do it has put back
+ * itself. 1: the choice is another one now. */
+int launcher_model_look(void);
+
 /* What was chosen and waits for a restart, as "A, B, C"; returns how many. */
 int launcher_model_pending(char *text, size_t size);
 /* The same for one setting. */

@@ -113,6 +113,13 @@ int nv2a_vk_texture_upscale_can(void);
 void nv2a_vk_samples(int n);
 int nv2a_vk_samples_is(void);
 int nv2a_vk_samples_can(int n);                 /* the card has as many */
+
+/* What makes the scene larger, from the next flip on: 0 nothing, else a number of
+ * nv2a_vk_upscale.h's list. Any thread. nv2a_vk_upscaler_is(): what was asked for, until it
+ * is tried with the next scene; then what is on, 0 or another where that could not be. While
+ * it is not 0 the scene has one sample, whatever nv2a_vk_samples() says. */
+void nv2a_vk_upscaler(int which);
+int nv2a_vk_upscaler_is(void);
 void nv2a_vk_shade_samples(int on);
 int nv2a_vk_shade_samples_is(void);
 

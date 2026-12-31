@@ -203,6 +203,7 @@ int nv2a_vk_upscale_open(const Nv2aVkUpscaleOf *of)
 
     u.open = 0;
     u.of = *of;
+    InterlockedExchange(&u.failed, 0);      /* of what was open before */
     if (!lasting())
         return 0;
     if (!u.pipe[REDUCE] || was != of->format) {

@@ -300,6 +300,7 @@ static uint32_t s_image_most;           /* nv2a_vk_image_most */
 static uint32_t s_scale_most = NV2A_VK_SCALES;  /* what the images so far have room for */
 static volatile LONG s_aniso = 1;       /* likewise */
 static volatile LONG s_samples = 1, s_shade_samples;
+static volatile LONG s_upscaler;        /* nv2a_vk_upscaler(); s_up.mode follows at a flip */
 static volatile LONG s_alpha_test_aa = NV2A_VK_ALPHA_TEST_AA_SHARP;
 /* Of those, what chooses shaders, as drawn now: what is asked for, once its shaders are
  * there in a title's run. The samples are g.samples. */
@@ -4756,7 +4757,7 @@ static int rendering_here(void)
  * surface that is shows only then: from the next frame on its draws are kept. */
 typedef struct { uint32_t va, pitch, cls, w, h; } SceneOf;
 static struct {
-    int on;                     /* RECOMP_NV2A_VK_UPSCALE */
+    int on;                     /* s_up.mode is not 0 */
     const char *dump;           /* RECOMP_NV2A_VK_SCENE_DUMP: a file name's start */
     uint32_t dump_every;        /* ..._DUMP_EVERY: HELD frames in so many, 0 all */
     uint32_t kept, made;        /* draws of its motion, and those that had a pipeline */
@@ -5569,12 +5570,12 @@ static void create_card(void)
 
 /* RECOMP_NV2A_VK_OWN_PROGRAMS, else QUIRK_GENERAL_SHADERS. */
 static int s_own_programs;
-static int s_with_motion;       /* each with a shader for nv2a_vk_scene.h too */
 
 #define OWN_PROGRAMS 1024u
 typedef struct {
     Nv2aVkOwnProgram made;      /* id 0: free */
     int none;                   /* it cannot be: program.vert */
+    int moves;                  /* own_motion() was here */
     uint32_t count, layout[32], words[NV2A_VSH_SLOTS][4];
 } OwnProgram;
 
@@ -5634,6 +5635,34 @@ static VkShaderModule own_shader(const OwnProgram *p, const uint8_t how[16], con
     return made;
 }
 
+/* What each attribute comes as (nv2a_vk_vsh()). */
+static void own_how(const OwnProgram *p, uint8_t how[16])
+{
+    uint32_t i;
+
+    for (i = 0; i < 16; i++) {
+        uint32_t of = p->layout[i];
+
+        how[i] = !(of >> 31) ? NV2A_VK_VALUE : (of & 0xFFu) == 6 ? NV2A_VK_PACKED
+               : (of & 0xFFu) == 5 ? (uint8_t)(NV2A_VK_SHORTS + (of >> 8 & 15u)) : NV2A_VK_VALUE;
+    }
+}
+
+/* Its shader for nv2a_vk_scene.h, at its first draw into a scene that is made larger: that
+ * may be long after the program was first met. */
+static void own_motion(const Nv2aVkOwnProgram *made)
+{
+    OwnProgram *p = (OwnProgram *)made;         /* its first member */
+    uint8_t how[16];
+
+    if (p->moves)
+        return;
+    p->moves = 1;
+    own_how(p, how);
+    p->made.motion_shader = own_shader(p, how, nv2a_vk_motion_own_spv,
+                                       sizeof nv2a_vk_motion_own_spv / 4);
+}
+
 /* The program of a batch that program.vert would draw, or NULL. */
 static const Nv2aVkOwnProgram *own_program(const Nv2aRawBatch *b, const Nv2aVkVertices *v)
 {
@@ -5680,20 +5709,14 @@ static const Nv2aVkOwnProgram *own_program(const Nv2aRawBatch *b, const Nv2aVkVe
             p->made.format[i] = attribute_format(v, i);
             p->made.stride[i] = layout[16 + i];
             p->none |= !p->made.format[i];
-            how[i] = !(layout[i] >> 31) ? NV2A_VK_VALUE
-                   : (layout[i] & 0xFFu) == 6 ? NV2A_VK_PACKED
-                   : (layout[i] & 0xFFu) == 5 ? (uint8_t)(NV2A_VK_SHORTS + (layout[i] >> 8 & 15u))
-                   : NV2A_VK_VALUE;
         }
         if (!p->none) {
+            own_how(p, how);
             p->made.shader = own_shader(p, how, nv2a_vk_own_spv,
                                         sizeof nv2a_vk_own_spv / 4);
             p->made.w_shader = own_shader(p, how, nv2a_vk_w_own_spv,
                                           sizeof nv2a_vk_w_own_spv / 4);
             p->none = !p->made.shader || !p->made.w_shader;
-            if (s_with_motion && !p->none)
-                p->made.motion_shader = own_shader(p, how, nv2a_vk_motion_own_spv,
-                                                   sizeof nv2a_vk_motion_own_spv / 4);
         }
         if (p->none)
             say_once(28, "a vertex program that has to be interpreted", p->made.id);
@@ -6797,7 +6820,7 @@ static void draw_open(const Nv2aRawBatch *b, const Nv2aVkVertices *plan,
     VkDeviceSize need = (VkDeviceSize)indices * 4 + 4 * sizeof(GpuDraw) + 4096
         + plan->bytes + sizeof plan->header + PROGRAM_BYTES + CONSTANT_BYTES
         + (FIXED_MATRICES + FIXED_REST) * 4u + 32u + s_edges.count * 16u + 16u
-        + (s_with_motion ? CONSTANT_BYTES + 16u : 0u);
+        + (s_scene.on ? CONSTANT_BYTES + 16u : 0u);
 
     if (fill[0] != fill[1])
         need *= 2;
@@ -7296,6 +7319,7 @@ static void scene_drawn(const Nv2aRawBatch *b, const Nv2aVkOwnProgram *own,
         held_left(s_scene.refused ? 7 : !own ? 8 : 9, b->index_count, key);
         return;
     }
+    own_motion(own);
     memset(&k, 0, sizeof k);
     k.before = nv2a_vk_motion_draw(scene_key(b, own, v), b->constants[0], b->constants_revision);
     k.program = own;
@@ -7618,14 +7642,70 @@ static int up_picture(void)
     return picture;
 }
 
-static void up_off(const char *why)
+/* Nothing of this frame is made larger. */
+static void up_clear(void)
 {
-    xbox_HostLog("[NV2A-VK] the scene is not made larger: %s\n", why);
+    s_up.jittered = s_up.keep = s_up.begun = 0;
+    s_up.count = s_up.laid = 0;
+    s_up.f = NULL;
+    s_up.why = NULL;
+}
+
+/* At a flip: no upscaler, and the memory its pictures had is free again. What no size and no
+ * choice changes stays (up_can(), pipelines, shaders). Waits for the card, as up_open(). */
+static void up_close(void)
+{
+    uint32_t i;
+
     if (s_held.n)
         held_write();
+    begin_recording();
+    flush();
+    nv2a_vk_record_drain();
+    nv2a_vk_upscale_close();
+    for (i = 0; i < UP_IMAGES; i++) {
+        image_destroy(&s_up.img[i]);
+        s_up.layout[i] = VK_IMAGE_LAYOUT_UNDEFINED;
+    }
+    image_destroy(&s_up.depth);
+    s_up.depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    for (i = 0; i < NV2A_VK_SCENE_IMAGES; i++) {
+        image_destroy(&s_scene.img[i]);
+        s_scene.layout[i] = VK_IMAGE_LAYOUT_UNDEFINED;
+    }
+    s_scene.w = s_scene.h = 0;
+    nv2a_vk_scene_drop();
+    nv2a_vk_motion_forget();
+    nv2a_vk_motion_free();
+    up_clear();
+    s_scene.joins = 0;
     s_up.mode = 0;
     s_up.open = 0;
     s_scene.on = 0;                 /* anti-aliasing comes back */
+}
+
+static void up_off(const char *why)
+{
+    xbox_HostLog("[NV2A-VK] the scene is not made larger: %s\n", why);
+    InterlockedCompareExchange(&s_upscaler, 0, s_up.mode);      /* unless another is asked for */
+    up_close();
+}
+
+/* The card may have had another one than was asked for: that is the choice now. */
+static void up_which(void)
+{
+#define OF(word, label, mode, says) { mode, says },
+    static const struct { int mode; const char *says; } of[] = { NV2A_VK_UPSCALERS(OF) { 0, NULL } };
+#undef OF
+    const char *says = nv2a_vk_upscale_says();
+    uint32_t i;
+
+    for (i = 0; s_up.mode != 2 && of[i].mode; i++)
+        if (of[i].mode != s_up.mode && !strncmp(says, of[i].says, strlen(of[i].says))) {
+            InterlockedCompareExchange(&s_upscaler, of[i].mode, s_up.mode);
+            s_up.mode = of[i].mode;
+            return;
+        }
 }
 
 /* Images and FSR for these sizes; the screen's surface has pictures of `format`. */
@@ -7683,6 +7763,7 @@ static int up_open(uint32_t w, uint32_t h, uint32_t out_w, uint32_t out_h, VkFor
     s_up.last = 0;
     xbox_HostLog("[NV2A-VK] the scene of %ux%u is made %ux%u: %s\n", w, h, out_w, out_h,
                  nv2a_vk_upscale_says());
+    up_which();
     return 1;
 }
 
@@ -7695,10 +7776,7 @@ static void up_next(uint32_t to)
     static uint32_t cls, scene_w;
     const Surface *s = NULL;
 
-    s_up.jittered = s_up.keep = s_up.begun = 0;
-    s_up.count = s_up.laid = 0;
-    s_up.f = NULL;
-    s_up.why = NULL;
+    up_clear();
     if (!s_up.mode)
         return;
     if (nv2a_vk_upscale_failed()) {
@@ -7971,6 +8049,49 @@ static void scene_frame_end(void)
     g.frame--;
 }
 
+/* What every upscaler needs, made once, for the first. 0: the card cannot. */
+static int up_can(void)
+{
+    static int can;             /* 0: not asked yet */
+
+    if (!can) {
+        if (!s_up.again)
+            s_up.again = (Again *)malloc(UP_AGAIN * sizeof *s_up.again);
+        can = s_up.again && nv2a_vk_scene_start(g.dev, g.phys, g.layout) ? 1 : -1;
+    }
+    if (can < 0)
+        xbox_HostLog("[NV2A-VK] this card cannot draw what an upscaler needs\n");
+    return can > 0;
+}
+
+/* At a flip, once its picture is on its way: the upscaler that is asked for, if it is another.
+ * It opens with the first scene that has one sample; until then the picture is as without. */
+static void up_switch(void)
+{
+    int mode = (int)s_upscaler;
+
+    if (mode == s_up.mode || g.lost)
+        return;
+    if (s_up.mode)
+        up_close();
+    if (mode && !up_can()) {
+        InterlockedCompareExchange(&s_upscaler, 0, mode);
+        return;
+    }
+    s_up.mode = mode;
+    s_scene.on = mode != 0;
+    if (!mode)
+        xbox_HostLog("[NV2A-VK] frame %u: the scene is not made larger any more\n", (unsigned)g.frame);
+}
+
+void nv2a_vk_upscaler(int which)
+{
+    if (which >= 0)
+        InterlockedExchange(&s_upscaler, which);
+}
+
+int nv2a_vk_upscaler_is(void) { return (int)s_upscaler; }
+
 static void scene_start(void)
 {
     const char *e = getenv("RECOMP_NV2A_VK_UPSCALE");
@@ -7980,10 +8101,13 @@ static void scene_start(void)
     if (s_up.mode && !(s_up.again = (Again *)malloc(UP_AGAIN * sizeof *s_up.again)))
         s_up.mode = 0;
     s_scene.on = s_up.mode != 0;
-    if (s_scene.on && !nv2a_vk_scene_start(g.dev, g.phys, g.layout)) {
-        xbox_HostLog("[NV2A-VK] this card cannot draw what an upscaler needs\n");
+    if (s_scene.on && !up_can())
         s_scene.on = s_up.mode = 0;
-    }
+    s_upscaler = s_up.mode;
+#ifdef NV2A_VK_DLSS
+    if (s_up.mode != 3)
+        nv2a_vk_dlss_not("the program has to start with it");       /* wants_dlss() */
+#endif
     s_scene.dump = getenv("RECOMP_NV2A_VK_SCENE_DUMP");
     e = getenv("RECOMP_NV2A_VK_SCENE_DUMP_EVERY");
     s_scene.dump_every = e && atoi(e) > 0 ? (uint32_t)atoi(e) : 0;
@@ -8751,6 +8875,7 @@ static void present(const Nv2aPresent *p)
     if (g.mode == NV2A_VK_COPYBACK_TOUCH)
         store_untracked();
     present_picture(p);
+    up_switch();
     scene_frame_end();
     g.surf = NULL;                      /* look at guest memory again */
     g.frame++;
@@ -9901,7 +10026,6 @@ static void pipelines_start(void)
     card.stats = &s_stats;
     nv2a_vk_pipelines_start(&card);
     scene_start();
-    s_with_motion = s_scene.on;
 }
 
 static const Nv2aBackend s_table = {

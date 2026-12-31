@@ -11,6 +11,22 @@
 
 #define NV2A_VK_UP_GREY (128.0f / 255.0f)       /* compose.frag has it too */
 
+/* The upscalers this build holds: the word in settings.ini and RECOMP_NV2A_VK_UPSCALE, what a
+ * player reads, nv2a_vk_upscaler()'s number, and how nv2a_vk_upscale_says() begins with it on. */
+#ifdef NV2A_VK_FSR
+#define NV2A_VK_UPSCALERS_FSR(X) \
+    X("fsr", "AMD FSR 3.1", 1, "FSR 3")
+#else
+#define NV2A_VK_UPSCALERS_FSR(X)
+#endif
+#ifdef NV2A_VK_DLSS
+#define NV2A_VK_UPSCALERS_DLSS(X) \
+    X("dlss", "NVIDIA DLSS (GeForce RTX)", 3, "DLSS")
+#else
+#define NV2A_VK_UPSCALERS_DLSS(X)
+#endif
+#define NV2A_VK_UPSCALERS(X) NV2A_VK_UPSCALERS_FSR(X) NV2A_VK_UPSCALERS_DLSS(X)
+
 enum {
     UP_COLOR,                   /* w x h: the scene, clean */
     UP_MOTION, UP_NEW, UP_DEPTH,        /* and what nv2a_vk_scene.h has, at that size */

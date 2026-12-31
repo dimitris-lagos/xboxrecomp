@@ -350,6 +350,20 @@ static void host_clear(const Nv2aGpuSurface *s, const RtRenderState *rs, const N
 
 static unsigned s_settings_seen;
 static void settings_live(void);
+static int s_upscaler = -1;             /* as RECOMP_NV2A_VK_UPSCALE has it; -1: not looked */
+
+/* The card could not do what was asked for: the variable has what is on instead, from which
+ * the settings menu has it. */
+static void upscaler_look(void)
+{
+    const int is = nv2a_vk_upscaler_is();
+
+    if (is == s_upscaler)
+        return;
+    s_upscaler = is;
+    _putenv_s("RECOMP_NV2A_VK_UPSCALE",
+              nv2a_vk_setting_value(NV2A_VK_SET_UPSCALER, nv2a_vk_setting_is(NV2A_VK_SET_UPSCALER)));
+}
 
 static void host_flip(const Nv2aGpuSurface *front)
 {
@@ -357,6 +371,8 @@ static void host_flip(const Nv2aGpuSurface *front)
 
     if (recomp_settings_new(&s_settings_seen))
         settings_live();
+    else
+        upscaler_look();
     memset(&p, 0, sizeof p);
     p.va = front->color_va;
     p.pitch = front->pitch;
@@ -482,6 +498,8 @@ static void settings_live(void)
         if (!s_own[i])
             setting_word(s_mapped[i].which, mapped(s_mapped[i].which));
     setting_word(NV2A_VK_SET_SMOOTH, getenv("RECOMP_PRESENT_SMOOTHING"));
+    setting_word(NV2A_VK_SET_UPSCALER, getenv("RECOMP_NV2A_VK_UPSCALE"));
+    s_upscaler = nv2a_vk_upscaler_is();
 }
 
 int nv2a_vk_install_from_env(void)

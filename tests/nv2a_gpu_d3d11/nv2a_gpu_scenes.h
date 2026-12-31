@@ -14,7 +14,9 @@
 #include "nv2a_gpu_backend.h"
 #include "d3d/d3d8_swizzle.h"
 
+#ifndef MEM_BYTES                        /* a test may need more */
 #define MEM_BYTES  0x100000u
+#endif
 #define SURF_VA    0x10000u
 #define ZETA_VA    0x20000u
 #define TEX_VA     0x40000u

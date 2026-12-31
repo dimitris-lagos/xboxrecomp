@@ -9,6 +9,7 @@
 #include "nv2a_vk.h"
 #include "nv2a_vk_present.h"
 #include "nv2a_vk_settings.h"
+#include "nv2a_vk_upscale.h"
 #include "nv2a_capture.h"
 #include "nv2a_backend_services.h"
 #include "platform/host_log.h"
@@ -64,6 +65,21 @@ static int  edge_bleeding_is(void) { return nv2a_vk_fix_edge_bleeding_is(); }
 static void edge_bleeding_set(int v) { nv2a_vk_fix_edge_bleeding(v); }
 static int  upscale_is(void)     { return nv2a_vk_texture_upscale_is(); }
 static void upscale_set(int v)   { nv2a_vk_texture_upscale(v); }
+
+#define MODE(word, label, mode, says) mode,
+static const int kUpscalerMode[] = { 0, NV2A_VK_UPSCALERS(MODE) };
+#undef MODE
+
+static int upscaler_is(void)
+{
+    int mode = nv2a_vk_upscaler_is(), v = (int)(sizeof kUpscalerMode / sizeof kUpscalerMode[0]);
+
+    while (--v > 0 && kUpscalerMode[v] != mode)
+        ;
+    return v;
+}
+
+static void upscaler_set(int v)  { nv2a_vk_upscaler(kUpscalerMode[v]); }
 static int  overscan_is(void)    { return (int)nv2a_vk_present_overscan_is(); }
 static void overscan_set(int v)  { nv2a_vk_present_overscan((unsigned)v); }
 static int  interval_is(void)    { return (int)nv2a_pb_flip_interval(); }
@@ -136,6 +152,14 @@ static const char *const kSmooth[] = {
     "off", "fxaa", "smaa", NULL };
 static const char *const kSmoothSays[] = {
     "Off", "FXAA", "SMAA", NULL };
+#define WORD(word, label, mode, says) word,
+#define LABEL(word, label, mode, says) label,
+static const char *const kUpscaler[] = {
+    "off", NV2A_VK_UPSCALERS(WORD) NULL };
+static const char *const kUpscalerSays[] = {
+    "Off", NV2A_VK_UPSCALERS(LABEL) NULL };
+#undef WORD
+#undef LABEL
 static const char *const kVsync[] = {
     "mailbox", "fifo", "adaptive", "immediate", NULL };
 static const char *const kVsyncSays[] = {
@@ -276,6 +300,13 @@ static const struct {
       "Experimental. Uses sharper, 2x versions of the game's textures. Create them in the "
       "launcher's Textures tab first.\n"
       "Uses up to 1 GB of video memory. Shortcut: F7." },
+    { "upscaling", "RECOMP_NV2A_VK_UPSCALE", ENV_RUNTIME, kUpscaler, kUpscalerSays, upscaler_is,
+      upscaler_set, 0, 0, 0,            /* read by scene_start(), which takes "plain" too */
+      "Upscaling",
+      "Draws 3D scenes at the internal resolution and makes them as large as the window, with "
+      "smooth edges. Menus and text stay sharp.\n"
+      "Antialiasing is off while this is on. Falls back to Off if your graphics card does not "
+      "support it." },
     { "menu_opened", NULL, 0, kOpened, NULL, menu_opened_is, menu_opened_set, 0, 0, 0,
       NULL, NULL } };
 
@@ -317,7 +348,8 @@ int nv2a_vk_setting_offered(int which, int value)
 
 const int nv2a_vk_basic_rows[NV2A_VK_BASIC_ROWS] = {
     NV2A_VK_SET_FULLSCREEN, NV2A_VK_SET_WIDESCREEN, NV2A_VK_SET_VSYNC,
-    NV2A_VK_SET_SCALE, NV2A_VK_SET_AA, NV2A_VK_SET_ALPHA_TEST_AA, NV2A_VK_SET_SMOOTH,
+    NV2A_VK_SET_SCALE, NV2A_VK_SET_UPSCALER, NV2A_VK_SET_AA, NV2A_VK_SET_ALPHA_TEST_AA,
+    NV2A_VK_SET_SMOOTH,
     NV2A_VK_SET_ANISO };
 
 const int nv2a_vk_advanced_rows[NV2A_VK_ADVANCED_ROWS] = {
