@@ -133,7 +133,12 @@ void emit(vec4 pos, vec4 d0, vec4 d1, vec4 b0, vec4 b1, float size, float fog, v
         z = clamp(z, 0.0, pos.w);
 #endif
 
-    gl_Position = vec4((p.x * s.x - 1.0) * pos.w, (p.y * s.y - 1.0) * pos.w, z, pos.w);
+    // Moved here, not by the viewport: what lies past the picture's edge has to come in, and
+    // a viewport cuts it off (one driver to whole pixels: the last column was left out).
+    vec2 moved = unpackSnorm2x16(draws[push.index].moved) / 256.0;
+
+    gl_Position = vec4((p.x * s.x - 1.0 + moved.x) * pos.w, (p.y * s.y - 1.0 + moved.y) * pos.w,
+                       z, pos.w);
     // Larger than 0: a driver may drop a point of no size, or NaN.
     gl_PointSize = (draws[push.index].flags & 256u) != 0u && size > 0.0
                  ? size * float(max(larger, 1u)) : s.w;

@@ -50,7 +50,8 @@ struct Draw {
     uint fade_by;       // what it is taken times, R8G8B8; bit 24: six bits of green
     uint limits;        // where its rectangles' are, in vec4s: one a stage
     float slope;        // a w-buffer's offset by its slope (1 << 30)
-    uint unused;
+    uint moved;         // the scene for an upscaler, right and down: snorm 2x16, of a 256th
+                        // of the clip space
     Stage stage[4];
 };
 

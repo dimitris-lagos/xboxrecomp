@@ -133,7 +133,7 @@ static int lasting(void)
     VkSamplerCreateInfo sa = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
     VkDescriptorSetLayoutBinding b[3];
     VkDescriptorSetLayoutCreateInfo sl = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-    VkPushConstantRange push = { VK_SHADER_STAGE_FRAGMENT_BIT, 0, 8 };
+    VkPushConstantRange push = { VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16 };
     VkPipelineLayoutCreateInfo pl = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
     VkDescriptorPoolSize size = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 * PASSES };
     VkDescriptorPoolCreateInfo pc = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
@@ -286,7 +286,7 @@ static void whole(VkCommandBuffer cmd, int pass, uint32_t first, uint32_t n, uin
     VkRenderingInfo ri = { VK_STRUCTURE_TYPE_RENDERING_INFO };
     VkViewport vp;
     VkRect2D all;
-    int32_t size[2];
+    int32_t size[4];
     uint32_t i;
 
     memset(ca, 0, sizeof ca);
@@ -310,6 +310,8 @@ static void whole(VkCommandBuffer cmd, int pass, uint32_t first, uint32_t n, uin
     ri.pColorAttachments = ca;
     size[0] = (int32_t)w;
     size[1] = (int32_t)h;
+    size[2] = (int32_t)u.of.out_w;
+    size[3] = (int32_t)u.of.out_h;
     recCmdBeginRendering(cmd, &ri);
     recCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, u.pipe[pass]);
     recCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, u.layout, 0, 1, &u.set[pass], 0,

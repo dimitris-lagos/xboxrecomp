@@ -54,7 +54,6 @@ typedef struct {
     VkImageView depth;          /* the scene's, a depth attachment */
     VkImageView out[NV2A_VK_SCENE_IMAGES];      /* colour attachments, all of w x h */
     uint32_t w, h;
-    float jitter_x, jitter_y;   /* the scene was moved by, in pixels */
 } Nv2aVkScenePass;
 /* Outside rendering. All bound state is lost. How many draws it made, with those whose
  * pipeline is still being compiled: what `covers` is left out until then. */

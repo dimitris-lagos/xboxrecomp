@@ -37,7 +37,7 @@ typedef struct {
     float    range[2], offset;
     uint32_t fade_image, fade_by, limits;
     float slope;
-    uint32_t unused;
+    uint32_t moved;
     GpuStage stage[4];
 } GpuDraw;
 typedef char gpu_draw_is_512_bytes[sizeof(GpuDraw) == 512 ? 1 : -1];

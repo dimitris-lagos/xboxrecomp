@@ -4,8 +4,10 @@
  * jitter, as the renderer draws, and what FSR makes of it after 48 frames has to be nearer
  * to the large picture than the small one stretched is. With the motion or the jitter of
  * the wrong sign it has to be worse than with the right one: that pins both signs.
+ * Then the picture's edges (edges.h).
  */
 #include "nv2a_vk_fsr.h"
+#include "nv2a_vk_spirv.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,7 +23,12 @@ enum { RW = 640, RH = 360, OW = 1280, OH = 720, FRAMES = 48 };
     F(vkBindImageMemory) F(vkCreateBuffer) F(vkGetBufferMemoryRequirements) F(vkBindBufferMemory) \
     F(vkMapMemory) F(vkCreateCommandPool) F(vkAllocateCommandBuffers) F(vkBeginCommandBuffer) \
     F(vkEndCommandBuffer) F(vkCmdPipelineBarrier) F(vkCmdCopyBufferToImage) F(vkCmdCopyImageToBuffer) \
-    F(vkQueueSubmit) F(vkQueueWaitIdle) F(vkDestroyDevice) F(vkDestroyInstance) F(vkGetPhysicalDeviceFeatures2)
+    F(vkQueueSubmit) F(vkQueueWaitIdle) F(vkDestroyDevice) F(vkDestroyInstance) F(vkGetPhysicalDeviceFeatures2) \
+    F(vkCreateImageView) F(vkCreateSampler) F(vkCreateShaderModule) F(vkCreateDescriptorSetLayout) \
+    F(vkCreatePipelineLayout) F(vkCreateDescriptorPool) F(vkAllocateDescriptorSets) F(vkUpdateDescriptorSets) \
+    F(vkCreateGraphicsPipelines) F(vkCmdBeginRendering) F(vkCmdEndRendering) F(vkCmdBindPipeline) \
+    F(vkCmdBindDescriptorSets) F(vkCmdPushConstants) F(vkCmdSetViewport) F(vkCmdSetScissor) \
+    F(vkCmdBindVertexBuffers) F(vkCmdDraw)
 #define DECLARE(f) static PFN_##f f;
 FNS(DECLARE)
 
@@ -120,7 +127,8 @@ static int device(void)
     vkAllocateCommandBuffers(s_dev, &ai, &s_cmd);
     VkBufferCreateInfo bi = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
     bi.size = 16u << 20;
-    bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT
+             | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
     vkCreateBuffer(s_dev, &bi, NULL, &s_buf);
     VkMemoryRequirements r;
     vkGetBufferMemoryRequirements(s_dev, s_buf, &r);
@@ -156,7 +164,8 @@ static Nv2aVkFsrImage image(VkFormat format, uint32_t w, uint32_t h, VkImageUsag
     return i;
 }
 
-static void to(VkImage image, VkImageLayout from, VkImageLayout into)
+static void to(VkImage image, VkImageLayout from, VkImageLayout into,
+               VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT)
 {
     VkImageMemoryBarrier b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
 
@@ -166,7 +175,7 @@ static void to(VkImage image, VkImageLayout from, VkImageLayout into)
     b.newLayout = into;
     b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     b.image = image;
-    b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+    b.subresourceRange = { aspect, 0, 1, 0, 1 };
     vkCmdPipelineBarrier(s_cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                          0, 0, NULL, 0, NULL, 1, &b);
 }
@@ -299,6 +308,8 @@ static double run(float motion_sign, float jitter_sign, int stretch)
     return sum / n;
 }
 
+#include "edges.h"
+
 int main(void)
 {
     Nv2aVkFsrOf of;
@@ -334,6 +345,7 @@ int main(void)
     bad |= !(right < 0.7 * plain);
     bad |= !(right < 0.8 * motion);
     bad |= !(right < 0.8 * jitter);
+    bad |= edges();
     nv2a_vk_fsr_close();
     vkDestroyDevice(s_dev, NULL);
     vkDestroyInstance(s_inst, NULL);

@@ -4821,13 +4821,16 @@ static struct {
 
 static int scene_here(void);
 
-/* The viewport of a draw into g.surf: moved where that is the scene to be upscaled. */
-static void up_viewport(VkViewport *vp)
+/* GpuDraw.moved of a draw into g.surf: where that is the scene to be upscaled, by the jitter. */
+static uint32_t up_moved(void)
 {
-    if (s_up.jittered && scene_here()) {
-        vp->x = s_up.jitter_x * vp->width / (float)s_up.w;
-        vp->y = s_up.jitter_y * vp->height / (float)s_up.h;
-    }
+    int32_t x, y;
+
+    if (!s_up.jittered || !scene_here())
+        return 0;
+    x = (int32_t)lrintf(s_up.jitter_x * 2.0f / (float)s_up.w * 256.0f * 32767.0f);
+    y = (int32_t)lrintf(s_up.jitter_y * 2.0f / (float)s_up.h * 256.0f * 32767.0f);
+    return (uint32_t)(x & 0xFFFF) | (uint32_t)y << 16;
 }
 
 static void begin_rendering(void)
@@ -4905,7 +4908,6 @@ static void begin_rendering(void)
     vp.width = (float)(g.surf->w * g.scale);
     vp.height = (float)(g.surf->h * g.scale);
     vp.maxDepth = 1.0f;
-    up_viewport(&vp);
     recCmdSetViewport(g.cmd, 0, 1, &vp);
     g.far_end = 0.0f;
     recCmdSetLineWidth(g.cmd, 1.0f);
@@ -6176,7 +6178,6 @@ static void dyn_far(void)
     vp.height = (float)(g.surf->h * g.scale);
     vp.minDepth = s_far_end;
     vp.maxDepth = 1.0f;
-    up_viewport(&vp);
     recCmdSetViewport(g.cmd, 0, 1, &vp);
 }
 
@@ -6436,6 +6437,7 @@ static void surface_state(GpuDraw *d, const Nv2aTarget *t)
     d->surface[1] = 2.0f / (float)g.surf->h;
     d->surface[2] = (float)(1.0 / nv2a_vk_depth_most(&z));
     d->surface[3] = 1.0f;
+    d->moved = up_moved();
 }
 
 /* 1 over the largest, of which the 24-bit one's is no normal float: 1 if it is
@@ -7212,10 +7214,6 @@ static void scene_pass(void)
         p.out[i] = s_scene.img[i].view;
     p.w = w;
     p.h = h;
-    if (s_up.jittered) {
-        p.jitter_x = s_up.jitter_x * (float)w / (float)s_up.w;
-        p.jitter_y = s_up.jitter_y * (float)h / (float)s_up.h;
-    }
     s_scene.kept = nv2a_vk_scene_kept();
     s_scene.made = nv2a_vk_scene_record(&p);
     s_scene.skipped += s_scene.kept - s_scene.made;
@@ -8298,6 +8296,7 @@ static int clear_drawn(const Nv2aTarget *t, const VkRect2D *rect, uint32_t mask,
     memset(&d, 0, sizeof d);
     surface_state(&d, t);
     d.surface[2] = 1.0f;                /* the depth is as the image holds it */
+    d.moved = 0;                        /* the pixels named, as other clears */
     memset(s_verts, 0, 4 * sizeof *s_verts);
     for (i = 0; i < 4; i++) {
         s_verts[i].pos[0] = i == 1 || i == 2 ? x1 : x0;

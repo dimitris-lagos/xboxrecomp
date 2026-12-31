@@ -306,8 +306,7 @@ uint32_t nv2a_vk_scene_record(const Nv2aVkScenePass *p)
         if (!made || last->far_end != d->far_end) {
             VkViewport vp;
 
-            vp.x = p->jitter_x;
-            vp.y = p->jitter_y;
+            vp.x = vp.y = 0.0f;
             vp.width = (float)p->w;
             vp.height = (float)p->h;
             vp.minDepth = d->far_end;
