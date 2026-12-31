@@ -1,0 +1,12 @@
+cmake_minimum_required(VERSION 3.20)
+project(dsp56k_test C)
+set(CMAKE_C_STANDARD 11)
+# The DSP56300 interpreter is self-contained: build it alone with the test.
+add_executable(dsp56k_test test_main.c ../../src/apu/dsp56k.c)
+target_include_directories(dsp56k_test PRIVATE ../../src/apu)
+if(MSVC)
+    target_compile_options(dsp56k_test PRIVATE /W4)
+    target_compile_definitions(dsp56k_test PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()
+enable_testing()
+add_test(NAME dsp56k_test COMMAND dsp56k_test)

@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "apu_xaudio2.h"
+#include "../platform/recomp_settings.h"
 
 /* The XAudio2 backend is Windows-only. On POSIX hosts apu_sdl2.c provides
  * the same xa2_* functions over SDL2. */
@@ -20,8 +21,66 @@
 #include <windows.h>
 #include <xaudio2.h>
 
-#pragma comment(lib, "xaudio2.lib")
 #pragma comment(lib, "ole32.lib")
+
+/* XAudio2 2.8 comes with Windows 8 and later. It is loaded when it is first
+ * needed, not linked, so the program also starts where it is missing
+ * (Windows XP and 7, where the output goes to waveOut, or with
+ * RECOMP_APU_HWMIX=fx to OpenAL): xaudio2_8.dll, as linked before, else
+ * xaudio2_9.dll. */
+#if !defined(XAudio2Create)          /* tests/xaudio2 puts a fake in */
+typedef HRESULT (__stdcall *Xa2CreateFn)(IXAudio2 **, UINT32, XAUDIO2_PROCESSOR);
+
+static HMODULE xa2_library(void)
+{
+    static HMODULE lib;
+
+    if (!lib)
+        lib = LoadLibraryA("xaudio2_8.dll");
+    if (!lib)
+        lib = LoadLibraryA("xaudio2_9.dll");
+    return lib;
+}
+
+static HRESULT xa2_create(IXAudio2 **out, UINT32 flags, XAUDIO2_PROCESSOR proc)
+{
+    static Xa2CreateFn create;
+
+    if (!create) {
+        HMODULE lib = xa2_library();
+
+        if (!lib) {
+            fprintf(stderr, "[XA2] no xaudio2_8.dll or xaudio2_9.dll (XAudio2 needs"
+                            " Windows 8 or later)\n");
+            return E_FAIL;
+        }
+        create = (Xa2CreateFn)(void *)GetProcAddress(lib, "XAudio2Create");
+        if (!create)
+            return E_FAIL;
+    }
+    return create(out, flags, proc);
+}
+#define XAudio2Create xa2_create
+#endif
+
+/* RECOMP_AUDIO_BACKEND=waveout, or no XAudio2 on this system. */
+static int xa2_use_waveout(void)
+{
+    const char *e = getenv("RECOMP_AUDIO_BACKEND");
+
+    if (e && !_stricmp(e, "waveout"))
+        return 1;
+    return xa2_library() == NULL;
+}
+
+/* Another device behind this contract (xa2_set_backend): every xa2_*
+ * function hands over to it while it is set. */
+static const Xa2Backend *g_xa2_alt;
+
+void xa2_set_backend(const Xa2Backend *b)
+{
+    g_xa2_alt = b;
+}
 
 #define XA2_SAMPLE_RATE   48000
 #define XA2_CHANNELS      2
@@ -78,13 +137,17 @@ static ULONGLONG g_xa2_underrun_logged;
 static int                     g_xa2_initialized = 0;
 static int                     g_xa2_frames_written = 0;
 
-int xa2_init(void)
+static int xa2_open(int waveout)
 {
     HRESULT hr;
     int com_initialized;
     WAVEFORMATEX wfx = { 0 };
 
-    if (g_xa2_initialized) return 1;
+    if (waveout) {
+        if (!g_waveout_backend.init()) return 0;
+        g_xa2_alt = &g_waveout_backend;
+        return 1;
+    }
 
     g_xa2_buf_samples = xa2_env_int("RECOMP_AUDIO_BUF_SAMPLES",
                                     XA2_BUF_SAMPLES_DEFAULT,
@@ -150,8 +213,19 @@ fail:
     return 0;
 }
 
+int xa2_init(void)
+{
+    if (g_xa2_alt) return g_xa2_alt->init();
+    if (g_xa2_initialized) return 1;
+    return xa2_open(xa2_use_waveout());
+}
+
 void xa2_shutdown(void)
 {
+    if (g_xa2_alt) {
+        g_xa2_alt->shutdown();
+        return;
+    }
     if (g_xa2_source) {
         IXAudio2SourceVoice_Stop(g_xa2_source, 0, XAUDIO2_COMMIT_NOW);
         IXAudio2SourceVoice_FlushSourceBuffers(g_xa2_source);
@@ -174,6 +248,7 @@ void xa2_shutdown(void)
 
 int xa2_is_active(void)
 {
+    if (g_xa2_alt) return g_xa2_alt->is_active();
     return g_xa2_initialized;
 }
 
@@ -183,13 +258,14 @@ int xa2_is_active(void)
  * kept, not padded or dropped. Returns 1 if every sample was accepted; 0 if
  * the voice already had every buffer queued when one filled, in which case
  * that buffer is discarded (pacing by queue depth is what prevents it). */
-int xa2_submit_samples(const int16_t *samples, int num_samples)
+static int xa2_hand_over(const int16_t *samples, int num_samples)
 {
     XAUDIO2_VOICE_STATE state;
     XAUDIO2_BUFFER xbuf;
     int idx, n, ok = 1;
     HRESULT hr;
 
+    if (g_xa2_alt) return g_xa2_alt->submit(samples, num_samples);
     if (!g_xa2_initialized || !g_xa2_source) return 0;
 
     while (num_samples > 0) {
@@ -221,13 +297,111 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
     return ok;
 }
 
+/* ---- another output while the title plays --------------------------------- */
+
+#define XA2_FADE 256                /* samples: 5.3 ms */
+static int16_t g_xa2_last[2];       /* the last sample pair handed over */
+static int     g_xa2_rise;          /* samples left of an opened output's fade-in */
+static int     g_xa2_lost;          /* a change left no output: try again at the next */
+
+int xa2_submit_samples(const int16_t *samples, int num_samples)
+{
+    int ok = 1;
+
+    if (num_samples > 0) {
+        g_xa2_last[0] = samples[2 * (num_samples - 1)];
+        g_xa2_last[1] = samples[2 * (num_samples - 1) + 1];
+    }
+    if (g_xa2_rise > 0 && num_samples > 0) {
+        int16_t part[XA2_FADE][2];
+        int i, n = num_samples < g_xa2_rise ? num_samples : g_xa2_rise;
+
+        for (i = 0; i < n; i++) {
+            int up = XA2_FADE - g_xa2_rise + i;
+            part[i][0] = (int16_t)(samples[2 * i] * up / XA2_FADE);
+            part[i][1] = (int16_t)(samples[2 * i + 1] * up / XA2_FADE);
+        }
+        g_xa2_rise -= n;
+        ok = xa2_hand_over(&part[0][0], n);
+        samples += 2 * n;
+        num_samples -= n;
+    }
+    return num_samples > 0 ? xa2_hand_over(samples, num_samples) && ok : ok;
+}
+
+/* Waits until the queue holds at most `most` samples; the device may have
+ * stopped taking any. */
+static void xa2_wait_queue(int most, ULONGLONG until)
+{
+    for (;;) {
+        xa2_expect_drain();
+        if (xa2_queued_samples() <= most || GetTickCount64() >= until)
+            return;
+        Sleep(1);
+    }
+}
+
+static void xa2_fade_out(void)
+{
+    static const int16_t silence[XA2_BUF_SAMPLES_MAX][2];
+    int16_t part[XA2_FADE][2];
+    ULONGLONG until = GetTickCount64() + 400;
+    int size = xa2_get_buffer_size(), room = size * xa2_get_buffer_count(), i, n;
+
+    for (i = 0; i < XA2_FADE; i++) {
+        part[i][0] = (int16_t)(g_xa2_last[0] * (XA2_FADE - 1 - i) / XA2_FADE);
+        part[i][1] = (int16_t)(g_xa2_last[1] * (XA2_FADE - 1 - i) / XA2_FADE);
+    }
+    xa2_wait_queue(room > XA2_FADE ? room - XA2_FADE : 0, until);
+    xa2_hand_over(&part[0][0], XA2_FADE);
+    /* The buffer being filled goes out full, and one of silence after it:
+     * closing cuts what the system still holds. */
+    n = (size - xa2_queued_samples() % size) % size;
+    xa2_wait_queue(room > n ? room - n : 0, until);
+    xa2_hand_over(&silence[0][0], n);
+    xa2_wait_queue(room > size ? room - size : 0, until);
+    xa2_hand_over(&silence[0][0], size);
+    xa2_wait_queue(0, until);
+}
+
+int xa2_follow_settings(void)
+{
+    static unsigned seen;
+    int waveout, was = g_xa2_alt == &g_waveout_backend;
+
+    if (!recomp_settings_new(&seen))
+        return 0;
+    waveout = xa2_use_waveout();
+    if (g_xa2_lost) {
+        if (!xa2_open(waveout) && !xa2_open(!waveout))
+            return 0;
+        g_xa2_lost = 0;
+        g_xa2_rise = XA2_FADE;
+        return 1;
+    }
+    if (waveout == was || (g_xa2_alt && !was) || !xa2_is_active())
+        return 0;
+    xa2_fade_out();
+    xa2_shutdown();
+    g_xa2_alt = NULL;
+    if (!xa2_open(waveout) && !xa2_open(was)) {
+        g_xa2_lost = 1;
+        fprintf(stderr, "[AUDIO] neither output opens: no sound until the setting changes\n");
+    }
+    g_xa2_rise = XA2_FADE;
+    fprintf(stderr, "[AUDIO] output now %s\n", g_xa2_lost ? "none" : g_xa2_alt ? "waveOut" : "XAudio2");
+    return 1;
+}
+
 int xa2_get_buffer_size(void)
 {
+    if (g_xa2_alt) return g_xa2_alt->buffer_size();
     return XA2_BUF_SAMPLES;
 }
 
 int xa2_get_buffer_count(void)
 {
+    if (g_xa2_alt) return g_xa2_alt->buffer_count();
     return XA2_NUM_BUFS;
 }
 
@@ -240,6 +414,7 @@ int xa2_queued_samples(void)
 {
     XAUDIO2_VOICE_STATE state;
 
+    if (g_xa2_alt) return g_xa2_alt->queued();
     if (!g_xa2_initialized || !g_xa2_source) return 0;
     IXAudio2SourceVoice_GetState(g_xa2_source, &state,
                                  XAUDIO2_VOICE_NOSAMPLESPLAYED);
@@ -263,11 +438,16 @@ int xa2_queued_samples(void)
  * buffers queued again clears it, so later dry spells count as before. */
 void xa2_expect_drain(void)
 {
+    if (g_xa2_alt) {
+        g_xa2_alt->expect_drain();
+        return;
+    }
     g_xa2_dry = 1;
 }
 
 unsigned xa2_underruns(void)
 {
+    if (g_xa2_alt) return g_xa2_alt->underruns();
     return g_xa2_underruns;
 }
 
@@ -275,6 +455,7 @@ uint64_t xa2_samples_played(void)
 {
     XAUDIO2_VOICE_STATE state;
 
+    if (g_xa2_alt) return g_xa2_alt->samples_played();
     if (!g_xa2_initialized || !g_xa2_source) return 0;
     IXAudio2SourceVoice_GetState(g_xa2_source, &state, 0);
     return state.SamplesPlayed;

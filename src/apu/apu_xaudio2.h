@@ -40,6 +40,16 @@ int xa2_queued_samples(void);
  * the dry spell that follows is not an underrun. */
 void xa2_expect_drain(void);
 
+/* RECOMP_AUDIO_BACKEND set again while the title plays (the settings menu):
+ * the output fades out, plays to its end, is closed, and the other one opens
+ * and fades in. An output that does not open leaves the one that was there.
+ * Only on the thread that submits, between two periods and with no lock held
+ * that the title may want: a change takes a tenth to half a second, no change
+ * one compare. Returns 1 after a change: the buffers have other sizes (read
+ * the pacing marks again) and xa2_samples_played starts at 0. The OpenAL
+ * output of RECOMP_APU_HWMIX=fx stays as it is. */
+int xa2_follow_settings(void);
+
 /* Pacing marks in samples for count buffers of buf_samples, fed one period
  * (period samples) at a time. A period is submitted only while queued <
  * high, so high is capped where that period could fill a buffer the voice
@@ -67,5 +77,28 @@ unsigned xa2_underruns(void);
  * the device inserted (an underrun the WAV tap, which records submissions,
  * cannot see). */
 uint64_t xa2_samples_played(void);
+
+/* Another output behind the same contract, on Windows: while one is set
+ * (before xa2_init), every xa2_* function above hands over to it. The
+ * OpenAL output of RECOMP_APU_HWMIX=fx (apu_openal.c) is one. NULL: XAudio2. */
+typedef struct Xa2Backend {
+    int      (*init)(void);
+    void     (*shutdown)(void);
+    int      (*is_active)(void);
+    int      (*submit)(const int16_t *samples, int num_samples);
+    int      (*buffer_size)(void);
+    int      (*buffer_count)(void);
+    int      (*queued)(void);
+    void     (*expect_drain)(void);
+    unsigned (*underruns)(void);
+    uint64_t (*samples_played)(void);
+} Xa2Backend;
+
+#if defined(_WIN32)
+void xa2_set_backend(const Xa2Backend *b);
+
+/* waveOut (apu_waveout.c): what xa2_init turns to where XAudio2 is missing. */
+extern const Xa2Backend g_waveout_backend;
+#endif
 
 #endif /* APU_XAUDIO2_H */
