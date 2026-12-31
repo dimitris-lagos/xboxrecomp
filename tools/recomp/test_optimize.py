@@ -71,8 +71,7 @@ class Title:
                 str(d / "func_id"), "--abi-dir", str(d / "abi"), "--gen-dir", str(gen), "-o", str(d / "out"), *more]
 
     def optimize(self, profile, *more):
-        extra = ["--manual", str(self.manual)] if profile == "xp" else []
-        return optimize.run(self.options(self.gen, "--profile", profile, *extra, *more))
+        return optimize.run(self.options(self.gen, "--profile", profile, "--manual", str(self.manual), *more))
 
 
 def _tree(path):
@@ -91,10 +90,12 @@ def title(tmp_path):
     return Title(tmp_path)
 
 
-def test_pc_is_the_translator_with_the_register_cache(title):
+def test_pc_is_the_passes_one_by_one(title):
     assert title.optimize("pc", "--without", "c_forms,dispatch_hash") == 0
     want = title.dir / "want"
     _module("tools.recomp", *title.options(want, "--reg-cache"))
+    _module("tools.recomp.x87_locals", "--gen", want)
+    _module("tools.recomp.reg_liveness", "--gen", want, "--image", title.xbe, "--manual", title.manual)
     assert _tree(title.gen) == _tree(want)
     assert b"RECOMP_REG_CACHE" in _tree(want)["recomp_0000.c"]
 
@@ -146,7 +147,7 @@ def test_the_options_of_the_translator_give_the_same_places(title):
     mmio = title.dir / "mmio.json"
     mmio.write_text(json.dumps(["0x%08X" % VA]))
     more = ["--mmio-functions", str(mmio), "--entry-stubs"]
-    title.optimize("pc", "--without", "c_forms,dispatch_hash", *more)
+    title.optimize("pc", "--without", "c_forms,dispatch_hash,x87_locals,reg_liveness", *more)
     want = title.dir / "want"
     _module("tools.recomp", *title.options(want, "--reg-cache", *more))
     assert _tree(title.gen) == _tree(want)
@@ -241,7 +242,8 @@ def test_a_tree_made_by_the_translator_alone_needs_replace(title):
     ("pc", ["--split-functions", "100"], "--split-functions"),
     ("pc", ["--split", "0"], "at least 1"),
     ("pc", ["--without", "nonsense"], "unknown pass"),
-    ("pc", ["--leaf", "x.h"], "x87_locals"),
+    ("pc", ["--leaf", "x.h", "--without", "x87_locals"], "x87_locals"),
+    ("pc", ["--without", "reg_cache"], "leave both out"),
     ("xp", ["--without", "reg_cache"], "leave both out"),
     ("xp", ["--without", "host_sse"], "leave both out"),
 ])
@@ -251,17 +253,18 @@ def test_what_does_not_go_together_is_refused(title, profile, more, why):
     assert not title.gen.exists()
 
 
-def test_xp_wants_to_know_the_titles_own_c(title):
+@pytest.mark.parametrize("profile", ["pc", "xp"])
+def test_the_titles_own_c_must_be_named(title, profile):
     with pytest.raises(optimize.Refused, match="--manual"):
-        optimize.run(title.options(title.gen, "--profile", "xp"))
-    assert optimize.run(title.options(title.gen, "--profile", "xp", "--manual")) == 0
+        optimize.run(title.options(title.gen, "--profile", profile))
+    assert optimize.run(title.options(title.gen, "--profile", profile, "--manual")) == 0
 
 
 def test_places_that_overlap_are_refused(title):
     with pytest.raises(optimize.Refused, match="summary"):
-        optimize.run(title.options(title.gen, "--profile", "pc", "-o", str(title.gen / "out")))
+        optimize.run(title.options(title.gen, "--profile", "pc", "--manual", "-o", str(title.gen / "out")))
     with pytest.raises(optimize.Refused, match="input"):
-        optimize.run(title.options(title.dir, "--profile", "pc"))
+        optimize.run(title.options(title.dir, "--profile", "pc", "--manual"))
 
 
 def test_the_summary_names_the_files_where_they_are(title):

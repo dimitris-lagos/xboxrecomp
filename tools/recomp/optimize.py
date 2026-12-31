@@ -17,11 +17,12 @@ on its own stays what it is.
     dispatch_hash guest address to function by a hash, not by a    yes   yes
                   table as large as the code
     host_sse      guest SSE registers in host SSE registers        no    yes
-    x87_locals    x87 stack slots in locals; --leaf replacements   no    yes
+    x87_locals    x87 stack slots in locals; --leaf replacements   yes   yes
     sse_forms     the shorter SSE1 forms                           no    yes
-    reg_liveness  copies of registers nobody reads, out            no    yes
+    reg_liveness  copies of registers nobody reads, out            yes   yes
 
 `pc` is for a 64-bit host, `xp` for a 32-bit one with SSE1 and few registers.
+host_sse is not in `pc`: with it a title was slower there than without.
 --without NAME,NAME leaves passes out. The late passes work on what reg_cache
 writes, and sse_forms on what host_sse writes, so they go with them.
 
@@ -54,7 +55,7 @@ PASSES = ("c_forms", "mmio_access", "reg_cache", "dispatch_hash",
           "host_sse", "x87_locals", "sse_forms", "reg_liveness")
 LATE = ("host_sse", "x87_locals", "sse_forms", "reg_liveness")
 PROFILES = {
-    "pc": ("c_forms", "mmio_access", "reg_cache", "dispatch_hash"),
+    "pc": ("c_forms", "mmio_access", "reg_cache", "dispatch_hash", "x87_locals", "reg_liveness"),
     "xp": PASSES,
 }
 NEEDS = {
