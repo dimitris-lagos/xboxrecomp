@@ -9,7 +9,7 @@ ICALL = ("    { RECOMP_REGS_STORE(); RECOMP_ICALL_SAFE_AT(_t, _e, 0x00010001u); 
 RET = "    esp += 4; { RECOMP_REGS_STORE(); return; } /* ret */"
 
 
-def build(functions, taken=(), by_hand=(), **kw):
+def build(functions, taken=(), by_hand=(), host_sse=True, **kw):
     """{address: body lines} -> {address: rewritten text}"""
     lines = {}
     for addr, body in functions.items():
@@ -17,7 +17,8 @@ def build(functions, taken=(), by_hand=(), **kw):
         sse = sorted({r for r in rl._NAME.findall("\n".join(body)) if r.startswith("xmm")})
         lines["sub_" + addr] = (
             ["    uint32_t %s;" % ", ".join("r_%s = g_%s" % (r, r) for r in regs + ["esp"])]
-            + ["    __m128 r_%s = XMN_FROM_GLOBAL(g_%s);" % (r, r) for r in sse] + body)
+            + [("    __m128 r_%s = XMN_FROM_GLOBAL(g_%s);" if host_sse else
+                "    RecompXmm r_%s = g_%s;") % (r, r) for r in sse] + body)
     fs = {n: rl.Function(n, b, True) for n, b in lines.items()}
     tree = rl.Tree(fs, {"sub_" + t for t in taken}, {"sub_" + t for t in by_hand}, **kw)
     tree.solve()
@@ -102,3 +103,27 @@ def test_call_handed_on_by_a_function_that_names_no_register():
         "00030000": ["    eax = ecx;", RET]})
     assert "g_ecx = r_ecx; g_esp = r_esp; RECOMP_ABI" in out["00010000"]
     assert "{ g_eax = r_eax; g_esp = r_esp; return; }" in out["00030000"]
+
+
+def test_union_register_written_in_part_keeps_the_rest():
+    """Without host_sse an SSE register is a union of four floats: a write of
+    one lane is no new value, across a call and across a loop edge."""
+    body = ["    xmm0 = XMM_LOADU(0x100); /* movups */",
+            "    xmm1 = XMM_SCALAR(MEMF(0x110)); /* movss */",
+            CALL % (("00020000",) * 2),
+            "    xmm0.f[0] = xmm0.f[0] * MEMF(0x120); /* mulss */",
+            "loc_00010020: ;",
+            "    ecx--;",
+            "    if (TEST_NZ(ecx, ecx)) { { RECOMP_REGS_STORE(); RECOMP_BACK_EDGE(0x00010024u); "
+            "RECOMP_REGS_LOAD(); } goto loc_00010020; }",
+            "    XMM_STOREU(0x130, xmm0); /* movups */", RET]
+    out = build({"00010000": body, "00020000": ["    xmm2.f[0] = 1.0f;", "    MEMF(0x140) = xmm2.f[0];", RET]},
+                host_sse=False)
+    call = next(x for x in out["00010000"].split("\n") if "ABI_CALL" in x)
+    edge = next(x for x in out["00010000"].split("\n") if "xbox_GuestCpuPreempt" in x)
+    for line in (call, edge):
+        assert "g_xmm0 = r_xmm0" in line and "r_xmm0 = g_xmm0" in line
+        assert "xmm1" not in line and "XMN_" not in line
+    # a lane written first still reads the register: its entry copy stays
+    assert "RecompXmm r_xmm2 = g_xmm2;" in out["00020000"]
+    assert "g_xmm2 = r_xmm2" not in out["00020000"]
