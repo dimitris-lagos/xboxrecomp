@@ -192,6 +192,10 @@ endif()
 
 # What a game's own targets need of the above, on the xboxrecomp target.
 function(xboxrecomp_port_interface)
+    if(XBOXRECOMP_PRESET STREQUAL "xp")
+        # Generated code of another profile stops the build (recomp_opt_mem.h).
+        target_compile_definitions(xboxrecomp INTERFACE RECOMP_NEEDS_OPTIMIZE_XP=1)
+    endif()
     if(XBOXRECOMP_IDENTITY_LAYOUT)
         # First of all the interface items: the window object goes to the game's
         # link as its first input (see src/kernel/identity_window.c). As an

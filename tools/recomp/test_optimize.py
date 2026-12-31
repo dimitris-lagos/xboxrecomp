@@ -7,6 +7,7 @@ Run: py -3 tools/recomp/test_optimize.py
 """
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -74,6 +75,9 @@ class Title:
         return optimize.run(self.options(self.gen, "--profile", profile, "--manual", str(self.manual), *more))
 
 
+SIGNED = re.compile(rb"#define RECOMP_OPTIMIZE_XP\r?\n")
+
+
 def _tree(path):
     return {p.name: p.read_bytes() for p in Path(path).iterdir()
             if p.name not in (optimize.MANIFEST, optimize.REPORT)}
@@ -115,10 +119,36 @@ def test_xp_is_the_passes_one_by_one(title):
         shutil.copyfile(header, want / header.name)
     _module("tools.recomp.reg_liveness", "--gen", want, *see)
     got = _tree(title.gen)
-    assert got == _tree(want)
+    assert {k: SIGNED.sub(b"", v) for k, v in got.items()} == _tree(want)
     code = b"".join(v for k, v in got.items() if k.endswith(".c"))
     for mark in (b"RECOMP_HOST_SSE", b"RECOMP_REG_CACHE"):
         assert mark in code
+
+
+def test_xp_code_is_signed_and_other_code_is_not(title):
+    title.optimize("xp")
+    code = {k: v for k, v in _tree(title.gen).items() if k.endswith(".c")}
+    assert "recomp_dispatch.c" in code
+    for name, text in code.items():
+        assert len(SIGNED.findall(text)) == 1 and SIGNED.search(text).start() < text.index(b"#include"), name
+    title.optimize("pc")
+    assert not any(SIGNED.search(v) for v in _tree(title.gen).values())
+
+
+@pytest.mark.skipif(not shutil.which("cl"), reason="no cl on PATH")
+def test_a_build_for_xp_takes_only_signed_code(title):
+    def compiles(name):
+        r = subprocess.run(["cl", "/nologo", "/Zs", "/W0", "/DRECOMP_NEEDS_OPTIMIZE_XP=1", str(title.gen / name)],
+                           cwd=title.dir, capture_output=True, text=True, errors="replace")
+        assert r.returncode == 0 or "--profile xp" in r.stdout, r.stdout
+        return r.returncode == 0
+
+    title.optimize("pc")
+    assert not compiles("recomp_0000.c") and not compiles("recomp_dispatch.c")
+    title.optimize("xp")
+    assert compiles("recomp_0000.c") and compiles("recomp_dispatch.c")
+    (title.gen / "own.c").write_text('#include "recomp_types.h"\n')
+    assert compiles("own.c")
 
 
 def test_every_pass_finds_its_work(title):

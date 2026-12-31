@@ -267,6 +267,18 @@ def _define_in_chunks(target, name):
             path.write_text(text.replace(mark, mark + "#define %s\n" % name, 1), encoding="utf-8")
 
 
+def _sign(target, profile):
+    """Name the profile in every C file, before its first #include, for the check in recomp_opt_mem.h."""
+    mark = re.compile(rb"^#define RECOMP_(?:GENERATED_CODE|DISPATCH_H)(\r?\n)", re.M)
+    for path in sorted(target.glob("*.c")):
+        text = path.read_bytes()        # line ends stay as they are
+        found = mark.search(text)
+        if not found or b"#include" in text[:found.start()]:
+            raise RuntimeError("%s does not say what it is before its first #include" % path.name)
+        line = b"#define RECOMP_OPTIMIZE_" + profile.upper().encode() + found.group(1)
+        path.write_bytes(text[:found.end()] + line + text[found.end():])
+
+
 def _run_lifter(args, passes, rest, target, report):
     from . import __main__ as lifter
     argv = [args.xbe, "--split", str(args.split), "--gen-dir", str(target)]
@@ -334,6 +346,8 @@ def generate(args, passes, rest, target):
             # The headers as the runtime has them, not as the translator rewrote them.
             for header in RUNTIME.glob("recomp_*.h"):
                 shutil.copyfile(header, target / header.name)
+    if args.profile == "xp":        # a build with XBOXRECOMP_PRESET=xp takes no other code
+        _sign(target, args.profile)
     _write_json(target / REPORT, {"profile": args.profile, "passes": list(passes), "done": report})
 
 

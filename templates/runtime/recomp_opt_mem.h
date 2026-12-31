@@ -4,6 +4,14 @@
 #ifndef RECOMP_OPT_MEM_H
 #define RECOMP_OPT_MEM_H
 
+/* XBOXRECOMP_PRESET=xp sets RECOMP_NEEDS_OPTIMIZE_XP for the game's targets:
+ * the instructions of code generated for another host are not in its processor.
+ * The title's own C defines neither of the two names and is not held to it. */
+#if defined(RECOMP_NEEDS_OPTIMIZE_XP) && !defined(RECOMP_OPTIMIZE_XP) && \
+    (defined(RECOMP_GENERATED_CODE) || defined(RECOMP_DISPATCH_H))
+#error "XBOXRECOMP_PRESET=xp needs code generated with tools.recomp.optimize --profile xp"
+#endif
+
 #if defined(RECOMP_ADDR_MASK)
 /* RECOMP_ADDR_MASK (CMake XBOXRECOMP_ADDR_MASK): fold the guest address
  * before adding the base, so the host needs only the folded range, not a
