@@ -521,6 +521,9 @@ def _mark_back_edges(bb, stmts):
 class FunctionTranslator:
     """Translates individual x86 functions to C source code."""
 
+    # Called with a function's address and its C, before it is split.
+    body_pass = None
+
     STRONG_ENTRY_METHODS = frozenset({
         "entry_point", "call_target", "indirect_call_slot",
         "seed_vtable_thunk", "static_indirect_table",
@@ -3578,6 +3581,8 @@ class FunctionTranslator:
         code = "\n".join(lines)
         if start in self.mmio_functions:
             code = rewrite_mmio_accesses(code)
+        if self.body_pass:
+            code = self.body_pass(start, code)
         # An entry variant is split once entry_stub has added its entry jump.
         if getattr(self, "_forced_leaders", None):
             return code
@@ -3622,6 +3627,7 @@ class BatchTranslator:
     """Translates multiple functions and writes C source files."""
 
     entry_stubs = False     # --entry-stubs; see translate_batch_split
+    record_pass = None      # called with each function's C as it is written
 
     def __init__(self, xbe_path, func_json_path, labels_json_path=None,
                  identified_json_path=None, abi_json_path=None,
@@ -4128,7 +4134,7 @@ class BatchTranslator:
             for addr, name, code in chunk:
                 if getattr(self, "reg_cache", False):
                     code = cache_function(code, self.reg_cache_stats)
-                c_lines.append(code)
+                c_lines.append(self.record_pass(code) if self.record_pass else code)
 
             write_if_changed(c_path, "\n".join(c_lines))
             generated_files.append(c_path)
@@ -4270,8 +4276,7 @@ class BatchTranslator:
         """
         Generate a dispatch table mapping Xbox VA -> function pointer.
 
-        A sorted array with a binary search, and a hash of it that
-        recomp_dispatch_init() builds at startup for O(1) lookups.
+        Uses a sorted array + binary search for O(log n) lookup.
         """
         lines = [
             "/**",
@@ -4303,6 +4308,10 @@ class BatchTranslator:
         for addr, name, _ in translations:
             lines.append(f"    {{ 0x{addr:08X}u, (recomp_func_t){name} }},")
 
+        addrs = [addr for addr, _, _ in translations]
+        flat_base = min(addrs) if addrs else 0
+        flat_span = (max(addrs) - flat_base + 1) if addrs else 0
+
         lines.extend([
             "};",
             "",
@@ -4310,24 +4319,19 @@ class BatchTranslator:
             f"{len(translations)};",
             "",
             "/* ----------------------------------------------------------------",
-            " * Hashed dispatch.",
+            " * Flat, directly-indexed dispatch.",
+            " *",
+            " * Microsoft's recompiler resolves an indirect branch with a single",
+            " * `jmp qword ptr [r9 + r8*8]` -- one indexed load off a table keyed",
+            " * by guest address, no compare and no miss path. This is that, in C.",
             " *",
             " * The binary search below is still here and still correct. It runs",
             " * ~log2(n) iterations per indirect call, which for this title is",
             f" * about {max(1, len(translations).bit_length())} branches every time the game calls through a",
-            " * vtable. recomp_dispatch_init() replaces it with an open-addressing",
-            " * hash of the same entries: a power-of-two number of slots, at least",
-            " * twice the number of functions, keyed by guest VA (Fibonacci hashing,",
-            " * linear probing). A lookup is a multiply, a shift and, on average,",
-            " * little more than one 16-byte slot; a miss stops at the first empty",
-            " * slot, which the load factor of at most one half keeps close.",
+            " * vtable. The flat table turns that into a bounds check and a load.",
             " *",
-            " * It used to be a directly-indexed table, one pointer per byte of the",
-            " * guest code span: 8 bytes per byte of code (37 MB for a title with",
-            " * 4.5 MB of code and 20 000 functions), most of whose pages the fill",
-            " * touched anyway, and a lookup that landed on a random line of it.",
-            " * The hash costs 16 bytes per slot (1 MB for 20 000 functions) and",
-            " * stays in the cache.",
+            " * Costs 8 bytes per byte of guest code span. Allocated with calloc so",
+            " * the untouched middle stays uncommitted rather than resident.",
             " *",
             " * recomp_dispatch_init() is optional by design: if it is never called,",
             " * or the allocation fails, recomp_lookup silently keeps using the",
@@ -4338,64 +4342,39 @@ class BatchTranslator:
             " * to fall through to. Behaviour is identical by construction.",
             " * ---------------------------------------------------------------- */",
             "",
-            "/* No function starts at the last byte of the address space, so that VA",
-            " * marks an empty slot; a lookup of it finds an empty slot's NULL. */",
-            "#define RECOMP_HASH_EMPTY 0xFFFFFFFFu",
-            "static recomp_entry_t *g_hash = NULL;",
-            "static uint32_t g_hash_mask, g_hash_shift;",
-            "",
-            "static uint32_t recomp_hash_slot(uint32_t xbox_va)",
-            "{",
-            "    return (uint32_t)(xbox_va * 0x9E3779B1u) >> g_hash_shift;",
-            "}",
+            f"static const uint32_t g_flat_base = 0x{flat_base:08X}u;",
+            f"static const uint32_t g_flat_span = 0x{flat_span:08X}u;",
+            "static recomp_func_t *g_flat_table = NULL;",
             "",
             "int recomp_dispatch_init(void)",
             "{",
-            "    size_t i, slots = 2;",
-            "    unsigned bits = 1;",
-            "    if (g_hash) return 1;                /* already built */",
-            "    if (!g_recomp_table_size) return 0;",
-            "    while (slots < 2 * g_recomp_table_size) { slots <<= 1; bits++; }",
-            "    for (i = 0; i < g_recomp_table_size; i++)",
-            "        if (g_recomp_table[i].xbox_va == RECOMP_HASH_EMPTY)",
-            "            return 0;                    /* keep the binary search */",
-            "    g_hash = (recomp_entry_t *)malloc(slots * sizeof(recomp_entry_t));",
-            "    if (!g_hash) return 0;               /* keep the binary search */",
-            "    for (i = 0; i < slots; i++) {",
-            "        g_hash[i].xbox_va = RECOMP_HASH_EMPTY;",
-            "        g_hash[i].func = NULL;",
-            "    }",
-            "    g_hash_mask = (uint32_t)(slots - 1);",
-            "    g_hash_shift = 32u - bits;",
+            "    size_t i;",
+            "    if (g_flat_table) return 1;          /* already built */",
+            "    if (!g_flat_span) return 0;",
+            "    g_flat_table = (recomp_func_t *)calloc(g_flat_span,",
+            "                                           sizeof(recomp_func_t));",
+            "    if (!g_flat_table) return 0;         /* keep the binary search */",
             "    for (i = 0; i < g_recomp_table_size; i++) {",
-            "        uint32_t s = recomp_hash_slot(g_recomp_table[i].xbox_va);",
-            "        while (g_hash[s].xbox_va != RECOMP_HASH_EMPTY",
-            "                && g_hash[s].xbox_va != g_recomp_table[i].xbox_va)",
-            "            s = (s + 1) & g_hash_mask;",
-            "        g_hash[s] = g_recomp_table[i];",
+            "        g_flat_table[g_recomp_table[i].xbox_va - g_flat_base] =",
+            "            g_recomp_table[i].func;",
             "    }",
             "    return 1;",
             "}",
             "",
-            "/* Bytes held by the hash, or 0 if it was never built. (The name is",
-            " * from the directly-indexed table it replaced.) */",
             "size_t recomp_dispatch_flat_bytes(void)",
             "{",
-            "    return g_hash ? ((size_t)g_hash_mask + 1) * sizeof(recomp_entry_t) : 0;",
+            "    return g_flat_table ? (size_t)g_flat_span * sizeof(recomp_func_t) : 0;",
             "}",
             "",
-            "/* Hash when built, binary search otherwise. */",
+            "/* Flat index when built, binary search otherwise. */",
             "recomp_func_t recomp_lookup(uint32_t xbox_va)",
             "{",
             "    size_t lo, hi;",
-            "    if (g_hash) {",
-            "        uint32_t s = recomp_hash_slot(xbox_va);",
-            "        for (;;) {",
-            "            uint32_t va = g_hash[s].xbox_va;",
-            "            if (va == xbox_va) return g_hash[s].func;",
-            "            if (va == RECOMP_HASH_EMPTY) return NULL;",
-            "            s = (s + 1) & g_hash_mask;",
-            "        }",
+            "    if (g_flat_table) {",
+            "        uint32_t off = xbox_va - g_flat_base;",
+            "        /* Unsigned: a VA below the base wraps to a huge offset and is",
+            "         * rejected by the same compare, so no separate lower bound. */",
+            "        return (off < g_flat_span) ? g_flat_table[off] : NULL;",
             "    }",
             "    lo = 0; hi = g_recomp_table_size;",
             "    while (lo < hi) {",

@@ -33,8 +33,14 @@ FUNCS = [
     bytes.fromhex("8b442404" "8b4c2408" "f30f1000" "f30f5801" "f30f1100" "c3"),
     # a * b, in x87
     bytes.fromhex("d9442404" "d84c2408" "c3"),
-    # a / b
+    # a / b, unsigned
     bytes.fromhex("8b442404" "33d2" "f7742408" "c3"),
+    # a / b, signed
+    bytes.fromhex("8b442404" "8b4c2408" "99" "f7f9" "c3"),
+    # *(int *)a = *(int *)b / c in 8 bits
+    bytes.fromhex("8b4c2404" "8b442408" "8b00" "f674240c" "8901" "c3"),
+    # if (a) jump into the middle of the first function
+    bytes.fromhex("8b442404" "85c0" "0f85") + struct.pack("<i", 6 - (32 * 7 + 12)) + bytes.fromhex("c3"),
 ]
 
 
@@ -86,7 +92,7 @@ def title(tmp_path):
 
 
 def test_pc_is_the_translator_with_the_register_cache(title):
-    assert title.optimize("pc") == 0
+    assert title.optimize("pc", "--without", "c_forms,dispatch_hash") == 0
     want = title.dir / "want"
     _module("tools.recomp", *title.options(want, "--reg-cache"))
     assert _tree(title.gen) == _tree(want)
@@ -96,7 +102,8 @@ def test_pc_is_the_translator_with_the_register_cache(title):
 def test_xp_is_the_passes_one_by_one(title):
     leaf = title.dir / "leaf.h"
     leaf.write_text("/* no replacement */\n")
-    assert title.optimize("xp", "--leaf", str(leaf), "--no-sse-through-pointers") == 0
+    assert title.optimize("xp", "--leaf", str(leaf), "--no-sse-through-pointers",
+                          "--without", "c_forms,dispatch_hash") == 0
     want = title.dir / "want"
     _module("tools.recomp", *title.options(want, "--reg-cache"))
     see = ["--no-sse-through-pointers", "--image", title.xbe, "--manual", title.manual]
@@ -110,6 +117,46 @@ def test_xp_is_the_passes_one_by_one(title):
     code = b"".join(v for k, v in got.items() if k.endswith(".c"))
     for mark in (b"RECOMP_HOST_SSE", b"RECOMP_REG_CACHE"):
         assert mark in code
+
+
+def test_every_pass_finds_its_work(title):
+    """Counts by hand from FUNCS: a pass that finds less no longer fits the lifter's text."""
+    mmio = title.dir / "mmio.json"
+    mmio.write_text(json.dumps(["0x%08X" % VA]))
+    title.optimize("xp", "--mmio-functions", str(mmio), "--entry-stubs")
+    done = json.loads((title.gen / optimize.REPORT).read_text())["done"]
+    assert done["c_forms"] == {"division": 2, "division left": 0}
+    # add3 itself, and the copy of it that the last function jumps into.
+    assert done["mmio_access"] == {"listed": 1, "functions": 2}
+    assert done["reg_cache"] == {"cached": len(FUNCS)}
+    assert done["host_sse"] == ["8 functions in 4 files"]
+    assert done["x87_locals"] == ["1 functions in 1 files"]
+    assert done["sse_forms"][0].startswith("memory operands 1 in arithmetic")
+    code = b"".join(v for k, v in _tree(title.gen).items() if k.endswith(".c"))
+    assert code.count(b"recomp_udiv32(") == code.count(b"recomp_sdiv32(") == 1
+    assert b"div r/m8" in code
+    assert b"g_hash" in code and b"g_flat" not in code
+    # Three reads of arguments in each of the two.
+    assert code.count(b"MEMIO32(") + code.count(b"MEMIO32_STACK(") >= 6
+
+
+def test_the_options_of_the_translator_give_the_same_places(title):
+    """--mmio-functions and an entry into the middle: the pass sees the address of the whole function."""
+    mmio = title.dir / "mmio.json"
+    mmio.write_text(json.dumps(["0x%08X" % VA]))
+    more = ["--mmio-functions", str(mmio), "--entry-stubs"]
+    title.optimize("pc", "--without", "c_forms,dispatch_hash", *more)
+    want = title.dir / "want"
+    _module("tools.recomp", *title.options(want, "--reg-cache", *more))
+    assert _tree(title.gen) == _tree(want)
+
+
+def test_it_stops_when_the_translator_lost_a_hook(title, monkeypatch):
+    from tools.recomp import translator
+    monkeypatch.delattr(translator.BatchTranslator, "record_pass")
+    with pytest.raises(RuntimeError, match="record_pass"):
+        title.optimize("pc")
+    assert not title.gen.exists()
 
 
 def test_a_second_run_touches_nothing(title):

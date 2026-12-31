@@ -10,9 +10,12 @@ know goes to tools.recomp unchanged, so its --help lists the rest. tools.recomp
 on its own stays what it is.
 
     pass          what it does                                     pc    xp
+    c_forms       shorter C for general forms (32-bit division)    yes   yes
     mmio_access   accesses that reach device registers, for the    if a list
                   functions of --mmio-functions                    is given
     reg_cache     guest registers in locals between calls          yes   yes
+    dispatch_hash guest address to function by a hash, not by a    yes   yes
+                  table as large as the code
     host_sse      guest SSE registers in host SSE registers        no    yes
     x87_locals    x87 stack slots in locals; --leaf replacements   no    yes
     sse_forms     the shorter SSE1 forms                           no    yes
@@ -47,10 +50,11 @@ import sys
 import tempfile
 from pathlib import Path
 
-PASSES = ("mmio_access", "reg_cache", "host_sse", "x87_locals", "sse_forms", "reg_liveness")
+PASSES = ("c_forms", "mmio_access", "reg_cache", "dispatch_hash",
+          "host_sse", "x87_locals", "sse_forms", "reg_liveness")
 LATE = ("host_sse", "x87_locals", "sse_forms", "reg_liveness")
 PROFILES = {
-    "pc": ("mmio_access", "reg_cache"),
+    "pc": ("c_forms", "mmio_access", "reg_cache", "dispatch_hash"),
     "xp": PASSES,
 }
 NEEDS = {
@@ -212,7 +216,57 @@ def _check_places(args, rest):
             raise Refused("the summary directory (-o) is inside the output directory")
 
 
-def _run_lifter(args, passes, rest, target):
+def _translator(passes, mmio, report):
+    """BatchTranslator with the passes that work inside the translation."""
+    from . import c_forms, dispatch_hash, mmio_access, reg_cache, translator
+    base = translator.BatchTranslator
+    for cls, name in ((translator.FunctionTranslator, "body_pass"), (base, "record_pass"),
+                      (base, "_write_dispatch_table")):
+        if not hasattr(cls, name):
+            raise RuntimeError("tools.recomp has no %s.%s: this command does not fit it" % (cls.__name__, name))
+    if "c_forms" in passes:
+        report["c_forms"] = {"division": 0, "division left": 0}
+    if "mmio_access" in passes:
+        report["mmio_access"] = {"listed": len(mmio), "functions": 0}
+    if "reg_cache" in passes:
+        report["reg_cache"] = {}
+
+    def body(start, code):
+        if "c_forms" in passes:
+            code = c_forms.rewrite(code, report["c_forms"])
+        if "mmio_access" in passes and start in mmio:
+            report["mmio_access"]["functions"] += 1
+            code = mmio_access.rewrite_mmio_accesses(code)
+        return code
+
+    class Optimising(base):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.translator.body_pass = body
+            if "reg_cache" in passes:
+                self.record_pass = lambda code: reg_cache.cache_function(code, report["reg_cache"])
+
+        def _write_dispatch_table(self, entries, output_path, header_name):
+            if "dispatch_hash" not in passes:
+                return super()._write_dispatch_table(entries, output_path, header_name)
+            translator.write_if_changed(
+                output_path, dispatch_hash.dispatch_source(entries, header_name, self.title))
+
+    return Optimising
+
+
+def _define_in_chunks(target, name):
+    """#define name in every numbered file, before its first #include."""
+    mark = "#define RECOMP_GENERATED_CODE\n"
+    for path in sorted(target.iterdir()):
+        if re.fullmatch(r"recomp_\d+\.c", path.name):
+            text = path.read_text(encoding="utf-8")
+            if mark not in text:
+                raise RuntimeError("no %s in %s" % (mark.strip(), path.name))
+            path.write_text(text.replace(mark, mark + "#define %s\n" % name, 1), encoding="utf-8")
+
+
+def _run_lifter(args, passes, rest, target, report):
     from . import __main__ as lifter
     argv = [args.xbe, "--split", str(args.split), "--gen-dir", str(target)]
     for name in ("output_dir", "disasm_dir", "func_id_dir", "abi_dir", "functions", "labels", "identified",
@@ -221,13 +275,17 @@ def _run_lifter(args, passes, rest, target):
             argv += ["--" + name.replace("_", "-"), getattr(args, name)]
     if args.split_functions:
         argv += ["--split-functions", str(args.split_functions)]
-    if "mmio_access" in passes:
-        argv += ["--mmio-functions", args.mmio_functions]
-    if "reg_cache" in passes:
-        argv += ["--reg-cache"]
-    _call(lifter.main, "tools.recomp", argv + rest)
+    mmio = lifter._load_addrs(args.mmio_functions) if "mmio_access" in passes else set()
+    plain = lifter.BatchTranslator
+    lifter.BatchTranslator = _translator(passes, mmio, report)
+    try:
+        _call(lifter.main, "tools.recomp", argv + rest)
+    finally:
+        lifter.BatchTranslator = plain
     if not (target / "recomp_funcs.h").is_file():
         raise Refused("tools.recomp wrote no tree with these options")
+    if "reg_cache" in passes:
+        _define_in_chunks(target, "RECOMP_REG_CACHE")
 
 
 def _call(main, name, argv):
@@ -260,8 +318,10 @@ def _run_late(name, args, target):
 
 def generate(args, passes, rest, target):
     """The whole tree into target, a new directory."""
-    _run_lifter(args, passes, rest, target)
     report = {}
+    _run_lifter(args, passes, rest, target, report)
+    for name, counts in report.items():
+        print("%s: %s" % (name, counts), file=sys.stderr)
     for name in LATE:
         if name not in passes:
             continue
@@ -272,7 +332,7 @@ def generate(args, passes, rest, target):
         if name == "sse_forms":
             # The header as the runtime has it, not as the translator rewrote it.
             shutil.copyfile(RUNTIME / "recomp_types.h", target / "recomp_types.h")
-    _write_json(target / REPORT, {"profile": args.profile, "passes": list(passes), "late": report})
+    _write_json(target / REPORT, {"profile": args.profile, "passes": list(passes), "done": report})
 
 
 def _write_json(path, value):
