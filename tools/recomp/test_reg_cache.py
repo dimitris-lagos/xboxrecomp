@@ -1,4 +1,4 @@
-"""--reg-cache: guest registers kept in locals between calls (reg_cache.py).
+"""Pass reg_cache: guest registers kept in locals between calls (reg_cache.py).
 
 The text tests pin the rewrite rules: every call that is not a known pure
 helper is bracketed by a store and a reload, a tail call stores once and

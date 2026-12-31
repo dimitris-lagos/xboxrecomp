@@ -83,10 +83,21 @@ def _tree(path):
             if p.name not in (optimize.MANIFEST, optimize.REPORT)}
 
 
+def _code(path):
+    """The tree without its line ends and empty lines: reg_cache sets those differently over a whole file."""
+    return {name: [line for line in text.splitlines() if line] for name, text in _tree(path).items()}
+
+
 def _module(name, *args):
     r = subprocess.run([sys.executable, "-m", name, *map(str, args)], cwd=ROOT, capture_output=True, text=True,
                        env=dict(os.environ, PYTHONHASHSEED="0", PYTHONIOENCODING="utf-8"))
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+def _cached(title, gen, *more):
+    """The translator's tree with its registers in locals, without the command."""
+    _module("tools.recomp", *title.options(gen, *more))
+    _module("tools.recomp.reg_cache", *sorted(gen.glob("recomp_[0-9]*.c")), "-o", gen)
 
 
 @pytest.fixture
@@ -97,10 +108,10 @@ def title(tmp_path):
 def test_pc_is_the_passes_one_by_one(title):
     assert title.optimize("pc", "--without", "c_forms,dispatch_hash") == 0
     want = title.dir / "want"
-    _module("tools.recomp", *title.options(want, "--reg-cache"))
+    _cached(title, want)
     _module("tools.recomp.x87_locals", "--gen", want)
     _module("tools.recomp.reg_liveness", "--gen", want, "--image", title.xbe, "--manual", title.manual)
-    assert _tree(title.gen) == _tree(want)
+    assert _code(title.gen) == _code(want)
     assert b"RECOMP_REG_CACHE" in _tree(want)["recomp_0000.c"]
 
 
@@ -110,7 +121,7 @@ def test_xp_is_the_passes_one_by_one(title):
     assert title.optimize("xp", "--leaf", str(leaf), "--no-sse-through-pointers",
                           "--without", "c_forms,dispatch_hash") == 0
     want = title.dir / "want"
-    _module("tools.recomp", *title.options(want, "--reg-cache"))
+    _cached(title, want)
     see = ["--no-sse-through-pointers", "--image", title.xbe, "--manual", title.manual]
     _module("tools.recomp.host_sse", "--gen", want)
     _module("tools.recomp.x87_locals", "--gen", want, "--leaf", leaf)
@@ -118,8 +129,9 @@ def test_xp_is_the_passes_one_by_one(title):
     for header in (ROOT / "templates" / "runtime").glob("recomp_*.h"):
         shutil.copyfile(header, want / header.name)
     _module("tools.recomp.reg_liveness", "--gen", want, *see)
+    signed = SIGNED.pattern.replace(rb"\r?\n", b"")
+    assert {k: [line for line in v if line != signed] for k, v in _code(title.gen).items()} == _code(want)
     got = _tree(title.gen)
-    assert {k: SIGNED.sub(b"", v) for k, v in got.items()} == _tree(want)
     code = b"".join(v for k, v in got.items() if k.endswith(".c"))
     for mark in (b"RECOMP_HOST_SSE", b"RECOMP_REG_CACHE"):
         assert mark in code
@@ -172,15 +184,26 @@ def test_every_pass_finds_its_work(title):
     assert code.count(b"MEMIO32(") + code.count(b"MEMIO32_STACK(") >= 6
 
 
-def test_the_options_of_the_translator_give_the_same_places(title):
-    """--mmio-functions and an entry into the middle: the pass sees the address of the whole function."""
+def test_mmio_reaches_a_function_and_the_entries_into_it(title):
+    """An entry into the middle is a copy of the function: the pass sees the address of the whole one."""
     mmio = title.dir / "mmio.json"
     mmio.write_text(json.dumps(["0x%08X" % VA]))
-    more = ["--mmio-functions", str(mmio), "--entry-stubs"]
-    title.optimize("pc", "--without", "c_forms,dispatch_hash,x87_locals,reg_liveness", *more)
+    title.optimize("pc", "--without", "c_forms,dispatch_hash,x87_locals,reg_liveness",
+                   "--mmio-functions", str(mmio), "--entry-stubs")
     want = title.dir / "want"
-    _module("tools.recomp", *title.options(want, "--reg-cache", *more))
-    assert _tree(title.gen) == _tree(want)
+    _cached(title, want, "--entry-stubs")
+    got, want = _code(title.gen), _code(want)
+    assert got.keys() == want.keys()
+    changed = set()
+    for name in got:
+        inside = ""
+        for line, plain in zip(got[name], want[name], strict=True):
+            inside = line if line.startswith(b"void sub_") else inside
+            if line != plain:
+                assert line.replace(b"MEMIO", b"MEM") == plain
+                changed.add(inside)
+    done = json.loads((title.gen / optimize.REPORT).read_text())["done"]
+    assert len(changed) == done["mmio_access"]["functions"] == 2
 
 
 def test_it_stops_when_the_translator_lost_a_hook(title, monkeypatch):
@@ -257,7 +280,7 @@ def test_the_manifest_holds_no_path(title):
 
 
 def test_a_tree_made_by_the_translator_alone_needs_replace(title):
-    _module("tools.recomp", *title.options(title.gen, "--reg-cache"))
+    _module("tools.recomp", *title.options(title.gen))
     (title.gen / "recomp_0099.c").write_text("stale\n")
     with pytest.raises(optimize.Refused, match="--replace"):
         title.optimize("pc")

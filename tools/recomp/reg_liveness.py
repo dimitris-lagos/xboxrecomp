@@ -1,7 +1,7 @@
 """
-Drop the register copies nobody reads in a --reg-cache tree.
+Drop the register copies nobody reads in a tree of the reg_cache pass.
 
-With --reg-cache every call stores the registers a function names to the
+After reg_cache every call stores the registers a function names to the
 globals and loads them all again, and every entry and return does the same. Most
 of those copies are dead: a callee overwrites eax before reading it, a caller
 does not look at ecx after a call, and the SSE registers hardly ever carry a
@@ -497,7 +497,7 @@ def analyse(texts, image=None, manual=(), pointers_pass_sse=True):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.strip().splitlines()[0])
-    ap.add_argument("--gen", required=True, help="generated code directory (--reg-cache), changed in place")
+    ap.add_argument("--gen", required=True, help="generated code directory after reg_cache, changed in place")
     ap.add_argument("--image", help="the executable, to find the functions whose address is taken")
     ap.add_argument("--no-sse-through-pointers", action="store_true",
                     help="SSE and MMX registers carry nothing into or out of a call through a pointer (true "

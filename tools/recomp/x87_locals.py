@@ -1,5 +1,5 @@
 """
-Host locals for the guest's x87 stack in a --reg-cache tree.
+Host locals for the guest's x87 stack in a tree of the reg_cache pass.
 
 The recompiler models the x87 register stack as eight doubles in thread-local
 memory with a moving top. That is right across calls and joins, but inside a
@@ -429,7 +429,7 @@ def rewrite_chunk(text, leaves=None, header=None):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.strip().splitlines()[0])
-    ap.add_argument("--gen", required=True, help="generated code directory (--reg-cache)")
+    ap.add_argument("--gen", required=True, help="generated code directory, after reg_cache")
     ap.add_argument("--out", help="directory to write (must not exist); default: in place")
     ap.add_argument("--leaf", help="header with inline replacements of leaf functions")
     args = ap.parse_args()

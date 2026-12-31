@@ -5,7 +5,7 @@
 #define RECOMP_OPT_H
 
 #if defined(RECOMP_GENERATED_CODE) && defined(RECOMP_REG_CACHE)
-/* tools/recomp --reg-cache: each function keeps the registers it uses in
+/* Pass reg_cache: each function keeps the registers it uses in
  * locals (r_eax ...) and copies them to and from the globals around calls and
  * returns (tools/recomp/reg_cache.py). The macros of recomp_types.h that write
  * a register on behalf of a call (the RECOMP_ICALL* failure paths) name the
@@ -25,7 +25,7 @@
 #define esi r_esi
 #define edi r_edi
 
-/* --reg-cache: the SSE and MMX registers a function names live in its locals
+/* reg_cache: the SSE and MMX registers a function names live in its locals
  * too, synced with the globals at the same points as the general registers
  * (reg_cache.py). Every XMM_ / MMX_ helper takes its operands by value. */
 #undef xmm0
@@ -61,7 +61,7 @@
 #define mm6 r_mm6
 #define mm7 r_mm7
 
-/* --reg-cache chunks: guest addresses from the function's own copy of the
+/* reg_cache chunks: guest addresses from the function's own copy of the
  * memory base. g_xbox_mem_offset is set once at start-up, but every guest
  * store may alias a global as far as the compiler knows, so the global form
  * reloads it after each store (59 reloads in one 47-instruction function).

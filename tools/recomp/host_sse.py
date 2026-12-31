@@ -1,5 +1,5 @@
 """
-Host SSE registers for the guest's XMM registers in a --reg-cache tree.
+Host SSE registers for the guest's XMM registers in a tree of the reg_cache pass.
 
 The reg-cache pass keeps the guest registers a function names in C locals. For
 the XMM registers those locals are unions of four floats, which is the right
@@ -235,7 +235,7 @@ def rewrite_chunk(text):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.strip().splitlines()[0])
-    ap.add_argument("--gen", required=True, help="generated code directory (--reg-cache)")
+    ap.add_argument("--gen", required=True, help="generated code directory, after reg_cache")
     ap.add_argument("--out", help="directory to write (must not exist); default: in place")
     args = ap.parse_args()
     target = args.gen

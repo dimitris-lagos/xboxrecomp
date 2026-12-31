@@ -1,5 +1,5 @@
 """
-Register caching for translated functions (--reg-cache).
+Register caching for translated functions (pass reg_cache of tools.recomp.optimize).
 
 Generated code names the guest registers eax..edi and esp, which the runtime
 header maps to thread-local globals (g_eax ...). That keeps every register in
@@ -324,7 +324,7 @@ def cache_chunk(chunk, stats=None):
 def main(argv=None):
     ap = argparse.ArgumentParser(
         description="Rewrite generated recomp chunks to cache guest registers "
-                    "in locals (the --reg-cache transform, applied afterwards).")
+                    "in locals, as tools.recomp.optimize does.")
     ap.add_argument("files", nargs="+", help="generated chunk files (recomp_NNNN.c)")
     ap.add_argument("-o", "--out-dir", required=True, help="where to write the rewritten files")
     args = ap.parse_args(argv)

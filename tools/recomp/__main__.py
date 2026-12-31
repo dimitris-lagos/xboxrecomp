@@ -272,14 +272,6 @@ def main():
                         help="JSON list of addresses to emit an entry trace "
                              "for (RECOMP_TRACE_ENTER). For bring-up: shows "
                              "which call in an init chain is not returning")
-    parser.add_argument("--mmio-functions", metavar="FILE",
-                        help="JSON list of function addresses whose memory "
-                             "accesses go through device-aware accessors "
-                             "(MEMIO*, recomp_types.h): an access to a device "
-                             "register reaches the runtime's device dispatch "
-                             "directly instead of faulting on a trapped page. "
-                             "For functions that drive hardware registers at "
-                             "a high rate; see tools/recomp/mmio_access.py")
     parser.add_argument("--force-return", metavar="ADDR=VALUE",
                         action="append", default=[],
                         help="Make a function hand its callers a constant "
@@ -315,11 +307,6 @@ def main():
                              "functions; chunks compile fast and optimised. "
                              "0 (default) leaves every function whole. See "
                              "docs/technical/function-splitting.md")
-    parser.add_argument("--reg-cache", action="store_true",
-                        help="Keep the guest registers in C locals inside each "
-                             "function, copied to and from the globals around "
-                             "calls and returns (reg_cache.py). Lets the host "
-                             "compiler hold them in registers. Off by default")
     parser.add_argument("--seh-prolog", metavar="ADDR",
                         help="Address of __SEH_prolog (hex). Auto-detected if omitted")
     parser.add_argument("--seh-epilog", metavar="ADDR",
@@ -389,7 +376,6 @@ def main():
         abi_json_path=data_files.get("abi"),
         output_dir=args.output_dir,
         trace_functions=_load_addrs(args.trace_functions),
-        mmio_functions=_load_addrs(args.mmio_functions),
         force_returns=_parse_force_returns(args.force_return),
         coalesce_json_paths=args.coalesce_functions,
         protected_function_starts=protected_function_starts,
@@ -401,7 +387,6 @@ def main():
         back_edge_yield=args.back_edge_yield,
         entry_stubs=args.entry_stubs,
         split_functions=args.split_functions,
-        reg_cache=args.reg_cache,
     )
 
     t_load = time.time() - t0
@@ -585,12 +570,6 @@ def main():
         print(f"\n=== Translation Complete ({t_translate:.1f}s) ===",
               file=sys.stderr)
         print_stats(stats)
-
-    rc = translator.reg_cache_stats
-    if args.reg_cache:
-        print(f"Register cache: {rc.get('cached', 0)} functions cached, "
-              f"{rc.get('kept_globals', 0)} kept the globals "
-              f"{rc.get('reasons', {})}", file=sys.stderr)
 
     # Write summary
     output_dir = args.output_dir or os.path.join(

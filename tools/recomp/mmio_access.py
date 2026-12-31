@@ -10,7 +10,7 @@ around a microsecond or more, per access.
 Most code never touches a device and pays nothing. A few functions -- an XDK
 audio library loading filter coefficients through the APU's command FIFO, a
 USB host-controller driver -- touch device registers tens of thousands of
-times a second. For those, ``--mmio-functions`` makes the recompiler emit
+times a second. For those, ``--mmio-functions`` of tools.recomp.optimize emits
 device-aware accessors instead:
 
     MEM32(a)          ->  MEMIO32(a)            (a read)
