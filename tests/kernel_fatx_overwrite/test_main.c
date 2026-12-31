@@ -384,7 +384,10 @@ int main(int argc, char **argv)
         snprintf(root, sizeof root, "%sfatxow-%lu", tmp,
                  (unsigned long)GetCurrentProcessId());
         if (!CreateDirectoryA(root, NULL)) return 2;
+        /* z: is Partition5; the cache partitions have a folder each. */
         snprintf(g_cache, sizeof g_cache, "%s\\Cache", root);
+        CreateDirectoryA(g_cache, NULL);
+        snprintf(g_cache, sizeof g_cache, "%s\\Cache\\Partition5", root);
         CreateDirectoryA(g_cache, NULL);
         /* unbuffered I/O wants a sector-aligned buffer */
         buf = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -395,6 +398,8 @@ int main(int argc, char **argv)
         if (!mkdtemp(tmpl)) return 2;
         snprintf(root, sizeof root, "%s", tmpl);
         snprintf(g_cache, sizeof g_cache, "%s/Cache", root);
+        mkdir(g_cache, 0755);
+        snprintf(g_cache, sizeof g_cache, "%s/Cache/Partition5", root);
         mkdir(g_cache, 0755);
         if (posix_memalign((void **)&buf, 4096, 4096) != 0) buf = NULL;
     }

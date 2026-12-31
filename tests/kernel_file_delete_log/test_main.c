@@ -139,7 +139,10 @@ int main(void)
         GetTempPathA(MAX_PATH, tmp);
         snprintf(root, sizeof root, "%sdellog-%lu", tmp, (unsigned long)GetCurrentProcessId());
         if (!CreateDirectoryA(root, NULL)) return 2;
+        /* Z: is the cache's Partition5 (kernel_path.c). */
         snprintf(g_cache, sizeof g_cache, "%s\\Cache", root);
+        CreateDirectoryA(g_cache, NULL);
+        strcat(g_cache, "\\Partition5");
         CreateDirectoryA(g_cache, NULL);
     }
 #else
@@ -148,6 +151,8 @@ int main(void)
         if (!mkdtemp(tmpl)) return 2;
         snprintf(root, sizeof root, "%s", tmpl);
         snprintf(g_cache, sizeof g_cache, "%s/Cache", root);
+        mkdir(g_cache, 0755);
+        strcat(g_cache, "/Partition5");
         mkdir(g_cache, 0755);
     }
 #endif

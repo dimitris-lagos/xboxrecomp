@@ -16,6 +16,7 @@
 
 #define _GNU_SOURCE   /* FNM_CASEFOLD */
 #include "kernel.h"
+#include "guest_dirty.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -135,6 +136,80 @@ static int cache_vol_take(HANDLE h, int remove)
  * Both backends set it on a failed open: the Win32 error, or on POSIX the
  * Win32 code its errno corresponds to (NtCreateFile only). */
 uint32_t g_xbox_last_file_error;
+
+/* The partition an open handle is on, for the volume query.
+ *
+ * A title checks a volume it formatted by asking FileFsSizeInformation for
+ * the cluster size it formatted with. XAPI's XMountSecondaryUtilityDrive
+ * formats 64 KB clusters and refuses the drive on any other answer, so the
+ * fixed 16 KB one cost Forza Motorsport its N: (and with it every asset it
+ * installs there). The answer now comes from the partition's own FATX header
+ * (xbox_partition_cluster_bytes), and stays 16 KB for anything unformatted or
+ * off the partitions. The host handle cannot say which partition it is on --
+ * it has a host path, not the guest's -- so the guest path's partition is
+ * noted when the handle opens and dropped when it closes. */
+#define XBOX_VOL_HANDLES 32
+static struct { HANDLE h; int part; } s_vol_handles[XBOX_VOL_HANDLES];
+static CRITICAL_SECTION s_vol_lock;
+static INIT_ONCE s_vol_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK vol_lock_init(PINIT_ONCE o, PVOID p, PVOID *c)
+{
+    (void)o; (void)p; (void)c;
+    InitializeCriticalSection(&s_vol_lock);
+    return TRUE;
+}
+
+static void vol_note(HANDLE h, const char *xbox_path)
+{
+    int part = xbox_path_partition(xbox_path), i, free_slot = -1;
+
+    if (!part)
+        return;
+    InitOnceExecuteOnce(&s_vol_once, vol_lock_init, NULL, NULL);
+    EnterCriticalSection(&s_vol_lock);
+    for (i = 0; i < XBOX_VOL_HANDLES; i++) {
+        if (s_vol_handles[i].h == h) { free_slot = i; break; }
+        if (!s_vol_handles[i].h && free_slot < 0) free_slot = i;
+    }
+    if (free_slot >= 0) {
+        s_vol_handles[free_slot].h = h;
+        s_vol_handles[free_slot].part = part;
+    }
+    LeaveCriticalSection(&s_vol_lock);
+}
+
+static void vol_forget(HANDLE h)
+{
+    int i;
+
+    InitOnceExecuteOnce(&s_vol_once, vol_lock_init, NULL, NULL);
+    EnterCriticalSection(&s_vol_lock);
+    for (i = 0; i < XBOX_VOL_HANDLES; i++)
+        if (s_vol_handles[i].h == h)
+            s_vol_handles[i].h = NULL;
+    LeaveCriticalSection(&s_vol_lock);
+}
+
+/* SectorsPerAllocationUnit for a handle: what its partition's FATX header
+ * says; for an unformatted cache partition (3-5) the size the title's init
+ * flags chose (xbox_utility_sectors_per_cluster); else 16 KB's. */
+static ULONG vol_sectors_per_cluster(HANDLE h)
+{
+    int i, part = 0;
+    uint32_t bytes;
+
+    InitOnceExecuteOnce(&s_vol_once, vol_lock_init, NULL, NULL);
+    EnterCriticalSection(&s_vol_lock);
+    for (i = 0; i < XBOX_VOL_HANDLES; i++)
+        if (s_vol_handles[i].h == h) { part = s_vol_handles[i].part; break; }
+    LeaveCriticalSection(&s_vol_lock);
+    bytes = part ? xbox_partition_cluster_bytes(part) : 0;
+    if (bytes)
+        return bytes / XBOX_BYTES_PER_SECTOR;
+    return part >= 3 && part <= 5 ? xbox_utility_sectors_per_cluster()
+                                  : XBOX_SECTORS_PER_CLUSTER;
+}
 
 uint32_t xbox_LastFileError(void)
 {
@@ -260,6 +335,11 @@ static void overwrite_settle(HANDLE h)
 {
     if (overwrite_take(h))
         truncate_to_zero(h);
+}
+
+void xbox_file_settle(HANDLE FileHandle)
+{
+    overwrite_settle(FileHandle);
 }
 
 /* The access a handle was granted (0 if it cannot be read), for failure
@@ -407,12 +487,24 @@ NTSTATUS __stdcall xbox_NtCreateFile(
         /* Read-only opens go through the host cache even when the title asks
          * for no buffering: reads are synchronous here, and a title that holds
          * a lock across an async stream read otherwise waits out every disk
-         * stall; read-ahead hides most of them. Writers keep no buffering. */
+         * stall; read-ahead hides most of them. Writers keep no buffering,
+         * except under the cache root in the volatile cache mode, where nothing
+         * written is worth a trip to the disk: there every unbuffered write held
+         * up the file I/O thread, and the reads queued behind it. */
         if ((CreateOptions & XBOX_FILE_NO_INTERMEDIATE_BUFFERING)
-            && (access & (GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA | FILE_APPEND_DATA)))
+            && (access & (GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA | FILE_APPEND_DATA))
+            && !(xbox_cache_volatile() && xbox_host_path_in_cache(win_path)))
             flags_and_attrs |= FILE_FLAG_NO_BUFFERING;
         if (FileAttributes & XBOX_FILE_ATTRIBUTE_READONLY)
             flags_and_attrs |= FILE_ATTRIBUTE_READONLY;
+        /* In the volatile cache mode (RECOMP_CACHE_VOLATILE) the cache
+         * partitions are emptied at every start, so nothing a title writes
+         * there is worth a trip to the disk: FILE_ATTRIBUTE_TEMPORARY lets
+         * the OS keep the data in memory while it has room. Only there and
+         * only in that mode -- a cache that persists is written back like
+         * any other file, and the saves always are. */
+        if (xbox_cache_volatile() && !xbox_cache_kept() && xbox_host_path_in_cache(win_path))
+            flags_and_attrs |= FILE_ATTRIBUTE_TEMPORARY;
         WIN32_FILE_ATTRIBUTE_DATA fad;
         /* An overwrite of an existing non-empty file is deferred (see
          * s_overwrite_pending). It needs write access to settle later. */
@@ -457,7 +549,10 @@ NTSTATUS __stdcall xbox_NtCreateFile(
          * silently decides a volume or asset is missing, and in a Release
          * build that decision was invisible. */
         xbox_log(XBOX_LOG_WARN, XBOX_LOG_FILE,
-                 "NtCreateFile FAILED: %S (err=%u)", win_path, err);
+                 "NtCreateFile FAILED: %S (err=%u; access 0x%08X -> 0x%08X, share 0x%X, "
+                 "disp %u, opts 0x%X)", win_path, err, (unsigned)DesiredAccess,
+                 (unsigned)xbox_access_to_win32(DesiredAccess), (unsigned)ShareAccess,
+                 (unsigned)CreateDisposition, (unsigned)CreateOptions);
         NTSTATUS st;
         switch (err) {
             case ERROR_FILE_NOT_FOUND: st = STATUS_OBJECT_NAME_NOT_FOUND; break;
@@ -475,12 +570,56 @@ NTSTATUS __stdcall xbox_NtCreateFile(
     }
 
     *FileHandle = h;
+    if (!ObjectAttributes->RootDirectory)
+        vol_note(h, get_xbox_path(ObjectAttributes));
     if (IoStatusBlock) {
         IoStatusBlock->Status = STATUS_SUCCESS;
         IoStatusBlock->Information = (CreateDisposition == XBOX_FILE_CREATE) ? 2 : 1;
     }
     XBOX_TRACE(XBOX_LOG_FILE, "NtCreateFile: %S -> handle=%p", win_path, h);
     return STATUS_SUCCESS;
+}
+
+/* ReadFile through a host buffer, copied into `Buffer` a chunk at a time:
+ * the copy is an ordinary CPU write, so a page the GPU back end watches
+ * faults into its handler and is counted as written, where ReadFile itself
+ * fails on such a page. At `ByteOffset` when given, else at the file
+ * pointer. A short or ending read stops early, as ReadFile would. */
+static BOOL read_bounced(HANDLE h, uint8_t *Buffer, ULONG Length,
+                         const LARGE_INTEGER *ByteOffset, DWORD *bytes_read)
+{
+    enum { CHUNK = 256 * 1024 };
+    uint8_t *tmp = (uint8_t *)malloc(Length < CHUNK ? (Length ? Length : 1) : CHUNK);
+    ULONG done = 0;
+    BOOL ok = TRUE;
+
+    *bytes_read = 0;
+    if (!tmp) {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    while (done < Length) {
+        DWORD want = Length - done < CHUNK ? Length - done : CHUNK, got = 0;
+        OVERLAPPED ov;
+        if (ByteOffset) {
+            ULONGLONG at = (ULONGLONG)ByteOffset->QuadPart + done;
+            memset(&ov, 0, sizeof(ov));
+            ov.Offset = (DWORD)at;
+            ov.OffsetHigh = (DWORD)(at >> 32);
+        }
+        if (!ReadFile(h, tmp, want, &got, ByteOffset ? &ov : NULL)) {
+            /* The end of the file after some bytes is a short read. */
+            ok = done > 0 && GetLastError() == ERROR_HANDLE_EOF;
+            break;
+        }
+        memcpy(Buffer + done, tmp, got);
+        done += got;
+        if (got < want)
+            break;
+    }
+    free(tmp);
+    *bytes_read = done;
+    return ok;
 }
 
 NTSTATUS __stdcall xbox_NtReadFile(
@@ -497,13 +636,46 @@ NTSTATUS __stdcall xbox_NtReadFile(
         return STATUS_INVALID_PARAMETER;
 
     overwrite_settle(FileHandle);
-    if (ByteOffset && ByteOffset->QuadPart >= 0) {
-        memset(&ov, 0, sizeof(ov));
-        ov.Offset = ByteOffset->LowPart;
-        ov.OffsetHigh = ByteOffset->HighPart;
-        result = ReadFile(FileHandle, Buffer, Length, &bytes_read, &ov);
-    } else {
-        result = ReadFile(FileHandle, Buffer, Length, &bytes_read, NULL);
+    /* ReadFile fails on a page the GPU back end watches (read-only until
+     * written) instead of faulting, so the pages are handed back first. The
+     * back end can watch them anew before the read gets there (at a high
+     * frame rate it re-watches every frame): such a read goes through a host
+     * buffer instead. Retrying the direct read lost that race four times in
+     * a row now and then; the read failed, an asynchronous one never ran its
+     * completion, and Forza waited for it in its task loop for ever. */
+    {
+        LARGE_INTEGER here, zero;
+        int offset = ByteOffset && ByteOffset->QuadPart >= 0;
+        zero.QuadPart = 0;
+        here.QuadPart = -1;
+        guest_dirty_touch(Buffer, Length);
+        if (offset) {
+            memset(&ov, 0, sizeof(ov));
+            ov.Offset = ByteOffset->LowPart;
+            ov.OffsetHigh = ByteOffset->HighPart;
+            result = ReadFile(FileHandle, Buffer, Length, &bytes_read, &ov);
+        } else {
+            if (!SetFilePointerEx(FileHandle, zero, &here, FILE_CURRENT))
+                here.QuadPart = -1;
+            result = ReadFile(FileHandle, Buffer, Length, &bytes_read, NULL);
+        }
+        /* Either error says the destination was not writable. */
+        if (!result && (GetLastError() == ERROR_NOACCESS || GetLastError() == ERROR_INVALID_USER_BUFFER)
+            && (offset || here.QuadPart >= 0)) {
+            if (!offset)
+                SetFilePointerEx(FileHandle, here, NULL, FILE_BEGIN);
+            result = read_bounced(FileHandle, (uint8_t *)Buffer, Length,
+                                  offset ? ByteOffset : NULL, &bytes_read);
+        }
+        /* And counted as written once more, now that the bytes are there.
+         * The kernel may lock the buffer at the start of the read and fill
+         * it later through its own mapping, past any page protection: a
+         * back end that watched a page anew while the read was waiting on
+         * the disk took the old contents, and no fault ever told it the
+         * page had changed. A GPU back end then drew track geometry the
+         * title had just streamed in from stale vertices -- triangles
+         * stretched across the sky. */
+        guest_dirty_touch(Buffer, Length);
     }
 
     if (result || GetLastError() == ERROR_HANDLE_EOF) {
@@ -517,8 +689,9 @@ NTSTATUS __stdcall xbox_NtReadFile(
         return STATUS_SUCCESS;
     }
 
-    XBOX_TRACE(XBOX_LOG_FILE, "NtReadFile(handle=%p, len=%u) failed err=%u",
-               FileHandle, Length, GetLastError());
+    g_xbox_last_file_error = (uint32_t)GetLastError();
+    xbox_log(XBOX_LOG_WARN, XBOX_LOG_FILE, "NtReadFile(handle=%p, len=%u) FAILED (err=%u)",
+             FileHandle, Length, g_xbox_last_file_error);
     IoStatusBlock->Status = STATUS_UNSUCCESSFUL;
     IoStatusBlock->Information = 0;
     return STATUS_UNSUCCESSFUL;
@@ -568,6 +741,7 @@ NTSTATUS __stdcall xbox_NtClose(HANDLE Handle)
         overwrite_settle(Handle);
         xbox_dir_context_drop(Handle);
         cache_vol_take(Handle, 1);
+        vol_forget(Handle);
         CloseHandle(Handle);
         return STATUS_SUCCESS;
     }
@@ -806,7 +980,7 @@ NTSTATUS __stdcall xbox_NtQueryVolumeInformationFile(
             PXBOX_FILE_FS_SIZE_INFORMATION info = (PXBOX_FILE_FS_SIZE_INFORMATION)FsInformation;
             ULARGE_INTEGER free_bytes, total_bytes, total_free;
             ULONG spc = cache_vol_take(FileHandle, 0)
-                      ? xbox_utility_sectors_per_cluster() : XBOX_SECTORS_PER_CLUSTER;
+                      ? xbox_utility_sectors_per_cluster() : vol_sectors_per_cluster(FileHandle);
             if (GetDiskFreeSpaceExW(NULL, &free_bytes, &total_bytes, &total_free)) {
                 info->BytesPerSector = XBOX_BYTES_PER_SECTOR;
                 info->SectorsPerAllocationUnit = spc;
@@ -832,7 +1006,20 @@ NTSTATUS __stdcall xbox_NtQueryVolumeInformationFile(
 
 NTSTATUS __stdcall xbox_NtFlushBuffersFile(HANDLE FileHandle, PXBOX_IO_STATUS_BLOCK IoStatusBlock)
 {
-    FlushFileBuffers(FileHandle);
+    /* A flush writes the file's data and the drive's write cache out: on a
+     * hard disk a title that flushes its cache files as it copies them waited
+     * a few hundred milliseconds a time on the thread that draws (Forza
+     * Motorsport, starting a track load). In the volatile cache mode nothing
+     * under the cache root outlives the run, so its files are not flushed;
+     * every other file is, the saves included. */
+    int skip = 0;
+    if (xbox_cache_volatile()) {
+        WCHAR p[MAX_PATH];
+        DWORD n = GetFinalPathNameByHandleW(FileHandle, p, MAX_PATH, FILE_NAME_NORMALIZED);
+        skip = n > 0 && n < MAX_PATH && xbox_host_path_in_cache(p);
+    }
+    if (!skip)
+        FlushFileBuffers(FileHandle);
     if (IoStatusBlock) {
         IoStatusBlock->Status = STATUS_SUCCESS;
         IoStatusBlock->Information = 0;
@@ -1167,6 +1354,11 @@ static void overwrite_settle(int fd)
     }
 }
 
+void xbox_file_settle(HANDLE FileHandle)
+{
+    overwrite_settle(w32_handle_fd(FileHandle));
+}
+
 /* Take the pending mark without truncating (end-of-file set). Returns 1 if
  * the handle was pending. */
 static int overwrite_take(int fd)
@@ -1386,6 +1578,8 @@ NTSTATUS __stdcall xbox_NtCreateFile(
     *FileHandle = w32_open_handle(fd, host_path);
     if (cache_volume && *FileHandle && *FileHandle != INVALID_HANDLE_VALUE)
         cache_vol_mark(*FileHandle);
+    if (!ObjectAttributes->RootDirectory)
+        vol_note(*FileHandle, get_xbox_path(ObjectAttributes));
     if (IoStatusBlock) {
         IoStatusBlock->Status = STATUS_SUCCESS;
         IoStatusBlock->Information = (CreateDisposition == XBOX_FILE_CREATE) ? 2 : 1;
@@ -1473,6 +1667,7 @@ NTSTATUS __stdcall xbox_NtClose(HANDLE Handle)
          * back as the next handle, which must not inherit this search. */
         xbox_dir_context_drop(Handle);
         cache_vol_take(Handle, 1);
+        vol_forget(Handle);
         CloseHandle(Handle);
         return STATUS_SUCCESS;
     }
@@ -1741,7 +1936,7 @@ NTSTATUS __stdcall xbox_NtQueryVolumeInformationFile(
              * XBOX_SECTORS_PER_CLUSTER above. */
             info->BytesPerSector = XBOX_BYTES_PER_SECTOR;
             info->SectorsPerAllocationUnit = cache_vol_take(FileHandle, 0)
-                ? xbox_utility_sectors_per_cluster() : XBOX_SECTORS_PER_CLUSTER;
+                ? xbox_utility_sectors_per_cluster() : vol_sectors_per_cluster(FileHandle);
             if (fd >= 0 && fstatvfs(fd, &vfs) == 0) {
                 ULONGLONG cs = (ULONGLONG)info->BytesPerSector * info->SectorsPerAllocationUnit;
                 ULONGLONG total = (ULONGLONG)vfs.f_blocks * vfs.f_frsize;

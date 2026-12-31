@@ -6,13 +6,18 @@
  *   D:\               -> <game_dir>/
  *   T:\               -> <save_dir>/TitleData/
  *   U:\               -> <save_dir>/UserData/
- *   Z:\               -> <save_dir>/Cache/
+ *   Z:\               -> <cache_dir>/Partition5/   (cache_dir: <save_dir>/Cache,
+ *   \Device\Harddisk0\Partition3..5 -> <cache_dir>/Partition3..5   or RECOMP_CACHE_DIR)
  *
  * The Win32 build emits UTF-16 paths (for CreateFileW); the Linux build
  * emits UTF-8 paths with '/' separators (for open()).
  */
 
 #include "kernel.h"
+#include "kernel_trace.h"
+#include "cache_keep.h"
+#include "file_ahead.h"
+#include "platform/host_time.h"
 #include <stdio.h>
 #include <string.h>
 #include <ctype.h>
@@ -43,7 +48,9 @@ typedef struct {
     const char* prefix;     /* Xbox path prefix (backslash form)         */
     int         to_save;    /* 1 = under save_dir, 0 = under game_dir,
                                2 = under the user-data root (save_dir, or
-                               RECOMP_SAVE_DIR when set)                  */
+                               RECOMP_SAVE_DIR when set), 3 = under the
+                               cache root (save_dir/Cache, or
+                               RECOMP_CACHE_DIR when set)                 */
     const char* sub_win;    /* sub-directory, Win32 backslash form       */
     const char* sub_posix;  /* sub-directory, POSIX slash form           */
 } path_rule;
@@ -100,9 +107,15 @@ static const path_rule s_rules[] = {
     { "C:\\",                                 0, NULL,         NULL          },
     { "\\??\\C:\\",                           0, NULL,         NULL          },
     { "\\Device\\Harddisk0\\Partition2",     1, "\\SystemData", "/SystemData" },
-    { "\\Device\\Harddisk0\\Partition3",     1, "\\Cache",   "/Cache"      },
-    { "\\Device\\Harddisk0\\Partition4",     1, "\\Cache",   "/Cache"      },
-    { "\\Device\\Harddisk0\\Partition5",     1, "\\Cache",   "/Cache"      },
+    /* The cache partitions, one folder each, as on the console. They used
+     * to share <save>/Cache, and a title that mounts two of them -- Forza
+     * Motorsport puts its utility drive Z: on Partition5 and its secondary
+     * one N: on Partition4 -- saw N:\x and Z:\x as one file, and formatting
+     * one partition threw away the other's files. Under the cache root
+     * (xbox_path_init), which RECOMP_CACHE_DIR moves off the save dir. */
+    { "\\Device\\Harddisk0\\Partition3",     3, "\\Partition3", "/Partition3" },
+    { "\\Device\\Harddisk0\\Partition4",     3, "\\Partition4", "/Partition4" },
+    { "\\Device\\Harddisk0\\Partition5",     3, "\\Partition5", "/Partition5" },
     { "D:\\",                                 0, NULL,         NULL          },
     { "d:\\",                                 0, NULL,         NULL          },
     /* Y: is the Xbox dashboard partition; the dashboard opens its assets
@@ -111,7 +124,10 @@ static const path_rule s_rules[] = {
     { "y:\\",                                 0, NULL,         NULL          },
     { "T:\\",                                 1, "\\TitleData","/TitleData"  },
     { "U:\\",                                 1, "\\UserData", "/UserData"   },
-    { "Z:\\",                                 1, "\\Cache",    "/Cache"      },
+    /* Z: opened without a utility drive mounted (a mount links \??\Z: to
+     * its partition, which resolve_symlink follows first). The partition
+     * table below names Partition5 XBOX_PART_Z, so that is the one. */
+    { "Z:\\",                                 3, "\\Partition5", "/Partition5" },
     { "\\??\\D:\\",                           0, NULL,         NULL          },
     { "\\??\\Y:\\",                           0, NULL,         NULL          },
     { "\\??\\y:\\",                           0, NULL,         NULL          },
@@ -317,10 +333,43 @@ static int xbox_partition_device_digit(const char *xbox_path)
         return 0;
 
     rest = xbox_path + len + 1;
-    /* Nothing below it, allowing for a single trailing separator. */
-    if (*rest == '\\' || *rest == '/')
-        rest++;
+    /* Nothing below it. A trailing separator is not the device: PartitionN\
+     * is the root directory of the filesystem on it, and that is what XAPI
+     * links a utility drive letter to (XMountSecondaryUtilityDrive gives
+     * Forza Motorsport its N:, and the title opens N:\ as a directory). As
+     * the device it opened the image file, and the drive had no root. */
     return *rest == '\0' ? digit : 0;
+}
+
+/* The partition a guest path lives on, after the title's drive links: N for
+ * \Device\Harddisk0\PartitionN and anything below it, 0 for everything else.
+ * The volume queries use it to answer with the geometry the title formatted
+ * that partition with (xbox_partition_cluster_bytes). */
+int xbox_path_partition(const char *xbox_path)
+{
+    static const char *prefix = "\\Device\\Harddisk0\\Partition";
+    char linked[2][512];
+    const char *p = xbox_path;
+    int hop, len;
+    char digit, after;
+
+    if (!p || !p[0])
+        return 0;
+    for (hop = 0; hop < 8; hop++) {
+        if (!resolve_symlink(p, linked[hop & 1], sizeof linked[0]))
+            break;
+        p = linked[hop & 1];
+    }
+    len = match_prefix(p, prefix);
+    if (!len)
+        return 0;
+    digit = p[len];
+    after = digit ? p[len + 1] : '\0';
+    if (digit < '0' || digit > '9')
+        return 0;
+    if (after != '\0' && after != '\\' && after != '/')
+        return 0;
+    return digit - '0';
 }
 
 /*
@@ -375,18 +424,199 @@ int xbox_path_tree(const char *xbox_path)
     return XBOX_TREE_UNKNOWN;
 }
 
+/* One "[PATH]" line per translation is one per open, so a title that opens a
+ * file per asset wrote thousands of them. They print under xbox_trace_line:
+ * the first few, then a notice, or all of them with RECOMP_IO_TRACE=1. A path
+ * that fails to open is named by the bridge's own FAILED line either way. */
+static volatile LONG s_path_lines;
+
 #if defined(_WIN32)
 /* ======================================================================== */
 
 #include <shlobj.h>
 #include <winioctl.h>
+#include <wctype.h>
 
 static WCHAR s_game_dir[MAX_PATH];
 static WCHAR s_save_dir[MAX_PATH];
 static WCHAR s_user_dir[MAX_PATH];   /* UDATA/TDATA/TitleCache root: s_save_dir or RECOMP_SAVE_DIR */
+static WCHAR s_cache_dir[MAX_PATH];  /* Partition3-5 root: s_save_dir\Cache or RECOMP_CACHE_DIR */
+static BOOL  s_cache_volatile = FALSE;    /* emptied at this start */
+static BOOL  s_cache_keep = FALSE;        /* RECOMP_CACHE_KEEP: kept while whole (cache_keep.h) */
+static char  s_cache_tag[MAX_PATH + 64];
 static BOOL  s_initialized = FALSE;
 
 #define XBOX_DISK_IMAGE_NAME   L"Partition0.img"
+
+int xbox_cache_volatile(void)
+{
+    return s_cache_volatile || s_cache_keep;
+}
+
+int xbox_cache_kept(void)
+{
+    return s_cache_keep;
+}
+
+void xbox_cache_leave(void)
+{
+    if (s_cache_keep)
+        fprintf(stderr, "  [CACHE] %s\n",
+                cache_keep_write(s_cache_dir, s_cache_tag, getenv("RECOMP_CACHE_SCRATCH"))
+                    ? "whole: the next start keeps it" : "the next start empties it");
+}
+
+/* A host path the rules put under the cache root. The file layer asks before
+ * it marks a file temporary. translate_obj_path hands it a path from
+ * GetFinalPathNameByHandleW for a RootDirectory-relative open, which carries
+ * the \\?\ prefix, so that is skipped. */
+int xbox_host_path_in_cache(const xbox_host_char *host_path)
+{
+    size_t n = wcslen(s_cache_dir);
+
+    if (!host_path || !n)
+        return 0;
+    if (wcsncmp(host_path, L"\\\\?\\", 4) == 0)
+        host_path += 4;
+    return _wcsnicmp(host_path, s_cache_dir, n) == 0
+        && (host_path[n] == L'\\' || host_path[n] == L'/');
+}
+
+/*
+ * Whether the volatile cache mode may empty dir.
+ *
+ * The mode deletes whole trees, so what it may delete is spelled out rather
+ * than left to the caller's arithmetic: dir must be exactly root\PartitionN,
+ * N 3 to 5 -- the folders this file hands the cache partitions -- and root
+ * must be an absolute, normalised path below a volume root. "C:\" would
+ * make C:\Partition3 the cache, which is anyone's folder, and an empty or
+ * relative root is nobody's. Nor may the root lie in a save tree: the saves
+ * are the one thing a cache wipe must never reach, and RECOMP_CACHE_DIR
+ * could point into one. Pure, so a test can ask about paths that do not
+ * exist.
+ */
+int xbox_cache_wipe_allowed(const xbox_host_char *root, const xbox_host_char *dir)
+{
+    static const WCHAR *const saved[] = { L"UDATA", L"TDATA", L"TitleCache" };
+    size_t rn, dn, i, start;
+
+    if (!root || !dir)
+        return 0;
+    rn = wcslen(root);
+    dn = wcslen(dir);
+    /* Absolute (C:\x or \\server\share\x), and more than the volume root. */
+    if (rn < 4)
+        return 0;
+    if (!((iswalpha(root[0]) && root[1] == L':' && root[2] == L'\\')
+          || (root[0] == L'\\' && root[1] == L'\\' && iswalnum(root[2]))))
+        return 0;
+    if (root[rn - 1] == L'\\')
+        return 0;
+    /* Normalised: GetFullPathNameW left no "..", no "." and no "/". */
+    if (wcsstr(root, L"\\..") || wcsstr(root, L"\\.\\") || wcschr(root, L'/')
+        || wcschr(dir, L'/'))
+        return 0;
+    /* A UNC root's first two components are the server and the share, and
+     * a share root is as unspecific as a drive root. */
+    if (root[0] == L'\\') {
+        const WCHAR *p = wcschr(root + 2, L'\\');
+        if (!p || !wcschr(p + 1, L'\\'))
+            return 0;
+    }
+    for (start = 0, i = 0; i <= rn; i++) {
+        if (i == rn || root[i] == L'\\') {
+            size_t k;
+            for (k = 0; k < sizeof saved / sizeof saved[0]; k++)
+                if (i - start == wcslen(saved[k])
+                    && _wcsnicmp(root + start, saved[k], i - start) == 0)
+                    return 0;
+            start = i + 1;
+        }
+    }
+    /* dir is root\PartitionN and nothing more. */
+    if (dn != rn + 11 || _wcsnicmp(dir, root, rn) != 0 || dir[rn] != L'\\')
+        return 0;
+    if (_wcsnicmp(dir + rn + 1, L"Partition", 9) != 0)
+        return 0;
+    return dir[rn + 10] >= L'3' && dir[rn + 10] <= L'5';
+}
+
+/* Delete everything under dir, not dir itself. A junction or symbolic link
+ * found inside is removed as the link it is, since RemoveDirectoryW and
+ * DeleteFileW act on the link, and its target is never entered: a title
+ * cannot make one, so one there is the user's. Read-only is cleared first,
+ * since DeleteFileW refuses such a file. */
+static void cache_wipe_tree(const WCHAR *dir, int depth)
+{
+    WCHAR pattern[MAX_PATH], child[MAX_PATH];
+    WIN32_FIND_DATAW fd;
+    HANDLE h;
+
+    if (depth > 32)         /* deeper than any FATX tree the console allows */
+        return;
+    if (_snwprintf_s(pattern, MAX_PATH, _TRUNCATE, L"%s\\*", dir) < 0)
+        return;
+    h = FindFirstFileExW(pattern, FindExInfoBasic, &fd, FindExSearchNameMatch,
+                         NULL, 0);
+    if (h == INVALID_HANDLE_VALUE)
+        return;
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0)
+            continue;
+        if (_snwprintf_s(child, MAX_PATH, _TRUNCATE, L"%s\\%s", dir, fd.cFileName) < 0) {
+            xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH, "cache wipe: %S\\%S: too long, kept",
+                     dir, fd.cFileName);
+            continue;
+        }
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_READONLY)
+            SetFileAttributesW(child, fd.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY);
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+                cache_wipe_tree(child, depth + 1);
+            if (!RemoveDirectoryW(child))
+                xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH, "cache wipe: %S: error %lu",
+                         child, GetLastError());
+        } else if (!DeleteFileW(child)) {
+            xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH, "cache wipe: %S: error %lu",
+                     child, GetLastError());
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+/* The notice for a Cache folder an earlier build left: it held every cache
+ * partition's files in one place, which the per-partition folders cannot
+ * take over, since nothing says which partition a file was on. The title
+ * rebuilds its caches; the old files only take space until deleted. */
+static void cache_notice_old_files(void)
+{
+    WCHAR pattern[MAX_PATH];
+    WIN32_FIND_DATAW fd;
+    HANDLE h;
+    int old = 0;
+
+    if (_snwprintf_s(pattern, MAX_PATH, _TRUNCATE, L"%s\\*", s_cache_dir) < 0)
+        return;
+    h = FindFirstFileExW(pattern, FindExInfoBasic, &fd, FindExSearchNameMatch,
+                         NULL, 0);
+    if (h == INVALID_HANDLE_VALUE)
+        return;
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0)
+            continue;
+        if (_wcsnicmp(fd.cFileName, L"Partition", 9) == 0 && fd.cFileName[9] >= L'3'
+            && fd.cFileName[9] <= L'5' && !fd.cFileName[10])
+            continue;
+        old++;
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    if (old)
+        xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH,
+                 "%S: %d entr%s from an earlier build's shared cache folder; the "
+                 "cache partitions now use Partition3, Partition4 and Partition5 "
+                 "under it, and the title rebuilds them. Delete the rest to "
+                 "reclaim the space.", s_cache_dir, old, old == 1 ? "y" : "ies");
+}
 
 static void xbox_write_partition_table(const WCHAR *path)
 {
@@ -415,6 +645,114 @@ static BOOL xbox_partition_device_path(const char *xbox_path, WCHAR *out, DWORD 
         return FALSE;
     swprintf_s(out, n, L"%s\\Partition%c.img", s_save_dir, (WCHAR)digit);
     return TRUE;
+}
+
+/* The cluster size partition n was formatted with, from the FATX header XAPI
+ * wrote into its image ("FATX", volume id, sectors per cluster); 0 when the
+ * partition has no FATX volume yet. */
+uint32_t xbox_partition_cluster_bytes(int n)
+{
+    WCHAR path[MAX_PATH];
+    unsigned char hdr[16];
+    DWORD got = 0;
+    HANDLE h;
+    uint32_t spc;
+
+    if (n < 0 || n > 9)
+        return 0;
+    swprintf_s(path, MAX_PATH, L"%s\\Partition%d.img", s_save_dir, n);
+    h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE)
+        return 0;
+    if (!ReadFile(h, hdr, sizeof hdr, &got, NULL) || got != sizeof hdr)
+        got = 0;
+    CloseHandle(h);
+    if (!got || memcmp(hdr, "FATX", 4) != 0)
+        return 0;
+    spc = (uint32_t)hdr[8] | (uint32_t)hdr[9] << 8 | (uint32_t)hdr[10] << 16
+        | (uint32_t)hdr[11] << 24;
+    return spc && spc <= 1024 && !(spc & (spc - 1)) ? spc * 512u : 0;
+}
+
+/* The game files' metadata, brought into the host's cache at start-up.
+ *
+ * Opening a file the host has not touched since it started costs the
+ * file system a directory lookup and a read of the file's record: on a hard
+ * disk 25-85 ms, which the title's thread waits for in the middle of a
+ * frame (Forza opens a track's preview video on every move along its track
+ * list). Opening every file of the game directory once for its attributes,
+ * on a thread at background I/O priority, does those reads before the title
+ * asks; no file data is read. RECOMP_PREFETCH_META=0 turns it off. */
+static DWORD WINAPI prefetch_tree(LPVOID arg)
+{
+    WCHAR *stack[64], *dir;
+    int depth = 0;
+    unsigned files = 0;
+    uint64_t t0 = xbox_HostNowNs();
+
+    SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+    stack[depth++] = (WCHAR *)arg;
+    while (depth > 0) {
+        WIN32_FIND_DATAW fd;
+        WCHAR pat[MAX_PATH];
+        HANDLE h;
+
+        dir = stack[--depth];
+        swprintf_s(pat, MAX_PATH, L"%s\\*", dir);
+        h = FindFirstFileExW(pat, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL,
+                             FIND_FIRST_EX_LARGE_FETCH);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                WCHAR *path;
+                if (fd.cFileName[0] == L'.' && (!fd.cFileName[1]
+                        || (fd.cFileName[1] == L'.' && !fd.cFileName[2])))
+                    continue;
+                path = (WCHAR *)malloc(MAX_PATH * sizeof(WCHAR));
+                if (!path)
+                    continue;
+                swprintf_s(path, MAX_PATH, L"%s\\%s", dir, fd.cFileName);
+                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && depth < 64) {
+                    stack[depth++] = path;
+                    continue;
+                }
+                {
+                    HANDLE f = CreateFileW(path, FILE_READ_ATTRIBUTES,
+                                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                           NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+                    if (f != INVALID_HANDLE_VALUE) {
+                        CloseHandle(f);
+                        files++;
+                    }
+                }
+                free(path);
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+        free(dir);
+    }
+    xbox_log(XBOX_LOG_INFO, XBOX_LOG_PATH, "game file metadata prefetched: %u files in %.0f ms",
+             files, (xbox_HostNowNs() - t0) / 1e6);
+    return 0;
+}
+
+static void prefetch_game_metadata(const WCHAR *game_dir)
+{
+    const char *e = getenv("RECOMP_PREFETCH_META");
+    WCHAR *root;
+    HANDLE t;
+
+    if ((e && e[0] == '0') || !game_dir[0])
+        return;
+    root = (WCHAR *)malloc(MAX_PATH * sizeof(WCHAR));
+    if (!root)
+        return;
+    wcscpy_s(root, MAX_PATH, game_dir);
+    t = CreateThread(NULL, 0, prefetch_tree, root, 0, NULL);
+    if (t)
+        CloseHandle(t);
+    else
+        free(root);
 }
 
 void xbox_path_init(const char* game_dir, const char* save_dir)
@@ -447,6 +785,8 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
     size_t len = wcslen(s_game_dir);
     if (len > 0 && s_game_dir[len - 1] == L'\\')
         s_game_dir[len - 1] = L'\0';
+    prefetch_game_metadata(s_game_dir);
+    file_ahead_start(s_game_dir);
 
     len = wcslen(s_save_dir);
     if (len > 0 && s_save_dir[len - 1] == L'\\')
@@ -464,6 +804,61 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
             wcscpy_s(s_save_dir, MAX_PATH, full);
     }
 
+    /* RECOMP_CACHE_DIR: the root for the cache partitions, created if
+     * missing; <save>\Cache otherwise. They are the title's disposable
+     * installs (Forza Motorsport puts hundreds of MB of cabs and track
+     * caches there on first boot), so a fast drive suits them and the
+     * saves need not move with them. Handled like RECOMP_SAVE_DIR above,
+     * and made absolute and normalised for the same reason the save dir
+     * is -- and because the wipe below trusts the path's shape.
+     *
+     * RECOMP_CACHE_VOLATILE: the cache partitions start empty on every run,
+     * as if they were memory, so the title sees a first boot each time.
+     * Decided before the partition images are made, since those of the
+     * cache partitions are reset with the folders. */
+    {
+        const char *ov = getenv("RECOMP_CACHE_DIR");
+        const char *vol = getenv("RECOMP_CACHE_VOLATILE");
+        int n = (ov && ov[0])
+              ? MultiByteToWideChar(CP_UTF8, 0, ov, -1, s_cache_dir, MAX_PATH) : 0;
+        if (ov && ov[0] && (n == 0 || n > MAX_PATH - 96)) {
+            xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH,
+                     "RECOMP_CACHE_DIR %s: %s; using the default cache dir",
+                     ov, n == 0 ? "conversion failed (longer than MAX_PATH?)" : "too long for the paths under it");
+            ov = NULL;
+        }
+        if (ov && ov[0]) {
+            WCHAR full[MAX_PATH];
+            for (WCHAR *p = s_cache_dir; *p; p++)
+                if (*p == L'/') *p = L'\\';
+            if (GetFullPathNameW(s_cache_dir, MAX_PATH, full, NULL))
+                wcscpy_s(s_cache_dir, MAX_PATH, full);
+            len = wcslen(s_cache_dir);
+            if (len > 3 && s_cache_dir[len - 1] == L'\\')
+                s_cache_dir[len - 1] = L'\0';
+        } else {
+            swprintf_s(s_cache_dir, MAX_PATH, L"%s\\Cache", s_save_dir);
+        }
+        s_cache_volatile = vol && vol[0] && strcmp(vol, "0") != 0;
+        vol = getenv("RECOMP_CACHE_KEEP");
+        if (vol && vol[0] && strcmp(vol, "0") != 0) {
+            /* What the copies come from: the title's folder and program. */
+            WIN32_FILE_ATTRIBUTE_DATA xbe;
+            WCHAR p[MAX_PATH];
+            char dir8[MAX_PATH];
+            memset(&xbe, 0, sizeof xbe);
+            if (_snwprintf_s(p, MAX_PATH, _TRUNCATE, L"%s\\default.xbe", s_game_dir) > 0)
+                GetFileAttributesExW(p, GetFileExInfoStandard, &xbe);
+            if (!WideCharToMultiByte(CP_UTF8, 0, s_game_dir, -1, dir8, sizeof dir8, NULL, NULL))
+                dir8[0] = 0;
+            snprintf(s_cache_tag, sizeof s_cache_tag, "%s %lu %08lX%08lX", dir8, xbe.nFileSizeLow,
+                     xbe.ftLastWriteTime.dwHighDateTime, xbe.ftLastWriteTime.dwLowDateTime);
+            s_cache_keep = TRUE;
+            s_cache_volatile = !cache_keep_take(s_cache_dir, s_cache_tag, getenv("RECOMP_CACHE_SCRATCH"));
+            fprintf(stderr, "  [CACHE] %s\n", s_cache_volatile ? "starts empty" : "kept from the last run");
+        }
+    }
+
     /* Create the save-side directories. T:/U:/Z: map into subdirectories of
      * save_dir, and a title that opens a file there with a create disposition
      * fails if the parent does not exist -- which reads as "cannot create save
@@ -475,7 +870,7 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
      * Cheap and idempotent: SHCreateDirectoryExW builds intermediates and is
      * happy if they already exist. */
     {
-        static const WCHAR *subs[] = { L"TitleData", L"UserData", L"Cache",
+        static const WCHAR *subs[] = { L"TitleData", L"UserData",
                                        L"SystemData" };
         WCHAR image[MAX_PATH];
         WCHAR dir[MAX_PATH];
@@ -484,23 +879,55 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
             swprintf_s(dir, MAX_PATH, L"%s\\%s", s_save_dir, subs[i]);
             SHCreateDirectoryExW(NULL, dir, NULL);
         }
+        /* The cache partitions' folders, emptied first in the volatile
+         * mode -- each only if the guard agrees it is ours to empty; if it
+         * does not, the mode is off for the run and says why, rather than
+         * running with a cache it cannot clear. The folder itself stays:
+         * the title opens the partition root as a directory. */
+        SHCreateDirectoryExW(NULL, s_cache_dir, NULL);
+        for (int p = 3; p <= 5; p++) {
+            swprintf_s(dir, MAX_PATH, L"%s\\Partition%d", s_cache_dir, p);
+            if (s_cache_volatile) {
+                if (xbox_cache_wipe_allowed(s_cache_dir, dir)) {
+                    cache_wipe_tree(dir, 0);
+                } else {
+                    xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH,
+                             "RECOMP_CACHE_VOLATILE: %S is not a cache folder this "
+                             "runtime may empty (the cache root must be a folder "
+                             "below a drive root, outside the saves); the cache "
+                             "is kept", dir);
+                    s_cache_volatile = FALSE;
+                    s_cache_keep = FALSE;
+                }
+            }
+            SHCreateDirectoryExW(NULL, dir, NULL);
+        }
+        swprintf_s(dir, MAX_PATH, L"%s\\Cache", s_save_dir);
+        if (_wcsicmp(dir, s_cache_dir) == 0)
+            cache_notice_old_files();
         swprintf_s(image, MAX_PATH, L"%s\\%s", s_save_dir, XBOX_DISK_IMAGE_NAME);
         xbox_write_partition_table(image);
         /* The other partition devices, sized to the same geometry the table
          * above describes, so a title that asks the device how big it is gets
          * an answer consistent with the table it just read. Marked sparse
          * first: the cache partitions are 750 MB each and none of that is
-         * touched until something writes to it. */
+         * touched until something writes to it.
+         *
+         * In the volatile mode the cache partitions' images start over too:
+         * the FATX header XAPI wrote there is what says the volume is
+         * formatted, and a first boot has no such volume. */
         {
             for (int p = 1; p <= 5; p++) {
                 HANDLE h;
                 DWORD ret;
                 LARGE_INTEGER end;
+                int fresh = s_cache_volatile && p >= 3;
 
                 swprintf_s(image, MAX_PATH, L"%s\\Partition%d.img",
                            s_save_dir, p);
                 h = CreateFileW(image, GENERIC_WRITE, FILE_SHARE_READ, NULL,
-                                OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                                fresh ? CREATE_ALWAYS : OPEN_ALWAYS,
+                                FILE_ATTRIBUTE_NORMAL, NULL);
                 if (h == INVALID_HANDLE_VALUE)
                     continue;
                 DeviceIoControl(h, FSCTL_SET_SPARSE, NULL, 0, NULL, 0,
@@ -559,8 +986,9 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
     }
 
     s_initialized = TRUE;
-    xbox_log(XBOX_LOG_INFO, XBOX_LOG_PATH, "Path init: game=%S, save=%S, user data=%S",
-             s_game_dir, s_save_dir, s_user_dir);
+    xbox_log(XBOX_LOG_INFO, XBOX_LOG_PATH, "Path init: game=%S, save=%S, user data=%S, cache=%S%s",
+             s_game_dir, s_save_dir, s_user_dir, s_cache_dir,
+             s_cache_volatile ? " (volatile)" : "");
 }
 
 /* The host path the last translation produced.
@@ -599,8 +1027,10 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
     }
 
     if (xbox_partition_device_path(xbox_path, host_path_buf, buf_size)) {
-        fprintf(stderr, "  [PATH] %s -> partition image\n", xbox_path);
-        fflush(stderr);
+        if (xbox_trace_line(&s_path_lines, "[PATH]")) {
+            fprintf(stderr, "  [PATH] %s -> partition image\n", xbox_path);
+            fflush(stderr);
+        }
         return TRUE;
     }
 
@@ -608,7 +1038,8 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
         skip = rule_match(xbox_path, &s_rules[i]);
         if (skip) {
             remainder = xbox_path + skip;
-            base_dir  = s_rules[i].to_save == 2 ? USER_RULE_DIR(&s_rules[i])
+            base_dir  = s_rules[i].to_save == 3 ? s_cache_dir
+                      : s_rules[i].to_save == 2 ? USER_RULE_DIR(&s_rules[i])
                       : s_rules[i].to_save     ? s_save_dir : s_game_dir;
             sub_dir   = s_rules[i].sub_win;
             goto translate;
@@ -622,8 +1053,10 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
 translate:
     if (g_xbox_path_hook)
         g_xbox_path_hook(xbox_path);
-    fprintf(stderr, "  [PATH] %s\n", xbox_path);
-    fflush(stderr);
+    if (xbox_trace_line(&s_path_lines, "[PATH]")) {
+        fprintf(stderr, "  [PATH] %s\n", xbox_path);
+        fflush(stderr);
+    }
     {
         WCHAR remainder_wide[MAX_PATH];
         MultiByteToWideChar(CP_ACP, 0, remainder, -1, remainder_wide, MAX_PATH);
@@ -670,6 +1103,7 @@ translate:
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <dirent.h>
@@ -678,7 +1112,151 @@ translate:
 static char s_game_dir[MAX_PATH];
 static char s_save_dir[MAX_PATH];
 static char s_user_dir[MAX_PATH];   /* UDATA/TDATA/TitleCache root: s_save_dir or RECOMP_SAVE_DIR */
+static char s_cache_dir[MAX_PATH];  /* Partition3-5 root: s_save_dir/Cache or RECOMP_CACHE_DIR */
+static BOOL s_cache_volatile = FALSE;
 static BOOL s_initialized = FALSE;
+
+int xbox_cache_volatile(void)
+{
+    return s_cache_volatile;
+}
+
+int xbox_cache_kept(void)          /* RECOMP_CACHE_KEEP: Win32 only */
+{
+    return 0;
+}
+
+/* As the Win32 one: a host path under the cache root. */
+int xbox_host_path_in_cache(const xbox_host_char *host_path)
+{
+    size_t n = strlen(s_cache_dir);
+
+    if (!host_path || !n)
+        return 0;
+    return strncmp(host_path, s_cache_dir, n) == 0 && host_path[n] == '/';
+}
+
+/* As the Win32 one: dir must be root/PartitionN, N 3 to 5, with root an
+ * absolute, normalised path that is not "/" and lies in no save tree. */
+int xbox_cache_wipe_allowed(const xbox_host_char *root, const xbox_host_char *dir)
+{
+    static const char *const saved[] = { "UDATA", "TDATA", "TitleCache" };
+    size_t rn, dn, i, start;
+
+    if (!root || !dir)
+        return 0;
+    rn = strlen(root);
+    dn = strlen(dir);
+    if (rn < 2 || root[0] != '/' || root[rn - 1] == '/')
+        return 0;
+    if (strstr(root, "/..") || strstr(root, "/./") || strstr(root, "//"))
+        return 0;
+    for (start = 1, i = 1; i <= rn; i++) {
+        if (i == rn || root[i] == '/') {
+            size_t k;
+            for (k = 0; k < sizeof saved / sizeof saved[0]; k++)
+                if (i - start == strlen(saved[k])
+                    && strncmp(root + start, saved[k], i - start) == 0)
+                    return 0;
+            start = i + 1;
+        }
+    }
+    if (dn != rn + 11 || strncmp(dir, root, rn) != 0 || dir[rn] != '/')
+        return 0;
+    if (strncmp(dir + rn + 1, "Partition", 9) != 0)
+        return 0;
+    return dir[rn + 10] >= '3' && dir[rn + 10] <= '5';
+}
+
+/* Delete everything under dir, not dir itself. lstat, so a symbolic link
+ * inside is unlinked as the link it is and its target is never entered: a
+ * title cannot make one, so one there is the user's. */
+static void cache_wipe_tree(const char *dir, int depth)
+{
+    char child[MAX_PATH];
+    struct dirent *e;
+    struct stat st;
+    DIR *d;
+
+    if (depth > 32)         /* deeper than any FATX tree the console allows */
+        return;
+    d = opendir(dir);
+    if (!d)
+        return;
+    while ((e = readdir(d)) != NULL) {
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
+            continue;
+        if (snprintf(child, sizeof child, "%s/%s", dir, e->d_name) >= (int)sizeof child) {
+            xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH, "cache wipe: %s/%s: too long, kept",
+                     dir, e->d_name);
+            continue;
+        }
+        if (lstat(child, &st) != 0)
+            continue;
+        if (S_ISDIR(st.st_mode)) {
+            cache_wipe_tree(child, depth + 1);
+            if (rmdir(child) != 0)
+                xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH, "cache wipe: %s: %s",
+                         child, strerror(errno));
+        } else if (unlink(child) != 0) {
+            xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH, "cache wipe: %s: %s",
+                     child, strerror(errno));
+        }
+    }
+    closedir(d);
+}
+
+/* As the Win32 one: a Cache folder an earlier build filled, whose files
+ * belong to no one partition now. */
+static void cache_notice_old_files(void)
+{
+    struct dirent *e;
+    DIR *d = opendir(s_cache_dir);
+    int old = 0;
+
+    if (!d)
+        return;
+    while ((e = readdir(d)) != NULL) {
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
+            continue;
+        if (strncmp(e->d_name, "Partition", 9) == 0 && e->d_name[9] >= '3'
+            && e->d_name[9] <= '5' && !e->d_name[10])
+            continue;
+        old++;
+    }
+    closedir(d);
+    if (old)
+        xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH,
+                 "%s: %d entr%s from an earlier build's shared cache folder; the "
+                 "cache partitions now use Partition3, Partition4 and Partition5 "
+                 "under it, and the title rebuilds them. Delete the rest to "
+                 "reclaim the space.", s_cache_dir, old, old == 1 ? "y" : "ies");
+}
+
+/* As the Win32 one above: the cluster size in partition n's FATX header,
+ * 0 when it has none. */
+uint32_t xbox_partition_cluster_bytes(int n)
+{
+    char path[MAX_PATH];
+    unsigned char hdr[16];
+    size_t got;
+    FILE *f;
+    uint32_t spc;
+
+    if (n < 0 || n > 9)
+        return 0;
+    snprintf(path, sizeof path, "%s/Partition%d.img", s_save_dir, n);
+    f = fopen(path, "rb");
+    if (!f)
+        return 0;
+    got = fread(hdr, 1, sizeof hdr, f);
+    fclose(f);
+    if (got != sizeof hdr || memcmp(hdr, "FATX", 4) != 0)
+        return 0;
+    spc = (uint32_t)hdr[8] | (uint32_t)hdr[9] << 8 | (uint32_t)hdr[10] << 16
+        | (uint32_t)hdr[11] << 24;
+    return spc && spc <= 1024 && !(spc & (spc - 1)) ? spc * 512u : 0;
+}
 
 /* Strip a single trailing '/' (but never the root '/'). */
 static void strip_trailing_slash(char* s)
@@ -806,12 +1384,35 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
     strip_trailing_slash(s_game_dir);
     strip_trailing_slash(s_save_dir);
 
+    /* RECOMP_CACHE_DIR and RECOMP_CACHE_VOLATILE, as the Win32 backend
+     * takes them: the cache partitions' root (default <save>/Cache), and
+     * whether they start empty on every run. Resolved through realpath
+     * once it exists, so the wipe guard sees an absolute, normalised path. */
+    {
+        const char *ov = getenv("RECOMP_CACHE_DIR");
+        const char *vol = getenv("RECOMP_CACHE_VOLATILE");
+        if (ov && ov[0]) {
+            char *real;
+            snprintf(s_cache_dir, sizeof(s_cache_dir), "%s", ov);
+            strip_trailing_slash(s_cache_dir);
+            mkdir_p(s_cache_dir);
+            real = realpath(s_cache_dir, NULL);
+            if (real) {
+                snprintf(s_cache_dir, sizeof(s_cache_dir), "%s", real);
+                free(real);
+            }
+        } else {
+            snprintf(s_cache_dir, sizeof(s_cache_dir), "%s/Cache", s_save_dir);
+        }
+        s_cache_volatile = vol && vol[0] && strcmp(vol, "0") != 0;
+    }
+
     /* The save-side directories and the partition device images, as the
      * Win32 backend makes them. Without Partition0.img a title's
      * utility-drive mount fails to read the partition table, and a title
      * that treats that as fatal quick-reboots. */
     {
-        static const char *subs[] = { "TitleData", "UserData", "Cache",
+        static const char *subs[] = { "TitleData", "UserData",
                                       "SystemData" };
         char path[MAX_PATH];
         unsigned char sector[512];
@@ -822,6 +1423,31 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
             snprintf(path, sizeof(path), "%s/%s", s_save_dir, subs[i]);
             mkdir_p(path);
         }
+
+        /* The cache partitions' folders, emptied first in the volatile
+         * mode when the guard allows; when it does not, the mode is off for
+         * the run and says why. The folder itself stays: the title opens
+         * the partition root as a directory. */
+        mkdir_p(s_cache_dir);
+        for (int part = 3; part <= 5; part++) {
+            snprintf(path, sizeof(path), "%s/Partition%d", s_cache_dir, part);
+            if (s_cache_volatile) {
+                if (xbox_cache_wipe_allowed(s_cache_dir, path)) {
+                    cache_wipe_tree(path, 0);
+                } else {
+                    xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH,
+                             "RECOMP_CACHE_VOLATILE: %s is not a cache folder this "
+                             "runtime may empty (the cache root must be an absolute "
+                             "folder below /, outside the saves); the cache is kept",
+                             path);
+                    s_cache_volatile = FALSE;
+                }
+            }
+            mkdir_p(path);
+        }
+        snprintf(path, sizeof(path), "%s/Cache", s_save_dir);
+        if (strcmp(path, s_cache_dir) == 0)
+            cache_notice_old_files();
 
         snprintf(path, sizeof(path), "%s/Partition0.img", s_save_dir);
         fd = open(path, O_WRONLY | O_CREAT, 0644);
@@ -841,10 +1467,14 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
         /* The other partition devices, sized to the table. ftruncate leaves
          * a hole on the filesystems this runs on, so the 750 MB cache
          * partitions cost nothing until something writes to them. An image
-         * that is already there keeps its contents; only the size is set. */
+         * that is already there keeps its contents; only the size is set --
+         * except the cache partitions' in the volatile mode, which start
+         * over with their folders: the FATX header XAPI wrote is what says
+         * the volume is formatted, and a first boot has no such volume. */
         for (int part = 1; part <= 5; part++) {
+            int fresh = s_cache_volatile && part >= 3;
             snprintf(path, sizeof(path), "%s/Partition%d.img", s_save_dir, part);
-            fd = open(path, O_WRONLY | O_CREAT, 0644);
+            fd = open(path, O_WRONLY | O_CREAT | (fresh ? O_TRUNC : 0), 0644);
             if (fd < 0)
                 continue;
             if (ftruncate(fd, (off_t)(s_part_sectors[part] * 512ull)) != 0)
@@ -884,8 +1514,9 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
     }
 
     s_initialized = TRUE;
-    xbox_log(XBOX_LOG_INFO, XBOX_LOG_PATH, "Path init: game=%s, save=%s, user data=%s",
-             s_game_dir, s_save_dir, s_user_dir);
+    xbox_log(XBOX_LOG_INFO, XBOX_LOG_PATH, "Path init: game=%s, save=%s, user data=%s, cache=%s%s",
+             s_game_dir, s_save_dir, s_user_dir, s_cache_dir,
+             s_cache_volatile ? " (volatile)" : "");
 }
 
 BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, DWORD buf_size)
@@ -912,8 +1543,10 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
         if (digit) {
             snprintf(host_path_buf, buf_size, "%s/Partition%c.img",
                      s_save_dir, digit);
-            fprintf(stderr, "  [PATH] %s -> partition image\n", xbox_path);
-            fflush(stderr);
+            if (xbox_trace_line(&s_path_lines, "[PATH]")) {
+                fprintf(stderr, "  [PATH] %s -> partition image\n", xbox_path);
+                fflush(stderr);
+            }
             return TRUE;
         }
     }
@@ -922,7 +1555,8 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
         skip = rule_match(xbox_path, &s_rules[i]);
         if (skip) {
             remainder = xbox_path + skip;
-            base_dir  = s_rules[i].to_save == 2 ? USER_RULE_DIR(&s_rules[i])
+            base_dir  = s_rules[i].to_save == 3 ? s_cache_dir
+                      : s_rules[i].to_save == 2 ? USER_RULE_DIR(&s_rules[i])
                       : s_rules[i].to_save     ? s_save_dir : s_game_dir;
             sub_dir   = s_rules[i].sub_posix;
             goto translate;

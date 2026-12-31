@@ -15,9 +15,13 @@
  *     STATUS_PENDING, and the position stays where it was, at 0 and at a
  *     position the title set itself;
  *   - synchronous handle: a read at an explicit offset moves the position to
- *     the end of the read, as before.
+ *     the end of the read, as before;
+ *   - asynchronous handle on a file kept in memory (RECOMP_FILE_AHEAD): the
+ *     same status, bytes, count and position without a read of the file, and
+ *     a read past its end still ends as the file system says.
  */
 #include "kernel.h"
+#include "file_ahead.h"
 #include "xbox_memory_layout.h"   /* RECOMP_TLS */
 
 #include <stdio.h>
@@ -79,9 +83,8 @@ static void call(int slot, const uint32_t *args, int n)
 }
 
 /* options: 0x20 (FILE_SYNCHRONOUS_IO_NONALERT) or 0, asynchronous. */
-static uint32_t open_file(uint32_t options)
+static uint32_t open_path(const char *path, uint32_t options)
 {
-    const char *path = "\\Device\\CdRom0\\chunks.bin";
     uint32_t args[9] = { HANDLE_VA, 0x80100000u /* GENERIC_READ|SYNCHRONIZE */,
                          OA_VA, IOSB_VA, 0 /* AllocationSize */,
                          0x80 /* FILE_ATTRIBUTE_NORMAL */,
@@ -96,6 +99,11 @@ static uint32_t open_file(uint32_t options)
     *(uint32_t *)(mem + OA_VA + 8) = 0x40;      /* OBJ_CASE_INSENSITIVE */
     call(SLOT_CREATE, args, 9);
     return g_eax == 0 ? *(uint32_t *)(mem + HANDLE_VA) : 0;
+}
+
+static uint32_t open_file(uint32_t options)
+{
+    return open_path("\\Device\\CdRom0\\chunks.bin", options);
 }
 
 static uint32_t read_at(uint32_t handle, uint32_t offset, uint32_t length)
@@ -126,7 +134,7 @@ static void set_position(uint32_t handle, uint32_t pos)
 
 int main(void)
 {
-    char dir[MAX_PATH], file[MAX_PATH], detail[160];
+    char dir[MAX_PATH], file[MAX_PATH], songs[MAX_PATH], song[MAX_PATH], detail[160];
     FILE *f;
     uint32_t h, st;
     long long pos;
@@ -134,6 +142,7 @@ int main(void)
 
     setvbuf(stdout, NULL, _IONBF, 0);
     putenv((char *)"RECOMP_ASYNC_IO=1");
+    putenv((char *)"RECOMP_FILE_AHEAD=songs");
 
     mem = VirtualAlloc(NULL, 16 * 1024 * 1024, MEM_RESERVE | MEM_COMMIT,
                        PAGE_READWRITE);
@@ -156,6 +165,17 @@ int main(void)
     }
     for (i = 0; i < 64; i++)
         fputc(i, f);
+    fclose(f);
+    snprintf(songs, sizeof songs, "%s/songs", dir);
+    CreateDirectoryA(songs, NULL);
+    snprintf(song, sizeof song, "%s/one.bin", songs);
+    f = fopen(song, "wb");
+    if (!f) {
+        printf("cannot create %s\n", song);
+        return 1;
+    }
+    for (i = 0; i < 64; i++)
+        fputc(100 + i, f);
     fclose(f);
 
     *(uint32_t *)(mem + THUNK_VA)      = 0x80000000u | 190u;  /* NtCreateFile */
@@ -211,6 +231,42 @@ int main(void)
               detail);
     }
 
+    /* A file kept in memory. That the bytes come from there shows by changing
+     * the file after its start was read; no title does that to its music. */
+    for (i = 0; i < 500 && !file_ahead_idle(); i++)
+        Sleep(10);
+    f = fopen(song, "r+b");
+    check(f != NULL, "ahead: the file can be changed behind it", NULL);
+    for (i = 0; f && i < 64; i++)
+        fputc(0, f);
+    if (f)
+        fclose(f);
+    h = open_path("\\Device\\CdRom0\\songs\\one.bin", 0);
+    check(h != 0, "ahead: NtCreateFile opens the kept file", NULL);
+    if (h && f) {
+        st = read_at(h, 8, 16);
+        snprintf(detail, sizeof detail, "status 0x%08X, first byte %u", st, mem[BUF_VA]);
+        check(st == STATUS_PENDING_U && mem[BUF_VA] == 108 && mem[BUF_VA + 15] == 123,
+              "ahead: a read gives the kept bytes, pending", detail);
+        snprintf(detail, sizeof detail, "status 0x%08X, %u bytes",
+                 *(uint32_t *)(mem + IOSB_VA), *(uint32_t *)(mem + IOSB_VA + 4));
+        check(*(uint32_t *)(mem + IOSB_VA) == 0 && *(uint32_t *)(mem + IOSB_VA + 4) == 16,
+              "ahead: the status block says success and 16 bytes", detail);
+        pos = position(h);
+        snprintf(detail, sizeof detail, "position %lld", pos);
+        check(pos == 0, "ahead: the position stays at 0", detail);
+        read_at(h, 60, 16);
+        snprintf(detail, sizeof detail, "%u bytes", *(uint32_t *)(mem + IOSB_VA + 4));
+        check(*(uint32_t *)(mem + IOSB_VA + 4) == 4 && mem[BUF_VA + 3] == 163 && mem[BUF_VA + 4] == 0,
+              "ahead: a read over the end gives what is left", detail);
+        st = read_at(h, 64, 16);
+        snprintf(detail, sizeof detail, "status 0x%08X", st);
+        check(st == 0xC0000011u,
+              "ahead: a read at the end is the end of the file", detail);
+    }
+
+    DeleteFileA(song);
+    RemoveDirectoryA(songs);
     DeleteFileA(file);
     RemoveDirectoryA(dir);
     printf("\n%d failure(s)\n", failures);
