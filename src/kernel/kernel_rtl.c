@@ -347,6 +347,11 @@ static BOOL CALLBACK xbox_cs_single_init(PINIT_ONCE o, PVOID p, PVOID *c)
     return TRUE;
 }
 
+/* The slots found last, by address: a slot never moves or goes away, so a
+ * pointer whose key matches is the lock, with no table lock to take. */
+#define CS_QUICK 64
+static XBOX_CS_SLOT* volatile g_cs_quick[CS_QUICK];
+
 static CRITICAL_SECTION* xbox_cs_shadow(PRTL_CRITICAL_SECTION guest)
 {
     if (g_cs_single_mode < 0) {
@@ -388,8 +393,11 @@ static CRITICAL_SECTION* xbox_cs_shadow(PRTL_CRITICAL_SECTION guest)
         if (slot->key == 0) break;
     }
     ReleaseSRWLockShared(&g_cs_table_lock);
-    if (found)
+    if (found) {
+        InterlockedExchangePointer((void* volatile*)&g_cs_quick[home & (CS_QUICK - 1)],
+                                   CONTAINING_RECORD(found, XBOX_CS_SLOT, cs));
         return found;
+    }
 
     AcquireSRWLockExclusive(&g_cs_table_lock);
     for (i = 0; i < XBOX_CS_TABLE_SIZE; i++) {
@@ -713,10 +721,104 @@ VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
     }
 }
 
+/* An enter or a leave that has nothing to wait for, on a lock already in the
+ * table: 1 when it is done, 0 when the ordinary path has to do it. The same
+ * host lock and owner notes, without the diagnostics' checks. */
+int xbox_cs_quick(int enter, PRTL_CRITICAL_SECTION guest)
+{
+    static int on = -1;
+    uintptr_t key = (uintptr_t)guest;
+    XBOX_CS_SLOT* slot;
+
+    if (on < 0) {
+        const char* v = getenv("RECOMP_CS_QUICK");
+        on = !(v && v[0] == '0') && !getenv("RECOMP_CS_MODE")
+             && !getenv("RECOMP_CS_WATCH") && !getenv("RECOMP_CS_TRACE_CRT");
+    }
+    if (!on)
+        return 0;
+    slot = g_cs_quick[((key >> 4) % XBOX_CS_TABLE_SIZE) & (CS_QUICK - 1)];
+    if (!slot || slot->key != key)
+        return 0;
+    if (enter) {
+        if (!TryEnterCriticalSection(&slot->cs))
+            return 0;
+        InterlockedIncrement(&g_cs_enters);
+        xbox_cs_note_owner(&slot->cs);
+    } else {
+        InterlockedIncrement(&g_cs_leaves);
+        xbox_cs_clear_owner(&slot->cs);
+        LeaveCriticalSection(&slot->cs);
+    }
+    return 1;
+}
+
+/* RtlTryEnterCriticalSection on the same lock RtlEnterCriticalSection and
+ * RtlLeaveCriticalSection use. The bridge used to try a host lock of its own
+ * per address: a try never excluded an Enter on another thread, and the
+ * Leave that followed a successful try released the shared lock it had
+ * never taken -- the owner's hold on it went with it. A title whose audio
+ * thread updates its voices under TryEnter while the main thread sets them
+ * under Enter (Forza: every voice's volume and pitch) then had both inside
+ * at once, more often the higher the frame rate. */
+/* RECOMP_CS_TRY_LOG=1 (diagnostic, off by default): how often a try fails, per
+ * calling site, printed every 10 s. A title that polls a lock from a second
+ * thread (and skips the work when it is taken) loses that work silently when
+ * the polls keep landing while the lock is held. */
+static int g_cs_try_log = -1;
+static struct { volatile LONG site, ok, fail; } g_cs_try_sites[32];
+static volatile LONG64 g_cs_try_next_ms;
+
+static void cs_try_note(BOOLEAN got)
+{
+    uint32_t site = g_xbox_kernel_caller;
+    ULONGLONG now;
+    int i;
+
+    for (i = 0; i < 32; i++) {
+        LONG s = g_cs_try_sites[i].site;
+        if (s == 0)
+            s = InterlockedCompareExchange(&g_cs_try_sites[i].site, (LONG)site, 0);
+        if (s == 0 || (uint32_t)s == site) {
+            InterlockedIncrement(got ? &g_cs_try_sites[i].ok : &g_cs_try_sites[i].fail);
+            break;
+        }
+    }
+    now = GetTickCount64();
+    if (g_cs_try_next_ms == 0)
+        g_cs_try_next_ms = (LONG64)now + 10000;
+    if ((LONG64)now >= g_cs_try_next_ms) {
+        g_cs_try_next_ms = (LONG64)now + 10000;
+        for (i = 0; i < 32 && g_cs_try_sites[i].site; i++) {
+            LONG ok = InterlockedExchange(&g_cs_try_sites[i].ok, 0);
+            LONG fail = InterlockedExchange(&g_cs_try_sites[i].fail, 0);
+            if (ok || fail)
+                fprintf(stderr, "  [CS] try from 0x%08X in 10 s: %ld taken, %ld busy (%.1f%%)\n",
+                        (uint32_t)g_cs_try_sites[i].site, ok, fail,
+                        100.0 * fail / (double)(ok + fail));
+        }
+    }
+}
+
+static BOOLEAN cs_try_enter(PRTL_CRITICAL_SECTION CriticalSection);
+
+BOOLEAN __stdcall xbox_RtlTryEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)
+{
+    BOOLEAN got = cs_try_enter(CriticalSection);
+
+    if (g_cs_try_log < 0) {
+        const char *e = getenv("RECOMP_CS_TRY_LOG");
+        g_cs_try_log = e && *e && *e != '0';
+    }
+    if (g_cs_try_log)
+        cs_try_note(got);
+    return got;
+}
+
 /* Takes the same lock Enter and Leave use, in either mode: a lock taken
  * here is released by Leave, so a table of its own left Leave releasing a
  * host lock the thread never took. */
-BOOLEAN __stdcall xbox_RtlTryEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)
+static BOOLEAN cs_try_enter(PRTL_CRITICAL_SECTION CriticalSection)
 {
     CRITICAL_SECTION* cs;
 
@@ -757,6 +859,7 @@ BOOLEAN __stdcall xbox_RtlTryEnterCriticalSection(PRTL_CRITICAL_SECTION Critical
     if (!cs || !TryEnterCriticalSection(cs))
         return FALSE;
     InterlockedIncrement(&g_cs_enters);
+    crt_lock_trace("take", CriticalSection);
     xbox_cs_note_owner(cs);
     return TRUE;
 }

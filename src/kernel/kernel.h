@@ -402,7 +402,12 @@ typedef VOID (__stdcall *PXBOX_SYSTEM_ROUTINE)(PVOID StartContext);
  * MmClaimGpuInstanceMemory reports GPU instance memory at its top. Shared so
  * the layout and the bridges cannot disagree about where it is. */
 #define XBOX_CONTIG_BASE 0x80000000u
-#define XBOX_CONTIG_SIZE (64u * 1024u * 1024u)
+/* The window covers physical RAM: 64 MB on a retail console, 128 MB on a
+ * debug kit (xbox_SetTotalRam before xbox_MemoryLayoutInit). Tables sized at
+ * build time use the largest. */
+#define XBOX_CONTIG_SIZE_MAX (128u * 1024u * 1024u)
+extern uint32_t g_xbox_contig_size;
+#define XBOX_CONTIG_SIZE g_xbox_contig_size
 
 /* Default GPU instance size, used when a caller asks to claim everything. */
 #define XBOX_GPU_INSTANCE_DEFAULT (128u * 1024u)
@@ -587,6 +592,24 @@ enum {
     XBOX_TREE_DEVICE,   /* a bare device: CdRom0, a PartitionN image        */
 };
 int xbox_path_tree(const char *xbox_path);
+/* N when a guest path is on \Device\Harddisk0\PartitionN (after the title's
+ * drive links), else 0; and the cluster size that partition's FATX header
+ * says it was formatted with, 0 when it has none. */
+int      xbox_path_partition(const char *xbox_path);
+uint32_t xbox_partition_cluster_bytes(int n);
+
+/* The cache partitions (Partition3-5, the utility drives), one folder each
+ * under the cache root: <save>/Cache, or RECOMP_CACHE_DIR. xbox_cache_volatile
+ * is 1 under RECOMP_CACHE_VOLATILE or _KEEP, when no write is worth a wait, and
+ * xbox_host_path_in_cache says whether a translated host path is under the
+ * root, so the file layer can mark what the title writes there temporary.
+ * xbox_cache_wipe_allowed is the volatile mode's guard: dir must be exactly
+ * root\PartitionN (N 3-5) and root an absolute, normalised path below a
+ * volume root and in no save tree. Pure: it looks at no file. */
+int xbox_cache_volatile(void);
+int xbox_cache_kept(void);  /* RECOMP_CACHE_KEEP: what is written there is to last (cache_keep.h) */
+int xbox_host_path_in_cache(const xbox_host_char *host_path);
+int xbox_cache_wipe_allowed(const xbox_host_char *root, const xbox_host_char *dir);
 
 /* 1 when the directory holding host_path exists (kernel_file.c, per backend). */
 int xbox_host_parent_exists(const xbox_host_char *host_path);
@@ -634,6 +657,7 @@ void xbox_SetDeferredIoApc(int on);
 VOID    __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSection);
 BOOLEAN __stdcall xbox_RtlTryEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSection);
 VOID    __stdcall xbox_RtlLeaveCriticalSection(PRTL_CRITICAL_SECTION CriticalSection);
+int     xbox_cs_quick(int enter, PRTL_CRITICAL_SECTION CriticalSection); /* 1: done, nothing to wait for */
 VOID    __stdcall xbox_RtlInitializeCriticalSection(PRTL_CRITICAL_SECTION CriticalSection);
 
 ULONG   __stdcall xbox_RtlNtStatusToDosError(NTSTATUS Status);
@@ -704,6 +728,17 @@ NTSTATUS __stdcall xbox_NtWriteFile(
     HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext,
     PXBOX_IO_STATUS_BLOCK IoStatusBlock, PVOID Buffer, ULONG Length,
     PLARGE_INTEGER ByteOffset);
+
+/* Finishes a pending FATX overwrite of the file (truncates it to 0) as the
+ * first read or write on the handle does. For a request handed on through a
+ * duplicate of the handle, which the pending mark does not follow. */
+void xbox_file_settle(HANDLE FileHandle);
+
+/* Prints the last asynchronous reads and writes the I/O thread finished
+ * (file, offset, asked and got, and for a read the hash of the bytes it
+ * delivered next to a hash of the buffer now). For a title's error report:
+ * call it where the title gives up on data it read. */
+void xbox_async_io_dump_recent(const char *why);
 
 NTSTATUS __stdcall xbox_NtClose(HANDLE Handle);
 void xbox_dir_context_drop(HANDLE FileHandle);
@@ -816,12 +851,31 @@ int      xbox_GuestCpuHeld(void);
 int      xbox_GuestCpuIsGuestThread(void);
 int      xbox_GuestCpuRelease(int kind, uint32_t where);   /* 1 if it was held */
 void     xbox_GuestCpuAcquire(void);
+void     xbox_GuestCpuReadyThread(void);  /* the creator keeps the CPU over a new thread */
+int      xbox_GuestCpuKeeps(void);     /* a call that cannot wait may keep the CPU */
 void     xbox_GuestCpuBlocked(void);   /* a bridge blocks inside a non-blocking ordinal */
 void     xbox_GuestCpuPreempt(uint32_t va); /* RECOMP_BACK_EDGE with the flag set */
+/* The back edge at va closes a loop that only waits for another agent to
+ * write memory: a holder there hands over as soon as a thread waits for the
+ * CPU, not at the end of its quantum. A title names its known spins at
+ * start-up (at most 16). */
+void     xbox_GuestCpuSpinEdge(uint32_t va);
+/* KeSetEvent from a host thread, for the hardware (kernel_bridge.c). */
+int      xbox_KeSetEventFromHost(uint32_t guest_va);
 int      xbox_GuestCpuEnterCallback(void);      /* 1 when it took the CPU */
 void     xbox_GuestCpuLeaveCallback(int took);
 unsigned long xbox_GuestCpuOwner(void);         /* the holder's tid, 0 when free */
 int      xbox_GuestCpuWaiting(void);            /* threads queued for it */
+/* NtSuspendThread and NtResumeThread with the lock on: the previous suspend
+ * count, or (DWORD)-1 when no count could be kept. A suspended thread stops
+ * where it would next take the CPU; a thread suspending itself returns once
+ * it is resumed. Resume returns 0 for a thread this did not suspend. */
+DWORD    xbox_GuestCpuSuspendThread(DWORD tid);
+/* The thread's base priority, for RECOMP_GUEST_PRIORITY=1. */
+void     xbox_GuestCpuSetPriority(DWORD tid, LONG increment);
+/* The increment last set, as the title gave it; 0 when it is not kept. */
+int      xbox_GuestCpuPriority(DWORD tid, LONG *increment);
+DWORD    xbox_GuestCpuResumeThread(DWORD tid);
 /* Read by RECOMP_BACK_EDGE: a waiter has waited its quantum; the holder
  * hands over at its next loop back edge. Only ever accessed atomically: a
  * relaxed load in lifted code (templates/runtime/recomp_types.h), the
@@ -939,6 +993,30 @@ void    xbox_Nv2aRaiseGpuIrq(void);
 void    xbox_IrqSafePoint(void);
 /* The [IRQ] summary line, once per 600 vblanks when anything was posted. */
 void    xbox_IrqReport(void);
+
+/* NV2A software methods trapped to the title's GPU interrupt (nv2a_swmethod.c).
+ * Raise is the executor's: it traps the PGRAPH page, raises PMC_INTR_0's
+ * PGRAPH bit and waits until the title's handler clears PGRAPH_INTR (1) or
+ * timeout_ms passes (0). The timer thread delivers what is raised. Fault is
+ * the VEH's, for an access to the trapped page. The rest is the register
+ * semantics on a copy of the page, for tests. */
+int      xbox_Nv2aSwMethodEnabled(void);         /* RECOMP_NV2A_SWMETHOD */
+int      xbox_Nv2aSwMethodRaise(uint32_t subch, uint32_t method, uint32_t param,
+                                uint32_t timeout_ms);
+int      xbox_Nv2aSwMethodRaised(void);
+int      xbox_Nv2aSwMethodPending(void);         /* raised or being served */
+int      xbox_Nv2aSwMethodIntrLock(void);       /* 1: none in flight, held till Unlock */
+void     xbox_Nv2aSwMethodIntrUnlock(void);
+void     xbox_Nv2aSwMethodDelivering(int delivered);
+int      xbox_Nv2aSwMethodFault(void *context, uint32_t va);
+void     xbox_Nv2aSwTrapFill(uint32_t *page, uint32_t subch, uint32_t method,
+                             uint32_t param);
+void     xbox_Nv2aSwTrapClear(uint32_t *page);
+uint32_t xbox_Nv2aSwRegRead(const uint32_t *page, uint32_t off, int size);
+int      xbox_Nv2aSwRegWrite(uint32_t *page, uint32_t off, uint32_t val, int size);
+/* Start the kernel timer thread (timers, DPCs, vblank, software methods) if
+ * nothing has yet; KeSetTimer starts it otherwise. */
+void     xbox_KernelTimerStart(void);
 /* The thread holding the gate (0 when free), for the ungated-delivery logs. */
 unsigned long xbox_DispatchGateOwner(void);
 /* A model is about to run an ISR without the gate (RECOMP_IRQ_SAFE_POINTS=0,
@@ -1086,6 +1164,52 @@ VOID    __stdcall xbox_XcRC4Key(PXBOX_RC4_CONTEXT Rc4Context, ULONG KeyLength, c
 VOID    __stdcall xbox_XcRC4Crypt(PXBOX_RC4_CONTEXT Rc4Context, ULONG Length, UCHAR* Data);
 
 VOID    __stdcall xbox_XcHMAC(const UCHAR* Key, ULONG KeyLength, const UCHAR* Data1, ULONG Data1Length, const UCHAR* Data2, ULONG Data2Length, UCHAR* Digest);
+
+/* ============================================================================
+ * Console keys (kernel_keys.c)
+ *
+ * The values behind the XboxHDKey, XboxSignatureKey and
+ * XboxAlternateSignatureKeys data exports, which XAPI keys its save-game
+ * signatures from. They are the user's own console's and are read from the
+ * local key file RECOMP_XBOX_KEYS names (there is no default location); the
+ * runtime never prints more than a fingerprint of one.
+ * ============================================================================ */
+
+#define XBOX_KEY_SIZE               16
+#define XBOX_KEY_FINGERPRINT_CHARS  9       /* 8 hex digits of SHA-256 and a NUL */
+
+typedef struct _XBOX_CONSOLE_KEYS {
+    UCHAR    CertificateKey[XBOX_KEY_SIZE];  /* the kernel's constant; derives the next two */
+    UCHAR    HDKey[XBOX_KEY_SIZE];           /* the console's HDD key, from its EEPROM */
+    UCHAR    SignatureKey[XBOX_KEY_SIZE];    /* explicit per-title key, overrides the derivation */
+    unsigned Present;                        /* XBOX_KEY_HAVE_* bits */
+} XBOX_CONSOLE_KEYS;
+
+#define XBOX_KEY_HAVE_CERTIFICATE   1u
+#define XBOX_KEY_HAVE_HD            2u
+#define XBOX_KEY_HAVE_SIGNATURE     4u
+
+/* Parse key-file text ("name = 32 hex digits" lines, '#' comments) into
+ * keys. Returns the number of lines rejected; each is reported to stderr by
+ * line number and reason only. */
+int  xbox_KeysParse(const char *text, XBOX_CONSOLE_KEYS *keys);
+/* 1 when the file could be read (its lines then went through
+ * xbox_KeysParse), 0 when it could not be opened. */
+int  xbox_KeysLoadFile(const char *path, XBOX_CONSOLE_KEYS *keys);
+/* out = HMAC-SHA1(certificate_key, certificate_field)[0..15], the kernel's
+ * derivation of XboxSignatureKey and of each alternate signature key. */
+void xbox_KeysDeriveSignatureKey(const UCHAR *certificate_key,
+                                 const UCHAR *certificate_field, UCHAR *out);
+/* The first 8 hex digits of SHA-256 over data: what a log line may say
+ * about a key. */
+void xbox_KeysFingerprint(const void *data, size_t len, char out[XBOX_KEY_FINGERPRINT_CHARS]);
+/* Fill the key data exports from keys and the loaded XBE's certificate. */
+void xbox_KeysInstall(const XBOX_CONSOLE_KEYS *keys);
+/* Find the key file, install it, wipe it. Called by the bridge's data-export
+ * init, before the title runs; without a file the exports stay zero. */
+void xbox_KeysInit(void);
+/* Zero a buffer in a way the optimiser keeps. */
+void xbox_KeysWipe(void *p, size_t n);
 
 ULONG   __stdcall xbox_XcPKGetKeyLen(PVOID PublicKey);
 ULONG   __stdcall xbox_XcPKDecPrivate(PVOID PrivateKey, PVOID Input, PVOID Output);
@@ -1242,6 +1366,9 @@ NTSTATUS __stdcall xbox_ExSaveNonVolatileSetting(ULONG ValueIndex, ULONG Type, P
 #define XC_VIDEO_FLAGS_HDTV_480p    0x00080000
 #define XC_VIDEO_FLAGS_LETTERBOX    0x00100000
 #define XC_VIDEO_FLAGS_60Hz         0x00400000
+/* The EEPROM video setting the kernel answers XC_VIDEO with: 60 Hz,
+ * plus widescreen under RECOMP_WIDESCREEN=1. */
+ULONG xbox_EepromVideoSetting(void);
 
 /* Unknown ordinals - stub */
 VOID    __stdcall xbox_Unknown_8(void);
@@ -1327,6 +1454,107 @@ void xbox_VblankArmBits(volatile uint32_t *pcrtc_intr, volatile LONG *tick_busy,
  * PCRTC_INTR_0's vblank bit to the vblank-ack thread: it runs, and an ack
  * has come (or a vblank is being raised) within the last second. */
 int xbox_VblankAckHeld(void);
+/* The guest wrote PCRTC_INTR_0 (0xFD600100): take a DPC's vblank ack now. */
+void xbox_VblankAckWrite(void);
+/* RECOMP_THREAD_CPU=1: per-thread user/kernel ms since the last call (host_thread_cpu.c). */
+void xbox_HostThreadCpuReport(void);
+/* The process's threads one by one: 1 with the next one's handle and id (the
+ * caller closes the handle), 0 after the last, -1 where the system has no
+ * such call (Windows XP) and a snapshot has to do. prev: NULL at first. */
+int xbox_HostNextThread(void *prev, void **next, unsigned long *tid);
+
+/* ============================================================================
+ * State snapshots (recomp_snapshot.c)
+ *
+ * A JSON file with every guest thread's host call stack (a lifted function is
+ * a C function named after its guest address, so the host stack is the
+ * title's call chain), guest registers, the kernel call it is inside, the
+ * top of its guest stack, the suspended fibers and the guest CPU's owner.
+ * Off unless RECOMP_SNAPSHOT names a directory. Taken when frames stop for
+ * much longer than the title's own frame time, when every guest thread has
+ * sat in a kernel call for a second with no frame, on F12 in the window, and
+ * on xbox_StateSnapshot(). tools/xstate.py reads it.
+ * ============================================================================ */
+
+/* Reads the environment and starts the watcher; idempotent. */
+void xbox_SnapshotInit(void);
+/* 1 when snapshots are on. Cheap. */
+int  xbox_SnapshotOn(void);
+/* The calling host thread runs guest code. role names it ("guest-main");
+ * a second call only renames it. */
+void xbox_SnapshotRegisterThread(const char *role);
+/* The calling guest thread enters (and leaves) a kernel call; g_esp still
+ * points at the call's return slot. Nested calls nest. */
+void xbox_SnapshotKernelEnter(uint32_t ordinal);
+void xbox_SnapshotKernelLeave(void);
+/* The calling thread runs guest code a kernel call called back into (an
+ * APC, the title's main thread inside PsCreateSystemThreadEx), and returns.
+ * xbox_GuestCpuEnterCallback/LeaveCallback call these. */
+void xbox_SnapshotGuestEnter(void);
+void xbox_SnapshotGuestLeave(void);
+/* Asks for a snapshot from any thread; taken by the watcher thread. */
+void xbox_StateSnapshot(const char *reason);
+
+/* A suspended fiber context, as recomp_fiber.c reports it to a snapshot. */
+#define XBOX_SNAPSHOT_FRAMES 48
+typedef struct {
+    uint32_t esp;
+    uint32_t regs[9];               /* eax ecx edx ebx esp ebp esi edi seh_ebp */
+    unsigned long owner_tid;        /* host thread it last ran on */
+    int      is_thread;             /* a thread's own context */
+    int      frames;
+    uint64_t frame[XBOX_SNAPSHOT_FRAMES];   /* host return addresses at suspension */
+} XBOX_FIBER_VIEW;
+
+/* Copies up to max suspended contexts; returns how many there are. */
+int recomp_fiber_snapshot(XBOX_FIBER_VIEW *out, int max);
+
+/* One registered guest thread as the live debug window shows it: the same
+ * capture a snapshot file holds, minus the guest stack. */
+#define XBOX_SNAPSHOT_NEST 16
+typedef struct {
+    unsigned long tid;
+    char     role[24];
+    int      alive, suspended;
+    uint32_t regs[9];               /* as XBOX_FIBER_VIEW */
+    long     kernel_calls;
+    int      depth;                 /* levels entered; may exceed nest */
+    int      nest;                  /* levels kept, outermost first */
+    uint32_t nest_ordinal[XBOX_SNAPSHOT_NEST];  /* 0: guest code called back into */
+    uint64_t nest_ms[XBOX_SNAPSHOT_NEST];
+    int      in_kernel;             /* the innermost level is a kernel call: */
+    uint32_t ordinal, caller;       /*   its ordinal and guest return address */
+    uint64_t ms;                    /*   and how long it has run */
+    int      frames;
+    uint64_t frame[XBOX_SNAPSHOT_FRAMES];   /* host call stack, innermost first */
+} XBOX_THREAD_VIEW;
+
+/* Captures up to max registered threads (suspending each in turn, as a
+ * snapshot does); returns how many were written. Never call it from a
+ * registered thread. */
+int xbox_SnapshotThreads(XBOX_THREAD_VIEW *out, int max);
+
+/* ============================================================================
+ * Live debug window (recomp_debug_window.c)
+ *
+ * RECOMP_DEBUG_WINDOW=1 opens a second window that shows, about once a
+ * second, what xbox_SnapshotThreads() and recomp_fiber_snapshot() see, with
+ * host frames named from the linker map. Windows only.
+ * ============================================================================ */
+
+/* 1 when RECOMP_DEBUG_WINDOW asks for the window (always 0 off Windows). */
+int  xbox_DebugWindowWanted(void);
+/* Starts the window's thread; idempotent. xbox_SnapshotInit calls it. */
+void xbox_DebugWindowStart(void);
+/* RECOMP_DEBUG_WINDOW set again while the title runs: opens the window when it
+ * was turned on, closes it when it was turned off. A window the user closed
+ * stays closed until then. Waits for a window that is closing. */
+void xbox_DebugWindowFollow(void);
+
+/* The settings menu set the environment again: incidents, the debug window
+ * and the sampler follow it, on a thread of their own. RECOMP_SNAPSHOT is
+ * read at the start only. */
+void xbox_DiagnosticsFollowSettings(void);
 
 #ifdef __cplusplus
 }

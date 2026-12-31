@@ -13,7 +13,9 @@
 
 #include "kernel.h"
 #include "kernel_missing.h"
+#include "cache_keep.h"
 #include "xbox_memory_layout.h"   /* RECOMP_TLS, g_fs_base */
+#include "recomp_profile.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -230,6 +232,7 @@ static XBOX_THREAD_LOCAL int t_dispatch_gate_held;
  * runs a posted interrupt (see xbox_IrqPost). */
 static XBOX_THREAD_LOCAL int t_gate_depth;
 static volatile LONG s_gate_owner;
+static volatile LONG s_gate_guest;             /* the owner is a guest thread */
 
 static BOOL CALLBACK dispatch_gate_init(PINIT_ONCE once, PVOID param, PVOID *ctx)
 {
@@ -245,8 +248,10 @@ static void dispatch_gate_once(void)
 
 static void gate_entered(void)
 {
-    if (t_gate_depth++ == 0)
+    if (t_gate_depth++ == 0) {
         InterlockedExchange(&s_gate_owner, (LONG)GetCurrentThreadId());
+        InterlockedExchange(&s_gate_guest, xbox_GuestCpuIsGuestThread());
+    }
 }
 
 static int gate_try(void)
@@ -258,17 +263,41 @@ static int gate_try(void)
     return 1;
 }
 
+/* How long a thread that has the guest CPU keeps it for a host thread's DPC
+ * or ISR to give the gate back. */
+#define GATE_KEEP_CPU_NS 20000000ull
+
 static void gate_enter(void)
 {
-    dispatch_gate_once();
+    if (gate_try())
+        return;
+    /* Held by a host thread: a DPC or an ISR, which needs no guest CPU and
+     * is over soon. On the console it ran and the raise went on, with no
+     * thread switch, so a caller that has the CPU keeps it meanwhile. */
+    if (xbox_GuestCpuHeld()) {
+        uint64_t t0 = xbox_HostNowNs();
+        while (!InterlockedCompareExchange(&s_gate_guest, 0, 0)
+               && xbox_HostNowNs() - t0 < GATE_KEEP_CPU_NS) {
+            SwitchToThread();
+            if (gate_try())
+                return;
+        }
+        xbox_GuestCpuBlocked();
+    } else if (InterlockedCompareExchange(&s_gate_guest, 0, 0)) {
+        /* A guest thread needs the CPU to give the gate back; this one must
+         * not keep it reserved while it waits here. */
+        xbox_GuestCpuBlocked();
+    }
     EnterCriticalSection(&s_dispatch_gate);
     gate_entered();
 }
 
 static void gate_leave_raw(void)
 {
-    if (--t_gate_depth == 0)
+    if (--t_gate_depth == 0) {
+        InterlockedExchange(&s_gate_guest, 0);
         InterlockedExchange(&s_gate_owner, 0);
+    }
     LeaveCriticalSection(&s_dispatch_gate);
 }
 
@@ -1199,6 +1228,8 @@ VOID __stdcall xbox_KeBugCheck(ULONG BugCheckCode)
     /* ExitProcess skips atexit. Guest code calls this, never from inside
      * the report's lock, so the summary's list write may take it. */
     xbox_missing_summary("bugcheck");
+    RECOMP_PROFILE_DUMP("bugcheck");
+    recomp_log_flush();
     ExitProcess(BugCheckCode);
 }
 
@@ -1221,6 +1252,8 @@ VOID __stdcall xbox_KeBugCheckEx(
     /* ExitProcess skips atexit. Guest code calls this, never from inside
      * the report's lock, so the summary's list write may take it. */
     xbox_missing_summary("bugcheck");
+    RECOMP_PROFILE_DUMP("bugcheck");
+    recomp_log_flush();
     ExitProcess(BugCheckCode);
 }
 
@@ -1269,6 +1302,8 @@ VOID __stdcall xbox_HalReturnToFirmware(ULONG Routine)
     /* stderr too: the kernel log file is rewritten on every run, so a title
      * that ends itself otherwise leaves no trace in the run's own log. */
     fprintf(stderr, "[EXIT] HalReturnToFirmware routine=%u\n", (unsigned)Routine);
+    xbox_cache_leave();
+    recomp_log_flush();
     ExitProcess(0);
 }
 
@@ -1276,6 +1311,8 @@ VOID __stdcall xbox_HalInitiateShutdown(void)
 {
     xbox_log(XBOX_LOG_INFO, XBOX_LOG_HAL, "HalInitiateShutdown (exiting)");
     fprintf(stderr, "[EXIT] HalInitiateShutdown\n");
+    xbox_cache_leave();
+    recomp_log_flush();
     ExitProcess(0);
 }
 
@@ -1475,7 +1512,15 @@ VOID __stdcall xbox_AvSendTVEncoderOption(
          * the region reported by ExQueryNonVolatileSetting. */
         *Result = AV_PACK_HDTV
                 | (AV_STANDARD_NTSC_M << AV_STANDARD_SHIFT)
-                | AV_REFRESH_60Hz;
+                | AV_REFRESH_60Hz
+        /* With the user's video setting from the EEPROM in bits 16-23
+         * (widescreen 0x10000, the HDTV modes 0xE0000): D3D takes the
+         * present flags from these (widescreen) and only accepts a mode
+         * whose widescreen bit matches the device's request. Without them a
+         * title that asks for widescreen (because XGetVideoFlags says the
+         * console is set to it) finds no mode, and its device creation
+         * fails. */
+                | (xbox_EepromVideoSetting() & 0x00FF0000u);
         break;
 
     case AV_OPTION_QUERY_MODE:
