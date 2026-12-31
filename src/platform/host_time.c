@@ -9,6 +9,9 @@
  */
 #include "host_time.h"
 
+#include <stdio.h>
+#include <stdlib.h>
+
 #ifdef _WIN32
 #include <windows.h>
 /* Not xbox_winnt.h's XBOX_THREAD_LOCAL: that header is the POSIX build's
@@ -21,6 +24,7 @@
 #else
 #include <time.h>
 #include <pthread.h>
+#include <unistd.h>
 #ifdef __APPLE__
 #include <stdio.h>
 #include <mach/mach.h>
@@ -29,7 +33,87 @@
 #endif
 #endif
 
+#if defined(_WIN32) && defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
+#define HOST_TICK_CLOCK 1
+#include <intrin.h>
+/*
+ * QueryPerformanceCounter on an old single-processor PC reads a timer in the
+ * chipset: a system call and a port, about a microsecond, where a title's
+ * kernel calls ask for the time thousands of times a frame. There the
+ * processor's own counter measures from the last clock interrupt, and the
+ * first question after each interrupt asks QueryPerformanceCounter again. So
+ * an error never lasts longer than a tick, also when the counter stands still
+ * or slows down while the processor sleeps: only an interrupt wakes it.
+ * The scale is kept 1/8192 low, so that time steps forward at a tick; what the
+ * measuring of the scale was off by is held back, so it never steps back.
+ * Used with one processor; RECOMP_HOST_CLOCK=qpc or tick chooses.
+ */
+typedef struct { uint32_t tick; uint32_t tsc; uint64_t ns, last; } host_clock_anchor;
+static HOST_THREAD_LOCAL host_clock_anchor t_anchor;
+static volatile long s_clock_mode;      /* 0 not decided, 1 QueryPerformanceCounter, 2 the tick clock */
+static uint32_t s_ns_per_cycle;         /* 4.28 fixed point */
+
+/* The interrupt time's low word in the page Windows shares with every process
+ * (KUSER_SHARED_DATA, at the same address since NT): changes at each tick. */
+static __forceinline uint32_t host_tick(void)
+{
+    return *(volatile const uint32_t *)(uintptr_t)0x7FFE0008u;
+}
+
+static uint64_t host_qpc_ns(void);
+
+static void host_clock_choose(void)
+{
+    const char *e = getenv("RECOMP_HOST_CLOCK");
+    SYSTEM_INFO si;
+    uint64_t n0, n1, c0, c1, scale;
+    int i, want;
+
+    GetSystemInfo(&si);
+    want = e && *e ? *e == 't' : si.dwNumberOfProcessors == 1;
+    n0 = host_qpc_ns(), c0 = __rdtsc();
+    for (i = 0; i < 100; i++)
+        host_qpc_ns();
+    n1 = host_qpc_ns();
+    fprintf(stderr, "[CLOCK] QueryPerformanceCounter takes %u ns; %s\n", (unsigned)((n1 - n0) / 101),
+            want ? "the processor's counter is read between clock ticks" : "used for every reading");
+    if (want) {
+        while ((n1 = host_qpc_ns()) - n0 < 5000000u)
+            ;
+        c1 = __rdtsc();
+        scale = ((n1 - n0) << 28) / (c1 - c0 ? c1 - c0 : 1);
+        scale -= scale >> 13;
+        want = scale && scale < 0xFFFFFFFFu;
+        s_ns_per_cycle = (uint32_t)scale;
+    }
+    _InterlockedExchange(&s_clock_mode, want ? 2 : 1);
+}
+
 uint64_t xbox_HostNowNs(void)
+{
+    if (s_clock_mode == 2) {
+        host_clock_anchor *a = &t_anchor;
+        const uint32_t tick = host_tick(), tsc = (uint32_t)__rdtsc();
+        if (tick == a->tick && a->ns) {
+            a->last = a->ns + (__emulu(tsc - a->tsc, s_ns_per_cycle) >> 28);
+            return a->last;
+        }
+        a->tick = tick;
+        a->ns = host_qpc_ns();
+        if (a->ns < a->last)
+            a->ns = a->last;
+        a->tsc = (uint32_t)__rdtsc();
+        return a->last = a->ns;
+    }
+    if (!s_clock_mode)
+        host_clock_choose();
+    return host_qpc_ns();
+}
+
+static uint64_t host_qpc_ns(void)
+#else
+uint64_t xbox_HostNowNs(void)
+#endif
 {
 #ifdef _WIN32
     static LARGE_INTEGER freq;
@@ -51,32 +135,107 @@ uint64_t xbox_HostNowNs(void)
 #endif
 }
 
+int xbox_HostClockUsesTick(void)
+{
+#ifdef HOST_TICK_CLOCK
+    if (!s_clock_mode)
+        host_clock_choose();
+    return s_clock_mode == 2;
+#else
+    return 0;
+#endif
+}
+
+#ifdef _WIN32
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+/* The calling thread's high-resolution timer, set to go off in `ns`; NULL
+ * where Windows has none. */
+static HANDLE host_timer_set(uint64_t ns)
+{
+    static HOST_THREAD_LOCAL HANDLE timer;
+    static HOST_THREAD_LOCAL int timer_failed;
+    LARGE_INTEGER due;
+
+    if (!timer && !timer_failed) {
+        timer = CreateWaitableTimerExW(NULL, NULL,
+                                       CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                       TIMER_ALL_ACCESS);
+        timer_failed = !timer;
+    }
+    due.QuadPart = -(LONGLONG)((ns + 99u) / 100u);   /* relative, 100 ns */
+    if (!timer || !SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE))
+        return NULL;
+    return timer;
+}
+
+/* Whether Windows itself has CreateWaitableTimerEx (Vista and later). The XP
+ * build links a stand-in (XBOXRECOMP_XP_TARGET) that answers the call above
+ * with an ordinary timer, and that one ends on the system tick. */
+static int host_has_timer_ex(void)
+{
+    static volatile LONG has;           /* 0 not asked, 1 yes, 2 no */
+
+    if (!has) {
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        has = k32 && GetProcAddress(k32, "CreateWaitableTimerExW") ? 1 : 2;
+    }
+    return has == 1;
+}
+
+static DWORD host_ms_up(uint64_t ns)
+{
+    return (DWORD)((ns + 999999u) / 1000000u);
+}
+
+static volatile LONG s_tick_one_ms;
+
+void xbox_HostTickOneMs(void)
+{
+    typedef unsigned (WINAPI *begin_period_fn)(unsigned);
+    static volatile LONG asked;
+    HMODULE winmm;
+    begin_period_fn begin_period;
+
+    if (InterlockedExchange(&asked, 1))
+        return;
+    winmm = LoadLibraryA("winmm.dll");
+    begin_period = winmm ? (begin_period_fn)(void *)GetProcAddress(winmm,
+                                                            "timeBeginPeriod")
+                         : NULL;
+    if (begin_period && begin_period(1) == 0)
+        s_tick_one_ms = 1;
+}
+
+int xbox_HostWaitEventNs(void *event, uint64_t ns)
+{
+    HANDLE hs[2];
+
+    /* With the 1 ms tick the plain wait is on time and one system call. */
+    if (!s_tick_one_ms) {
+        hs[0] = event;
+        hs[1] = host_has_timer_ex() ? host_timer_set(ns) : NULL;
+        if (hs[1])
+            return WaitForMultipleObjects(2, hs, FALSE, INFINITE) == WAIT_OBJECT_0;
+        xbox_HostTickOneMs();
+    }
+    return WaitForSingleObject(event, host_ms_up(ns)) == WAIT_OBJECT_0;
+}
+#endif
+
 void xbox_HostSleepNs(uint64_t ns)
 {
     if (!ns)
         return;
 #ifdef _WIN32
-#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
-#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
-#endif
     {
-        static HOST_THREAD_LOCAL HANDLE timer;
-        static HOST_THREAD_LOCAL int timer_failed;
+        HANDLE timer = host_timer_set(ns);
 
-        if (!timer && !timer_failed) {
-            timer = CreateWaitableTimerExW(NULL, NULL,
-                                           CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                                           TIMER_ALL_ACCESS);
-            timer_failed = !timer;
-        }
-        if (timer) {
-            LARGE_INTEGER due;
-            due.QuadPart = -(LONGLONG)((ns + 99u) / 100u);   /* relative, 100 ns */
-            if (SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE) &&
-                WaitForSingleObject(timer, INFINITE) == WAIT_OBJECT_0)
-                return;
-        }
-        Sleep((DWORD)((ns + 999999u) / 1000000u));
+        if (timer && WaitForSingleObject(timer, INFINITE) == WAIT_OBJECT_0)
+            return;
+        Sleep(host_ms_up(ns));
     }
 #else
     {
@@ -109,8 +268,6 @@ static BOOL CALLBACK timer_wake_init(PINIT_ONCE once, PVOID param, PVOID *ctx)
 
 void xbox_HostTimerSleepNs(uint64_t ns)
 {
-    static HOST_THREAD_LOCAL HANDLE timer;
-    static HOST_THREAD_LOCAL int timer_failed;
     HANDLE hs[2];
 
     InitOnceExecuteOnce(&s_timer_wake_once, timer_wake_init, NULL, NULL);
@@ -118,23 +275,12 @@ void xbox_HostTimerSleepNs(uint64_t ns)
         xbox_HostSleepNs(ns);
         return;
     }
-    if (!timer && !timer_failed) {
-        timer = CreateWaitableTimerExW(NULL, NULL,
-                                       CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                                       TIMER_ALL_ACCESS);
-        timer_failed = !timer;
-    }
-    if (timer) {
-        LARGE_INTEGER due;
-        due.QuadPart = -(LONGLONG)((ns + 99u) / 100u);
-        if (SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) {
-            hs[0] = s_timer_wake;
-            hs[1] = timer;
-            WaitForMultipleObjects(2, hs, FALSE, INFINITE);
-            return;
-        }
-    }
-    WaitForSingleObject(s_timer_wake, (DWORD)((ns + 999999u) / 1000000u));
+    hs[0] = s_timer_wake;
+    hs[1] = host_timer_set(ns);
+    if (hs[1])
+        WaitForMultipleObjects(2, hs, FALSE, INFINITE);
+    else
+        WaitForSingleObject(s_timer_wake, host_ms_up(ns));
 }
 
 void xbox_HostTimerWake(void)
@@ -231,3 +377,41 @@ void xbox_HostTimerThreadInit(void)
     }
 #endif
 }
+
+int xbox_HostSpinAllowed(void)
+{
+    static volatile int allowed = -1;
+    if (allowed < 0) {
+        const char *e = getenv("RECOMP_HOST_SPIN");
+        int cpus = 1;
+        if (e && (e[0] == '0' || e[0] == '1')) {
+            allowed = e[0] == '1';
+            fprintf(stderr, "[HOST] spin waits %s (RECOMP_HOST_SPIN)\n", allowed ? "allowed" : "off");
+            return allowed;
+        }
+#ifdef _WIN32
+        {
+            DWORD_PTR proc = 0, sys = 0;
+            if (GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys) && proc) {
+                cpus = 0;
+                for (; proc; proc &= proc - 1)
+                    cpus++;
+            } else {
+                SYSTEM_INFO si;
+                GetSystemInfo(&si);
+                cpus = (int)si.dwNumberOfProcessors;
+            }
+        }
+#else
+        {
+            long n = sysconf(_SC_NPROCESSORS_ONLN);
+            cpus = n > 0 ? (int)n : 1;
+        }
+#endif
+        allowed = cpus >= 4;
+        fprintf(stderr, "[HOST] %d logical processors for this process: %s\n", cpus,
+                allowed ? "short spin waits allowed" : "no spin waits (yield instead)");
+    }
+    return allowed;
+}
+

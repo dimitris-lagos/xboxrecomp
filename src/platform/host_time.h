@@ -25,6 +25,10 @@ extern "C" {
 /* Nanoseconds on a monotonic clock with an arbitrary epoch. */
 uint64_t xbox_HostNowNs(void);
 
+/* Whether the clock uses the calibrated single-processor tick interpolation.
+ * A hot-path caller can choose it over a raw QPC read when it is cheaper. */
+int xbox_HostClockUsesTick(void);
+
 /* Sleep about `ns` nanoseconds; 0 returns at once. */
 void xbox_HostSleepNs(uint64_t ns);
 
@@ -43,6 +47,31 @@ void xbox_HostTimerThreadInit(void);
  * caller re-reads its clock afterwards, as with xbox_HostSleepNs. */
 void xbox_HostTimerSleepNs(uint64_t ns);
 void xbox_HostTimerWake(void);
+
+/* Windows only: have the system tick come every millisecond, which is what
+ * Sleep and a wait's timeout are rounded up to; by default it comes every
+ * 15.6 ms. It changes how long every short sleep in the process lasts. Once
+ * is enough; later calls do nothing, also when Windows refused. */
+#ifdef _WIN32
+void xbox_HostTickOneMs(void);
+
+/* Wait for the event handle `event`, at most about `ns` nanoseconds; 1 when
+ * the event ended the wait. WaitForSingleObject's timeout ends on the system
+ * tick, so 1 ms can last 15.6 ms. With a processor free this ends within
+ * about a millisecond of `ns`, and it leaves the process's other sleeps
+ * alone, except where Windows has no high-resolution timer (before Windows 10
+ * 1803): there it asks for the 1 ms tick. */
+int xbox_HostWaitEventNs(void *event, uint64_t ns);
+#endif
+
+/* Whether a thread may spin (pause in a loop) for an event that another
+ * thread of ours is about to cause. Only with at least four logical
+ * processors for this process: with one, the thread that would end the wait
+ * cannot run while the spinner holds the core, so every spin runs to its
+ * limit; with two (one core and Hyper-Threading) the spinner takes the
+ * sibling's execution resources. Callers that may not spin yield the core
+ * instead. RECOMP_HOST_SPIN=1 or 0 overrides (default auto). Decided once. */
+int xbox_HostSpinAllowed(void);
 
 #ifdef __cplusplus
 }

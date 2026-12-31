@@ -1133,6 +1133,16 @@ BOOL GetExitCodeThread(HANDLE h, LPDWORD exitCode)
     return TRUE;
 }
 
+DWORD GetThreadId(HANDLE h)
+{
+    w32_object *o;
+
+    if (h == PSEUDO_CURRENT_THREAD)
+        return GetCurrentThreadId();
+    o = obj_from_handle(h);
+    return o && o->kind == K_THREAD ? o->tid : 0;
+}
+
 DWORD ResumeThread(HANDLE h)
 {
     w32_object *o = obj_from_handle(h);
