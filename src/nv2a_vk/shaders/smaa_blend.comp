@@ -1,0 +1,18 @@
+// SMAA 1x, pass 3 of 3: the picture with them taken.
+#version 460
+#include "smooth.glsl"
+layout(set = 0, binding = 0) uniform sampler2D picture;
+layout(set = 0, binding = 1) uniform sampler2D weights;
+#include "smaa.glsl"
+
+void main()
+{
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    vec2 uv = (vec2(at) + 0.5) * size.xy;
+    vec4 offset;
+
+    if (any(greaterThanEqual(at, imageSize(result))))
+        return;
+    SMAANeighborhoodBlendingVS(uv, offset);
+    imageStore(result, at, vec4(SMAANeighborhoodBlendingPS(uv, offset, picture, weights).rgb, 1.0));
+}

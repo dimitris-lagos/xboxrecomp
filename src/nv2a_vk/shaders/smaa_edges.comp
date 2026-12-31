@@ -1,0 +1,17 @@
+// SMAA 1x, pass 1 of 3: where the edges are.
+#version 460
+#include "smooth.glsl"
+layout(set = 0, binding = 0) uniform sampler2D picture;
+#include "smaa.glsl"
+
+void main()
+{
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    vec2 uv = (vec2(at) + 0.5) * size.xy;
+    vec4 offset[3];
+
+    if (any(greaterThanEqual(at, imageSize(result))))
+        return;
+    SMAAEdgeDetectionVS(uv, offset);
+    imageStore(result, at, vec4(SMAAColorEdgeDetectionPS(uv, offset, picture), 0.0, 0.0));
+}

@@ -1,0 +1,21 @@
+/* The renderer's marks of where a frame's time goes. This runtime measures
+ * frames itself (src/video/frame_times.h), so the marks do nothing. */
+#ifndef NV2A_PERF_H
+#define NV2A_PERF_H
+
+#include <stdint.h>
+
+enum { NV2A_PERF_TITLE = 0, NV2A_PERF_HOLD, NV2A_PERF_WORK, NV2A_PERF_PIPELINES,
+       NV2A_PERF_NEW_TEXTURES, NV2A_PERF_GPU, NV2A_PERF_BACK, NV2A_PERF_PHASES };
+enum { NV2A_PERF_COMMANDS = 0, NV2A_PERF_DRAWS, NV2A_PERF_VERTICES, NV2A_PERF_TEXTURES,
+       NV2A_PERF_PARTS };
+
+#define nv2a_perf_phase_is NV2A_PERF_TITLE
+static inline int  nv2a_perf_phase(int phase) { return phase; }
+static inline int  nv2a_perf_part(int part) { return part; }
+static inline uint32_t nv2a_perf_frame_open(void) { return 0; }
+static inline void nv2a_perf_gpu(uint32_t frame, double ms) { (void)frame; (void)ms; }
+static inline void nv2a_perf_shown(uint32_t frame) { (void)frame; }
+static inline void nv2a_perf_sent(void) { }
+
+#endif

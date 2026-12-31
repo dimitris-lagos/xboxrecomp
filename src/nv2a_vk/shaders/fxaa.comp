@@ -1,0 +1,16 @@
+// FXAA 3.11, in one pass (nv2a_vk_smooth.c).
+#version 460
+#include "smooth.glsl"
+layout(set = 0, binding = 0) uniform sampler2D picture;
+#include "../fxaa/FXAA3_11.glsl"
+
+void main()
+{
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+
+    if (any(greaterThanEqual(at, imageSize(result))))
+        return;
+    // Its own defaults but for the last, its "visible limit": the dark parts too.
+    imageStore(result, at, vec4(FxaaPixelShader((vec2(at) + 0.5) * size.xy, picture, size.xy,
+                                                0.75, 0.166, 0.0312).rgb, 1.0));
+}
