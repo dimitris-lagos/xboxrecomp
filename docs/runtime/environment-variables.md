@@ -31,6 +31,7 @@ Start here when a title does not run. See [Step 6: Iterative Debugging](../pipel
 | `RECOMP_KERNEL_LOG_BUDGET=N` | 200 | Number of kernel-call log lines kept before the log goes quiet. | `kernel_bridge.c` |
 | `RECOMP_IRQL_TRACE` | off | Prints the first IRQL transitions; a lower from a level the raise did not set is a calling-convention bug. | `kernel_hal.c` |
 | `RECOMP_UNIMPL_TRAP=1` | off | Stops at the first untranslated instruction that is actually reached, instead of logging it. | `templates/new-game/src/recomp_manual.c` |
+| `RECOMP_LOG_ASYNC=0` | on where the host calls `recomp_log_async()` | The run log goes through a 1 MB memory queue and a writer thread, so a slow disk does not stop the thread that logs. `0` writes directly again. | `recomp_log.c` |
 | `RECOMP_STUB_LOG=1` | off | Prints each unresolved stub the first time it runs, with return address and `esp`. Read by the generated stubs file. | `tools/recomp/translator.py` |
 | `RECOMP_TRACE_BUDGET=N` | 400000 | Lines of the call trace kept; a larger file is better than a hole. | `recomp_trace.c` |
 | `RECOMP_TRACE_PROFILE=N` | 20000000 | Prints the call profile every N calls (and at exit). | `recomp_trace.c` |
@@ -62,6 +63,7 @@ Opt-ins that change how the kernel layer behaves. Each fixes a class of titles; 
 | `RECOMP_WIN_PLACEHOLDER` | off | Reserves the guest window with placeholders on Windows hosts where fixed bases are taken. | `xbox_memory_layout.c` |
 | `RECOMP_TITLE_KEVENTS=1` | off | Host events for events a title builds inline instead of through `KeInitializeEvent`. | `kernel_bridge.c` |
 | `RECOMP_GUEST_LOCK=1` | off | Only one guest thread runs guest code at a time. | `kernel_guest_cpu.c` |
+| `RECOMP_GUEST_PRIORITY=1` | off | With the lock: the highest guest priority runs first, as on the console. For titles whose middleware locks by raising a thread's priority. The title's host threads then never run below normal: the queue keeps the low ones waiting, not the host. | `kernel_guest_cpu.c` |
 | `RECOMP_GUEST_QUANTUM=ms` | 4 | With the lock: milliseconds before the lock is handed over (0 = at every call). | `kernel_guest_cpu.c` |
 | `RECOMP_GUEST_CPU_TRACE[=ms]` | off | With the lock: periodic trace of who holds it. | `kernel_guest_cpu.c` |
 | `RECOMP_GUEST_CPUS` | all | `all`, or a core number: pin the title's threads to one core. | `kernel_thread.c` |
@@ -87,6 +89,10 @@ The executor is itself opt-in: set `RECOMP_PB_EXEC=1` to execute the pushbuffer.
 |---|---|---|---|
 | `RECOMP_PB_EXEC` | off | Executes the title's pushbuffer. | `nv2a_pb_scan.c`, `xbox_memory_layout.c` |
 | `RECOMP_PB_SCAN` | off | Read-only survey of the pushbuffer; ranks what is not implemented. | `nv2a_pb_scan.c`, `xbox_memory_layout.c` |
+| `RECOMP_NV2A_GL_LEAN=0/1` | on with `GL_ARB_fragment_program`, else off | OpenGL: 0 a buffer for each mesh and index list, 1 shared ones (slower on a GeForce4 Ti). | `nv2a_gl.c` |
+| `RECOMP_NV2A_GL_MULTI=0` | on | OpenGL: one call for each draw, instead of joining equal ones. | `nv2a_gl.c` |
+| `RECOMP_PB_PACKETS=0` | on | Executes every pushbuffer word by itself and describes every draw from nothing, instead of whole commands and a kept description. | `nv2a_pb_exec.c` |
+| `RECOMP_NV2A_INDICES16=0` | on | Widens every index list to 32 bits, instead of handing a back end that takes them (Direct3D 9, OpenGL) the title's 16-bit ones. | `nv2a_pb_exec.c` |
 | `RECOMP_PB_WALK=dma` | off | Walks the pushbuffer as the DMA engine does, which delivers D3D's software-method interrupt. | `nv2a_pb_scan.c` |
 | `RECOMP_NV2A_TRACE` | off | Shows whether `DMA_PUT` moves at all. | `xbox_memory_layout.c` |
 | `RECOMP_PB_REPORT_MS=N` | 10000 | Milliseconds between `[GPU]` reports (minimum 100). | `xbox_memory_layout.c` |
@@ -106,15 +112,38 @@ The executor is itself opt-in: set `RECOMP_PB_EXEC=1` to execute the pushbuffer.
 | `RECOMP_TEX_ANISO=8\|16` | off | Anisotropic filtering on the CPU rasteriser; implies `RECOMP_TEX_BILINEAR`. Slower. | `nv2a_pb_exec.c` |
 | `RECOMP_STRIP_ALT_WINDING` | off | Odd triangles of a strip keep the strip's winding, as on hardware. | `nv2a_pb_exec.c` |
 | `RECOMP_PB_CONST_FAST=0` | on | Sends every `SET_TRANSFORM_CONSTANT` word through the general dispatcher. | `nv2a_pb_exec.c` |
+| `RECOMP_PB_IMM_COMPACT=0` | on | Immediate vertices carry all sixteen attributes, not only those the title wrote. | `nv2a_pb_exec.c` |
+| `RECOMP_PB_CAPTURE=<folder>` | off | When a file `now` appears in the folder, the next frames are kept there as the executor got them, to be played again without the title. They hold the title's data. | `nv2a_pb_capture.h` |
+| `RECOMP_PB_CAPTURE_FRAMES=N` | 2 | How many frames one capture holds. | `nv2a_pb_capture.h` |
 | `RECOMP_RASTER_TEST` | off | Bring-up aid: draws a magenta triangle after every clear, to prove the rasteriser and presenter work. | `nv2a_pb_exec.c` |
 | `RECOMP_FFP_TRACE` | off | Matrix and first vertices of the first fixed-function batches. | `nv2a_pb_exec.c` |
 | `RECOMP_VSH_TRACE=N` | 0 | Prints N vertex-program batches. | `nv2a_pb_exec.c` |
 | `RECOMP_VSH_DUMP` | off | Vertex-program constant traffic. | `nv2a_vsh_interp.c` |
 | `RECOMP_FRAME_TRACE` | off | Traces one frame in detail. | `nv2a_pb_exec.c` |
 | `RECOMP_FRAME_TRACE_METHODS` | off | With the above: every method of the traced frame, less the bulk uploads. | `nv2a_pb_exec.c` |
+| `RECOMP_FRAME_TIMES=<path>` | off | Writes every flip interval in ms, one per line, from any GPU back end (for percentiles in benchmarks). | `frame_times.c` |
+| `RECOMP_RESOLUTION=<width>x<height>` | the title's own sizes | Internal resolution of the GPU back ends: render targets are the title's sizes times height / 480 (with `RECOMP_WIDESCREEN=1`, times width / 640 across). The OpenGL back end needs framebuffer objects with `GL_EXT_framebuffer_blit` for it. The settings window sets it. | `nv2a_d3d11.c`, `nv2a_vk_host.c`, `nv2a_res_scale.h` |
+| `RECOMP_NV2A_CPU_READ=0` | on | What a GPU back end drew stays on the card when the title locks the surface for its CPU, as before. By default a game's hook at its LockRect has the pixels written to guest memory (`nv2a_cpu_read`); each time is logged as `[CPU-READ]`. | `nv2a_cpu_read.c` |
+| `RECOMP_NV2A_GL_FBO=0` | on where the card has it | OpenGL back end: one pbuffer per render target, as cards without framebuffer objects get, instead of one framebuffer object each in a single context. | `nv2a_gl.c` |
+| `RECOMP_NV2A_GL_CUBE=copy` | drawn in place | OpenGL back end with pbuffers: a cube map whose faces the title draws is copied from them, instead of being drawn into directly. | `nv2a_gl.c` |
+| `RECOMP_NV2A_GL_VBO=0` | on where the card has it | OpenGL back end: every draw sends its vertices from memory instead of from buffers on the card. | `nv2a_gl.c` |
+| `RECOMP_NV2A_GL_VBO_MB=N` | 32 | OpenGL back end: the most those buffers may hold. | `nv2a_gl.c` |
+| `RECOMP_NV2A_GL_NVRC=emu` | off | OpenGL back end: takes the NV_register_combiners path of a GeForce3/4 on any card, the extension emulated by a fragment program (for tests). | `nv2a_gl_nvemu.c` |
+| `RECOMP_NV2A_GL_S3TC=0` | on where the card has it | OpenGL back end: decodes DXT textures on the CPU instead of handing them to the card compressed. | `nv2a_gl.c` |
+| `RECOMP_NV2A_GL_VOLUME=0` | on where the card has 3D textures (with a GeForce3/4's register combiners also `GL_NV_texture_shader2`) | OpenGL back end: a volume texture is its first slice, as on a card without 3D textures. | `nv2a_gl.c` |
+| `RECOMP_NV2A_GL_WDEPTH=0` | on | OpenGL back end: w-buffered draws keep the title's z / w as their depth instead of one computed from w. | `nv2a_gl.c` |
+| `RECOMP_NV2A_D3D9_TEXCACHE=frame` | `dirty` | Direct3D 9 back end: when a texture is read from guest memory again. `dirty`: when the title wrote to the pages of its bytes or palette since (memory whose writes are not tracked: as `frame`); `frame`: on its first use in every frame; `static`: never (benchmarks only, a texture rewritten in place keeps its first picture). | `nv2a_d3d9.c` |
+| `RECOMP_NV2A_D3D9_BUDGET_MB=<n>` | the card's own memory | Direct3D 9 back end, for tests: behaves as on a card with this much memory for its targets. When it is full, targets not used for 150 frames go first, then targets are drawn at the guest's own size; the run log says each time. | `nv2a_d3d9.c` |
+| `RECOMP_NV2A_D3D9_YUY2=0` | on where the card can | Direct3D 9 back end: converts the title's movies (the video overlay) on the CPU instead of handing the card their YUY2 picture. With a colour key it is always the CPU. | `nv2a_d3d9_overlay.c` |
+| `RECOMP_NV2A_D3D9_DXT=0` | on where the card has the format | Direct3D 9 back end: decodes 2D DXT textures on the CPU instead of handing them to the card as stored. | `nv2a_d3d9.c` |
+| `RECOMP_NV2A_BACKEND=vk` | off | Draws with the Vulkan back end, in a build that has it (`XBOXRECOMP_NV2A_VK`). Its settings are in `src/nv2a_vk/README.md`. | `nv2a_vk_host.c` |
+| `RECOMP_NV2A_VK_CARD_VERTICES=0` | on | Vulkan back end: copies the vertices for every draw, instead of keeping them on the card and sending only pages of guest memory that were written. | `nv2a_vk.c` |
+| `RECOMP_NV2A_VK_STATS=1` | off | Vulkan back end: what it drew, copied and waited for, in the run log. | `nv2a_vk.c` |
 | `RECOMP_TEX_STATE` | off | Texture state per report. | `nv2a_pb_exec.c` |
 | `RECOMP_TEX_DUMP=<prefix>` | off | Writes each distinct texture as a BMP, first use only. | `nv2a_pb_exec.c` |
 | `RECOMP_TEX_DUMP_EVERY=N` | 0 | Dumps every Nth texture bind instead. | `nv2a_pb_exec.c` |
+| `RECOMP_TEX_PACK=<dir>` | off | Direct3D 11 back end: draws the images of a texture pack in place of the title's textures (names and formats in `tex_pack.h`). They are loaded in the background; the title's own texture is drawn until its image is ready. | `tex_pack.c`, `nv2a_d3d11.c` |
+| `RECOMP_TEX_PACK_AHEAD=<MB>` | 512 (32-bit builds: 0) | With a pack: loads images before a draw asks for them, as many as fit in this much memory. `0`: only what is drawn. | `tex_pack.c` |
 | `RECOMP_FB_DUMP=<prefix>` | off | Writes the draw surface as a BMP at each report. | `nv2a_pb_exec.c`, `fb_present.c` |
 | `RECOMP_FB_DUMP_FLIPS` | off | `1` dumps every flip; any other value names a file whose existence turns dumping on. | `nv2a_pb_exec.c` |
 | `RECOMP_FIND_NAN` | off | Scans for NaN matrices at every report. | `nv2a_pb_exec.c` |
@@ -129,6 +158,7 @@ The executor is itself opt-in: set `RECOMP_PB_EXEC=1` to execute the pushbuffer.
 | `RECOMP_FB_WINDOW_DUMP_EVERY=N` | 0 | With `RECOMP_FB_DUMP`: dumps what the window shows every N frames. | `fb_present.c` |
 | `RECOMP_WINDOW_SCALE=1..8` | 2 | Client-area scale. | `fb_present.c`, `fb_present_sdl.c` |
 | `RECOMP_FULLSCREEN` | off | Starts fullscreen (Win32 and SDL presenters). | `fb_present.c`, `fb_present_sdl.c` |
+| `RECOMP_KEEP_DISPLAY_ON` | on | Keeps the display and the machine awake while the Win32 window is open (a gamepad gives Windows no input, so the power plan would switch the monitor off, and Present is throttled then). `0` leaves it to the power plan. The SDL presenter has SDL's own screensaver inhibit. | `fb_present.c` |
 | `RECOMP_HEADLESS` | off | No window and a dummy audio driver. | `fb_present_sdl.c`, `apu_sdl2.c` |
 | `RECOMP_CLOSE_KEEPS_RUNNING=1` | off | Closing the window only closes it instead of exiting the process. | `fb_present.c` |
 | `RECOMP_D3D_PRESENT` | off | Presents through a D3D11 swap chain. | `gpu_present.c` |
@@ -156,9 +186,13 @@ See the [APU](../../src/apu/README.md) and [DirectSound](../../src/audio/README.
 | `RECOMP_AUDIO_WAV_SECS=N` | unlimited | Caps the recording. | `apu_core.c` |
 | `RECOMP_MUTE=1` | off | Silences the device only; the mix, pacing and `RECOMP_AUDIO_WAV` carry on. | `apu_core.c` |
 | `RECOMP_APU_HRTF` | on | `0` turns HRTF for 3D voices off. | `apu_vp.c` |
+| `RECOMP_APU_HWMIX` | auto | `auto`/`0`: the Xbox DSP (GP) does the effects (exact). `fx`: the GP stays off and the reverb is done by OpenAL EFX from the parameters the title gave the DSP (approximate, less CPU; needs an `OpenAL32.dll` with `ALC_EXT_EFX`, else the GP runs). `hw`: voices on OpenAL sources (preview). Launcher: Audio effects engine. | `apu_openal.c`, `apu_fx_stage.c` |
 | `RECOMP_APU_MIXDOWN_ALL` | on | `0` limits the mixdown. | `apu_dsp.c` |
+| `RECOMP_APU_RESAMPLE=linear` | eight points | Resamples voices between two samples only, as before. | `apu_vp.c` |
+| `RECOMP_APU_SSL_TICK=1` | off | Raises the sample-count interrupt every SSL samples again. DirectSound takes it for DSPs that fell behind. | `apu_core.c` |
 | `RECOMP_APU_DSP_ACK` | auto | DSP doorbell acknowledgement: `auto` derives it, `0`/`off` disables, or a list of addresses. | `apu_dsp.c` |
-| `RECOMP_AUDIO_BUF_COUNT`, `RECOMP_AUDIO_BUF_SAMPLES` | 6 x 512 (XAudio2), 4 x 512 (SDL2) | Device buffer count (2-8) and size in samples (128-4096). | `apu_sdl2.c`, `apu_xaudio2.c` |
+| `RECOMP_AUDIO_BACKEND` | XAudio2, waveOut where it is missing | `waveout` plays through waveOut instead of XAudio2 (Windows only). | `apu_xaudio2.c` |
+| `RECOMP_AUDIO_BUF_COUNT`, `RECOMP_AUDIO_BUF_SAMPLES` | 6 x 512 (XAudio2), 8 x 512 (waveOut), 4 x 512 (SDL2) | Device buffer count (2-8; waveOut 2-16) and size in samples (128-4096). | `apu_sdl2.c`, `apu_waveout.c`, `apu_xaudio2.c` |
 
 ## Input
 

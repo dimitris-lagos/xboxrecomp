@@ -102,7 +102,7 @@ Following the [RexGlueSDK](https://github.com/rexglue/rexglue-sdk) pattern (whic
 | **xbox_dsound** | Custom | DirectSound → software mixer (IDirectSound8/IDirectSoundBuffer8) |
 | **xbox_apu** | xemu *(LGPL-2.1+)* | MCPX APU audio (256-voice processor, ADPCM/PCM, envelopes, HRTF). Output through XAudio2 (waveOut fallback) on Windows, SDL2 elsewhere. The GP DSP doorbell ack is derived by default (`RECOMP_APU_DSP_ACK=auto`; an explicit address, or `0`/`off`, still overrides) |
 | **xbox_nv2a** | xemu *(regs, LGPL-2.1+)* + Custom | NV2A GPU (register handlers, MMIO interception, push buffer parsing, PGRAPH → D3D11 translation) |
-| **xbox_input** | Custom | Xbox gamepad → XInput, plus the keyboard as the port-0 pad (`RECOMP_KEYBOARD=1`) with one key map on every host |
+| **xbox_input** | Custom | Xbox gamepad → XInput, plus the keyboard as the port-0 pad (`RECOMP_KEYBOARD=1`) with one key map on every host, a port's own map and the player's (`RECOMP_KEYBOARD_MAP`), and scripted keys (`RECOMP_KEY_SCRIPT`) |
 | **xbox_usb** | Custom | MCPX OHCI host controllers, so a title's statically linked XAPI finds a pad |
 | **xbox_video** | Custom | FMV playback: Media Foundation decode onto a D3D8 texture, plus a window on the guest framebuffer. For titles whose video is a container Windows already decodes, the emulated decoder does not have to work for the video to be watchable — and the title still decides when it plays. Linux/macOS get the framebuffer window (SDL2) but no decoder |
 
@@ -140,6 +140,37 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va);  // Hand-written overrides
 ```
 
 The recompiler output (`tools/recomp`) generates these automatically. The xboxrecomp libraries handle everything else — memory layout, kernel calls, graphics, audio, and input.
+
+### Console keys for save signatures
+
+XAPI signs save games with HMAC-SHA1 keyed from two kernel data exports:
+`XboxSignatureKey`, which the kernel derives per title from the XBE
+certificate and a constant inside the retail kernel, and `XboxHDKey`, the
+console's own HDD key, which makes a "NoCopy" signature console-bound. The
+runtime exports zeros for both unless you supply the values, so by default a
+title computes signatures no console would accept: it rejects the saves it
+wrote on hardware, and the hardware would reject the ones it writes here.
+
+To sign like your console, give the runtime a key file. The keys come from
+**your own console** (the HDD key from its EEPROM, the certificate key from
+its kernel); the toolkit does not contain them and cannot obtain them. Point
+`RECOMP_XBOX_KEYS` at the file. There is no default location, so a copy of
+your saves never carries the keys with it:
+
+```
+# one "name = 32 hex digits" per line; '#' starts a comment
+XboxCertificateKey = <32 hex digits>   # derives XboxSignatureKey and the alternates
+XboxHDKey          = <32 hex digits>   # NoCopy (non-roamable) signatures
+# XboxSignatureKey = <32 hex digits>   # optional: a known per-title key, used as is
+```
+
+Nothing from the file is ever logged: a loaded key is named only by the first
+8 hex digits of its SHA-256, a rejected line only by its number and the
+reason, and the path is not printed. The exports are filled during kernel
+bridge init, before the title's entry point, so its first
+`XCalculateSignatureBegin` already sees them. Without a key file the runtime
+prints one notice and behaves exactly as before. Keep the file out of your
+game project, out of version control and out of anything you share.
 
 ### Architecture
 
@@ -366,6 +397,7 @@ xboxrecomp/
 
 ### Technical Deep Dives
 - [The Register Model](docs/technical/register-model.md) — Why global registers work and how the stack is simulated
+- [The Optimised Lift](docs/technical/optimized-lift.md) — One command that lifts and then makes the C cheaper to run, with a profile for 64-bit hosts and one for Windows XP
 - [Memory Layout Reproduction](docs/technical/memory-layout.md) — CreateFileMapping, mirror views, and address space tricks
 - [Indirect Call Dispatch](docs/technical/indirect-calls.md) — The RECOMP_ICALL problem and how to solve it
 - [D3D8 to D3D11 Translation](docs/technical/d3d-translation.md) — Bridging Xbox's graphics API to modern DirectX
