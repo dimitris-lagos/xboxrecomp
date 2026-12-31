@@ -33,6 +33,14 @@ add_compile_definitions(
 set(XBOXRECOMP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../xboxrecomp" CACHE PATH
     "Path to the xboxrecomp toolkit root directory")
 
+# Timing profile build (src/kernel/recomp_profile.c in xboxrecomp): every call
+# between lifted functions is timed and dumped to RECOMP_PROFILE_OUT. Keep it
+# a separate build tree, e.g.
+#   cmake -B build-profile -DRECOMP_PROFILE=ON
+# Declared before add_subdirectory so the toolkit sees the same switch; the
+# define reaches the generated code through the xboxrecomp target.
+option(RECOMP_PROFILE "Time every call between lifted functions" OFF)
+
 # Add xboxrecomp as a subdirectory -- this builds all 6 runtime libraries
 # and provides the 'xboxrecomp' umbrella target to link against.
 add_subdirectory(${XBOXRECOMP_DIR} ${CMAKE_BINARY_DIR}/xboxrecomp)

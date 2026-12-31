@@ -225,6 +225,19 @@ static LONG CALLBACK veh_handler(PEXCEPTION_POINTERS ep)
     if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
         uintptr_t fault_addr = ep->ExceptionRecord->ExceptionInformation[1];
 
+        /* Trapped hardware registers (APU, USB OHCI, and PGRAPH's page while
+         * an NV2A software method is pending) -> their models.
+         *
+         * The other half of RECOMP_AC97_READY: reporting the codec ready is
+         * what lets DirectSoundCreate past its first gate, and from there it
+         * drives the APU directly, so the registers have to fault to be seen.
+         * "Handled" means the access was decoded and the instruction stepped
+         * over, so execution resumes instead of unwinding. Asked before the
+         * NV2A range below is passed on: the software-method trap lives in
+         * that range. */
+        if (xbox_VehMmioFault(ep))
+            return EXCEPTION_CONTINUE_EXECUTION;
+
         /*
          * GPU register probe at 0xFD000000 range.
          * Some games probe NV2A registers directly. On real hardware this
@@ -235,16 +248,6 @@ static LONG CALLBACK veh_handler(PEXCEPTION_POINTERS ep)
         if (fault_addr >= 0xFD000000 && fault_addr < 0xFE000000) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
-
-        /* Trapped hardware registers (APU, USB OHCI) -> their models.
-         *
-         * The other half of RECOMP_AC97_READY: reporting the codec ready is
-         * what lets DirectSoundCreate past its first gate, and from there it
-         * drives the APU directly, so the registers have to fault to be seen.
-         * "Handled" means the access was decoded and the instruction stepped
-         * over, so execution resumes instead of unwinding. */
-        if (xbox_VehMmioFault(ep))
-            return EXCEPTION_CONTINUE_EXECUTION;
 
         fprintf(stderr, "[CRASH] Access violation at RIP=0x%llX, fault addr=0x%llX (%s)\n",
             (unsigned long long)ep->ContextRecord->Rip,
@@ -363,6 +366,26 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     printf("Initializing kernel bridge...\n");
     xbox_kernel_bridge_init();
 
+    /* The pushbuffer executor's renderer: RECOMP_NV2A_BACKEND=d3d11 draws on
+     * the GPU (src/video/nv2a_d3d11.c) instead of the CPU rasteriser. Before
+     * the title runs, so the first batch already goes there. */
+    {
+        extern int nv2a_d3d11_install_from_env(void);
+        nv2a_d3d11_install_from_env();
+    }
+
+    /* RECOMP_NV2A_BACKEND=d3d9: the fixed-function back end for old GPUs. */
+    {
+        extern int nv2a_d3d9_install_from_env(void);
+        nv2a_d3d9_install_from_env();
+    }
+
+    /* RECOMP_NV2A_BACKEND=gl: the OpenGL back end for GeForce3/4-class GPUs. */
+    {
+        extern int nv2a_gl_install_from_env(void);
+        nv2a_gl_install_from_env();
+    }
+
     /* Step 6: Initialize stack */
     g_esp = XBOX_STACK_TOP;
 
@@ -384,7 +407,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     printf("Entry point: 0x%08X\n", YOUR_GAME_ENTRY_POINT);
     printf("ESP: 0x%08X\n", g_esp);
 
-    /* Build the flat dispatch table before the guest runs.
+    /* Build the dispatch hash before the guest runs.
      *
      * Without this recomp_lookup falls back to a binary search over the
      * whole function table -- roughly log2(n) branches on *every*
@@ -396,7 +419,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
      * Optional by design: if the allocation fails the search still works,
      * so a failure is worth one line and not a fatal error. */
     if (!recomp_dispatch_init())
-        fprintf(stderr, "[BOOT] flat dispatch unavailable; "
+        fprintf(stderr, "[BOOT] dispatch hash unavailable; "
                         "indirect calls will use the binary search\n");
 
     /* Arm the hang watchdog. Does nothing unless RECOMP_WATCHDOG_SECS is set,

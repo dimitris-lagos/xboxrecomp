@@ -24,6 +24,9 @@ add_compile_definitions(
 
 # Option to build examples
 
+# Other hosts than a 64-bit PC, XBOXRECOMP_PRESET, diagnostics.
+include(cmake/xboxrecomp_port.cmake)
+
 # ── Runtime Libraries ─────────────────────────────────────────
 
 # Platform: Win32/NT type vocabulary + POSIX implementation of generic
@@ -82,6 +85,7 @@ list(APPEND XBOXRECOMP_LIBS
     xbox_video
 )
 add_library(xboxrecomp INTERFACE)
+xboxrecomp_port_interface()
 if(UNIX AND NOT APPLE)
     # The archives call each other both ways (the APU reaches the kernel's
     # memory map, the kernel raises the APU's interrupt). GNU ld scans each
