@@ -397,6 +397,7 @@ xboxrecomp/
 
 ### Technical Deep Dives
 - [The Register Model](docs/technical/register-model.md) — Why global registers work and how the stack is simulated
+- [The Optimised Lift](docs/technical/optimized-lift.md) — One command that lifts and then makes the C cheaper to run, with a profile for 64-bit hosts and one for Windows XP
 - [Memory Layout Reproduction](docs/technical/memory-layout.md) — CreateFileMapping, mirror views, and address space tricks
 - [Indirect Call Dispatch](docs/technical/indirect-calls.md) — The RECOMP_ICALL problem and how to solve it
 - [D3D8 to D3D11 Translation](docs/technical/d3d-translation.md) — Bridging Xbox's graphics API to modern DirectX

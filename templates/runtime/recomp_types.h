@@ -75,6 +75,8 @@
 #endif
 #endif
 
+#include "recomp_opt_names.h"   /* names for the general versions, where a cheaper one follows */
+
 /* The x87 transcendentals (fsin, fcos, fptan, fpatan, fyl2x, fyl2xp1, f2xm1).
  * Hosts' libm need not agree in the last bit, so a project that compares
  * guest state across machines, such as netplay, defines RECOMP_PORTABLE_MATH
@@ -97,12 +99,8 @@ double recomp_expm1(double x);
 static inline double recomp_sin(double x) { return sin(x); }
 static inline double recomp_cos(double x) { return cos(x); }
 static inline double recomp_tan(double x) { return tan(x); }
-#define RECOMP_OPT_LIBM
-#include "recomp_opt_math.h"
-#ifndef recomp_atan2
 static inline double recomp_atan2(double y, double x) { return atan2(y, x); }
 static inline double recomp_log2(double x) { return log2(x); }
-#endif
 static inline double recomp_log1p(double x) { return log1p(x); }
 static inline double recomp_expm1(double x) { return expm1(x); }
 #endif
@@ -401,8 +399,6 @@ static inline double recomp_fp_round24(double x) {
     return ldexp((double)(float)x, e);
 }
 #define RECOMP_FP_PC(x) ((g_fp_control_word & 0x300u) ? (double)(x) : recomp_fp_round24(x))
-#define RECOMP_OPT_X87_CONTROL
-#include "recomp_opt_math.h"
 #define RECOMP_FCMP_CC(c) ((uint16_t)((c)==2 ? 0x4500u : (c)<0 ? 0x0100u : (c)>0 ? 0u : 0x4000u))
 /* Values in the existing double-backed stack are all representable as normal
  * x87 extended values, including binary64 subnormals. Empty stack tags and
@@ -437,9 +433,6 @@ static inline double recomp_fxtract(double value, double *significand) {
  * followed by `test ah, 0x44; jp` is how this era's CRT asks "is this a NaN",
  * and collapsing it to "equal" answers no every time. */
 #define RECOMP_FCMP(a, b)     (((a) != (a) || (b) != (b)) ? 2 : (a) < (b) ? -1 : (a) > (b) ? 1 : 0)
-#define RECOMP_OPT_ROUNDING
-#include "recomp_opt_math.h"
-#ifndef recomp_frndint
 /* x87 rounding to an integral value under the guest RC bits (control word
  * bits 10-11: 0 nearest-even, 1 down, 2 up, 3 toward zero). FRNDINT rounds
  * this way, and so does FIST before its store; neither may follow the HOST's
@@ -473,7 +466,6 @@ static inline int64_t recomp_fist(double value, uint16_t control, unsigned bits)
         return bits==64?INT64_MIN:-(INT64_C(1)<<(bits-1));
     return (int64_t)rounded;
 }
-#endif
 
 /* fld/fstp tbyte: 64-bit significand with an explicit integer bit, 15-bit
  * exponent biased by 16383, sign on top. The stack is double, so a load
@@ -548,9 +540,6 @@ static inline void recomp_x87_sincos_pi66(double x, double *s, double *c) {
     *s = sx + (cx * se - sx * v);
     *c = cx - (sx * se + cx * v);
 }
-#define RECOMP_OPT_SINCOS
-#include "recomp_opt_math.h"
-#ifndef recomp_x87_sin
 static inline double recomp_x87_sin(double x) {
     double s, c;
     if (!recomp_x87_reduces(x)) return recomp_sin(x);
@@ -570,13 +559,13 @@ static inline double recomp_x87_sincos(double x, double *c) {
     recomp_x87_sincos_pi66(x, &s, c);
     return s;
 }
-#endif
 static inline double recomp_x87_tan(double x) {
     double s, c;
     if (!recomp_x87_reduces(x)) return recomp_tan(x);
     recomp_x87_sincos_pi66(x, &s, &c);
     return s / c;
 }
+#include "recomp_opt_math.h"   /* the same x87 results for less */
 
 static inline double recomp_fscale(double value, double scale) {
     if (isnan(value) || isnan(scale)) return value + scale;
@@ -720,6 +709,7 @@ void recomp_trace_esp(const char *name, const char *tag);
 #define MEM8(addr)   (*(volatile uint8_t  *)XBOX_PTR(addr))
 #define MEM16(addr)  (*(volatile uint16_t *)XBOX_PTR(addr))
 #define MEM32(addr)  (*(volatile uint32_t *)XBOX_PTR(addr))
+#include "recomp_opt_mem.h"   /* folded addresses, device-aware accesses */
 
 /** Signed memory reads. */
 #define SMEM8(addr)  (*(volatile int8_t   *)XBOX_PTR(addr))
@@ -730,8 +720,6 @@ void recomp_trace_esp(const char *name, const char *tag);
 /** Float/double memory access. */
 #define MEMF(addr)   (*(volatile float    *)XBOX_PTR(addr))
 #define MEMD(addr)   (*(volatile double   *)XBOX_PTR(addr))
-
-#include "recomp_opt_mem.h"   /* folded addresses, device-aware accesses */
 
 /* ================================================================
  * x87 environment and state images: FNINIT, FNSTENV/FLDENV,

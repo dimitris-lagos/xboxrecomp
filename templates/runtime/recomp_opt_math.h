@@ -1,14 +1,18 @@
 /* x87 arithmetic that costs less than the general C of recomp_types.h, with
- * the same results. recomp_types.h includes this once per section, each at the
- * place of what it replaces, and defines the section's name before.
- *
- * A function given here is also a macro of its own name; recomp_types.h leaves
- * its version of that function out when the macro exists. */
+ * the same results. recomp_types.h includes this after its own versions, which
+ * stay as they are but have other names there (recomp_opt_names.h). */
+#ifndef RECOMP_OPT_MATH_H
+#define RECOMP_OPT_MATH_H
 
-#ifdef RECOMP_OPT_LIBM
-#undef RECOMP_OPT_LIBM
-#if defined(_MSC_VER) && defined(_M_IX86) && _M_IX86_FP < 2
-/* the instructions themselves */
+#if defined(_MSC_VER) && defined(_M_IX86) && _M_IX86_FP < 2 && !defined(RECOMP_PORTABLE_MATH)
+#undef recomp_atan2
+#undef recomp_log2
+#undef recomp_x87_sin
+#undef recomp_x87_cos
+#undef recomp_x87_sincos
+/* The host's x87 is the guest's: the instructions themselves. For sine and
+ * cosine that is the same reduction, with nothing to correct, and one
+ * instruction where the general way takes two library calls. */
 static __forceinline double recomp_atan2(double y, double x) {
     double r;
     __asm { __asm fld y __asm fld x __asm fpatan __asm fstp r }
@@ -19,13 +23,24 @@ static __forceinline double recomp_log2(double x) {
     __asm { __asm fld1 __asm fld x __asm fyl2x __asm fstp r }
     return r;
 }
-#define recomp_atan2 recomp_atan2
-#define recomp_log2 recomp_log2
+static __forceinline double recomp_x87_sin(double x) {
+    double r;
+    __asm { __asm fld x __asm fsin __asm fstp r }
+    return r;
+}
+static __forceinline double recomp_x87_cos(double x) {
+    double r;
+    __asm { __asm fld x __asm fcos __asm fstp r }
+    return r;
+}
+static __forceinline double recomp_x87_sincos(double x, double *c) {
+    double s, k;
+    __asm { __asm fld x __asm fsincos __asm fstp k __asm fstp s }
+    *c = k;
+    return s;
+}
 #endif
-#endif /* RECOMP_OPT_LIBM */
 
-#ifdef RECOMP_OPT_X87_CONTROL
-#undef RECOMP_OPT_X87_CONTROL
 #if defined(RECOMP_X87_LOCALS) && defined(_MSC_VER) && defined(_M_IX86) && _M_IX86_FP < 2
 /* The host does this arithmetic on its own x87, whose precision control is the
  * same two bits: it follows the guest's when the guest loads a control word
@@ -45,10 +60,7 @@ static inline void recomp_x87_control(void) {
 #else
 #define RECOMP_X87_CONTROL() ((void)0)
 #endif
-#endif /* RECOMP_OPT_X87_CONTROL */
 
-#ifdef RECOMP_OPT_ROUNDING
-#undef RECOMP_OPT_ROUNDING
 /* Less and greater are asked first: each is false for a NaN, and nearly every
  * compare ends there. */
 #undef RECOMP_FCMP
@@ -82,6 +94,8 @@ static inline int32_t recomp_sdiv32(int64_t n, int32_t d, int32_t *rem) {
     return (int32_t)(n / d);
 }
 
+#undef recomp_frndint
+#undef recomp_fist
 /* FRNDINT and FIST: what they do is said at recomp_types.h's versions.
  * Every |value| >= 2^52 is integral already. Below that, the integer
  * conversion truncates exactly and value - whole is exact, so each mode is a
@@ -156,33 +170,5 @@ static inline int64_t recomp_fist(double value, uint16_t control, unsigned bits)
         return bits==64?INT64_MIN:-(INT64_C(1)<<(bits-1));
     return (int64_t)rounded;
 }
-#define recomp_frndint recomp_frndint
-#define recomp_fist recomp_fist
-#endif /* RECOMP_OPT_ROUNDING */
 
-#ifdef RECOMP_OPT_SINCOS
-#undef RECOMP_OPT_SINCOS
-#if defined(_MSC_VER) && defined(_M_IX86) && _M_IX86_FP < 2 && !defined(RECOMP_PORTABLE_MATH)
-/* The host's x87 is the guest's: the same reduction, with nothing to correct,
- * and one instruction where the general way takes two library calls. */
-static __forceinline double recomp_x87_sin(double x) {
-    double r;
-    __asm { __asm fld x __asm fsin __asm fstp r }
-    return r;
-}
-static __forceinline double recomp_x87_cos(double x) {
-    double r;
-    __asm { __asm fld x __asm fcos __asm fstp r }
-    return r;
-}
-static __forceinline double recomp_x87_sincos(double x, double *c) {
-    double s, k;
-    __asm { __asm fld x __asm fsincos __asm fstp k __asm fstp s }
-    *c = k;
-    return s;
-}
-#define recomp_x87_sin recomp_x87_sin
-#define recomp_x87_cos recomp_x87_cos
-#define recomp_x87_sincos recomp_x87_sincos
-#endif
-#endif /* RECOMP_OPT_SINCOS */
+#endif /* RECOMP_OPT_MATH_H */

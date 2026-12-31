@@ -519,9 +519,6 @@ def _mark_back_edges(bb, stmts):
 class FunctionTranslator:
     """Translates individual x86 functions to C source code."""
 
-    # Called with a function's address and its C, before it is split.
-    body_pass = None
-
     STRONG_ENTRY_METHODS = frozenset({
         "entry_point", "call_target", "indirect_call_slot",
         "seed_vtable_thunk", "static_indirect_table",
@@ -3573,8 +3570,6 @@ class FunctionTranslator:
         lines.append(f"")
 
         code = "\n".join(lines)
-        if self.body_pass:
-            code = self.body_pass(start, code)
         # An entry variant is split once entry_stub has added its entry jump.
         if getattr(self, "_forced_leaders", None):
             return code

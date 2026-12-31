@@ -221,7 +221,7 @@ def _translator(passes, mmio, report):
     """BatchTranslator with the passes that work inside the translation."""
     from . import c_forms, dispatch_hash, mmio_access, reg_cache, translator
     base = translator.BatchTranslator
-    for cls, name in ((translator.FunctionTranslator, "body_pass"), (base, "record_pass"),
+    for cls, name in ((translator.FunctionTranslator, "translate_function"), (base, "record_pass"),
                       (base, "_write_dispatch_table")):
         if not hasattr(cls, name):
             raise RuntimeError("tools.recomp has no %s.%s: this command does not fit it" % (cls.__name__, name))
@@ -233,6 +233,7 @@ def _translator(passes, mmio, report):
         report["reg_cache"] = {}
 
     def body(start, code):
+        """The passes over one function's C; an entry into its middle has the function's own address."""
         if "c_forms" in passes:
             code = c_forms.rewrite(code, report["c_forms"])
         if "mmio_access" in passes and start in mmio:
@@ -243,7 +244,12 @@ def _translator(passes, mmio, report):
     class Optimising(base):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
-            self.translator.body_pass = body
+            plain = self.translator.translate_function
+
+            def translate(start, *more, **named):
+                code = plain(start, *more, **named)
+                return body(start, code) if code else code
+            self.translator.translate_function = translate
             if "reg_cache" in passes:
                 self.record_pass = lambda code: reg_cache.cache_function(code, report["reg_cache"])
 
