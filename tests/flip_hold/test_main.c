@@ -277,6 +277,25 @@ int main(void)
         check(xbox_FrameCounterBump(&b, &word, 1, ms += 100)
               == XBOX_FRAME_COUNTER_HANDED_BACK && word == 74,
               "on: quiet 300 ms, handed back and bumped");
+
+        /* Turned off by the settings menu while it is the title's: handed
+         * back once, then bumped like any other; on again it is watched. */
+        for (k = 0, r = 0; k < 3; k++) {
+            word += 5;
+            r = xbox_FrameCounterBump(&b, &word, 1, ms += 90);
+        }
+        check(r == XBOX_FRAME_COUNTER_HANDED_OVER, "on: handed over again");
+        r = xbox_FrameCounterBump(&b, &word, 0, ms += 90);
+        for (k = 0, all = r == XBOX_FRAME_COUNTER_HANDED_BACK; k < 10; k++) {
+            word += 5;
+            all &= xbox_FrameCounterBump(&b, &word, 0, ms += 90) == XBOX_FRAME_COUNTER_BUMPED;
+        }
+        check(all, "turned off: handed back once, bumped from there");
+        for (k = 0, r = 0; k < 3; k++) {
+            word += 5;
+            r = xbox_FrameCounterBump(&b, &word, 1, ms += 90);
+        }
+        check(r == XBOX_FRAME_COUNTER_HANDED_OVER, "turned on: the watch starts anew");
     }
 
     printf("%s\n", failures ? "FAIL" : "PASS");

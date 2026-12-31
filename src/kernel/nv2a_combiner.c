@@ -9,6 +9,7 @@
  */
 #include "nv2a_combiner.h"
 
+#include <math.h>
 #include <string.h>
 
 /* The rasteriser evaluates pixels on several threads. */
@@ -134,7 +135,7 @@ static void eval_generic(const Nv2aCombiner *rc, const float v0[4],
         memcpy(R[R_C0], unpack_cached(rc->factor0[(flags & 0x010) ? s : 0]), 16);
         memcpy(R[R_C1], unpack_cached(rc->factor1[(flags & 0x100) ? s : 0]), 16);
         mux_cd = (flags & 1) ? R[R_R0][3] >= 0.5f
-                             : ((int)(R[R_R0][3] * 255.0f) & 1);
+                             : ((int)floorf(R[R_R0][3] * 255.0f + 0.5f) & 1);
 
         /* Both portions read before either writes (psh.c emits all the
          * arithmetic, then the assignments). */

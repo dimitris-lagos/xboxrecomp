@@ -48,10 +48,18 @@ static uint8_t s_mem[MEM_BYTES];
 
 /* ---- what the executor expects the runtime to provide ------------------ */
 ptrdiff_t xbox_GetMemoryOffset(void) { return (ptrdiff_t)s_mem; }
+uint32_t g_xbox_contig_size = 64u << 20;   /* the runtime's contiguous window (kernel.h) */
 uint32_t g_xbox_image_lo, g_xbox_image_hi;
 uint32_t g_xbox_stack_base, g_xbox_stack_size;
 uint32_t xbox_ContiguousAllocatedBytes(void) { return 0; }
 void xbox_FramebufferWindowSet(uint32_t va, uint32_t pitch) { (void)va; (void)pitch; }
+/* The software-method interrupt (nv2a_swmethod.c) and the stall snapshot's
+ * frame note: not linked here. */
+int xbox_Nv2aSwMethodEnabled(void) { return 0; }
+int xbox_Nv2aSwMethodRaise(uint32_t subch, uint32_t method, uint32_t param,
+                           uint32_t timeout_ms)
+{ (void)subch; (void)method; (void)param; (void)timeout_ms; return 0; }
+void recomp_snapshot_note_frame(void) {}
 void xbox_FramebufferWindowSetAA(uint32_t sy) { (void)sy; }
 uint32_t xbox_Nv2aFenceWordVa(void) { return 0; }
 int nv2a_pb_dma_walk(void) { return 1; }
@@ -126,8 +134,18 @@ static int gray(uint32_t color_at, int x, int y)
     return (int)(pixel(color_at, x, y) & 0xFFu);
 }
 
+/* Runtime services nv2a_pb_exec.c reaches (guest memory window, the stall
+ * snapshot, the software-method interrupt, host spin policy): not linked
+ * here. */
+ptrdiff_t g_xbox_mem_offset;     /* set from xbox_GetMemoryOffset in main */
+void host_stacks_log(const char *tag, unsigned long focus_tid, int all)
+{ (void)tag; (void)focus_tid; (void)all; }
+unsigned long recomp_snapshot_frames(void) { return 0; }
+int xbox_HostSpinAllowed(void) { return 1; }
+
 int main(int argc, char **argv)
 {
+    g_xbox_mem_offset = xbox_GetMemoryOffset();
     static const float I[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
     const char *mode = argc > 1 ? argv[1] : "nearest";
     const char *variant = argc > 2 ? argv[2] : "2d";

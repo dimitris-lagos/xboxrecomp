@@ -40,6 +40,7 @@ static uint8_t s_mem[MEM_BYTES];
 
 /* ---- what the executor expects the runtime to provide ------------------ */
 ptrdiff_t xbox_GetMemoryOffset(void) { return (ptrdiff_t)s_mem; }
+uint32_t g_xbox_contig_size = 64u << 20;   /* the runtime's contiguous window (kernel.h) */
 uint32_t g_xbox_image_lo, g_xbox_image_hi;
 uint32_t g_xbox_stack_base, g_xbox_stack_size;
 uint32_t xbox_ContiguousAllocatedBytes(void) { return 0; }
@@ -60,6 +61,13 @@ uint32_t xbox_Nv2aFrameCountersOwned(void) { return 0; }
 /* The software-method trap (RECOMP_PGRAPH_TRAP): never raised here. */
 int xbox_Nv2aPgraphRaise(uint32_t addr, uint32_t data) { (void)addr; (void)data; return 0; }
 int xbox_Nv2aPgraphWaitAck(uint32_t timeout_ms) { (void)timeout_ms; return 1; }
+/* The software-method interrupt (nv2a_swmethod.c, off unless
+ * RECOMP_NV2A_SWMETHOD) and the stall snapshot's frame note: not linked here. */
+int xbox_Nv2aSwMethodEnabled(void) { return 0; }
+int xbox_Nv2aSwMethodRaise(uint32_t subch, uint32_t method, uint32_t param,
+                           uint32_t timeout_ms)
+{ (void)subch; (void)method; (void)param; (void)timeout_ms; return 0; }
+void recomp_snapshot_note_frame(void) {}
 volatile uint32_t *xbox_Nv2aRegPtr(uint32_t offset) { (void)offset; return NULL; }
 
 extern void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param);
@@ -224,8 +232,18 @@ static int verify(int nq, int *drawn)
     return bad;
 }
 
+/* Runtime services nv2a_pb_exec.c reaches (guest memory window, the stall
+ * snapshot, the software-method interrupt, host spin policy): not linked
+ * here. */
+ptrdiff_t g_xbox_mem_offset;     /* set from xbox_GetMemoryOffset in main */
+void host_stacks_log(const char *tag, unsigned long focus_tid, int all)
+{ (void)tag; (void)focus_tid; (void)all; }
+unsigned long recomp_snapshot_frames(void) { return 0; }
+int xbox_HostSpinAllowed(void) { return 1; }
+
 int main(void)
 {
+    g_xbox_mem_offset = xbox_GetMemoryOffset();
     static const float I[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
     uint32_t n = 0, start;
     int i, x, y, bad = 0, drawn = 0, pool = 0, workers = 0;

@@ -219,7 +219,9 @@ void pgraph_method(NV2AState *d, uint32_t subchannel,
  * Public API
  * ============================================================ */
 
-/* Initialize the NV2A GPU state (standalone, no QEMU PCI bus) */
+/* Initialize the NV2A GPU state (standalone, no QEMU PCI bus). vram_ptr may
+ * be NULL when the host keeps graphics memory elsewhere: the model still
+ * reports vram_size, and nv_dma_map returns NULL. */
 NV2AState *nv2a_init_standalone(uint8_t *vram_ptr, uint32_t vram_size,
                                  uint8_t *ramin_ptr, uint32_t ramin_size);
 

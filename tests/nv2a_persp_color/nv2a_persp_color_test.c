@@ -57,8 +57,24 @@ static void mf(uint32_t method, float f) { m(method, f2u(f)); }
 static int s_fail;
 #define CHECK(cond, ...) do { if (!(cond)) { s_fail++; printf("FAIL: " __VA_ARGS__); printf("\n"); } } while (0)
 
+/* Runtime services nv2a_pb_exec.c reaches (guest memory window, the stall
+ * snapshot, the software-method interrupt, host spin policy): not linked
+ * here. */
+uint32_t g_xbox_contig_size = 64u << 20;   /* the 64 MB console's window */
+ptrdiff_t g_xbox_mem_offset;     /* set from xbox_GetMemoryOffset in main */
+void host_stacks_log(const char *tag, unsigned long focus_tid, int all)
+{ (void)tag; (void)focus_tid; (void)all; }
+unsigned long recomp_snapshot_frames(void) { return 0; }
+void recomp_snapshot_note_frame(void) {}
+int xbox_HostSpinAllowed(void) { return 1; }
+int xbox_Nv2aSwMethodEnabled(void) { return 0; }
+int xbox_Nv2aSwMethodRaise(uint32_t subch, uint32_t method, uint32_t param,
+                           uint32_t timeout_ms)
+{ (void)subch; (void)method; (void)param; (void)timeout_ms; return 0; }
+
 int main(void)
 {
+    g_xbox_mem_offset = xbox_GetMemoryOffset();
     /* x, y and w out as they come in, w = the input's z. */
     static const float M[16] = { 1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0, 0, 1, 0 };
     /* (screen x, screen y, w) and the colour. */

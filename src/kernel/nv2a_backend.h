@@ -23,6 +23,11 @@
  * ponytail: register-combiner state and texture stages 1-3 are not passed on:
  * a back end sees stage 0 and the diffuse colour. Extend Nv2aBatch when that
  * matters rather than adding callbacks.
+ *
+ * A back end that renders on a GPU wants the batch before the CPU has
+ * transformed it: nv2a_gpu_backend.h is that interface (vertex arrays,
+ * vertex program or fixed-function state, all four texture stages, the
+ * combiner registers). It takes precedence over this one.
  */
 #ifndef NV2A_BACKEND_H
 #define NV2A_BACKEND_H
@@ -72,6 +77,10 @@ typedef struct {
     uint32_t cull_enable, cull_face, front_face;
     uint32_t zeta_va;                                    /* 0: no depth surface */
     float    depth_min, depth_max;                       /* SET_CLIP_MIN/MAX */
+    /* SET_ZMIN_MAX_CONTROL: 1 when depth outside the clip range is culled
+     * (near/far clipping), 0 when it is clamped or not tested. A sky dome
+     * drawn at the far plane relies on the clamp. */
+    uint32_t depth_clip;
     /* SET_STENCIL_*: compare function as above; ops GL_KEEP 0x1E00, GL_ZERO 0,
      * GL_REPLACE 0x1E01, GL_INCR 0x1E02, GL_DECR 0x1E03, GL_INVERT 0x150A,
      * GL_INCR_WRAP 0x8507, GL_DECR_WRAP 0x8508. Reset values GL_ALWAYS, masks
@@ -80,6 +89,18 @@ typedef struct {
      * that ignores these draws that pass over the whole surface. */
     uint32_t stencil_enable, stencil_func, stencil_ref, stencil_func_mask;
     uint32_t stencil_write_mask, stencil_fail, stencil_zfail, stencil_zpass;
+    /* SET_CONTROL0 bit 16 (Z_PERSPECTIVE_ENABLE, D3D's D3DZB_USEW): the depth
+     * written is the vertex w interpolated perspective-correctly, in the
+     * zeta format's units, instead of z/w. Xbox D3D sets it for a W-buffer. */
+    uint32_t z_perspective;
+    /* SET_POLY_OFFSET_FILL_ENABLE, SET_POLYGON_OFFSET_SCALE_FACTOR and
+     * _BIAS: glPolygonOffset for filled polygons. The depth of each fragment
+     * moves by factor * (the polygon's depth slope) + units, units being one
+     * step of the zeta format (Z16 or Z24 integer depth). Xbox D3D sets them
+     * from D3DRS_ZBIAS / the solid-offset states, so decals and coplanar
+     * layers win the depth test against the surface under them. */
+    uint32_t poly_offset_fill;
+    float    poly_offset_factor, poly_offset_units;
 } Nv2aRenderState;
 
 typedef struct {
@@ -126,5 +147,29 @@ int nv2a_backend_decode_texture(const Nv2aTexture *tex, uint32_t *argb_out);
  * ponytail: the title supplies the address instead of the executor resolving
  * the semaphore context DMA object through RAMIN. */
 void nv2a_pb_set_semaphore_target(uint32_t guest_va);
+
+/* The same, asked for by the executor itself: while no target is set, each
+ * release (and each kick latch) calls `resolve` on the executor's thread and
+ * keeps the first non-zero answer. A title creates its device and submits its
+ * first releases at once; a target handed over later from another thread can
+ * arrive after them, and a dropped release leaves the title's next fence
+ * wait waiting for good. */
+void nv2a_pb_set_semaphore_resolver(uint32_t (*resolve)(void));
+
+/* A fence wait without spinning: when the walker has already reached a
+ * release of `target` or later (wrapping order, as fence times count), wait
+ * until the semaphore word holds it, sleeping between writes. The GPU
+ * reaching it then needs nothing more from the title. Returns 1 once the
+ * word is at or past `target`, 0 when no such release has been walked yet or
+ * `timeout_ms` passed: the caller then waits its own way (a title's own fence
+ * wait also kicks off unsent work, which this does not). */
+int nv2a_pb_semaphore_wait(uint32_t target, unsigned timeout_ms);
+/* The same for a release the walker may not have reached yet. The caller has
+ * made sure it was kicked off; otherwise only the timeout ends the wait. On a
+ * host with one processor a caller that spins instead keeps the walker itself
+ * from running until its time slice ends. */
+int nv2a_pb_semaphore_wait_sent(uint32_t target, unsigned timeout_ms);
+/* Whether the walker has reached a release of `target` or later. */
+int nv2a_pb_semaphore_walked(uint32_t target);
 
 #endif /* NV2A_BACKEND_H */

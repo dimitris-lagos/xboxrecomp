@@ -16,6 +16,7 @@
 
 static uint8_t s_mem[MEM_BYTES];
 
+uint32_t g_xbox_contig_size = 64u << 20;   /* the runtime's contiguous window (kernel.h) */
 ptrdiff_t xbox_GetMemoryOffset(void)
 {
     return (ptrdiff_t)s_mem - (ptrdiff_t)0x80000000u;
@@ -68,7 +69,8 @@ int nv2a_pb_exec_run(uint32_t method, const uint32_t *p, uint32_t n)
 }
 void nv2a_pb_exec_report(void) {}
 void xbox_Nv2aAckBusyBits(void) {}
-void nv2a_pb_exec_walk_begin(void) {}       /* the flip hold's vblank sample */
+static int s_begins;
+void nv2a_pb_exec_walk_begin(void) { s_begins++; }   /* the flip hold's vblank sample */
 
 void nv2a_pb_resync(uint32_t get_phys);
 void nv2a_pb_scan(uint32_t put_phys);
@@ -97,6 +99,17 @@ static void title_sets_get(uint32_t get)
     nv2a_pb_resync(get);
 }
 
+/* The executor's short path for single words: declined, so every word
+ * reaches nv2a_pb_exec_method. */
+int nv2a_pb_exec_fast_word(uint32_t method, uint32_t param)
+{ (void)method; (void)param; return 0; }
+uint32_t nv2a_pb_exec_fast_run(uint32_t method, uint32_t step,
+                              const uint32_t *p, uint32_t n)
+{ (void)method; (void)step; (void)p; (void)n; return 0; }
+/* Nor any whole commands at once: this test is about the walk's own steps. */
+uint32_t nv2a_pb_exec_packets(const uint32_t *p, uint32_t avail)
+{ (void)p; (void)avail; return 0; }
+
 int main(void)
 {
 #ifdef _WIN32
@@ -120,6 +133,7 @@ int main(void)
 
     nv2a_pb_scan(0x408);
     CHECK(s_n == 5);
+    CHECK(s_begins == 1);       /* a flip in it is measured from this walk */
     expect(0, 0x0100, 11);
     expect(1, 0x0104, 12);      /* the count walks the method up by 4 */
     expect(2, 0x0300, 13);      /* inside the CALL ... */

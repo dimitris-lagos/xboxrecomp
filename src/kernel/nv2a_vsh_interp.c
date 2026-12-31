@@ -36,6 +36,13 @@
 
 static uint32_t s_program[NV2A_VSH_SLOTS][4];
 static float    s_const[NV2A_VSH_CONSTANTS][4];
+/* Raised whenever the program, its start, the constant-write switch or a
+ * constant changes value (nv2a_vsh_generation). */
+static uint32_t s_gen;
+/* The same, split: program memory and the constant store alone. A draw
+ * record snapshots each only when its own generation moved
+ * (nv2a_pb_exec.c pl_draw), instead of comparing 2-3 KB per draw. */
+static uint32_t s_prog_gen, s_const_gen;
 static uint32_t s_load_slot, s_load_word, s_start_slot;
 static uint32_t s_const_load, s_const_word;
 static uint32_t s_cxt_write;
@@ -67,6 +74,10 @@ void nv2a_vsh_set_load_slot(uint32_t slot)
 void nv2a_vsh_program_word(uint32_t word)
 {
     if (s_load_slot < NV2A_VSH_SLOTS) {
+        if (s_program[s_load_slot][s_load_word] != word) {
+            s_gen++;
+            s_prog_gen++;
+        }
         s_program[s_load_slot][s_load_word] = word;
         s_program_revision++;
     }
@@ -76,14 +87,49 @@ void nv2a_vsh_program_word(uint32_t word)
     }
 }
 
+/* A packet of shader words advances the same load cursor, even past the
+ * end of the store. Keep the generations equal to the individual writes. */
+void nv2a_vsh_program_words(const uint32_t *words, uint32_t count)
+{
+    uint32_t slot = s_load_slot, component = s_load_word;
+    uint32_t changed = 0, written = 0, i;
+    for (i = 0; i < count; i++) {
+        if (slot < NV2A_VSH_SLOTS) {
+            uint32_t *dst = &s_program[slot][component];
+            changed += *dst != words[i];
+            *dst = words[i];
+            written++;
+        }
+        if (++component == 4) {
+            component = 0;
+            slot++;
+        }
+    }
+    s_load_slot = slot;
+    s_load_word = component;
+    s_gen += changed;
+    s_prog_gen += changed;
+    s_program_revision += written;
+}
+
 void nv2a_vsh_set_start_slot(uint32_t slot)
 {
     if (s_start_slot != slot) {
         s_start_slot = slot;
         s_program_revision++;
+        s_gen++;
     }
 }
-void nv2a_vsh_set_cxt_write(uint32_t enable) { s_cxt_write = enable; }
+void nv2a_vsh_set_cxt_write(uint32_t enable)
+{
+    if (s_cxt_write != enable)
+        s_gen++;
+    s_cxt_write = enable;
+}
+
+uint32_t nv2a_vsh_generation(void) { return s_gen; }
+uint32_t nv2a_vsh_program_generation(void) { return s_prog_gen; }
+uint32_t nv2a_vsh_constant_generation(void) { return s_const_gen; }
 
 void nv2a_vsh_set_constant_load(uint32_t index)
 {
@@ -95,9 +141,13 @@ void nv2a_vsh_set_constant_load(uint32_t index)
 
 void nv2a_vsh_constant_word(uint32_t word)
 {
-    if (s_const_load < NV2A_VSH_CONSTANTS)
+    if (s_const_load < NV2A_VSH_CONSTANTS) {
+        if (memcmp(&s_const[s_const_load][s_const_word], &word, 4)) {
+            s_gen++;
+            s_const_gen++;
+        }
         memcpy(&s_const[s_const_load][s_const_word], &word, 4);
-    else if (vsh_dump_enabled()) {
+    } else if (vsh_dump_enabled()) {
         static int warned;
         if (warned++ < 8)
             fprintf(stderr, "  [VSH] constant write DROPPED (c[%u] >= %u)\n",
@@ -117,18 +167,68 @@ void nv2a_vsh_constant_word(uint32_t word)
     }
 }
 
+void nv2a_vsh_constant_words(const uint32_t *words, uint32_t count)
+{
+    uint32_t slot = s_const_load, component = s_const_word;
+    uint32_t changed = 0, i;
+    if (vsh_dump_enabled()) {
+        for (i = 0; i < count; i++)
+            nv2a_vsh_constant_word(words[i]);
+        return;
+    }
+    for (i = 0; i < count; i++) {
+        if (slot < NV2A_VSH_CONSTANTS) {
+            float *dst = &s_const[slot][component];
+            uint32_t old;
+            memcpy(&old, dst, sizeof old);
+            changed += old != words[i];
+            memcpy(dst, &words[i], sizeof old);
+        }
+        if (++component == 4) {
+            component = 0;
+            slot++;
+        }
+    }
+    s_const_load = slot;
+    s_const_word = component;
+    s_gen += changed;
+    s_const_gen += changed;
+}
+
 void nv2a_vsh_set_constant(uint32_t index, const float v[4])
 {
-    if (index < NV2A_VSH_CONSTANTS)
+    if (index < NV2A_VSH_CONSTANTS) {
+        if (memcmp(s_const[index], v, sizeof s_const[index])) {
+            s_gen++;
+            s_const_gen++;
+        }
         memcpy(s_const[index], v, sizeof s_const[index]);
+    }
 }
 
 void nv2a_vsh_set_instruction(uint32_t slot, const uint32_t words[4])
 {
     if (slot < NV2A_VSH_SLOTS) {
+        if (memcmp(s_program[slot], words, sizeof s_program[slot])) {
+            s_gen++;
+            s_prog_gen++;
+        }
         memcpy(s_program[slot], words, sizeof s_program[slot]);
         s_program_revision++;
     }
+}
+
+const uint32_t (*nv2a_vsh_program_memory(void))[4]
+{
+    return (const uint32_t (*)[4])s_program;
+}
+
+uint32_t nv2a_vsh_start_slot(void) { return s_start_slot; }
+uint32_t nv2a_vsh_cxt_write(void) { return s_cxt_write; }
+
+const float (*nv2a_vsh_constants(void))[4]
+{
+    return (const float (*)[4])s_const;
 }
 
 /* ---- disassembly (RECOMP_VSH_DUMP) --------------------------------------- */
@@ -203,15 +303,20 @@ const float *nv2a_vsh_constant(uint32_t index)
 
 void nv2a_vsh_constant_component(uint32_t index, uint32_t comp, uint32_t word)
 {
-    if (index < NV2A_VSH_CONSTANTS && comp < 4)
+    if (index < NV2A_VSH_CONSTANTS && comp < 4) {
+        if (memcmp(&s_const[index][comp], &word, 4)) {
+            s_gen++;
+            s_const_gen++;
+        }
         memcpy(&s_const[index][comp], &word, 4);
+    }
 }
 
 /* ---- execution ----------------------------------------------------------- */
 
 typedef struct { float v[4]; } vec4;
 
-static vec4 read_src(const uint32_t *ins, int which,
+static vec4 read_src(const uint32_t *ins, int which, const float (*consts)[4],
                      const float in[NV2A_VSH_INPUTS][4],
                      const vec4 *temp, const vec4 *opos, int a0)
 {
@@ -241,7 +346,7 @@ static vec4 read_src(const uint32_t *ins, int which,
             ci += a0;
         if (ci < 0 || ci >= NV2A_VSH_CONSTANTS)
             ci = 0;
-        s = s_const[ci];
+        s = consts[ci];
     }
     r.v[0] = s[(swz >> 6) & 3];
     r.v[1] = s[(swz >> 4) & 3];
@@ -573,8 +678,11 @@ static int vsh_run_decoded(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *ou
         if (d->omask) {
             const vec4 *src = d->from_ilu ? &ires : &mres;
             if (!d->to_o) {                               /* to c[] */
-                if (s_cxt_write && d->oaddr < NV2A_VSH_CONSTANTS)
+                if (s_cxt_write && d->oaddr < NV2A_VSH_CONSTANTS) {
                     write_masked(s_const[d->oaddr], src, d->omask);
+                    s_gen++;
+                    s_const_gen++;
+                }
             } else if (d->oaddr == 0) {
                 write_masked(regs[12].v, src, d->omask);
             } else if (d->oaddr < 13) {
@@ -631,15 +739,15 @@ int nv2a_vsh_run(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out)
     return vsh_run_fields(in, out);
 }
 
+static int vsh_run_words(const uint32_t (*program)[4], uint32_t start, float (*consts)[4],
+                         uint32_t writes, const float in[NV2A_VSH_INPUTS][4],
+                         Nv2aVshOutput *out);
+
 static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out)
 {
     static int dump = -1;
     static uint32_t dumped[16];
     static int ndumped;
-    vec4 temp[12], opos;
-    float outregs[13][4];
-    int a0 = 0;
-    uint32_t s;
 
     if (dump < 0)
         dump = getenv("RECOMP_VSH_DUMP") != NULL;
@@ -661,17 +769,31 @@ static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out
         }
     }
 
+    return vsh_run_words((const uint32_t (*)[4])s_program, s_start_slot, s_const, s_cxt_write,
+                         in, out);
+}
+
+/* One vertex through the words of a program. `writes`: it may write `consts`. */
+static int vsh_run_words(const uint32_t (*program)[4], uint32_t start, float (*consts)[4],
+                         uint32_t writes, const float in[NV2A_VSH_INPUTS][4],
+                         Nv2aVshOutput *out)
+{
+    vec4 temp[12], opos;
+    float outregs[13][4];
+    int a0 = 0;
+    uint32_t s;
+
     vsh_init_regs(temp, &opos, outregs);
 
-    for (s = s_start_slot; s < NV2A_VSH_SLOTS; s++) {
-        const uint32_t *ins = s_program[s];
+    for (s = start; s < NV2A_VSH_SLOTS; s++) {
+        const uint32_t *ins = program[s];
         uint32_t mac = field(ins, 1, 21, 4), ilu = field(ins, 1, 25, 3);
         uint32_t mac_mask = field(ins, 3, 24, 4), ilu_mask = field(ins, 3, 16, 4);
         uint32_t tdst = field(ins, 3, 20, 4);
         uint32_t omask = field(ins, 3, 12, 4), oaddr = field(ins, 3, 3, 8);
-        vec4 a = read_src(ins, 0, in, temp, &opos, a0);
-        vec4 b = read_src(ins, 1, in, temp, &opos, a0);
-        vec4 c = read_src(ins, 2, in, temp, &opos, a0);
+        vec4 a = read_src(ins, 0, (const float (*)[4])consts, in, temp, &opos, a0);
+        vec4 b = read_src(ins, 1, (const float (*)[4])consts, in, temp, &opos, a0);
+        vec4 c = read_src(ins, 2, (const float (*)[4])consts, in, temp, &opos, a0);
         vec4 mres = {{0, 0, 0, 0}}, ires = {{0, 0, 0, 0}};
 
         if (mac)
@@ -696,8 +818,11 @@ static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out
         if (omask) {
             const vec4 *src = field(ins, 3, 2, 1) ? &ires : &mres;
             if (!field(ins, 3, 11, 1)) {                  /* to c[] */
-                if (s_cxt_write && oaddr < NV2A_VSH_CONSTANTS)
-                    write_masked(s_const[oaddr], src, omask);
+                if (writes && oaddr < NV2A_VSH_CONSTANTS) {
+                    write_masked(consts[oaddr], src, omask);
+                    s_gen++;
+                    s_const_gen++;
+                }
             } else if (oaddr == 0) {
                 write_masked(opos.v, src, omask);
             } else if (oaddr < 13) {
@@ -710,4 +835,11 @@ static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out
         }
     }
     return 0;
+}
+
+int nv2a_vsh_run_state(const uint32_t (*program)[4], uint32_t start_slot,
+                       const float (*constants)[4], const float in[NV2A_VSH_INPUTS][4],
+                       Nv2aVshOutput *out)
+{
+    return vsh_run_words(program, start_slot, (float (*)[4])constants, 0, in, out);
 }

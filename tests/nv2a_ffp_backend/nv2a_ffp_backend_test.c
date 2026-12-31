@@ -24,6 +24,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include "nv2a_backend.h"
+#include "nv2a_gpu_backend.h"
+#include "nv2a_index_range.h"
 #include "nv2a_backend_fixture.h"
 #include "nv2a_vsh_interp.h"
 
@@ -32,6 +34,7 @@ static uint8_t s_mem[MEM_BYTES];
 
 /* ---- what the executor expects the runtime to provide ------------------ */
 ptrdiff_t xbox_GetMemoryOffset(void) { return (ptrdiff_t)s_mem; }
+uint32_t g_xbox_contig_size = 64u << 20;   /* the runtime's contiguous window (kernel.h) */
 uint32_t g_xbox_image_lo, g_xbox_image_hi;
 uint32_t g_xbox_stack_base, g_xbox_stack_size;   /* #189 made the stack placement runtime state */
 uint32_t xbox_ContiguousAllocatedBytes(void) { return 0; }
@@ -39,6 +42,10 @@ void xbox_FramebufferWindowSet(uint32_t va, uint32_t pitch) { (void)va; (void)pi
 void xbox_FramebufferWindowSetAA(uint32_t sy) { (void)sy; }
 static uint32_t s_fence_va;                           /* the mirrored fence word, if any */
 uint32_t xbox_Nv2aFenceWordVa(void) { return s_fence_va; }
+
+static int s_sem_resolves;                            /* semaphore resolver calls */
+static uint32_t s_sem_answer;                         /* what it answers */
+static uint32_t sem_resolver(void) { s_sem_resolves++; return s_sem_answer; }
 int nv2a_pb_dma_walk(void) { return 1; }             /* RECOMP_PB_WALK=dma: 0x0310 is latched */
 void xbox_FramebufferWindowStart(void) {}
 void xbox_FramebufferWindowFrameStats(uint32_t draws) { (void)draws; }
@@ -53,6 +60,13 @@ uint32_t xbox_Nv2aFrameCountersOwned(void) { return 0; }
 /* The software-method trap (RECOMP_PGRAPH_TRAP): never raised here. */
 int xbox_Nv2aPgraphRaise(uint32_t addr, uint32_t data) { (void)addr; (void)data; return 0; }
 int xbox_Nv2aPgraphWaitAck(uint32_t timeout_ms) { (void)timeout_ms; return 1; }
+/* The software-method interrupt (nv2a_swmethod.c, off unless
+ * RECOMP_NV2A_SWMETHOD) and the stall snapshot's frame note: not linked here. */
+int xbox_Nv2aSwMethodEnabled(void) { return 0; }
+int xbox_Nv2aSwMethodRaise(uint32_t subch, uint32_t method, uint32_t param,
+                           uint32_t timeout_ms)
+{ (void)subch; (void)method; (void)param; (void)timeout_ms; return 0; }
+void recomp_snapshot_note_frame(void) {}
 
 static volatile uint32_t s_pgraph_400b10;
 volatile uint32_t *xbox_Nv2aRegPtr(uint32_t offset)
@@ -84,8 +98,229 @@ static int s_fail;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); s_fail = 1; } } while (0)
 static int near_(float a, float b) { return fabsf(a - b) < 1e-3f; }
 
+/* Runtime services nv2a_pb_exec.c reaches (guest memory window, the stall
+ * snapshot, the software-method interrupt, host spin policy): not linked
+ * here. */
+ptrdiff_t g_xbox_mem_offset;     /* set from xbox_GetMemoryOffset in main */
+void host_stacks_log(const char *tag, unsigned long focus_tid, int all)
+{ (void)tag; (void)focus_tid; (void)all; }
+unsigned long recomp_snapshot_frames(void) { return 0; }
+int xbox_HostSpinAllowed(void) { return 1; }
+
+/* Check the real draw descriptor, including the original index order. */
+static uint32_t s_expected_indices[65536], s_expected_count, s_gpu_draws;
+static const uint32_t *s_expected_inline;
+static void check_gpu_indices(const Nv2aGpuSurface *surface, const Nv2aGpuDraw *draw)
+{
+    uint32_t lo, hi;
+    (void)surface;
+    s_gpu_draws++;
+    nv2a_index_range_scalar(s_expected_indices, s_expected_count, &lo, &hi);
+    CHECK(draw->first == lo && draw->vertex_count == hi - lo + 1);
+    CHECK(draw->index_count == s_expected_count);
+    if (draw->index_count == s_expected_count)
+        CHECK(memcmp(draw->indices, s_expected_indices, s_expected_count * sizeof(uint32_t)) == 0);
+    if (s_expected_inline) {
+        CHECK(draw->attr[0].data && draw->attr[0].stride == 12);
+        CHECK(draw->attr[0].span == s_expected_count * 12);
+        CHECK(draw->attr[0].guest_va == 0);
+        if (draw->attr[0].data && draw->attr[0].span == s_expected_count * 12)
+            CHECK(memcmp(draw->attr[0].data, s_expected_inline, draw->attr[0].span) == 0);
+    }
+    {
+        const Nv2aGpuAttr *a = &draw->attr[7];
+        if (s_gpu_draws == 1) {
+            CHECK(a->type == 2 && a->size == 1 && a->stride == 4);
+            CHECK(a->data == s_mem + 0x5000 && a->guest_va == 0x5000);
+            CHECK(a->span == 32 * 4);
+        } else {
+            CHECK(!a->data && !a->span && !a->guest_va);
+        }
+        if (s_gpu_draws == 1 || s_gpu_draws == 4) {
+            CHECK(a->current[0] == 0 && a->current[1] == 0 &&
+                  a->current[2] == 0 && a->current[3] == 1);
+        } else {
+            CHECK(a->current[0] == 2 && a->current[1] == 3 &&
+                  a->current[2] == 4 && a->current[3] == 5);
+        }
+    }
+}
+
+static void test_index_ranges(void)
+{
+    uint32_t values[260], count, i, seed = 0x7C5E31ADu;
+    for (count = 1; count <= 257; count++) {
+        uint32_t low, high, want_low, want_high, mode;
+        for (mode = 0; mode < 3; mode++) {
+            for (i = 0; i < count; i++) {
+                seed = seed * 1664525u + 1013904223u;
+                values[i + 1] = mode == 0 ? seed & 0xFFFFu : seed & 0x7FFFFFu;
+            }
+            if (mode == 2) {
+                values[1] = 0;
+                values[count] = 0xFFFFFFFFu;
+            }
+            nv2a_index_range_scalar(values + 1, count, &want_low, &want_high);
+            nv2a_index_range(values + 1, count, &low, &high);
+            CHECK(low == want_low && high == want_high);
+        }
+    }
+}
+
+static void test_index_packets(void)
+{
+    extern int nv2a_pb_exec_run(uint32_t method, const uint32_t *p, uint32_t n);
+    static const Nv2aGpuBackend gpu = { NULL, check_gpu_indices, NULL };
+    static uint32_t pairs[32768], singles[32];
+    uint32_t i;
+    nv2a_gpu_backend_register(&gpu);
+    m(0x1E94, 2);                            /* vertex program, no CPU rasterisation */
+    m(0x173C, 0x5000); m(0x177C, 2 | (1u << 4) | (4u << 8));
+    for (i = 0; i < 4; i++) mf(0x1A70 + 4 * i, (float)(i + 2));
+    m(0x17FC, 5);
+    m(0x1808, 7);                            /* mixed single and packed indices */
+    s_expected_indices[0] = 7;
+    for (i = 0; i < 32768; i++) {
+        uint32_t a = i & 31u, b = 31u - a;
+        pairs[i] = a | (b << 16);
+        if (i < 32767) {
+            s_expected_indices[1 + i * 2] = a;
+            s_expected_indices[2 + i * 2] = b;
+        }
+    }
+    CHECK(nv2a_pb_exec_run(0x1800, pairs, 32768));  /* last pair cannot fit */
+    singles[0] = 19; singles[1] = 28;
+    CHECK(nv2a_pb_exec_run(0x1808, singles, 2));   /* only one slot remains */
+    s_expected_indices[65535] = 19;
+    s_expected_count = 65536;
+    m(0x17FC, 0);
+    CHECK(s_gpu_draws == 1);
+
+    /* A new batch resets the count; preserve ARRAY_ELEMENT32 order, including
+     * the part after a DRAW_ARRAYS run and a tail shorter than four indices. */
+    m(0x177C, 2);                           /* disabled array reads current value */
+    m(0x17FC, 5);
+    m(0x1810, (3u << 24) | 4u);
+    for (i = 0; i < 4; i++) s_expected_indices[i] = 4 + i;
+    for (i = 0; i < 19; i++) singles[i] = s_expected_indices[4 + i] = (i * 13u) & 31u;
+    CHECK(nv2a_pb_exec_run(0x1808, singles, 19));
+    s_expected_count = 23;
+    m(0x17FC, 0);
+    CHECK(s_gpu_draws == 2);
+
+    /* The inline run uses the same clipped block-copy path as 32-bit indices. */
+    for (i = 0; i < 16; i++) m(0x1760 + 4 * i, 2);
+    m(0x1760, 2 | (3u << 4));                /* inline float3 */
+    for (i = 0; i < 21; i++) singles[i] = f2u((float)i);
+    for (i = 0; i < 7; i++) s_expected_indices[i] = i;
+    s_expected_count = 7;
+    s_expected_inline = singles;
+    m(0x17FC, 5);
+    CHECK(nv2a_pb_exec_run(0x1818, singles, 21));
+    m(0x17FC, 0);
+    CHECK(s_gpu_draws == 3);
+    s_expected_inline = NULL;
+
+    /* A present but unreadable array falls back to 0,0,0,1. */
+    m(0x173C, 0); m(0x177C, 2 | (1u << 4) | (4u << 8));
+    s_expected_count = 3;
+    m(0x17FC, 5); m(0x1810, 2u << 24); m(0x17FC, 0);
+    CHECK(s_gpu_draws == 4);
+    nv2a_gpu_backend_register(NULL);
+}
+
+/* Immediate vertices: every vertex reaches a GPU back end with the value each
+ * attribute had when it was emitted, laid out per vertex or as the batch's
+ * current value; packets taken whole and word by word alike. */
+static float s_imm_now[16][4], s_imm_want[64][16][4];
+static uint32_t s_imm_n, s_imm_stride;
+
+static void check_imm(const Nv2aGpuSurface *surf, const Nv2aGpuDraw *d)
+{
+    uint32_t v, a;
+    (void)surf;
+    s_gpu_draws++;
+    s_imm_stride = d->attr[0].stride;
+    CHECK(d->index_count == s_imm_n && d->vertex_count == s_imm_n);
+    for (v = 0; v < s_imm_n; v++)
+        for (a = 0; a < 16; a++) {
+            const float *got = d->attr[a].data
+                ? (const float *)(d->attr[a].data + v * d->attr[a].stride) : d->attr[a].current;
+            CHECK(!memcmp(got, s_imm_want[v][a], 16));
+        }
+    for (a = 0; a < 16; a++)            /* what decides lighting, colour and texturing */
+        if (a == 0 || a == 2 || a == 3 || a == 9)
+            CHECK(d->attr[a].data != NULL);
+}
+
+static void imm_packet(uint32_t method, const uint32_t *p, uint32_t n, int whole)
+{
+    extern uint32_t nv2a_pb_exec_fast_run(uint32_t, uint32_t, const uint32_t *, uint32_t);
+    uint32_t i;
+    if (whole && n > 1)
+        CHECK(nv2a_pb_exec_fast_run(method, 4, p, n) == n);
+    else
+        for (i = 0; i < n; i++)
+            m(method + 4 * i, p[i]);
+}
+
+static void imm_4f(uint32_t a, float x, int whole)
+{
+    uint32_t p[4], i;
+    for (i = 0; i < 4; i++) { s_imm_now[a][i] = x + i; p[i] = f2u(x + i); }
+    imm_packet(0x1A00 + 16 * a, p, 4, whole);
+}
+
+static void test_immediate(void)
+{
+    static const Nv2aGpuBackend gpu = { NULL, check_imm, NULL };
+    int whole, round, i;
+    uint32_t a, p[4], draws;
+
+    nv2a_gpu_backend_register(&gpu);
+    m(0x1E94, 2);
+    for (whole = 0; whole < 2; whole++) {
+        for (a = 0; a < 16; a++)
+            imm_4f(a, 100.0f * a + whole, 0);       /* standing values, before BEGIN */
+        for (round = 0; round < 2; round++) {
+            draws = s_gpu_draws;
+            m(0x17FC, 5);
+            s_imm_n = 0;
+            for (i = 0; i < 12; i++) {
+                float x = (float)(i * 7 + round);
+                imm_4f(3, x, whole);
+                p[0] = f2u(x); p[1] = f2u(-x);                      /* DATA2F */
+                s_imm_now[9][0] = x; s_imm_now[9][1] = -x;
+                s_imm_now[9][2] = 0; s_imm_now[9][3] = 1;
+                imm_packet(0x1880 + 8 * 9, p, 2, whole);
+                p[0] = 0xFFFE0003u + i; p[1] = 0x00058000u;         /* DATA4S */
+                s_imm_now[11][0] = (float)(3 + i); s_imm_now[11][1] = -2;
+                s_imm_now[11][2] = -32768; s_imm_now[11][3] = 5;
+                imm_packet(0x1980 + 8 * 11, p, 2, whole);
+                p[0] = 0x80FF0001u;                                 /* DATA4UB */
+                s_imm_now[4][0] = 1 / 255.0f; s_imm_now[4][1] = 0;
+                s_imm_now[4][2] = 1; s_imm_now[4][3] = 128 / 255.0f;
+                imm_packet(0x1940 + 4 * 4, p, 1, whole);
+                if (round && i == 5)            /* first written after five vertices */
+                    imm_4f(13, 900.0f + whole, whole);
+                p[0] = f2u(x); p[1] = f2u(2 * x); p[2] = f2u(3);    /* VERTEX3F */
+                s_imm_now[0][0] = x; s_imm_now[0][1] = 2 * x;
+                s_imm_now[0][2] = 3; s_imm_now[0][3] = 1;
+                memcpy(s_imm_want[s_imm_n++], s_imm_now, sizeof s_imm_now);
+                imm_packet(0x1500, p, 3, whole);
+            }
+            m(0x17FC, 0);
+            CHECK(s_gpu_draws == draws + 1);
+            /* position, normal, diffuse, 4, texture coordinate 0, 11 (and 13) */
+            CHECK(s_imm_stride == 16u * (6 + round));
+        }
+    }
+    nv2a_gpu_backend_register(NULL);
+}
+
 int main(void)
 {
+    g_xbox_mem_offset = xbox_GetMemoryOffset();
     uint32_t i;
 
     nv2a_backend_fixture_init(&s_be);
@@ -413,6 +648,30 @@ int main(void)
     s_fence_va = 0;                                   /* no mirror: the marker as it is */
     nv2a_pb_exec_method(5, 0x0310, 0x11111111u);
     CHECK(s_pgraph_400b10 == 0x11111111u);
+
+    /* No target yet: the executor asks the resolver at the release itself,
+     * so a release walked before anyone handed the address over still lands
+     * (and the first answer is kept). */
+    s_sem_resolves = 0;
+    s_sem_answer = 0;
+    nv2a_pb_set_semaphore_resolver(sem_resolver);
+    m(0x1D70, 0x77);                                  /* not known yet: dropped */
+    CHECK(s_sem_resolves == 1);
+    s_sem_answer = 0x5000;
+    m(0x1D70, 0x4321);
+    {
+        uint32_t got;
+        memcpy(&got, s_mem + 0x5000, 4);
+        CHECK(got == 0x4321);
+    }
+    s_sem_answer = 0x6000;
+    m(0x1D70, 0x4322);
+    {
+        uint32_t got;
+        memcpy(&got, s_mem + 0x5000, 4);
+        CHECK(got == 0x4322 && s_sem_resolves == 2);
+    }
+    nv2a_pb_set_semaphore_resolver(NULL);
     nv2a_pb_set_semaphore_target(0x5000);
 
     /* The same vertices through the fixed function and through a program as
@@ -469,6 +728,32 @@ int main(void)
         mf(0x0A20, 0.0f); mf(0x0A24, 0.0f);
     }
 
+    /* INLINE_ARRAY with a short2 texture coordinate (particles do this): a
+     * vertex is float3 + D3DCOLOR + 2 shorts = 5 dwords. Sizing the shorts as
+     * 4 bytes each made it 6, so the 15 dwords looked like 2 vertices and
+     * nothing was drawn (or, with more vertices, all but the first were read
+     * from the wrong place). Inline batches are transformed in fixed-function
+     * mode, so the positions depend on the matrix left set above; the
+     * per-vertex colours show each vertex was read from its own 5 dwords. */
+    {
+        static const float pos[3][3] = { { 0, 480, 0 }, { 640, 480, 0 }, { 320, 0, 0 } };
+        int before = s_be.draws;
+        m(0x1768, 2);                                 /* attr 2 (normal): off */
+        m(0x1784, 5 | (2 << 4));                      /* attr 9: short2 */
+        m(0x17FC, 5);                                 /* BEGIN_END: triangles */
+        for (i = 0; i < 3; i++) {
+            mf(0x1818, pos[i][0]); mf(0x1818, pos[i][1]); mf(0x1818, pos[i][2]);
+            m(0x1818, 0xFF000010u + i);               /* D3DCOLOR */
+            m(0x1818, (7u << 16) | 3u);               /* s = 3, t = 7 */
+        }
+        m(0x17FC, 0);
+        CHECK(s_be.draws == before + 1);
+        CHECK(s_be.count == 3);
+        CHECK(s_be.v[0].diffuse == 0xFF000010u);
+        CHECK(s_be.v[1].diffuse == 0xFF000011u && s_be.v[2].diffuse == 0xFF000012u);
+        m(0x1784, 2);                                 /* attr 9: off again */
+    }
+
     /* Clears and flips reach the back end. */
     m(0x1D90, 0xFF102030u);                           /* SET_COLOR_CLEAR_VALUE */
     m(0x1D94, 0xF3);                                  /* CLEAR_SURFACE */
@@ -477,6 +762,10 @@ int main(void)
     m(0x0130, 0);                                     /* FLIP_STALL */
     CHECK(s_be.flips == 1);
     CHECK(s_be.thread_mismatches == 0 && s_be.dropped_events == 0);
+
+    test_index_ranges();
+    test_index_packets();
+    test_immediate();
 
     if (!s_fail)
         printf("nv2a fixed-function path through a back end: ok\n");

@@ -116,8 +116,8 @@ int xbox_FrameCounterOwned(XboxFrameCounterWatch *w, int seeded,
 
 /* One bump of a registered counter word, the part of xbox_memory_layout.c's
  * frame_counter_bump after the guest pointers are resolved. pacing is
- * RECOMP_FLIP_PACING: off, every call adds one, as before the hold, and the
- * watch never runs. On, the watch decides. Returns what happened, for the
+ * RECOMP_FLIP_PACING, which may change between calls: off, every call adds
+ * one, as before the hold, and the watch does not run. On, the watch decides. Returns what happened, for the
  * caller's log line. */
 typedef struct {
     uint32_t last_written;

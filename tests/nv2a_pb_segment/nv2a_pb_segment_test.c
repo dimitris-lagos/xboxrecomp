@@ -51,6 +51,12 @@ int nv2a_pb_exec_run(uint32_t method, const uint32_t *p, uint32_t n)
     (void)method; (void)p; (void)n;
     return 0;
 }
+/* Nor any whole commands at once. */
+uint32_t nv2a_pb_exec_packets(const uint32_t *p, uint32_t avail)
+{
+    (void)p; (void)avail;
+    return 0;
+}
 void nv2a_pb_exec_report(void) {}
 void xbox_Nv2aAckBusyBits(void) {}
 void nv2a_pb_exec_walk_begin(void) {}
@@ -88,6 +94,15 @@ static uint8_t *alloc_with_guard(void)
 #endif
     return p;
 }
+
+uint32_t g_xbox_contig_size = 64u << 20;   /* the 64 MB console's window */
+/* The executor's short path for single words: declined, so every word
+ * reaches nv2a_pb_exec_method. */
+int nv2a_pb_exec_fast_word(uint32_t method, uint32_t param)
+{ (void)method; (void)param; return 0; }
+uint32_t nv2a_pb_exec_fast_run(uint32_t method, uint32_t step,
+                              const uint32_t *p, uint32_t n)
+{ (void)method; (void)step; (void)p; (void)n; return 0; }
 
 int main(void)
 {

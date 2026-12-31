@@ -43,17 +43,20 @@ static uint32_t s_tot_calls;
 /* Executing is opt-in separately from surveying: a survey is read-only, while
  * the executor writes to guest memory. */
 extern void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param);
-extern int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param);
+extern int nv2a_pb_exec_fast_word(uint32_t method, uint32_t param);
+extern uint32_t nv2a_pb_exec_fast_run(uint32_t method, uint32_t step,
+                                     const uint32_t *p, uint32_t n);
 extern int nv2a_pb_exec_run(uint32_t method, const uint32_t *p, uint32_t n);
+extern uint32_t nv2a_pb_exec_packets(const uint32_t *p, uint32_t avail);
 extern void nv2a_pb_exec_report(void);
 
-/* One word to the executor. SET_TRANSFORM_CONSTANT words, the bulk of a
- * skinning title's stream, take the executor's short path (see
- * nv2a_pb_exec_constant_word). */
+/* One word to the executor. The words with no case of their own in the
+ * dispatcher (transform constants and program, immediate vertex data,
+ * combiner stages, vertex array setup), the bulk of the words that are not
+ * indices, take the executor's short path (see nv2a_pb_exec_fast_word). */
 static void exec_word(uint32_t subch, uint32_t method, uint32_t param)
 {
-    if (subch == 0 && method >= 0x0B80u && method < 0x0C00u
-            && nv2a_pb_exec_constant_word(method, param))
+    if (subch == 0 && nv2a_pb_exec_fast_word(method, param))
         return;
     nv2a_pb_exec_method(subch, method, param);
 }
@@ -80,13 +83,18 @@ static int pb_walk_enabled(void)
 
 /* Slot + 1 of each (subchannel, method) in s_seen. note() runs for every
  * pushbuffer word, so a linear search here was the executor's largest cost
- * (about 40% of its thread in X-Men Legends' levels). */
+ * (about 40% of its thread in X-Men Legends' levels). The inventory is
+ * printed only with RECOMP_PB_SCAN, so without it nothing is counted: the
+ * executor alone (RECOMP_PB_EXEC) spent several percent of its thread here. */
 static uint16_t s_seen_slot[8][0x2000 / 4];
 
 static void note(uint32_t subch, uint32_t method, uint32_t words)
 {
-    uint16_t *slot = &s_seen_slot[subch & 7][(method & 0x1FFC) / 4];
+    uint16_t *slot;
 
+    if (s_scan_enabled <= 0)
+        return;
+    slot = &s_seen_slot[subch & 7][(method & 0x1FFC) / 4];
     if (*slot) {
         s_seen[*slot - 1].count += words;
         return;
@@ -206,7 +214,8 @@ void nv2a_pb_scan_report(void)
  * ponytail: if the walk desynchronises (a run of words that decode as
  * nothing), GET snaps to PUT rather than wandering through guest RAM. */
 #define PB_PHYS_MASK 0x0FFFFFFCu
-#define PB_RAM_BYTES (64u * 1024u * 1024u)   /* XBOX_CONTIG_SIZE */
+extern uint32_t g_xbox_contig_size;      /* kernel.h: 64 MB, 128 MB on a devkit */
+#define PB_RAM_BYTES g_xbox_contig_size
 
 /* A jump or call outside RAM means the walk is reading data as commands. */
 /* The last command headers decoded, so a desync can be traced back to the
@@ -225,6 +234,7 @@ static void pb_flow(uint32_t at, uint32_t w, uint32_t to)
     s_flow_n++;
 }
 
+static void pb_span_report(void);
 static int pb_bad_target(uint32_t w, uint32_t at, uint32_t target, uint32_t put)
 {
     static unsigned total;
@@ -241,6 +251,8 @@ static int pb_bad_target(uint32_t w, uint32_t at, uint32_t target, uint32_t put)
                         s_hist[i].w, s_hist[i].at);
             }
         if (total <= 4)
+            pb_span_report();
+        if (total <= 4)
             for (k = 0; k < PB_HIST && k < s_flow_n; k++) {
                 unsigned i = (s_flow_n - 1 - k) % PB_HIST;
                 fprintf(stderr, "  [PB]   earlier flow 0x%08X at 0x%08X -> 0x%08X\n",
@@ -251,6 +263,10 @@ static int pb_bad_target(uint32_t w, uint32_t at, uint32_t target, uint32_t put)
 }
 static uint32_t s_get = 0xFFFFFFFFu, s_ret;
 static int      s_in_call;
+
+/* The last span of whole commands the executor took at once: its headers are
+ * not in s_hist one by one. */
+static uint32_t s_span_at, s_span_words;
 
 /* A method whose parameters the walk has not all reached: the header said
  * `count` words and PUT came first. The DMA engine stalls at PUT and carries
@@ -287,6 +303,23 @@ void nv2a_pb_resync(uint32_t get_phys)
     s_pub = s_get;
 }
 
+/* The last headers of that span, read from the pushbuffer again. */
+static void pb_span_report(void)
+{
+    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+    uint32_t last[PB_HIST], n = 0, i = 0, k;
+
+    while (i < s_span_words) {
+        last[n++ % PB_HIST] = i;
+        i += 1 + ((*(const uint32_t *)(mem + (0x80000000u | (s_span_at + 4 * i))) >> 18) & 0x7FFu);
+    }
+    for (k = 1; k <= PB_HIST && k <= n; k++) {
+        uint32_t at = s_span_at + 4 * last[(n - k) % PB_HIST];
+        fprintf(stderr, "  [PB]   earlier header 0x%08X at 0x%08X (taken with others)\n",
+                *(const uint32_t *)(mem + (0x80000000u | at)), at);
+    }
+}
+
 /* How many of the `left` words at `p` the executor took at once, all for one
  * method: no more than it does in a fraction of a microsecond. */
 #define PB_RUN_WORDS 128u
@@ -320,6 +353,22 @@ static void pb_consume(const uint8_t *mem, uint32_t put, uint32_t *words)
             *words += n;
             continue;
         }
+        if (s_exec_enabled && !s_pend_subch && s_scan_enabled <= 0) {
+            /* The words the executor's short path takes (constants, program,
+             * combiner and array words), one after the other: most commands
+             * are made of them alone. */
+            uint32_t step = s_pend_noninc ? 0 : 4, left = s_pend_left < room ? s_pend_left : room;
+
+            n = left == 1 ? nv2a_pb_exec_fast_word(m, *p) :
+                nv2a_pb_exec_fast_run(m, step, p, left);
+            if (n) {
+                s_get = (s_get + 4 * n) & PB_PHYS_MASK;
+                s_pend_i += n;
+                s_pend_left -= n;
+                *words += n;
+                continue;
+            }
+        }
         note(s_pend_subch, m, 1);
         /* Same walk, two consumers: the survey counts, the executor
          * acts. Keeping them on one decode means they can never
@@ -346,8 +395,11 @@ void nv2a_pb_scan(uint32_t put_phys)
         s_get = put, s_pend_left = 0;
         return;
     }
-    if (s_exec_enabled)
+    if (s_exec_enabled) {
+        extern void nv2a_pb_exec_walk_begin(void);
+        nv2a_pb_exec_walk_begin();      /* the flip hold's vblank */
         get_reg = xbox_Nv2aRegPtr(NV2A_USER_DMA_GET);
+    }
 
     pb_consume(mem, put, &words);             /* the method PUT stalled inside */
 
@@ -372,12 +424,34 @@ void nv2a_pb_scan(uint32_t put_phys)
         at = s_get;
 
         /* Keep answering kickoffs while executing; see xbox_Nv2aAckBusyBits. */
-        if (s_exec_enabled && (++s_ack_tick & 0xFFu) == 0)
+        if (s_exec_enabled && (++s_ack_tick & 0x0Fu) == 0)
             xbox_Nv2aAckBusyBits();
 
         if (s_get >= PB_RAM_BYTES) {
             s_get = put, s_pend_left = 0;
             break;
+        }
+        /* Commands that need nothing from here, many at once: GET was
+         * published before the first of them and is published after the last.
+         * What the title does with GET allows for that (nv2a_pb_exec.c,
+         * PK_WORDS); all it can see happen is still done one command at a
+         * time, below, with GET where the command is. */
+        if (s_exec_enabled && s_scan_enabled <= 0) {
+            uint32_t end = put > s_get && put < PB_RAM_BYTES ? put : PB_RAM_BYTES;
+            uint32_t n = nv2a_pb_exec_packets((const uint32_t *)(mem + (0x80000000u | s_get)),
+                                              (end - s_get) / 4);
+            if (n) {
+                s_span_at = at;
+                s_span_words = n;
+                s_ack_tick |= 0x0Fu;            /* the next one answers a kickoff */
+                s_get = (s_get + 4 * n) & PB_PHYS_MASK;
+                unknown = 0;
+                if ((words += n) > 0x400000u) {
+                    s_get = put;                /* runaway, as below */
+                    break;
+                }
+                continue;
+            }
         }
         w = *(const uint32_t *)(mem + (0x80000000u | s_get));
         s_hist[s_hist_n % PB_HIST].at = at;
@@ -521,6 +595,14 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
             break;
         if (end_va > window_end)
             end_va = window_end;
+        if (s_exec_enabled && s_scan_enabled <= 0) {
+            uint32_t n = nv2a_pb_exec_packets((const uint32_t *)(mem + va), (end_va - va) / 4);
+            if (n) {
+                va += 4 * n;
+                words += n;
+                continue;
+            }
+        }
         w = *(const uint32_t *)(mem + va);
         va += 4;
         words++;

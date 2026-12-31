@@ -39,9 +39,11 @@ typedef struct {
 
 void nv2a_vsh_set_load_slot(uint32_t slot);           /* _PROGRAM_LOAD      */
 void nv2a_vsh_program_word(uint32_t word);            /* _PROGRAM(i)        */
+void nv2a_vsh_program_words(const uint32_t *words, uint32_t count);
 void nv2a_vsh_set_start_slot(uint32_t slot);          /* _PROGRAM_START     */
 void nv2a_vsh_set_constant_load(uint32_t index);      /* _CONSTANT_LOAD     */
 void nv2a_vsh_constant_word(uint32_t word);           /* _CONSTANT(i)       */
+void nv2a_vsh_constant_words(const uint32_t *words, uint32_t count);
 void nv2a_vsh_set_cxt_write(uint32_t enable);         /* _CXT_WRITE_EN      */
 
 /* Run the program from the start slot on one vertex. Inputs are the ten
@@ -49,6 +51,14 @@ void nv2a_vsh_set_cxt_write(uint32_t enable);         /* _CXT_WRITE_EN      */
  * FINAL flag within program memory), which the caller treats as "cannot
  * transform this batch" rather than drawing garbage. */
 int  nv2a_vsh_run(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out);
+
+/* The same for a program and constants the caller holds (Nv2aGpuTransform's),
+ * whatever the methods have set since: it touches no state of its own, so a back
+ * end's thread may call it while the executor goes on. What the program writes
+ * to c[] is dropped. */
+int  nv2a_vsh_run_state(const uint32_t (*program)[4], uint32_t start_slot,
+                        const float (*constants)[4], const float in[NV2A_VSH_INPUTS][4],
+                        Nv2aVshOutput *out);
 
 /* The RCC instruction's result for x: 1/x, its size clamped to the range
  * the NV2A gives. The fixed-function transform divides by w with it. */
@@ -61,5 +71,19 @@ const float *nv2a_vsh_constant(uint32_t index);   /* for traces */
  * (scale) and c[59] (offset) a word at a time rather than via _CONSTANT. */
 void nv2a_vsh_constant_component(uint32_t index, uint32_t comp, uint32_t word);
 void nv2a_vsh_set_instruction(uint32_t slot, const uint32_t words[4]);
+
+/* The program memory, start slot, constant file and _CXT_WRITE_EN as they
+ * stand, for a GPU back end that runs the program itself
+ * (nv2a_gpu_backend.h). Read-only views of the interpreter's own state. */
+const uint32_t (*nv2a_vsh_program_memory(void))[4];
+uint32_t nv2a_vsh_start_slot(void);
+const float (*nv2a_vsh_constants(void))[4];
+uint32_t nv2a_vsh_cxt_write(void);
+/* Changes whenever the program memory, its start slot, the constant-write
+ * switch or a constant takes a new value; equal readings mean none did. */
+uint32_t nv2a_vsh_generation(void);
+/* Raised only when program memory, or only when the constant store, changes. */
+uint32_t nv2a_vsh_program_generation(void);
+uint32_t nv2a_vsh_constant_generation(void);
 
 #endif
