@@ -25,10 +25,10 @@
  * flip hands the window the frame it rendered, and on the GPU alone which mip
  * level is read: with RECOMP_NV2A_D3D11_TITLE_LOD=1 the title's, which has a
  * run of its own, as has the combiners' interpreter. A texture pack has one too
- * ("pack"): the title's texture is drawn until its image has been loaded. And
- * the settings that change while a title runs ("live"): what was drawn before
- * stays, what is drawn after is right, and the settings menu lies over the
- * picture the window gets.
+ * ("pack"): the title's texture is drawn until its image has been loaded. So
+ * have index lists and 16-bit indices ("lists"), and the settings that change
+ * while a title runs ("live"): what was drawn before stays, what is drawn after
+ * is right, and the settings menu lies over the picture the window gets.
  *
  * Guest memory is a buffer addressed by the offsets the title would use (the
  * executor treats a DMA offset below the image as a plain address when the
@@ -789,6 +789,340 @@ static int live_run(void)
     return s_fail;
 }
 
+/* ---- index lists and 16-bit indices --------------------------------------
+ * The same draws with their indices in 32 bits, in 16, and as a list the title
+ * named (nv2a_index_lists.h) have to give one picture, byte for byte, and the
+ * back end's counters say which way each took. The executor sends a draw with
+ * the lowest and the highest vertex; the indices under test take their place
+ * on the way to the back end. */
+enum { IX_WIDE, IX_NARROW, IX_NAMED };
+typedef struct {
+    int form;
+    uint32_t prim;
+    const uint16_t *ix;
+    uint32_t n, name, gen;
+} ListDraw;
+static const ListDraw *s_ld;
+static uint32_t s_ld_n;
+static const uint8_t *s_ld_far;         /* vertices of the test's own: 16 bytes each, 65536 of them */
+
+static void ld_range(const ListDraw *l, uint32_t *lo, uint32_t *hi)
+{
+    uint32_t i;
+
+    *lo = 0xFFFF;
+    *hi = 0;
+    for (i = 0; i < l->n; i++) {
+        if (l->ix[i] < *lo) *lo = l->ix[i];
+        if (l->ix[i] > *hi) *hi = l->ix[i];
+    }
+}
+
+static void ld_draw(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
+{
+    static uint32_t wide[65536];
+    const ListDraw *l = s_ld++;
+    Nv2aGpuDraw x = *d;
+    uint32_t lo, hi, i;
+
+    CHECK(s_ld_n-- > 0);
+    ld_range(l, &lo, &hi);
+    if (s_ld_far) {
+        x.first = lo;
+        x.vertex_count = hi - lo + 1;
+        for (i = 0; i <= 3; i += 3) {
+            x.attr[i].data = s_ld_far + 16 * lo + 4 * i;
+            x.attr[i].stride = 16;
+            x.attr[i].span = 16 * x.vertex_count - 4 * i;
+            x.attr[i].guest_va = 0;
+        }
+    }
+    CHECK(x.first == lo && x.vertex_count == hi - lo + 1);
+    for (i = 0; i < l->n; i++)
+        wide[i] = l->ix[i];
+    x.primitive = l->prim;
+    x.index_count = l->n;
+    x.indices = l->form == IX_WIDE ? wide : NULL;
+    x.indices16 = l->form == IX_WIDE ? NULL : l->ix;
+    x.index_list = l->form == IX_NAMED ? l->name : 0;
+    x.index_gen = l->form == IX_NAMED ? l->gen : 0;
+    nv2a_d3d11_backend()->draw(s, &x);
+}
+
+/* n draws, nothing but geometry between them, and what they left. */
+static void ld_picture(const ListDraw *l, uint32_t n, uint32_t *out)
+{
+    static Nv2aGpuBackend be;
+    uint32_t i, lo, hi, r = 77;
+
+    be = *nv2a_d3d11_backend();
+    be.draw = ld_draw;
+    be.narrow_indices = be.index_lists = 0;
+    nv2a_gpu_backend_register(&be);
+    surface_setup();
+    clear(0xFF101010u, 0xF3);
+    program_ins(0, 2, 0, 0, 2, 0, 3, 0, 0, 0, 0xF, 0, 0, 0, 0);    /* as scene_program */
+    program_ins(1, 3, 1, 0, 1, 0, 0, 0, 3, 0, 0, 0, 0xF, 0, 0);
+    program_ins(2, 1, 0, 3, 2, 0, 0, 0, 0, 0, 0, 0, 0xF, 3, 1);
+    m(0x1EA0, 0);
+    constant(0, 32, -32, 1, 1);
+    constant(1, 32, 32, 0, 0);
+    constant(59, 0, 0, 0, 0);
+    m(0x1E94, 2);
+    /* 0-39 anywhere; 40-71 eight in each quarter of the picture */
+    for (i = 0; i < 72; i++) {
+        float x, y;
+        r = r * 1664525u + 1013904223u;
+        x = (float)(r >> 24) / 255.0f;
+        y = (float)(r >> 16 & 0xFF) / 255.0f;
+        if (i < 40)
+            vertex(i, 1.8f * x - 0.9f, 1.8f * y - 0.9f, 0, 0xFF000000u | r >> 4, 0, 0);
+        else
+            vertex(i, 0.9f * x - ((i - 40) / 8 & 1 ? 0.0f : 0.95f), 0.9f * y - ((i - 40) / 16 ? 0.0f : 0.95f), 0,
+                   0xFF404040u | r >> 4, 0, 0);
+    }
+    arrays(0, 0);
+    s_ld = l;
+    s_ld_n = n;
+    for (i = 0; i < n; i++) {
+        ld_range(&l[i], &lo, &hi);
+        if (s_ld_far)
+            lo = 0, hi = 1;
+        m(0x17FC, 5);
+        m(0x1808, lo); m(0x1808, hi); m(0x1808, lo);
+        m(0x17FC, 0);
+    }
+    CHECK(s_ld_n == 0);
+    CHECK(nv2a_d3d11_read_surface(SURF_VA, 0, 0, W, H, out));
+    m(0x1E94, 0);
+    nv2a_gpu_backend_register(NULL);
+}
+
+static Nv2aD3d11ListStats s_ld_was;
+/* What the counters moved by since the last time. */
+static int ld_moved(uint32_t put, uint32_t hits, uint32_t turns, uint32_t wide, uint64_t bytes16, uint64_t bytes32)
+{
+    Nv2aD3d11ListStats b = s_ld_was, n;
+    int ok;
+
+    nv2a_d3d11_list_stats(&n);
+    ok = n.put - b.put == put && n.hits - b.hits == hits && n.turns - b.turns == turns && n.wide - b.wide == wide
+        && n.bytes16 - b.bytes16 == bytes16 && n.bytes32 - b.bytes32 == bytes32;
+    if (!ok)
+        printf("  counters: put %u, hits %u, turns %u, the 32-bit way %u, %u and %u bytes\n", n.put - b.put,
+               (uint32_t)(n.hits - b.hits), n.turns - b.turns, n.wide - b.wide,
+               (uint32_t)(n.bytes16 - b.bytes16), (uint32_t)(n.bytes32 - b.bytes32));
+    s_ld_was = n;
+    return ok;
+}
+
+static uint32_t ld_differ(const uint32_t *a, const uint32_t *b)
+{
+    uint32_t i, k = 0;
+    for (i = 0; i < W * H; i++)
+        k += a[i] != b[i];
+    return k;
+}
+
+/* The picture of l with 32-bit indices, and how many bytes of them it took. */
+static uint32_t s_ld_want[W * H], s_ld_got[W * H];
+static uint64_t ld_reference(const char *what, ListDraw l)
+{
+    uint64_t bytes = s_ld_was.bytes32;
+    uint32_t i, drawn = 0;
+
+    l.form = IX_WIDE;
+    ld_picture(&l, 1, s_ld_want);
+    nv2a_d3d11_list_stats(&s_ld_was);
+    for (i = 0; i < W * H; i++)
+        drawn += s_ld_want[i] != 0xFF101010u;
+    printf("RESULT lists %s: %u pixels drawn\n", what, drawn);
+    CHECK(drawn > 40);
+    return s_ld_was.bytes32 - bytes;
+}
+static void ld_same_as_reference(const char *what, ListDraw l, int form)
+{
+    uint32_t k;
+
+    l.form = form;
+    ld_picture(&l, 1, s_ld_got);
+    if ((k = ld_differ(s_ld_want, s_ld_got)) != 0) {
+        printf("FAIL lists %s, %s: %u pixels differ\n", what, form == IX_NARROW ? "16 bits" : "named", k);
+        s_fail = 1;
+    }
+}
+
+static int lists_run(void)
+{
+    static const struct { const char *what; uint32_t prim; } p[] = {
+        { "triangles", 5 }, { "strip", 6 }, { "fan", 7 }, { "quads", 8 }, { "quad strip", 9 }, { "polygon", 10 } };
+    static uint16_t ix[COUNT(p)][24], other[24], run[16], group[4][16], big[65536], far_ix[18];
+    static uint8_t far_v[65536 * 16];
+    uint32_t i, k, r = 5, dropped;
+    uint64_t b32;
+    ListDraw l, first;
+
+    if (!nv2a_d3d11_init(1)) {
+        printf("FAIL: no WARP device\n");
+        return 1;
+    }
+    nv2a_d3d11_list_stats(&s_ld_was);
+#define NAME(serial, entry) ((uint32_t)(serial) << 12 | (entry))
+    /* Every primitive, lowest vertex 5, in no order: 32 bits, 16, named, named again. */
+    memset(&first, 0, sizeof first);
+    for (k = 0; k < COUNT(p); k++) {
+        const int kept = p[k].prim == 5 || p[k].prim == 6;
+        for (i = 0; i < 24; i++) {
+            r = r * 1664525u + 1013904223u;
+            ix[k][i] = (uint16_t)(5 + (r >> 20) % 30);
+        }
+        ix[k][3] = 5;
+        ix[k][7] = 34;
+        l.form = IX_WIDE; l.prim = p[k].prim; l.ix = ix[k]; l.n = 24; l.name = NAME(1, 7 + k); l.gen = 100 + k;
+        b32 = ld_reference(p[k].what, l);
+        CHECK(b32 >= 24 * 4);
+        ld_same_as_reference(p[k].what, l, IX_NARROW);
+        CHECK(ld_moved(0, 0, 0, 0, 0, b32));
+        ld_same_as_reference(p[k].what, l, IX_NAMED);
+        CHECK(kept ? ld_moved(1, 0, k == 0, 0, 48, 0) : ld_moved(0, 0, 0, 1, 0, b32));
+        ld_same_as_reference(p[k].what, l, IX_NAMED);
+        CHECK(kept ? ld_moved(0, 1, 0, 0, 0, 0) : ld_moved(0, 0, 0, 1, 0, b32));
+        if (!k)
+            first = l;
+    }
+    /* Other indices in the same entry: under another name, then under the same
+     * name with another number. */
+    for (i = 0; i < 24; i++)
+        other[i] = ix[0][23 - i] == 5 ? 6 : (uint16_t)(39 - ix[0][23 - i]);
+    l = first;
+    l.ix = other;
+    for (k = 0; k < 2; k++) {
+        if (k) { l.ix = ix[1]; l.gen++; } else { l.name = NAME(2, 7); l.gen = 200; }
+        ld_reference(k ? "another number" : "another name", l);
+        CHECK(ld_differ(s_ld_want, s_ld_got) != 0);
+        ld_same_as_reference(k ? "another number" : "another name", l, IX_NAMED);
+        CHECK(ld_moved(1, 0, 0, 0, 48, 0));
+        ld_same_as_reference(k ? "another number" : "another name", l, IX_NAMED);
+        CHECK(ld_moved(0, 1, 0, 0, 0, 0));
+    }
+    /* 5 to 19 and then 6. Fifteen of them are triangles, in order; the strip
+     * has the sixteenth too. */
+    for (i = 0; i < 15; i++)
+        run[i] = (uint16_t)(5 + i);
+    run[15] = 6;
+    l.ix = run; l.n = 16; l.prim = 5; l.name = NAME(3, 20); l.gen = 300;
+    ld_reference("5-19, 6 as triangles", l);
+    ld_same_as_reference("5-19, 6 as triangles", l, IX_NAMED);
+    CHECK(ld_moved(1, 0, 0, 0, 32, 0));
+    l.prim = 6; l.n = 15;
+    ld_reference("5-19 as a strip", l);
+    memcpy(s_ld_got, s_ld_want, sizeof s_ld_got);
+    l.n = 16;
+    ld_reference("5-19, 6 as a strip", l);
+    CHECK(ld_differ(s_ld_want, s_ld_got) != 0);         /* it shows */
+    ld_same_as_reference("5-19, 6 as a strip", l, IX_NAMED);
+    CHECK(ld_moved(0, 1, 0, 0, 0, 0));
+    /* All in order: drawn without indices, kept all the same. */
+    l.prim = 5; l.n = 15; l.name = NAME(3, 21); l.gen = 301;
+    ld_reference("in order", l);
+    ld_same_as_reference("in order", l, IX_NAMED);
+    CHECK(ld_moved(1, 0, 0, 0, 30, 0));
+    ld_same_as_reference("in order", l, IX_NARROW);
+    CHECK(ld_moved(0, 0, 0, 0, 0, 0));
+
+    /* Over 65536 vertices 0xFFFF is one of them and must not cut, neither a
+     * strip nor triangles; over 65535 the list is kept like any other. */
+    for (i = 0; i < 18; i++) {
+        static const float at[18][2] = {
+            { -0.9f, -0.9f }, { -0.9f, 0.9f }, { -0.6f, -0.8f }, { -0.5f, 0.7f }, { -0.3f, -0.9f }, { -0.2f, 0.9f },
+            { 0.0f, -0.7f }, { 0.1f, 0.8f }, { 0.2f, -0.9f }, { 0.3f, 0.6f }, { 0.4f, -0.8f }, { 0.5f, 0.9f },
+            { 0.6f, -0.6f }, { 0.65f, 0.7f }, { 0.7f, -0.9f }, { 0.8f, 0.8f }, { 0.85f, -0.7f }, { 0.9f, 0.9f } };
+        const uint32_t c = 0xFF000000u | (i * 0x3B5D27u & 0xFFFFFFu) | 0x202020u;
+        far_ix[i] = (uint16_t)(i == 9 ? 0xFFFF : i * 3000);
+        memcpy(far_v + 16 * far_ix[i], at[i], 8);
+        memcpy(far_v + 16 * far_ix[i] + 12, &c, 4);
+    }
+    s_ld_far = far_v;
+    l.prim = 5; l.ix = far_ix; l.n = 18; l.name = NAME(4, 30); l.gen = 400;
+    ld_reference("65536 vertices, triangles", l);
+    ld_same_as_reference("65536 vertices, triangles", l, IX_NAMED);
+    CHECK(ld_moved(0, 0, 0, 1, 0, 72));
+    l.prim = 6;
+    b32 = ld_reference("65536 vertices, strip", l);
+    ld_same_as_reference("65536 vertices, strip", l, IX_NARROW);
+    CHECK(ld_moved(0, 0, 0, 0, 0, b32));
+    ld_same_as_reference("65536 vertices, strip", l, IX_NAMED);
+    CHECK(ld_moved(0, 0, 0, 1, 0, b32));
+    memcpy(far_v + 16 * 0xFFFE, far_v + 16 * 0xFFFF, 16);
+    far_ix[9] = 0xFFFE;
+    l.prim = 5; l.gen++;
+    ld_reference("65535 vertices, triangles", l);
+    ld_same_as_reference("65535 vertices, triangles", l, IX_NAMED);
+    CHECK(ld_moved(1, 0, 0, 0, 36, 0));
+    l.prim = 6;
+    ld_reference("65535 vertices, strip", l);
+    ld_same_as_reference("65535 vertices, strip", l, IX_NAMED);
+    CHECK(ld_moved(0, 1, 0, 0, 0, 0));
+    s_ld_far = NULL;
+
+    /* 16, 32 and 16 bits by turns while nothing but geometry changes. */
+    {
+        ListDraw d[5];
+        uint32_t same;
+        for (k = 0; k < 4; k++)
+            for (i = 0; i < 16; i++) {
+                r = r * 1664525u + 1013904223u;
+                group[k][i] = (uint16_t)(40 + 8 * k + (i < 8 ? i * 3 % 8 : r >> 29));
+            }
+        for (i = 0; i < 5; i++) {
+            d[i].form = IX_WIDE; d[i].prim = i & 1 ? 6 : 5; d[i].ix = group[i & 3]; d[i].n = 16;
+            d[i].name = NAME(5, 40 + (i & 3)); d[i].gen = 500 + (i & 3);
+        }
+        ld_picture(d, 5, s_ld_want);
+        for (k = 0; k < 4; k++)                         /* each quarter has something of its own */
+            CHECK(ld_differ(s_ld_want, (ld_picture(d, k ? k : 1, s_ld_got), s_ld_got)) != 0);
+        nv2a_d3d11_list_stats(&s_ld_was);
+        same = s_ld_was.same;
+        d[0].form = d[1].form = d[3].form = d[4].form = IX_NAMED;
+        ld_picture(d, 5, s_ld_got);
+        CHECK(ld_differ(s_ld_want, s_ld_got) == 0);
+        CHECK(ld_moved(3, 1, 0, 0, 96, 60));
+        CHECK(s_ld_was.same - same == 4);
+        d[1].form = d[3].form = IX_NARROW;
+        ld_picture(d, 5, s_ld_got);
+        CHECK(ld_differ(s_ld_want, s_ld_got) == 0);
+        CHECK(ld_moved(0, 2, 0, 0, 0, 60 + 2 * 64));
+        CHECK(s_ld_was.same - same == 8);
+    }
+
+    /* Lists until the buffer starts again; the first one, there before, is put
+     * there once more and then found. */
+    for (i = 0; i < 65536; i++)
+        big[i] = (uint16_t)(i ? 5 : 34);
+    l.prim = 5; l.ix = big; l.n = 65535; l.form = IX_NAMED;
+    for (i = 0; i < 64; i++) {
+        l.name = NAME(6, 100 + i); l.gen = 600 + i;
+        ld_picture(&l, 1, s_ld_got);
+    }
+    CHECK(ld_moved(64, 0, 1, 0, 64ull * 131070, 0));
+    first.name = NAME(2, 7); first.gen = 201; first.ix = ix[1];     /* what its entry says */
+    ld_reference("after a new start", first);
+    ld_same_as_reference("after a new start", first, IX_NAMED);
+    CHECK(ld_moved(1, 0, 0, 0, 48, 0));
+    ld_same_as_reference("after a new start", first, IX_NAMED);
+    CHECK(ld_moved(0, 1, 0, 0, 0, 0));
+#undef NAME
+
+    nv2a_d3d11_stats(&i, &dropped, &k);
+    printf("RESULT lists: %u draws, %u dropped, %u put, %u drawn from there, %u starts, %u the 32-bit way\n", i,
+           dropped, s_ld_was.put, (uint32_t)s_ld_was.hits, s_ld_was.turns, s_ld_was.wide);
+    CHECK(dropped == 0);
+    nv2a_d3d11_shutdown();
+    if (!s_fail)
+        printf("index lists: ok\n");
+    return s_fail;
+}
+
 int main(int argc, char **argv)
 {
     g_xbox_mem_offset = xbox_GetMemoryOffset();
@@ -803,6 +1137,8 @@ int main(int argc, char **argv)
         return live_run();
     if (argc > 1 && !strcmp(argv[1], "live-scenes"))
         return live_child();
+    if (argc > 1 && !strcmp(argv[1], "lists"))
+        return lists_run();
     if (argc > 1 && (!strcmp(argv[1], "pack") || !strcmp(argv[1], "pack-ahead")))
         return pack_run(argv[1][4] != 0);
     if (title_lod)

@@ -21,6 +21,15 @@ target_compile_definitions(nv2a-pb-packets-test PRIVATE _CRT_SECURE_NO_WARNINGS 
 target_link_libraries(nv2a-pb-packets-test PRIVATE dbghelp)
 target_link_options(nv2a-pb-packets-test PRIVATE /LARGEADDRESSAWARE)
 add_test(NAME nv2a-pushbuffer-packets COMMAND nv2a-pb-packets-test)
-add_test(NAME nv2a-pushbuffer-lists COMMAND nv2a-pb-packets-test --lists)
-add_test(NAME nv2a-pushbuffer-pipeline COMMAND nv2a-pb-packets-test --piped)
-add_test(NAME nv2a-pushbuffer-pipeline-switch COMMAND nv2a-pb-packets-test --switch)
+add_test(NAME nv2a-pushbuffer-lists COMMAND nv2a-pb-packets-test --lists --core 3)
+# Through the pipeline's submit thread: what changed since the draw before (the
+# default), whole records, and the first compared with the second.
+add_test(NAME nv2a-pushbuffer-piped COMMAND nv2a-pb-packets-test --piped --core 4)
+add_test(NAME nv2a-pushbuffer-piped-lists COMMAND nv2a-pb-packets-test --piped --lists --core 5)
+add_test(NAME nv2a-pushbuffer-piped-lists-full COMMAND nv2a-pb-packets-test --piped --lists --core 6)
+set_tests_properties(nv2a-pushbuffer-piped-lists-full PROPERTIES
+                     ENVIRONMENT "RECOMP_PB_DRAW_DELTA=0;RECOMP_PB_REG_DELTA=0")
+add_test(NAME nv2a-pushbuffer-piped-lists-verify COMMAND nv2a-pb-packets-test --verify --lists --core 7)
+# Turned on and off at flips, as the settings menu does it.
+add_test(NAME nv2a-pushbuffer-pipeline-switch COMMAND nv2a-pb-packets-test --switch --core 8)
+add_test(NAME nv2a-pushbuffer-pipeline-switch-lists COMMAND nv2a-pb-packets-test --switch --lists --core 9)

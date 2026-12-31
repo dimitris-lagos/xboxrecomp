@@ -43,6 +43,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include "nv2a_d3d11.h"
+#include "nv2a_index_lists.h"         /* NV2A_INDEX_LIST_ENTRIES */
+#include "nv2a_index_pack.h"
 #include "frame_times.h"
 #include "guest_dirty.h"
 #include "recomp_incident.h"
@@ -1231,6 +1233,23 @@ static uint32_t s_vb_bytes, s_ib_bytes;
  * out of renamed copies within a frame of ~400 draws, and Map then waited for
  * the GPU. _pos: bytes in use; _at: where the current draw's data starts. */
 static uint32_t s_vb_pos, s_ib_pos, s_vb_at, s_ib_at;
+/* What an indexed draw reads, left by upload_geometry: the 32-bit ring s_ib or
+ * the named lists' buffer, bound at its start, and the first index in it. */
+static ID3D11Buffer *s_draw_ib;
+static DXGI_FORMAT s_draw_ib_fmt;
+static uint32_t s_draw_ib_first;
+/* The lists the title names (Nv2aGpuDraw.index_list), each put there once,
+ * whole and counted from its lowest index, and drawn from there until the
+ * buffer is full and starts again (turn; 0: it has not started). A name comes
+ * back after a million copies, index_gen does not. */
+#define LIST_IB_BYTES (8u << 20)
+static struct {
+    ID3D11Buffer *ib;
+    int failed;                         /* no buffer: 32 bits always */
+    uint32_t pos, turn;
+    struct { uint32_t name, gen, turn, start, runs; } at[NV2A_INDEX_LIST_ENTRIES];
+    Nv2aD3d11ListStats st;
+} s_lists;
 
 static ID3DBlob *compile(const char *src, size_t len, const char *entry,
                          const char *target, const D3D_SHADER_MACRO *defs);
@@ -4872,13 +4891,16 @@ static ID3D11VertexShader *program_get(const Nv2aGpuTransform *xf)
 
 /* The batch's indices as a triangle list, rebased to d->first. Returns the
  * index count (0: nothing to draw -- points and lines are not drawn in
- * phase A, as on the CPU path). */
-static uint32_t build_indices(const Nv2aGpuDraw *d, uint32_t *out)
+ * phase A, as on the CPU path). `narrow`, a constant where this is inlined:
+ * they are in indices16. */
+static __forceinline uint32_t expand_indices(const Nv2aGpuDraw *d, uint32_t *out, const int narrow)
 {
     const uint32_t *ix = d->indices, f = d->first, n = d->index_count;
+    const uint16_t *ix16 = d->indices16;
     uint32_t i, k = 0;
 
-#define TRI(a, b, c) (out[k++] = ix[a] - f, out[k++] = ix[b] - f, out[k++] = ix[c] - f)
+#define IX(a) (narrow ? ix16[a] : ix[a])
+#define TRI(a, b, c) (out[k++] = IX(a) - f, out[k++] = IX(b) - f, out[k++] = IX(c) - f)
     switch (d->primitive) {
     case 5:                                           /* triangles */
         for (i = 0; i + 2 < n; i += 3) TRI(i, i + 1, i + 2);
@@ -4903,6 +4925,27 @@ static uint32_t build_indices(const Nv2aGpuDraw *d, uint32_t *out)
         break;
     }
 #undef TRI
+#undef IX
+    return k;
+}
+
+static uint32_t build_indices(const Nv2aGpuDraw *d, uint32_t *out)
+{
+    return d->indices16 ? expand_indices(d, out, 1) : expand_indices(d, out, 0);
+}
+
+/* How many of the first n indices, counted from d->first, go 0, 1, 2 ... */
+static uint32_t indices_run(const Nv2aGpuDraw *d, uint32_t n)
+{
+    const uint32_t f = d->first;
+    uint32_t k = 0;
+
+    if (d->indices16)
+        for (; k < n && d->indices16[k] - f == k; k++)
+            ;
+    else
+        for (; k < n && d->indices[k] - f == k; k++)
+            ;
     return k;
 }
 
@@ -4925,6 +4968,58 @@ static void *ring_map(ID3D11Buffer *b, uint32_t have, uint32_t *pos, uint32_t by
     return (uint8_t *)m.pData + *pos;
 }
 
+/* The draw's indices are a list the title named, triangles or a strip: where
+ * it is in s_lists.ib, put there first when it is not. *runs: it goes 0, 1, 2
+ * ... and needs none. 0: not from there. */
+static int list_at(const Nv2aGpuDraw *d, uint32_t *start, uint32_t *runs)
+{
+    const uint32_t i = d->index_list % NV2A_INDEX_LIST_ENTRIES, bytes = d->index_count * 2u;
+
+    /* In 16 bits 0xFFFF starts a strip again, and a list of triangles too;
+     * here it is a vertex of the title's. */
+    if (d->vertex_count > 0xFFFFu)
+        return 0;
+    if (!s_lists.turn || s_lists.at[i].name != d->index_list || s_lists.at[i].gen != d->index_gen
+        || s_lists.at[i].turn != s_lists.turn) {
+        D3D11_MAPPED_SUBRESOURCE m;
+        uint32_t have = s_lists.ib ? LIST_IB_BYTES : 0, at = s_lists.pos;
+        const int again = !s_lists.turn || at + bytes > LIST_IB_BYTES;
+
+        if (s_lists.failed || bytes > LIST_IB_BYTES)
+            return 0;
+        if (!ensure_buffer(&s_lists.ib, &have, LIST_IB_BYTES, D3D11_BIND_INDEX_BUFFER, LIST_IB_BYTES)) {
+            fprintf(stderr, "  [NV2A-D3D11] no buffer for the index lists: 32 bits, copied every draw\n");
+            s_lists.failed = 1;
+            return 0;
+        }
+        if (again)
+            at = 0;
+        /* Failed, nothing has changed: a discard is tried again as one. */
+        if (FAILED(map_timed(s_ctx, (ID3D11Resource *)s_lists.ib, 0,
+                             again ? D3D11_MAP_WRITE_DISCARD : D3D11_MAP_WRITE_NO_OVERWRITE, 0, &m)))
+            return 0;
+        nv2a_index_lower16(d->indices16, d->index_count, d->first, (uint16_t *)((uint8_t *)m.pData + at));
+        ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_lists.ib, 0);
+        if (again) {
+            s_lists.turn++;
+            s_lists.st.turns++;
+        }
+        s_lists.pos = at + bytes;
+        s_lists.at[i].name = d->index_list;
+        s_lists.at[i].gen = d->index_gen;
+        s_lists.at[i].turn = s_lists.turn;
+        s_lists.at[i].start = at / 2u;
+        s_lists.at[i].runs = indices_run(d, d->index_count) == d->index_count;
+        s_lists.st.put++;
+        s_lists.st.bytes16 += bytes;
+    } else {
+        s_lists.st.hits++;
+    }
+    *start = s_lists.at[i].start;
+    *runs = s_lists.at[i].runs;
+    return 1;
+}
+
 /* Bind what upload_geometry wrote: the guest bytes and their description. */
 static int bind_vertices(void)
 {
@@ -4936,6 +5031,18 @@ static int bind_vertices(void)
         ID3D11DeviceContext_VSSetShaderResources(s_ctx, 13, 1, &s_mirror_srv);
     ID3D11DeviceContext_VSSetConstantBuffers(s_ctx, 7, 1, &s_cb_attr);
     return 1;
+}
+
+/* n indices were written to the ring at s_ib_at: this draw reads them. */
+static void ring_indices(const Nv2aGpuDraw *d, uint32_t n)
+{
+    s_ib_pos += n * 4u;
+    s_draw_ib = s_ib;
+    s_draw_ib_fmt = DXGI_FORMAT_R32_UINT;
+    s_draw_ib_first = s_ib_at / 4u;
+    s_lists.st.bytes32 += n * 4u;
+    if (d->index_list)
+        s_lists.st.wide++;
 }
 
 static int upload_geometry(const Nv2aGpuDraw *d, uint32_t *nidx)
@@ -5019,24 +5126,30 @@ static int upload_geometry(const Nv2aGpuDraw *d, uint32_t *nidx)
     if (s_ib_bytes != have_ib) s_ib_pos = 0;
     if (d->primitive == 5 || d->primitive == 6) {
         const uint32_t *ix = d->indices, f = d->first;
-        uint32_t n = d->index_count, k;
+        const uint16_t *ix16 = d->indices16;
+        uint32_t n = d->index_count, k, runs;
         if (d->primitive == 5)
             n -= n % 3;
         if (n < 3)
             return 0;
-        for (k = 0; k < n && ix[k] - f == k; k++)
-            ;
         s_draw_topo = d->primitive == 5 ? D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST
                                         : D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
-        s_draw_indexed = k < n;
         *nidx = n;
-        if (s_draw_indexed) {
+        if (d->index_list && ix16 && list_at(d, &s_draw_ib_first, &runs)) {
+            s_draw_indexed = !runs;
+            s_draw_ib = s_lists.ib;
+            s_draw_ib_fmt = DXGI_FORMAT_R16_UINT;
+        } else if ((s_draw_indexed = indices_run(d, n) < n) != 0) {
             if ((idx = (uint32_t *)ring_map(s_ib, s_ib_bytes, &s_ib_pos, n * 4u, &s_ib_at)) == NULL)
                 return 0;
-            for (k = 0; k < n; k++)
-                idx[k] = ix[k] - f;
+            if (ix16)
+                for (k = 0; k < n; k++)
+                    idx[k] = ix16[k] - f;
+            else
+                for (k = 0; k < n; k++)
+                    idx[k] = ix[k] - f;
             ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_ib, 0);
-            s_ib_pos += n * 4u;
+            ring_indices(d, n);
         }
     } else {
         if ((idx = (uint32_t *)ring_map(s_ib, s_ib_bytes, &s_ib_pos, ibytes, &s_ib_at)) == NULL)
@@ -5045,7 +5158,7 @@ static int upload_geometry(const Nv2aGpuDraw *d, uint32_t *nidx)
         ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_ib, 0);
         if (!*nidx)
             return 0;
-        s_ib_pos += *nidx * 4u;
+        ring_indices(d, *nidx);
         s_draw_topo = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
         s_draw_indexed = 1;
     }
@@ -5057,7 +5170,7 @@ static int upload_geometry(const Nv2aGpuDraw *d, uint32_t *nidx)
         memcpy(dst + r[b].off, r[b].lo, (size_t)(r[b].hi - r[b].lo));
     ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_vb, 0);
     s_vb_pos += vbytes;
-    s_st.vb += vbytes; s_st.ib += s_draw_indexed ? *nidx * 4u : 0; s_st.verts += d->vertex_count;
+    s_st.vb += vbytes; s_st.ib += s_draw_indexed && s_draw_ib == s_ib ? *nidx * 4u : 0; s_st.verts += d->vertex_count;
     s_st.draws++;
 
     memset(&ca, 0, sizeof ca);
@@ -5934,15 +6047,16 @@ static void be_draw_same(const Nv2aGpuDraw *d)
     if (!bind_vertices())
         return;
     if (s_draw_indexed) {
-        /* The ring offset as the first index, not as the binding's offset:
-         * the binding then stays the same from draw to draw and the state
-         * filter drops it (it was sent for every draw). */
-        ID3D11DeviceContext_IASetIndexBuffer(s_ctx, s_ib, DXGI_FORMAT_R32_UINT, 0);
-        ID3D11DeviceContext_DrawIndexed(s_ctx, nidx, s_ib_at / 4u, 0);
+        /* The place in the buffer as the first index, not as the binding's
+         * offset: the binding then stays the same from draw to draw and the
+         * state filter drops it (it was sent for every draw). */
+        ID3D11DeviceContext_IASetIndexBuffer(s_ctx, s_draw_ib, s_draw_ib_fmt, 0);
+        ID3D11DeviceContext_DrawIndexed(s_ctx, nidx, s_draw_ib_first, 0);
     } else {
         ID3D11DeviceContext_Draw(s_ctx, nidx, 0);
     }
     s_draws++;
+    s_lists.st.same++;
     if (s_past_on > 0) {
         /* The flight recorder: the full draw before this one with this
          * draw's geometry (all else is the same state by definition). */
@@ -6411,7 +6525,7 @@ static void be_draw_body(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     if (!bind_vertices())
         return;
     if (s_draw_indexed)
-        ID3D11DeviceContext_IASetIndexBuffer(s_ctx, s_ib, DXGI_FORMAT_R32_UINT, 0);
+        ID3D11DeviceContext_IASetIndexBuffer(s_ctx, s_draw_ib, s_draw_ib_fmt, 0);
     cbs[0] = s_cb_frame; cbs[1] = s_cb_consts; cbs[2] = s_cb_ffp; cbs[3] = s_cb_pix;
     ID3D11DeviceContext_VSSetShader(s_ctx, vs, NULL, 0);
     ID3D11DeviceContext_VSSetConstantBuffers(s_ctx, 0, 4, cbs);
@@ -6449,7 +6563,7 @@ static void be_draw_body(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     }
     PROF(PROF_RC);
     if (s_draw_indexed)
-        ID3D11DeviceContext_DrawIndexed(s_ctx, nidx, s_ib_at / 4u, 0);  /* see be_draw_same */
+        ID3D11DeviceContext_DrawIndexed(s_ctx, nidx, s_draw_ib_first, 0);  /* see be_draw_same */
     else
         ID3D11DeviceContext_Draw(s_ctx, nidx, 0);
     s_draws++;
@@ -8095,6 +8209,11 @@ static void be_flip_body(const Nv2aGpuSurface *front)
         largest = getenv("RECOMP_NV2A_D3D11_FRONT_LARGEST") != NULL;
     spike_log();
     s_frame++;
+    if (s_lists.st.put && !(s_frame & 0xFFFu))
+        fprintf(stderr, "  [NV2A-D3D11] index lists: %u put (%.1f MB), %llu drawn from there, started again %u times,"
+                " %u drawn the 32-bit way; 32-bit indices %.1f MB\n", s_lists.st.put,
+                s_lists.st.bytes16 / 1048576.0, (unsigned long long)s_lists.st.hits, s_lists.st.turns - 1u,
+                s_lists.st.wide, s_lists.st.bytes32 / 1048576.0);
     frame_times_flip();
     if (stats_on()) {
         static double prev;
@@ -8294,7 +8413,10 @@ static void be_flip_body(const Nv2aGpuSurface *front)
     xbox_FramebufferWindowPresentPixels(frame, lw, lh);
 }
 
-static const Nv2aGpuBackend s_vtbl = { be_clear, be_draw, be_flip, nv2a_d3d11_read_surface, NULL };
+static const Nv2aGpuBackend s_vtbl = {
+    be_clear, be_draw, be_flip, nv2a_d3d11_read_surface, NULL,
+    NV2A_GPU_NARROW_INDICES, NV2A_GPU_INDEX_LISTS, NV2A_GPU_ANY_THREAD
+};
 
 const Nv2aGpuBackend *nv2a_d3d11_backend(void)
 {
@@ -8738,6 +8860,11 @@ void nv2a_d3d11_stats(uint32_t *draws, uint32_t *dropped, uint32_t *programs)
     if (programs) *programs = s_programs;
 }
 
+void nv2a_d3d11_list_stats(Nv2aD3d11ListStats *out)
+{
+    *out = s_lists.st;
+}
+
 void nv2a_d3d11_shutdown(void)
 {
     int i, j;
@@ -8797,6 +8924,9 @@ void nv2a_d3d11_shutdown(void)
     RELP(s_vb, ID3D11Buffer); RELP(s_ib, ID3D11Buffer);
     s_vb_bytes = s_ib_bytes = 0;
     s_vb_pos = s_ib_pos = 0;
+    RELP(s_lists.ib, ID3D11Buffer);
+    memset(&s_lists, 0, sizeof s_lists);
+    s_draw_ib = NULL;
     RELP(s_cb_frame, ID3D11Buffer); RELP(s_cb_consts, ID3D11Buffer);
     RELP(s_cb_ffp, ID3D11Buffer); RELP(s_cb_pix, ID3D11Buffer); RELP(s_cb_clear, ID3D11Buffer); RELP(s_cb_rc, ID3D11Buffer);
     RELP(s_vb_srv, ID3D11ShaderResourceView); RELP(s_cb_attr, ID3D11Buffer);

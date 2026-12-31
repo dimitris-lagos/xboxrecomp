@@ -423,7 +423,7 @@ static struct {
  * is (nv2a_index_lists.h). */
 static uint16_t s_idx16[NV_MAX_INDICES];
 static const uint16_t *s_idx16_at = s_idx16;
-static uint32_t s_idx_list;
+static uint32_t s_idx_list, s_idx_gen;
 static int s_idx_narrow, s_takes_narrow, s_takes_lists;
 
 static void idx_widen(void)
@@ -1144,7 +1144,8 @@ static const Nv2aGpuBackend *s_gpu_backend;
  * a ring that a second thread ("nv2a-submit") plays to the real back end. The
  * two halves of a frame then run side by side.
  *
- * What a record carries: the surface, the batch, its indices, inline vertex
+ * What a record carries: the surface, the batch, its indices (16 or 32 bits;
+ * of a list the title named, where its copy is), inline vertex
  * arrays (guest_va 0: the decoder's own buffers), the render state, the
  * combiner, the composite matrix, and the vertex program, its constants and
  * the register mirror as shared snapshots, copied only when they changed.
@@ -1156,7 +1157,8 @@ static const Nv2aGpuBackend *s_gpu_backend;
  * Default off until verified; RECOMP_PB_PIPELINE=1 turns it on. */
 #if defined(_WIN32)
 #define PL_RING_BYTES (64u << 20)
-enum { PL_DRAW = 1, PL_CLEAR, PL_FLIP, PL_SEM, PL_LATCH, PL_SWM, PL_WRAP, PL_DRAWD, PL_READ };
+enum { PL_DRAW = 1, PL_CLEAR, PL_FLIP, PL_SEM, PL_LATCH, PL_SWM, PL_WRAP, PL_DRAWD, PL_READ,
+       PL_LIST_DONE };
 
 typedef struct PlSnap {
     volatile LONG refs;
@@ -1183,6 +1185,7 @@ typedef struct {
      * index (bits 0-10) and value pairs, follow the record (before the
      * indices); the submit thread applies them to its own register file. */
     uint32_t nregs;
+    volatile uint32_t *done;         /* list_done: counted up before this draw */
     /* indices and inline arrays follow */
 } PlDraw;
 
@@ -1217,9 +1220,14 @@ typedef struct {
     PlHead h;
     uint32_t mask, nregs;
     PlSnap *prog, *cons, *regs, *vregs;
+    uint32_t form;                  /* PL_IDX_*: where the indices are */
+    const uint16_t *list;           /* PL_IDX_LIST: there, and nothing follows */
+    volatile uint32_t *done;        /* list_done: counted up before this draw */
     /* nregs (index, value) pairs, the changed blocks, with =verify the whole
      * body, then indices and inline arrays follow */
 } PlDrawD;
+
+enum { PL_IDX_WIDE, PL_IDX_NARROW, PL_IDX_LIST };
 
 typedef struct {
     PlHead h;
@@ -1252,6 +1260,8 @@ typedef struct {
 static const Nv2aGpuBackend *s_pl_real;  /* the back end the records are played to */
 static Nv2aGpuBackend s_pl_proxy;
 static int s_pl_on = -1;
+static int s_pl_running;                 /* the submit thread was started; it never ends */
+static volatile uint32_t *s_pl_retired;  /* a use of a list that is through, not sent yet (list_done) */
 static uint8_t *s_pl_ring;
 static volatile LONG64 s_pl_wr_pub, s_pl_rd_pub;   /* bytes written / played, published */
 static uint64_t s_pl_wr;                           /* the decoder's own count */
@@ -1434,6 +1444,25 @@ static uint32_t pl_round(uint32_t n)
     return (n + 15u) & ~15u;
 }
 
+/* The draw's indices in a record: which form, and how many bytes follow. */
+static uint32_t pl_idx_form(const Nv2aGpuDraw *d, uint32_t *bytes)
+{
+    if (!d->indices16) {
+        *bytes = d->index_count * 4u;
+        return PL_IDX_WIDE;
+    }
+    *bytes = d->index_list ? 0 : d->index_count * 2u;
+    return d->index_list ? PL_IDX_LIST : PL_IDX_NARROW;
+}
+
+/* The use that is through, for the record being written (or its own). */
+static volatile uint32_t *pl_retired_take(void)
+{
+    volatile uint32_t *done = s_pl_retired;
+    s_pl_retired = NULL;
+    return done;
+}
+
 typedef struct { const uint8_t *lo, *hi; uint32_t off; } PlRange;
 
 /* The changed registers of a draw (pl_reg_delta) into the record at q;
@@ -1488,7 +1517,7 @@ static void pl_draw_d(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d, uint32_t nr
                       uint32_t nr, PlRange *rg, const uint8_t *in_rg)
 {
     PlBodyU *c = &s_pl_body[s_pl_body_cur], *pv = &s_pl_body[s_pl_body_cur ^ 1];
-    uint32_t ib = d->index_count * 4u, hb = pl_round(sizeof(PlDrawD)), rb = pl_round(nreg * 8u);
+    uint32_t ib, form = pl_idx_form(d, &ib), hb = pl_round(sizeof(PlDrawD)), rb = pl_round(nreg * 8u);
     uint32_t mask = 0, nb = 0, k, a, b, da = 0, bytes, ver = pl_draw_delta() == 2;
     PlDrawD *x;
     uint8_t *q;
@@ -1515,6 +1544,7 @@ static void pl_draw_d(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d, uint32_t nr
     c->b.d.xf.program = NULL;
     c->b.d.xf.constants = NULL;
     c->b.d.indices = NULL;
+    c->b.d.indices16 = NULL;
     c->b.d.regs = NULL;
     for (a = 0; a < NV2A_GPU_ATTRS; a++)
         if (in_rg[a] != 0xFF) {
@@ -1532,6 +1562,9 @@ static void pl_draw_d(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d, uint32_t nr
     x->h.type = PL_DRAWD;
     x->h.bytes = bytes;
     x->mask = mask;
+    x->form = form;
+    x->list = form == PL_IDX_LIST ? d->indices16 : NULL;
+    x->done = pl_retired_take();
     x->nregs = d->regs && pl_reg_delta() ? nreg : 0;
     pl_draw_refs(d, nreg, (uint32_t *)((uint8_t *)x + hb), &x->prog, &x->cons, &x->regs, &x->vregs);
     q = (uint8_t *)x + hb + rb;
@@ -1545,7 +1578,7 @@ static void pl_draw_d(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d, uint32_t nr
         q += sizeof c->raw;
     }
     if (ib) {
-        memcpy(q, d->indices, ib);
+        memcpy(q, form == PL_IDX_NARROW ? (const void *)d->indices16 : d->indices, ib);
         q += pl_round(ib);
     }
     for (b = 0; b < nr; b++)
@@ -1558,7 +1591,7 @@ static void pl_draw_d(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d, uint32_t nr
 
 static void pl_draw(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
 {
-    uint32_t bytes = pl_round(sizeof(PlDraw)), a, b, ib = d->index_count * 4u, nr = 0, nreg = 0;
+    uint32_t bytes = pl_round(sizeof(PlDraw)), a, b, ib, form = pl_idx_form(d, &ib), nr = 0, nreg = 0;
     /* The bytes each inline array covers. The attributes of an interleaved
      * stream lie in the same bytes: ranges that overlap or touch share one
      * copy (copying each attribute's range on its own copied the stream once
@@ -1640,8 +1673,9 @@ static void pl_draw(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     r = (PlDraw *)pl_alloc(bytes);
     r->h.type = PL_DRAW;
     r->h.bytes = bytes;
+    r->done = pl_retired_take();
     r->surf = *s;
-    r->d = *d;
+    r->d = *d;                          /* with the place of a named list */
     if (d->state) { r->rs = *d->state; r->d.state = &r->rs; }
     if (d->combiner) { r->rc = *d->combiner; r->d.combiner = &r->rc; }
     if (d->xf.composite) {
@@ -1656,8 +1690,11 @@ static void pl_draw(const Nv2aGpuSurface *s, const Nv2aGpuDraw *d)
     if (r->regs) r->d.regs = (const uint32_t *)r->regs->data;
     p = (uint8_t *)r + pl_round(sizeof(PlDraw)) + pl_round(nreg * 8u);
     if (ib) {
-        memcpy(p, d->indices, ib);
-        r->d.indices = (const uint32_t *)p;
+        memcpy(p, form == PL_IDX_NARROW ? (const void *)d->indices16 : d->indices, ib);
+        if (form == PL_IDX_NARROW)
+            r->d.indices16 = (const uint16_t *)p;
+        else
+            r->d.indices = (const uint32_t *)p;
         p += pl_round(ib);
     }
     for (b = 0; b < nr; b++)            /* p is past the indices here */
@@ -1680,9 +1717,19 @@ static void pl_clear(const Nv2aGpuSurface *s, const Nv2aRenderState *rs, const N
     pl_publish(bytes);
 }
 
+static void pl_op(uint32_t type, uint32_t a, uint32_t b, uint32_t c, volatile uint32_t *reg);
+
+/* The use that is through, in a record of its own when no draw takes it. */
+static void pl_give_back(void)
+{
+    if (s_pl_retired)
+        pl_op(PL_LIST_DONE, 0, 0, 0, pl_retired_take());
+}
+
 static void pl_flip(const Nv2aGpuSurface *front)
 {
     pipe_report();
+    pl_give_back();
     uint32_t bytes = pl_round(sizeof(PlFlip));
     PlFlip *r = (PlFlip *)pl_alloc(bytes);
     r->h.type = PL_FLIP;
@@ -1761,6 +1808,16 @@ static const uint32_t *pl_sub_regs_apply(const uint32_t *q, uint32_t n, PlSnap *
     return s_pl_sub_regs;
 }
 
+/* One use of a list is through: every record that names it was played. The
+ * title may write the copy from here on, so nothing before may move behind. */
+static __forceinline void pl_list_done(volatile uint32_t *done)
+{
+    if (!done)
+        return;
+    _ReadWriteBarrier();
+    *done = *done + 1u;
+}
+
 static DWORD WINAPI pl_submit_thread(LPVOID unused)
 {
     uint64_t rd = 0;
@@ -1791,6 +1848,7 @@ static DWORD WINAPI pl_submit_thread(LPVOID unused)
             switch (h->type) {
             case PL_DRAW: {
                 PlDraw *r = (PlDraw *)h;
+                pl_list_done(r->done);
                 if (r->d.regs && !r->regs)
                     r->d.regs = pl_sub_regs_apply((const uint32_t *)((uint8_t *)r + pl_round(sizeof(PlDraw))),
                                                   r->nregs, r->vregs);
@@ -1807,6 +1865,7 @@ static DWORD WINAPI pl_submit_thread(LPVOID unused)
                 uint32_t m = x->mask, a;
                 unsigned long k;
                 Nv2aGpuDraw dd;
+                pl_list_done(x->done);
                 q += pl_round(x->nregs * 8u);
                 while (m) {
                     _BitScanForward(&k, m);
@@ -1832,7 +1891,12 @@ static DWORD WINAPI pl_submit_thread(LPVOID unused)
                 if (s_pl_sbody.b.has & PL_HAS_REGS)
                     dd.regs = x->regs ? (const uint32_t *)x->regs->data
                                       : pl_sub_regs_apply(rq, x->nregs, x->vregs);
-                if (dd.index_count) {
+                if (x->form == PL_IDX_LIST) {
+                    dd.indices16 = x->list;
+                } else if (x->form == PL_IDX_NARROW) {
+                    dd.indices16 = (const uint16_t *)q;
+                    q += pl_round(dd.index_count * 2u);
+                } else if (dd.index_count) {
                     dd.indices = (const uint32_t *)q;
                     q += pl_round(dd.index_count * 4u);
                 }
@@ -1874,6 +1938,9 @@ static DWORD WINAPI pl_submit_thread(LPVOID unused)
                 xbox_Nv2aSwMethodRaise(r->a, r->b, r->c, 1000);
                 break;
             }
+            case PL_LIST_DONE:
+                pl_list_done(((PlOp *)h)->reg);
+                break;
             case PL_READ: {
                 PlRead *r = (PlRead *)h;
                 if (r->argb)
@@ -1914,7 +1981,7 @@ static DWORD s_pl_sub_tid;
 static const char *pl_type_name(uint32_t t)
 {
     static const char *const n[] = { "?", "draw", "clear", "flip", "semaphore", "latch",
-                                     "software method", "wrap", "draw", "read" };
+                                     "software method", "wrap", "draw", "read", "list done" };
     return t < sizeof n / sizeof n[0] ? n[t] : "?";
 }
 
@@ -2018,7 +2085,7 @@ static const Nv2aGpuBackend *pl_wrap(const Nv2aGpuBackend *real)
             asked = 1;
             s_pl_never |= e && (!_stricmp(e, "d3d9") || !_stricmp(e, "gl"));
         }
-        s_pl_never |= real->narrow_indices;
+        s_pl_never |= real->narrow_indices && !real->any_thread;
     }
     if (!s_pl_on || !real || !real->draw)
         return real;
@@ -2040,6 +2107,7 @@ static const Nv2aGpuBackend *pl_wrap(const Nv2aGpuBackend *real)
             s_pl_never = 1;
             return real;
         }
+        s_pl_running = 1;
         SetThreadPriority(t, THREAD_PRIORITY_ABOVE_NORMAL);
         CloseHandle(t);
         {
@@ -2079,6 +2147,7 @@ static int pl_active(void)
  * the [PERF] lines between can be told apart. Called at every flip. */
 static void pl_drain(void);
 static int s_pl_alt = -1;
+static void backend_take(void);
 static void pl_alt_tick(void)
 {
     static ULONGLONG next;
@@ -2087,12 +2156,13 @@ static void pl_alt_tick(void)
         const char *e = getenv("RECOMP_PB_PIPELINE");
         s_pl_alt = e && e[0] == 'a';
     }
-    if (!s_pl_alt || !s_pl_ring)
+    if (!s_pl_alt || !s_pl_running)
         return;
     now = GetTickCount64();
     if (now < next)
         return;
     next = now + 2000;
+    backend_take();
     if (s_gpu_backend == &s_pl_proxy) {
         pl_drain();
         s_gpu_backend = s_pl_real;
@@ -2131,9 +2201,12 @@ static void pl_follow_setting(void)
     fprintf(stderr, "[PB-PIPE] %s by the settings menu\n", want ? "on" : "off");
 }
 
-/* Waits until the submit thread has played every record. */
+/* Waits until the submit thread has played every record, a use of a list that
+ * is through among them. */
 static void pl_drain(void)
 {
+    if (s_pl_retired)
+        pl_give_back();
     while ((uint64_t)InterlockedCompareExchange64(&s_pl_rd_pub, 0, 0) != s_pl_wr) {
         InterlockedExchange(&s_pl_dec_sleeping, 1);
         MemoryBarrier();
@@ -2154,15 +2227,75 @@ static void pl_op(uint32_t type, uint32_t a, uint32_t b, uint32_t c, volatile ui
 }
 #endif
 
-void nv2a_gpu_backend_register(const Nv2aGpuBackend *backend)
+/* A use of a list is through on the executor's side. With the submit thread,
+ * that one alone writes the counters, for the whole run, whoever draws at the
+ * moment: the use travels behind the draws it was for. */
+static void list_done(volatile uint32_t *done)
+{
+#if defined(_WIN32)
+    if (s_pl_running) {
+        pl_give_back();                 /* the one before found no draw to go with */
+        s_pl_retired = done;
+        if (!pl_active())
+            pl_give_back();
+        return;
+    }
+#endif
+    *done = *done + 1u;
+}
+
+static void backend_set(const Nv2aGpuBackend *backend)
 {
     const char *e = getenv("RECOMP_NV2A_INDICES16");    /* 0: 32 bits always */
 
     s_gpu_backend = pl_wrap(backend);
-    s_takes_narrow = backend && s_gpu_backend == backend && backend->narrow_indices && !(e && *e == '0');
+    s_takes_narrow = backend && (s_gpu_backend == backend || backend->any_thread)
+                  && backend->narrow_indices && !(e && *e == '0');
     s_takes_lists = s_takes_narrow && backend->index_lists;
     if (backend && backend->narrow_indices)
         fprintf(stderr, "[PB] index lists: %s (RECOMP_NV2A_INDICES16)\n", s_takes_narrow ? "16 bits where they fit" : "32 bits");
+}
+
+#if defined(_WIN32)
+/* The back end asked for while the submit thread runs (nv2a_gpu_backend.h).
+ * Only the executor changes it: a back end whose device cannot be made takes
+ * itself out from inside a draw on the submit thread, with others behind it. */
+static void *volatile s_be_wish;
+static volatile LONG s_be_wished;
+
+static void backend_change(void)
+{
+    const Nv2aGpuBackend *want;
+
+    do {
+        InterlockedExchange(&s_be_wished, 0);
+        want = (const Nv2aGpuBackend *)InterlockedCompareExchangePointer(&s_be_wish, NULL, NULL);
+        idx_widen();                    /* an open batch: the new one may take 32 bits only */
+        pl_drain();                     /* a draw played here may ask for another */
+    } while (s_be_wished);
+    backend_set(want);
+}
+
+/* The executor, before it looks at s_gpu_backend for a draw, a clear or a flip. */
+static __forceinline void backend_take(void)
+{
+    if (s_be_wished)
+        backend_change();
+}
+#else
+static void backend_take(void) { }
+#endif
+
+void nv2a_gpu_backend_register(const Nv2aGpuBackend *backend)
+{
+#if defined(_WIN32)
+    if (s_pl_running) {
+        InterlockedExchangePointer(&s_be_wish, (void *)backend);
+        InterlockedExchange(&s_be_wished, 1);
+        return;
+    }
+#endif
+    backend_set(backend);
 }
 
 const Nv2aGpuBackend *nv2a_gpu_backend_current(void)
@@ -2669,6 +2802,7 @@ static void clear_surface(uint32_t param)
     const uint16_t set16 = (uint16_t)((param & 0x10 ? 0xF800 : 0) | (param & 0x20 ? 0x07E0 : 0)
                                       | (param & 0x40 ? 0x001F : 0));
 
+    backend_take();
     /* A GPU-level back end clears its own targets; guest memory is not
      * touched. The rectangle is the one the CPU path below fills. */
     if (s_gpu_backend && s_gpu_backend->clear) {
@@ -5807,7 +5941,7 @@ static void gpu_draw_batch(void)
     d->primitive    = s_gpu.prim;
     d->indices      = s_gpu.idx;
     d->indices16    = NULL;
-    d->index_list   = 0;
+    d->index_list   = d->index_gen = 0;
     d->index_count  = s_gpu.idx_count;
     d->first        = lo;
     d->vertex_count = hi - lo + 1;
@@ -5958,6 +6092,7 @@ static void gpu_draw_kept(void)
     d->indices      = s_idx_narrow ? NULL : s_gpu.idx;
     d->indices16    = s_idx_narrow ? s_idx16_at : NULL;
     d->index_list   = s_idx_narrow ? s_idx_list : 0;
+    d->index_gen    = d->index_list ? s_idx_gen : 0;
     d->index_count  = s_gpu.idx_count;
     d->first        = lo;
     d->vertex_count = n;
@@ -6094,6 +6229,8 @@ static void raster_batch(void)
 
     if (s_gpu.idx_count < 3)
         return;
+    if (!s_gpu.imm_drawing)             /* its layout was chosen for this back end */
+        backend_take();
     if (s_gpu_backend && s_gpu_backend->draw) {   /* the GPU does the rest */
         if (packets_on())
             gpu_draw_kept();
@@ -7744,6 +7881,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         uint64_t stall_ns = xbox_HostNowNs();
         int clock_ok;
         uint32_t stall_vbl;
+        backend_take();
         const int settings_new = s_settings_new;
         if (settings_new) {
             s_settings_new = 0;
@@ -8465,7 +8603,8 @@ static int (*s_list_get)(uint32_t name, Nv2aIndexList *out);
 
 int nv2a_pb_exec_index_lists(int (*get)(uint32_t name, Nv2aIndexList *out))
 {
-    s_list_get = get;
+    if (s_list_get != get)              /* before the first word that names a list, then never */
+        s_list_get = get;
     return s_takes_lists && s_exec_inited && packets_on();
 }
 
@@ -8479,7 +8618,7 @@ static void append_list(uint32_t name)
     if (s_idx_narrow && s_idx_list && s_gpu.idx_count)
         batch_narrow();                         /* the batch lies in the one before */
     if (held)
-        ++*held;
+        list_done(held);
     held = l.done;
     if (!s_gpu.prim)
         return;
@@ -8487,6 +8626,7 @@ static void append_list(uint32_t name)
         s_idx_narrow = 1;
         s_idx16_at = l.indices;
         s_idx_list = name;
+        s_idx_gen = l.gen;
         s_gpu.idx_lo = l.lo;
         s_gpu.idx_hi = l.hi;
         s_gpu.idx_known = s_gpu.idx_count = l.count;

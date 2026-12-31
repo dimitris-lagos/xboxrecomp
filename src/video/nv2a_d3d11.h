@@ -14,7 +14,8 @@
  * honours the title's cull state (off by default, as the CPU path draws
  * both faces).
  *
- * All calls on the thread that executes the pushbuffer, like the interface.
+ * One call at a time, on the thread that executes the pushbuffer or on the
+ * pipeline's submit thread, like the interface.
  */
 #ifndef XBOX_NV2A_D3D11_H
 #define XBOX_NV2A_D3D11_H
@@ -33,6 +34,8 @@ const Nv2aGpuBackend *nv2a_d3d11_backend(void);
 /* Create the device now; warp != 0 picks the WARP software rasteriser (no GPU
  * needed, which is what the headless test uses). Returns 0 on failure. */
 int nv2a_d3d11_init(int warp);
+/* Not while the pipeline's submit thread still has draws for it: a title never
+ * calls this, the device goes with the process. */
 void nv2a_d3d11_shutdown(void);
 
 /* Read back the D3D11 target standing for the colour surface at guest address
@@ -66,6 +69,16 @@ int nv2a_d3d11_presenting(void);
  * vertex shader against nv2a_gpu_attr_decode; returns how many components
  * differ (-1: not run). Prints the first `verbose` mismatches. */
 int nv2a_d3d11_attr_selftest(uint32_t seed, int verbose);
+
+/* The lists the title names (Nv2aGpuDraw.index_list): copied to their buffer,
+ * drawn from what was there, how often it was started (the first time too),
+ * named but drawn with 32-bit indices; bytes written by width; and draws that
+ * took the same-state path. */
+typedef struct {
+    uint32_t put, turns, wide, same;
+    uint64_t hits, bytes16, bytes32;
+} Nv2aD3d11ListStats;
+void nv2a_d3d11_list_stats(Nv2aD3d11ListStats *out);
 
 /* Batches drawn, dropped (shader or upload failure), shaders compiled. */
 void nv2a_d3d11_stats(uint32_t *draws, uint32_t *dropped, uint32_t *programs);

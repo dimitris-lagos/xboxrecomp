@@ -30,6 +30,8 @@ endif()
 add_test(NAME nv2a-gpu-d3d11 COMMAND nv2a-gpu-d3d11-test)
 # Drawn cube faces at 16:9, where a target's axes are scaled differently.
 add_test(NAME nv2a-gpu-d3d11-wide COMMAND nv2a-gpu-d3d11-test wide)
+# Indices in 16 bits, and lists the title names.
+add_test(NAME nv2a-gpu-d3d11-lists COMMAND nv2a-gpu-d3d11-test lists)
 # A texture pack: its images come a frame or more after they are first drawn.
 add_test(NAME nv2a-gpu-d3d11-pack COMMAND nv2a-gpu-d3d11-test pack)
 add_test(NAME nv2a-gpu-d3d11-pack-ahead COMMAND nv2a-gpu-d3d11-test pack-ahead)

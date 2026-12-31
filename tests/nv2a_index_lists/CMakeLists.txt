@@ -4,10 +4,10 @@ enable_testing()
 if(NOT WIN32)
     message(FATAL_ERROR "nv2a_index_lists needs Windows (guest_dirty)")
 endif()
-add_executable(nv2a_index_lists_test test_main.c ../../src/kernel/nv2a_index_lists.c
-    ../../src/kernel/guest_dirty.c)
+# test_main.c includes nv2a_index_lists.c
+add_executable(nv2a_index_lists_test test_main.c ../../src/kernel/guest_dirty.c)
 target_include_directories(nv2a_index_lists_test PRIVATE ../../src/kernel)
-target_compile_definitions(nv2a_index_lists_test PRIVATE _CRT_SECURE_NO_WARNINGS)
+target_compile_definitions(nv2a_index_lists_test PRIVATE _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN)
 if(MSVC)
     target_compile_options(nv2a_index_lists_test PRIVATE /W4)
 endif()

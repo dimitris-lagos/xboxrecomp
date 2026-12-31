@@ -12,6 +12,7 @@ static PbpEvent *s_ev;
 static uint32_t s_ev_n, s_ev_room, s_ack_n;
 static uint32_t s_latch_word;
 static uint32_t s_narrow_draws;         /* handed over with indices16 */
+static uint32_t s_wide_draws;
 
 /* ---- the runtime ---- */
 uint32_t g_xbox_contig_size = 64u << 20;
@@ -60,6 +61,27 @@ static uint32_t hash(uint32_t s, const void *p, size_t bytes)
     return s;
 }
 #define H(s, x) (s) = hash((s), &(x), sizeof(x))
+
+/* A register file; with lists on one side not all indices go through the two
+ * methods that take them, and what is left there differs. */
+static uint32_t hash_regs(uint32_t s, const uint32_t *reg)
+{
+    const uint32_t a = 0x1800 / 4, b = 0x1808 / 4;
+
+    /* A copy of the whole file is as old as the last write that raised its
+     * number: vertex data and what starts a draw do not, and nobody reads
+     * them there (nv2a_pb_exec.c, RECOMP_PB_REG_DELTA). Nor are they in the
+     * records of a pipeline that is compared with draws made without one. */
+    if (h.switched || (h.piped && !pl_reg_delta())) {
+        s = hash(s, reg, 0x1500);
+        return hash(s, reg + 0x1B00 / 4, sizeof s_reg - 0x1B00);
+    }
+    if (!h.lists)
+        return hash(s, reg, sizeof s_reg);
+    s = hash(s, reg, a * 4u);
+    s = mix(s, reg[a + 1]);
+    return hash(s, reg + b + 1, sizeof s_reg - (b + 1) * 4u);
+}
 
 static uint32_t hash_executor(void)
 {
@@ -143,15 +165,7 @@ static void event_end(PbpEvent *e)
     if (h.piped)
         return;
     e->part[PBP_EXECUTOR] = hash_executor();
-    if (h.lists) {              /* not all indices go through these */
-        const uint32_t last16 = s_reg[0x1800 / 4], last32 = s_reg[0x1808 / 4];
-        s_reg[0x1800 / 4] = s_reg[0x1808 / 4] = 0;
-        H(s, s_reg);
-        s_reg[0x1800 / 4] = last16;
-        s_reg[0x1808 / 4] = last32;
-    } else
-        H(s, s_reg);
-    e->part[PBP_REGS] = s;
+    e->part[PBP_REGS] = hash_regs(s, s_reg);
     s = e->part[PBP_MISC];
     s = mix(s, *h.latch);                       /* and the last fence released */
     s = mix(s, h.fence_va ? *(uint32_t *)(h.base + h.fence_va) : 0);
@@ -197,7 +211,7 @@ static uint32_t same_gens(const Nv2aGpuDraw *d)
 /* Lists the stream names: the newest LISTS of them, which is more than are
  * ever on their way. */
 #define LISTS 4096u
-static struct { uint16_t *indices; uint32_t count, lo, hi, name; volatile uint32_t done; } s_list[LISTS];
+static struct { uint16_t *indices; uint32_t count, lo, hi, name, gen; volatile uint32_t done; } s_list[LISTS];
 static uint32_t s_list_n, s_list_draws, s_list_bad;
 
 static int list_get(uint32_t name, Nv2aIndexList *out)
@@ -210,6 +224,9 @@ static int list_get(uint32_t name, Nv2aIndexList *out)
     out->count = s_list[i].count;
     out->lo = s_list[i].lo;
     out->hi = s_list[i].hi;
+#ifdef NV2A_GPU_ANY_THREAD
+    out->gen = s_list[i].gen;
+#endif
     out->done = &s_list[i].done;
     return 1;
 }
@@ -236,10 +253,12 @@ static uint32_t pbp_list(const uint16_t *indices, uint32_t count)
         if (indices[k] > s_list[i].hi) s_list[i].hi = indices[k];
     }
     s_list[i].done = 0;
+    s_list[i].gen = ~s_list_n;
     return s_list[i].name = (s_list_n & 0xFFFFFu) << 12 | i;
 }
 
-/* A draw that says it is one list has to be that one, all of it. */
+/* A draw that says it is one list has to be that one, all of it, and still in
+ * use: also when it comes from the submit thread, long after the look-up. */
 static void list_drawn(const Nv2aGpuDraw *d)
 {
     uint32_t i = d->index_list % LISTS;
@@ -248,6 +267,9 @@ static void list_drawn(const Nv2aGpuDraw *d)
     s_list_bad += s_list[i].name != d->index_list || s_list[i].count != d->index_count || s_list[i].lo != d->first
                || s_list[i].hi - s_list[i].lo + 1 != d->vertex_count || s_list[i].done
                || memcmp(s_list[i].indices, d->indices16, d->index_count * 2u);
+#ifdef NV2A_GPU_ANY_THREAD
+    s_list_bad += s_list[i].gen != d->index_gen;
+#endif
 }
 static uint32_t pbp_lists_drawn(uint32_t *bad) { *bad = s_list_bad; return s_list_draws; }
 #else
@@ -277,7 +299,10 @@ static void rec_draw(const Nv2aGpuSurface *surf, const Nv2aGpuDraw *d)
         e->part[PBP_INDICES] = s;
     } else
 #endif
-    e->part[PBP_INDICES] = hash(s, d->indices, d->index_count * 4u);
+    {
+        e->part[PBP_INDICES] = hash(s, d->indices, d->index_count * 4u);
+        s_wide_draws += d->index_count != 0;
+    }
     for (i = 0, s = 1; i < NV2A_GPU_ATTRS; i++) {
         const Nv2aGpuAttr *a = &d->attr[i];
         s = mix(mix(mix(mix(s, a->type), a->size), a->stride), a->span);
@@ -303,10 +328,8 @@ static void rec_draw(const Nv2aGpuSurface *surf, const Nv2aGpuDraw *d)
     e->part[PBP_COMBINER] = mix(hash(1, d->combiner, sizeof *d->combiner), d->combiner_active);
     e->part[PBP_STATE] = hash(1, d->state, sizeof *d->state);
     e->part[PBP_MISC] = same_gens(d);
-    if (h.switched)         /* a record leaves the vertex data methods out (pl_reg_delta) */
-        e->part[PBP_REGS] = hash(hash(1, d->regs, 0x1500), d->regs + 0x1B00 / 4, 0x2000 - 0x1B00);
-    else if (h.piped)
-        e->part[PBP_REGS] = hash(1, d->regs, sizeof s_reg);
+    if (h.piped)
+        e->part[PBP_REGS] = hash_regs(1, d->regs);
     event_end(e);
 }
 
@@ -350,10 +373,13 @@ static void pbp_init(const PbpHost *host)
 {
     pbp_set(host);
 #ifdef NV2A_GPU_NARROW_INDICES
-    s_rec.narrow_indices = !getenv("PBP_WIDE");
+    s_rec.narrow_indices = 1;
 #endif
 #ifdef NV2A_GPU_INDEX_LISTS
     s_rec.index_lists = 1;
+#endif
+#ifdef NV2A_GPU_ANY_THREAD
+    s_rec.any_thread = 1;
 #endif
     if (!h.cpu)
         nv2a_gpu_backend_register(&s_rec);
@@ -371,6 +397,18 @@ static uint32_t pbp_events(const PbpEvent **list) { *list = s_ev; return s_ev_n;
 static void pbp_forget(void) { s_ev_n = 0; }
 static uint32_t pbp_acks(void) { return s_ack_n; }
 static uint32_t pbp_narrow(void) { return s_narrow_draws; }
+static uint32_t pbp_wide(void) { return s_wide_draws; }
+/* The host's clock stands here, so the report never empties these. */
+static uint32_t pbp_verified(uint32_t *differ)
+{
+#ifdef NV2A_GPU_ANY_THREAD
+    *differ = (uint32_t)(s_pl_dd_bad + s_pl_vbad);
+    return pl_draw_delta() == 2 && pl_reg_delta() == 2 ? (uint32_t)(s_pl_vdraws < s_pl_dd_n ? s_pl_vdraws : s_pl_dd_n) : 0;
+#else
+    *differ = 0;
+    return 0;
+#endif
+}
 
 static int pbp_setting(const char *name, const char *value)
 {
@@ -383,6 +421,6 @@ __declspec(dllexport) const PbpApi *pbp_api(void)
 {
     static const PbpApi api = { pbp_init, pbp_set, nv2a_pb_exec_method, nv2a_pb_resync, pbp_walk,
                                 pbp_segment, pbp_events, pbp_forget, pbp_acks, pbp_narrow,
-                                pbp_list, pbp_lists_drawn, pbp_setting };
+                                pbp_list, pbp_lists_drawn, pbp_setting, pbp_wide, pbp_verified };
     return &api;
 }

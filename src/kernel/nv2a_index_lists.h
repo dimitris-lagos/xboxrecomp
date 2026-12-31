@@ -22,7 +22,9 @@
 typedef struct {
     const uint16_t *indices;
     uint32_t count, lo, hi;             /* how many; the lowest and highest */
-    volatile uint32_t *done;            /* the executor counts up when it is through with one use */
+    uint32_t gen;                       /* another number for every copy made */
+    volatile uint32_t *done;            /* counted up when one use is through: by the executor, or,
+                                         * with the pipeline, always by its submit thread */
 } Nv2aIndexList;
 
 /* The title's thread, once a draw: the word to send in place of the `count`

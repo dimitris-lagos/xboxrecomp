@@ -1,12 +1,13 @@
 /* nv2a_index_lists: whatever the title does with the memory behind a list, a
  * name stands for the indices as they were when it was given. The executor is
- * played by a queue of the names under way. */
+ * played by a queue of the names under way. The store is included, not linked:
+ * its serial has to come round without a million copies. */
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "guest_dirty.h"
-#include "nv2a_index_lists.h"
+#include "nv2a_index_lists.c"
 
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); exit(1); } } while (0)
 
@@ -127,6 +128,33 @@ int main(void)
     run(100);
     nv2a_index_list_stats(&st);
     CHECK(st.given_up == 2);
+
+    /* the serial in a name comes round: the same name again for other indices,
+     * told apart by the copy's number alone */
+    {
+        Nv2aIndexList one, two;
+        uint32_t last = 0xFFFFFu << 12;
+
+        fill(0x5000, 80);
+        CHECK(!draw(0x5000, 80));
+        a = draw(0x5000, 80);
+        CHECK(a && s_get(a, &one));
+        run(100);
+        s_serial = (a >> 12) - 1u;
+        list_at(0x5000)[7] ^= 1;
+        CHECK(draw(0x5000, 80) == a);
+        CHECK(s_get(a, &two) && two.gen != one.gen);
+        run(100);
+        s_serial = 0xFFFFEu;
+        list_at(0x5000)[7] ^= 1;
+        b = draw(0x5000, 80);
+        CHECK((b & last) == last && s_get(b, &one) && one.gen != two.gen);
+        run(100);
+        list_at(0x5000)[7] ^= 1;                        /* after the last comes 1, 0 names nothing */
+        b = draw(0x5000, 80);
+        CHECK(b >> 12 == 1 && s_get(b, &two) && two.gen != one.gen);
+        run(100);
+    }
 
     /* everything at once: 1500 places, 60 pages, writes in between, lists of
      * 8 KB that do not all fit */

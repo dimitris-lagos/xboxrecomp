@@ -50,6 +50,10 @@ typedef struct {
     /* A variable set again as the settings menu does it. Returns whether the
      * pipeline is on now, before the change. */
     int (*setting)(const char *name, const char *value);
+    uint32_t (*wide)(void);             /* draws whose indices came in 32 bits */
+    /* Draws the submit thread compared with a full copy (RECOMP_PB_DRAW_DELTA
+     * and RECOMP_PB_REG_DELTA at verify), and how many were not the same. */
+    uint32_t (*verified)(uint32_t *differ);
 } PbpApi;
 
 #define PBP_API_NAME "pbp_api"

@@ -26,8 +26,10 @@
  * nv2a_backend.h one.
  *
  * Threading and ownership. Every call comes from the thread that executes the
- * pushbuffer (the NV2A poll thread), one at a time, so a back end may create
- * its device lazily on the first call and needs no lock against the executor.
+ * pushbuffer (the NV2A poll thread) or, with RECOMP_PB_PIPELINE=1, from the
+ * pipeline's submit thread, which gets copies of what the executor would have
+ * passed; one at a time, so a back end may create its device lazily on the
+ * first call and needs no lock against the executor.
  * Every pointer in a descriptor -- vertex spans, indices, program memory,
  * constants, the register mirror, the combiner state -- is borrowed for the
  * duration of the call only: the title rewrites guest memory and the executor
@@ -183,7 +185,10 @@ typedef struct {
     uint32_t           index_list;      /* they are all of a list the title sent
                                          * by name (nv2a_index_lists.h): equal
                                          * names, equal indices, `first` and
-                                         * count. 0: they are not */
+                                         * count, while index_gen is equal too.
+                                         * 0: they are not */
+    uint32_t           index_gen;       /* counts the lists' copies: a name
+                                         * comes back after a million of them */
     uint32_t           index_count;
     uint32_t           first;           /* lowest vertex number used */
     uint32_t           vertex_count;    /* highest - lowest + 1 */
@@ -242,17 +247,28 @@ typedef struct {
                 uint32_t *argb);
     void (*store)(uint32_t va, uint32_t bytes);
     /* Set: draw() takes a batch whose indices fit 16 bits in indices16, as
-     * the title sent them. Not with the pipeline's submit thread. */
+     * the title sent them. */
     int narrow_indices;
 #define NV2A_GPU_NARROW_INDICES 1
     /* Set, beside narrow_indices: the title may name lists it sent before
      * instead of sending them again. */
     int index_lists;
 #define NV2A_GPU_INDEX_LISTS 1
+    /* Set: both of these also hold for draws from the pipeline's submit
+     * thread. A list stays as it is until the draws that name it are done. */
+    int any_thread;
+#define NV2A_GPU_ANY_THREAD 1
 } Nv2aGpuBackend;
 
 /* Register (or, with NULL, remove) the GPU-level back end. Call before the
- * title starts submitting work; the executor must be enabled (RECOMP_PB_EXEC). */
+ * title starts submitting work; the executor must be enabled (RECOMP_PB_EXEC).
+ *
+ * Once the pipeline's submit thread runs, this only leaves the wish, from
+ * whatever thread: the executor takes it up before its next draw, clear or
+ * flip, after everything sent before has been played to the old back end.
+ * Whoever wants to take a back end down registers NULL and lets the executor
+ * come to that point; after it nothing calls the old one any more, nothing
+ * waits in the ring and nothing reads a kept index list. */
 void nv2a_gpu_backend_register(const Nv2aGpuBackend *backend);
 const Nv2aGpuBackend *nv2a_gpu_backend_current(void);
 

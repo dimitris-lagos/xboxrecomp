@@ -21,7 +21,7 @@ enum { EMPTY, SEEN, KEPT, GIVEN_UP };
 typedef struct {
     uint32_t va, count;
     uint32_t state, when;               /* s_asks at the last ask */
-    uint32_t name;                      /* KEPT: what is sent */
+    uint32_t name, gen;                 /* KEPT: what is sent; which copy it is */
     uint32_t lo, hi;
     uint32_t uses, changes, again;      /* since it was kept */
     uint32_t sent;                      /* uses in the pushbuffer so far */
@@ -33,6 +33,7 @@ typedef struct {
 
 static Entry s_list[ENTRIES];
 static uint32_t s_asks, s_bytes, s_serial;
+static uint32_t s_gen;                  /* copies made; the serial in a name starts again */
 static Nv2aIndexListStats s_stats;
 static uint32_t s_swept;
 
@@ -138,6 +139,7 @@ static void take(Entry *e, const uint16_t *src)
     if (!s_serial)
         s_serial = 1;
     e->name = s_serial << 12 | (uint32_t)(e - s_list);
+    e->gen = ++s_gen;
     s_stats.copied++;
 }
 
@@ -171,8 +173,8 @@ uint32_t nv2a_index_list_ask(uint32_t va, uint32_t count)
     s_stats.asks++;
     if (!(s_asks & 0x1FFFFu))
         fprintf(stderr, "[GPU] index lists: %u draws asked, %u by name; %u kept (%u KB), %u copies made, "
-                "%u given up, %u without room\n", s_stats.asks, s_stats.sent, s_stats.kept, s_bytes >> 10,
-                s_stats.copied, s_stats.given_up, s_stats.no_room);
+                "%u given up, %u without room, %u pages written beside a list\n", s_stats.asks, s_stats.sent,
+                s_stats.kept, s_bytes >> 10, s_stats.copied, s_stats.given_up, s_stats.no_room, s_stats.again);
     e = entry_of(va, count);
     if (!e)
         return 0;
@@ -256,6 +258,7 @@ int nv2a_index_list_get(uint32_t name, Nv2aIndexList *out)
     out->count = e->count;
     out->lo = e->lo;
     out->hi = e->hi;
+    out->gen = e->gen;
     out->done = &e->done;
     return 1;
 }

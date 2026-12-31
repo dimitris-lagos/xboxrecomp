@@ -16,6 +16,8 @@
  *     --piped         through the pipeline's submit thread (random streams)
  *     --switch        A through the pipeline all the time, B's turned on and off at
  *                     flips, as the settings menu does it (random streams)
+ *     --verify        and its records compared with full copies
+ *     --core N        the processor it runs on, both threads (2)
  *   --a DLL, --b DLL, --a-env NAME=VALUE, --b-env NAME=VALUE: other builds or
  *     switches; as it is, A is this build with RECOMP_PB_PACKETS=0.
  */
@@ -631,6 +633,7 @@ static int random_stream(uint32_t seed)
 
 static int s_switch;                    /* B's pipeline is turned on and off as it goes */
 static int s_narrow_b;                  /* B is this build, as it is */
+static int s_verify;
 
 static int random_streams(uint32_t from, uint32_t seeds, int piped)
 {
@@ -668,16 +671,23 @@ static int random_streams(uint32_t from, uint32_t seeds, int piped)
     }
     printf("%s: %u streams, %u events, %u draws, %u differ; DMA_GET at most %u bytes behind\n",
            bad ? "FAIL" : "ok", i - from, s_events, s_draws, bad, s_lag_max);
-    if (s_narrow_b && !s_switch) {
+    if (s_narrow_b) {
         uint32_t narrow = s_side[1].api->narrow();
-        printf("    %u draws of B with 16-bit indices\n", narrow);
-        bad += !narrow != piped;                        /* the pipeline takes none */
+        uint32_t wide = s_side[1].api->wide();
+        printf("    %u draws of B with 16-bit indices, %u with 32\n", narrow, wide);
+        bad += !narrow || !wide;                        /* the streams have both */
     }
     if (s_lists) {
         uint32_t wrong, drawn = s_side[1].api->lists_drawn(&wrong);
         printf("    %u draws of B were one list, %u wrong\n", drawn, wrong);
-        bad += !drawn != piped || wrong;                /* there they come as indices */
+        bad += !drawn || wrong || (s_narrow_b && drawn >= s_side[1].api->narrow());
     }
+    if (s_verify)
+        for (i = 0; i < 2; i++) {
+            uint32_t differ, n = s_side[i].api->verified(&differ);
+            printf("    %c: %u draws from the submit thread compared with a full copy, %u differ\n", "AB"[i], n, differ);
+            bad += !n || differ;
+        }
     return !bad;
 }
 
@@ -987,7 +997,7 @@ int main(int argc, char **argv)
 {
     static const char *a_env[16] = { "RECOMP_PB_EXEC=1", "RECOMP_PB_WALK=dma" }, *b_env[16];
     const char *a = NULL, *b = NULL, *file = NULL, *count_side = NULL;
-    uint32_t seeds = 400, from = 0, frames = 1000;
+    uint32_t seeds = 400, from = 0, frames = 1000, core = 2;
     int a_n = 2, b_n = 0, i, cpu = 0, piped = 0, pairs = 0, ok;
 
     for (i = 1; i < argc; i++) {
@@ -1002,7 +1012,9 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--cpu")) cpu = 1;
         else if (!strcmp(argv[i], "--piped")) piped = 1;
         else if (!strcmp(argv[i], "--switch")) piped = s_switch = 1;
+        else if (!strcmp(argv[i], "--verify")) piped = s_verify = 1;
         else if (!strcmp(argv[i], "--lists")) s_lists = 1;
+        else if (!strcmp(argv[i], "--core")) { core = (uint32_t)atoi(v); i++; }
         else if (!strcmp(argv[i], "--lines")) s_by_line = 1;
         else if (!strcmp(argv[i], "--time")) { pairs = atoi(v); i++; }
         else if (!strcmp(argv[i], "--count")) { count_side = v; i++; }
@@ -1012,9 +1024,12 @@ int main(int argc, char **argv)
         a_env[a_n++] = "RECOMP_PB_PACKETS=0";
     if (piped)
         SetEnvironmentVariableA("RECOMP_PB_PIPELINE", "1");
-    if (s_switch)
-        SetEnvironmentVariableA("PBP_WIDE", "1");       /* a back end that may have the pipeline */
-    SetProcessAffinityMask(GetCurrentProcess(), 4);     /* one core: the timings, and the XP's case */
+    if (s_verify) {
+        SetEnvironmentVariableA("RECOMP_PB_DRAW_DELTA", "verify");
+        SetEnvironmentVariableA("RECOMP_PB_REG_DELTA", "verify");
+    }
+    /* One core: the timings, and the XP's case. Refused, all of them. */
+    SetProcessAffinityMask(GetCurrentProcess(), (DWORD_PTR)1 << (core & 31));
     if (!load(&s_side[0], a, a_env, a_n, "a"))
         return 2;
     if (!a)
