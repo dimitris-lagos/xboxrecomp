@@ -49,6 +49,12 @@ int  xbox_OhciOwnsAddress(uint32_t xbox_va);
  * route to it) before it treats the fault as a crash. */
 int  xbox_OhciHandleMmio(void *ctx, uint32_t xbox_va);
 
+/* The same register access made by a call instead of a fault (device-aware
+ * accessors in lifted code, xbox_MmioRead / xbox_MmioWrite). Returns 1 when
+ * the address is a controller's and the access was served, 0 otherwise (the
+ * caller then makes the plain access). */
+int  xbox_OhciDirectAccess(uint32_t xbox_va, int size, int is_write, uint64_t *val);
+
 /* Report counts at exit, so a run says whether the driver ever looked. */
 void xbox_OhciReport(void);
 

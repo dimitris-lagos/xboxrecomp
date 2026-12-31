@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stddef.h>
+#include "../platform/host_thread_name.h"
 
 /* Where the registers can be trapped. They are answered by faulting on the
  * aperture and decoding the instruction that touched it: the x86-64 decoder
@@ -467,7 +468,7 @@ static int ohci_pad_for(uint32_t ed0)
 /* The contiguous (physical-mirror) window. Mapped separately from main RAM
  * and far above it, so a size check against the mapped RAM size rejects it. */
 #define OHCI_CONTIG_BASE 0x80000000u
-#define OHCI_CONTIG_SIZE (64u * 1024u * 1024u)
+#define OHCI_CONTIG_SIZE XBOX_CONTIG_SIZE   /* kernel.h: 64 MB, 128 MB on a devkit */
 
 static int guest_ok(uint32_t va, uint32_t bytes)
 {
@@ -538,20 +539,20 @@ static uint32_t rd32(uint32_t va)
     va = bus_resolve(va);
     if (!guest_ok(va, 4))
         return 0;
-    return *(uint32_t *)((uint8_t *)xbox_GetMemoryOffset() + va);
+    return *(uint32_t *)XBOX_HOST_ADDR(va);
 }
 static void wr32(uint32_t va, uint32_t v)
 {
     va = bus_resolve(va);
     if (!guest_ok(va, 4))
         return;
-    *(uint32_t *)((uint8_t *)xbox_GetMemoryOffset() + va) = v;
+    *(uint32_t *)XBOX_HOST_ADDR(va) = v;
 }
 static uint8_t *guest_ptr(uint32_t va, uint32_t bytes)
 {
     va = bus_resolve(va);
     return guest_ok(va, bytes)
-         ? (uint8_t *)xbox_GetMemoryOffset() + va : NULL;
+         ? (uint8_t *)XBOX_HOST_ADDR(va) : NULL;
 }
 
 /* Transfer counts for RECOMP_USB_STATS: input reports served, control
@@ -1064,6 +1065,7 @@ static void ohci_reset(OhciController *hc, uint32_t base, int index)
  */
 static DWORD WINAPI ohci_thread(LPVOID unused)
 {
+    host_thread_name(GetCurrentThread(), L"usb-ohci");
     /* This thread calls recompiled code, so it needs what any thread running
      * recompiled code needs: its own TIB. The guest register set is already
      * thread-local and the ISR gets a worker stack, but fs:[0] is the SEH
@@ -1105,8 +1107,15 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
         /* Operational is HCFS == 10b in bits 7:6. Interrupting a controller
          * the driver has not started yet is not a test of anything. */
         if ((control & 0xC0u) != 0x80u) {
-            if (++waited > 1500)              /* 30 s and it never started */
-                break;
+            /* Keep waiting: on a slow or single-core host the title can take
+             * well over 30 s to start its USB driver (a first-boot cache
+             * install), and a thread that gave up left it without pads for
+             * the whole session. The wait costs one sleep per tick. */
+            if (++waited == 1500) {
+                fprintf(stderr, "  [OHCI0] the driver has not started the "
+                                "controller after 30 s; still waiting\n");
+                fflush(stderr);
+            }
             continue;
         }
         if (!(enable & INTR_MIE))
@@ -1396,17 +1405,19 @@ void xbox_OhciInit(void)
      * a controller whose registers read as zero out of RAM is exactly the
      * situation this exists to end, and it would look identical. */
     {
-        ptrdiff_t off = xbox_GetMemoryOffset();
         int i;
 
-        if (!off) {
+        /* Not a zero offset: that is the identity layout's. */
+        if (!xbox_MemoryLayoutReady()) {
             s_enabled = 0;
             fprintf(stderr, "  OHCI: guest memory not mapped yet; disabled\n");
             return;
         }
         for (i = 0; i < 2; i++) {
             DWORD old_protect;
-            LPVOID at = (LPVOID)((uintptr_t)off + s_hc[i].base);
+            /* XBOX_HOST_ADDR: on a 32-bit host the MCPX aperture is not at
+             * base + VA, and the sum would wrap. */
+            LPVOID at = (LPVOID)XBOX_HOST_ADDR(s_hc[i].base);
             if (!VirtualProtect(at, XBOX_OHCI_SIZE, PAGE_NOACCESS,
                                 &old_protect)) {
                 s_enabled = 0;
@@ -1469,6 +1480,24 @@ static void ohci_write_split(void *dev, uint32_t off, uint64_t val, int size)
 }
 #endif
 
+int xbox_OhciDirectAccess(uint32_t xbox_va, int size, int is_write, uint64_t *val)
+{
+#if defined(OHCI_TRAP_POSIX) || defined(OHCI_TRAP_WIN32)
+    OhciController *hc = hc_for(xbox_va);
+
+    if (!hc)
+        return 0;
+    if (is_write)
+        ohci_write_split(hc, xbox_va - hc->base, *val, size);
+    else
+        *val = ohci_read_split(hc, xbox_va - hc->base, size);
+    return 1;
+#else
+    (void)xbox_va; (void)size; (void)is_write; (void)val;
+    return 0;
+#endif
+}
+
 int xbox_OhciHandleMmio(void *ctx, uint32_t xbox_va)
 {
 #if defined(OHCI_TRAP_POSIX)
@@ -1502,7 +1531,7 @@ int xbox_OhciHandleMmio(void *ctx, uint32_t xbox_va)
     ok = mmio_emulate((PCONTEXT)ctx, xbox_va - hc->base, hc,
                       ohci_read_split, ohci_write_split);
     if (!ok && hc->decode_fail++ < 20) {
-        const uint8_t *ip = (const uint8_t *)((PCONTEXT)ctx)->Rip;
+        const uint8_t *ip = (const uint8_t *)MMIO_CTX_IP((PCONTEXT)ctx);
         fprintf(stderr, "  [OHCI%d] undecoded access at +0x%03X: "
                         "%02X %02X %02X %02X %02X %02X\n",
                 hc->index, xbox_va - hc->base,

@@ -89,6 +89,13 @@ typedef struct XBOX_INPUT_CAPABILITIES {
 void xbox_InputInit(void);
 
 /**
+ * Read the [controller] section of the settings file again (RECOMP_SETTINGS;
+ * the settings menu calls it after saving), while the title runs. Any thread.
+ * Nothing to read on hosts other than Windows.
+ */
+void xbox_InputReloadSettings(void);
+
+/**
  * Get the state of a controller.
  * Port: 0-3 (Xbox controller ports)
  */

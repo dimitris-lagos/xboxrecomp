@@ -205,6 +205,64 @@ As binding text (`xbox_InputMap_BindingsFormat`), the same map is
 `left_stick_up = W, Numpad8` and so on: a port that lets the player rebind
 starts from that.
 
+### Your own map: `RECOMP_KEYBOARD_MAP`, and a port's default
+
+The map above is what the poll resolves unless something replaces it. Two
+things can, in this order:
+
+- **A port's own map.** Before the guest runs, a port installs the keys that
+  suit its title with `xbox_InputKeyboardSetBindings(&b)` (NULL goes back to
+  the map above). The usual way to build `b` is to start from the map
+  (`xbox_InputKeyboardBindings`) and parse the port's changes over it with
+  `xbox_InputKeyboardMapParse(&b, text, "port")`, so every control still has
+  a key. `xbox_InputKeyboardGetBindings` says what the next poll resolves.
+- **The player's file.** `RECOMP_KEYBOARD_MAP=<file>` reads the same text at
+  the first poll (and again after a port installs a map) and puts its lines
+  on top of whatever is in force. A file that cannot be opened changes
+  nothing and says so.
+
+The text is one control per line, in the control and key names of the
+bindings below; a line replaces that control's keys, controls the text does
+not name keep theirs, and `#` or `;` starts a comment:
+
+```ini
+# driving on WASD, menus on the arrows
+a = Enter, E
+right_trigger = W
+left_trigger = S
+left_stick_left = A, Numpad4
+left_stick_right = D, Numpad6
+left_stick_up = none
+diagonal = round
+```
+
+`diagonal` is `full` (the default) or `round`, as `InputBindings.diagonal`.
+Unknown controls and keys are reported on stderr with the line number
+(`[KEY] <file> line 3: no key "no_such_key"`) and counted in the return
+value; the rest of the text is still read. `xbox_InputKeyboardMapLoad`
+reads a file, returning -1 when it cannot be opened.
+
+### `RECOMP_KEY_SCRIPT`: keys on a timeline
+
+For driving a title with nobody at the keyboard, and for checking that a key
+reaches it at all: `RECOMP_PAD_SCRIPT`'s syntax with key names instead of
+buttons.
+
+```
+RECOMP_KEY_SCRIPT=40000:escape:300,44000:enter,46000:down+enter:400
+```
+
+Each entry is `<ms>:<key>[+<key>...][:<hold ms>]`, comma or whitespace
+separated, times from the first keyboard poll (so from the moment the title
+asks for a pad, not from process start), default hold 150 ms; `@file` reads
+the same syntax from a file. Scripted keys join the held keys at the poll,
+after the window's table is read, so they need no window and no focus, and
+go through the same bindings as a real key: the script says what the keys
+would have done. Each step is printed as it fires (`[KEY] t=40012 ms script
+step 0: escape (300 ms)`), and unknown keys are reported and skipped. Off
+unless set, like the pad script. `tests/input_keyboard_bindings` checks the
+map text, the port's map, the file and the script.
+
 ## Bindings, remapping and deadzones
 
 `input_map.h` (target `xbox_input_map`) holds the rules a port needs to let a
@@ -287,4 +345,33 @@ controller, game data or SDL:
 cmake -S tests/input_map -B build/input-map -DCMAKE_BUILD_TYPE=Release
 cmake --build build/input-map --config Release
 ctest --test-dir build/input-map -C Release --output-on-failure
+```
+
+## Controllers on Windows (pad_host)
+
+`pad_host_win32.c` owns the host's controllers on one thread and hands
+`xinput_device.c` a raw snapshot per port, which the `input_map` pad mapping
+(remapping, deadzones, trigger threshold) turns into the Xbox pad:
+
+- **SDL3** (when CMake finds it: `-DSDL3_DIR=<SDL3>/cmake`, zlib licence):
+  every controller SDL knows from its built-in mappings plus a
+  `gamecontrollerdb.txt` next to the executable (or `RECOMP_PAD_DB`): Xbox
+  360/One/Series, PlayStation 3 (DsHidMini, or Sony's sixaxis.sys), 4 and 5,
+  Switch, generic HID pads, and an original Xbox pad behind an adapter whose
+  driver presents it as XInput. The executable needs `SDL3.dll` beside it.
+- **XInput** otherwise, or with `api=xinput`.
+
+The `[controller]` section of the settings file (`RECOMP_SETTINGS`, written
+by the settings window's Controller tab) chooses the layer, the controller
+that is player 1 and the mapping:
+
+```ini
+[controller]
+api=auto                 ; auto (SDL3 when built with it) | xinput
+player1=PS3 Controller   ; part of a controller's name, or empty
+map_a=south              ; Xbox control <- positional source (input_map.h names)
+map_black=left_shoulder
+left_stick=left          ; left | right | none
+deadzone_left=10         ; percent
+trigger_threshold=5
 ```
