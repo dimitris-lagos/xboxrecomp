@@ -56,7 +56,8 @@ typedef struct {
     uint32_t w, h;
     float jitter_x, jitter_y;   /* the scene was moved by, in pixels */
 } Nv2aVkScenePass;
-/* Outside rendering. All bound state is lost. How many draws it made. */
+/* Outside rendering. All bound state is lost. How many draws it made, with those whose
+ * pipeline is still being compiled: what `covers` is left out until then. */
 uint32_t nv2a_vk_scene_record(const Nv2aVkScenePass *p);
 
 #endif

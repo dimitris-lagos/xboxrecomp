@@ -1,5 +1,6 @@
 /* nv2a_vk_scene.h. */
 #include "nv2a_vk_scene.h"
+#include <windows.h>
 #include <stdlib.h>
 #include <string.h>
 #include "nv2a_vk_record.h"
@@ -9,6 +10,7 @@ const VkFormat nv2a_vk_scene_formats[NV2A_VK_SCENE_IMAGES]
     = { VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R8_UNORM, VK_FORMAT_R32_SFLOAT };
 
 enum { DRAWS = 4096, PIPELINES = 1024 };
+enum { ASKED = 1, READY };              /* a pipeline's `made`; the rasteriser's thread */
 /* In a pipeline's key, beside KEY_DEPTH_* and KEY_TWO_SIDED. */
 #define UNWRITTEN 2ull
 #define COVERS 4ull
@@ -19,9 +21,22 @@ static struct {
     VkShaderModule frag, depth_frag, cover_frag, cover_depth_frag;
     Nv2aVkSceneDraw *draws;
     uint32_t count;
-    struct { uint32_t program; uint64_t key; int made; VkPipeline pipeline; } pipes[PIPELINES];
+    struct { uint32_t program; uint64_t key; int made; VkPipeline pipeline;
+             const Nv2aVkOwnProgram *of; } pipes[PIPELINES];
     uint32_t pipe_count;
 } s;
+
+/* What `covers` shades as the scene does: a shader so large that the first draw waited over a
+ * second for it. A thread compiles those. `ready` is under the lock, a pipeline is written
+ * before it and read after it. */
+static struct {
+    SRWLOCK lock;
+    CONDITION_VARIABLE work;
+    uint16_t next[PIPELINES];   /* places in s.pipes, in turn */
+    uint32_t asked, done;
+    uint8_t ready[PIPELINES];
+    int started, runs;
+} c = { SRWLOCK_INIT, CONDITION_VARIABLE_INIT };
 
 static VkShaderModule module(const uint32_t *words, size_t bytes)
 {
@@ -151,24 +166,82 @@ static VkPipeline pipeline_made(const Nv2aVkOwnProgram *program, uint64_t k)
            == VK_SUCCESS ? out : VK_NULL_HANDLE;
 }
 
+static DWORD WINAPI compiler(LPVOID unused)
+{
+    (void)unused;
+    AcquireSRWLockExclusive(&c.lock);
+    for (;;) {
+        uint32_t i;
+        VkPipeline made;
+
+        while (c.done == c.asked)
+            SleepConditionVariableSRW(&c.work, &c.lock, INFINITE, 0);
+        i = c.next[c.done];
+        ReleaseSRWLockExclusive(&c.lock);
+        made = pipeline_made(s.pipes[i].of, s.pipes[i].key);
+        nv2a_vk_pipelines_cache_grew();
+        AcquireSRWLockExclusive(&c.lock);
+        s.pipes[i].pipeline = made;
+        c.ready[i] = 1;
+        c.done++;
+    }
+}
+
+/* 0: there is no thread for it. */
+static int compile_later(uint32_t i)
+{
+    if (!c.started) {
+        HANDLE th = CreateThread(NULL, 0, compiler, NULL, 0, NULL);
+
+        c.started = 1;
+        if (th) {
+            SetThreadPriority(th, THREAD_PRIORITY_BELOW_NORMAL);    /* the title's go first */
+            CloseHandle(th);
+            c.runs = 1;
+        }
+    }
+    if (!c.runs)
+        return 0;
+    AcquireSRWLockExclusive(&c.lock);
+    c.next[c.asked++] = (uint16_t)i;        /* each place once: there is room */
+    ReleaseSRWLockExclusive(&c.lock);
+    WakeConditionVariable(&c.work);
+    return 1;
+}
+
+/* Null: none; *later: not yet. */
 static VkPipeline pipeline_for(const Nv2aVkOwnProgram *program, uint64_t key, int unwritten,
-                               int covers)
+                               int covers, int *later)
 {
     uint64_t k = (key & (KEY_DEPTH_CLAMP | KEY_DEPTH_REPLACE)) | 1
                | (covers ? COVERS | (key & KEY_TWO_SIDED) : unwritten ? UNWRITTEN : 0);
     uint32_t i = (program->id * 8u + (covers ? 5u : unwritten ? 4u : 0u) + (k & KEY_DEPTH_CLAMP ? 1u : 0u)
                   + (k & KEY_DEPTH_REPLACE ? 2u : 0u)) % PIPELINES;
 
+    *later = 0;
     while (s.pipes[i].made && (s.pipes[i].program != program->id || s.pipes[i].key != k))
         i = (i + 1) % PIPELINES;
     if (!s.pipes[i].made) {
         if (s.pipe_count == PIPELINES - 1)
             return VK_NULL_HANDLE;
         s.pipe_count++;
-        s.pipes[i].made = 1;
         s.pipes[i].program = program->id;
         s.pipes[i].key = k;
-        s.pipes[i].pipeline = program->motion_shader ? pipeline_made(program, k) : VK_NULL_HANDLE;
+        s.pipes[i].of = program;
+        s.pipes[i].made = ASKED;
+        if (!covers || !program->motion_shader
+            || nv2a_vk_shader_compile_waits() || !compile_later(i)) {
+            s.pipes[i].pipeline = program->motion_shader ? pipeline_made(program, k) : VK_NULL_HANDLE;
+            s.pipes[i].made = READY;
+        }
+    }
+    if (s.pipes[i].made == ASKED) {
+        AcquireSRWLockShared(&c.lock);
+        s.pipes[i].made = c.ready[i] ? READY : ASKED;
+        ReleaseSRWLockShared(&c.lock);
+        *later = s.pipes[i].made == ASKED;
+        if (*later)
+            return VK_NULL_HANDLE;
     }
     return s.pipes[i].pipeline;
 }
@@ -180,7 +253,8 @@ uint32_t nv2a_vk_scene_record(const Nv2aVkScenePass *p)
     VkRenderingInfo ri = { VK_STRUCTURE_TYPE_RENDERING_INFO };
     VkPipeline bound = VK_NULL_HANDLE;
     const Nv2aVkSceneDraw *last = NULL;         /* that was made: a skipped one set nothing */
-    uint32_t i, made = 0;
+    uint32_t i, made = 0, waiting = 0;
+    int later;
 
     memset(ca, 0, sizeof ca);
     for (i = 0; i < NV2A_VK_SCENE_IMAGES; i++) {
@@ -208,8 +282,9 @@ uint32_t nv2a_vk_scene_record(const Nv2aVkScenePass *p)
     for (i = 0; i < s.count; i++) {
         Nv2aVkSceneDraw *d = &s.draws[i];
         struct { uint32_t index, vertex, constants; float offset; uint32_t before; } push;
-        VkPipeline pipe = pipeline_for(d->program, d->key, d->unwritten, d->covers);
+        VkPipeline pipe = pipeline_for(d->program, d->key, d->unwritten, d->covers, &later);
 
+        waiting += (uint32_t)later;
         if (!pipe)
             continue;
         if (pipe != bound)
@@ -249,5 +324,5 @@ uint32_t nv2a_vk_scene_record(const Nv2aVkScenePass *p)
         made++;
     }
     recCmdEndRendering(p->cmd);
-    return made;
+    return made + waiting;
 }

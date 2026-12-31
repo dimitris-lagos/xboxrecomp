@@ -527,6 +527,8 @@ static void cache_open(void)
     free(data);
 }
 
+void nv2a_vk_pipelines_cache_grew(void) { InterlockedExchange(&s.unsaved, 1); }
+
 /* And for the next, if any is new. Any thread; on return the file has them, whoever
  * wrote it. Not one still being compiled: the process may be ending. */
 void nv2a_vk_pipeline_cache_flush(void)
@@ -1311,6 +1313,8 @@ void nv2a_vk_shader_compile(Nv2aVkShaderCompile how)
     if ((int)how >= 0 && how < NV2A_VK_COMPILE_MODES)
         InterlockedExchange(&s_how, how);
 }
+
+int nv2a_vk_shader_compile_waits(void) { return s_how == NV2A_VK_COMPILE_SYNC; }
 
 void nv2a_vk_shader_compile_named(const char *e)
 {

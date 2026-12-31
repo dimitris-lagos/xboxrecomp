@@ -170,6 +170,8 @@ typedef struct {
 /* Opens the cache's file too. */
 void nv2a_vk_pipelines_start(const Nv2aVkPipelinesCard *card);
 VkPipelineCache nv2a_vk_pipelines_cache(void);
+void nv2a_vk_pipelines_cache_grew(void);     /* its file is to be written again. Any thread */
+int  nv2a_vk_shader_compile_waits(void);     /* NV2A_VK_COMPILE_SYNC */
 void nv2a_vk_shader_compile_named(const char *e);   /* RECOMP_NV2A_VK_SHADER_COMPILE */
 
 typedef struct Nv2aVkPipeline Nv2aVkPipeline;
