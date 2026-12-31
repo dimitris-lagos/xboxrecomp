@@ -289,10 +289,12 @@ static void window_and_menu(void)
     nv2a_vk_present_watch(window_got, 1);
     nv2a_gpu_backend_register(s_vk_backend);
     nv2a_vk_set_window(w);
-    for (i = 0; i < 300 && !s_win[0]; i++) {    /* it opens on a thread of its own */
+    /* It opens on a thread of its own: beside a busy compiler that took over 3 s. */
+    for (i = 0; i < 3000 && !s_win[0]; i++) {
         window_frame();
         Sleep(10);
     }
+    printf("the window's first picture came after %d frames\n", i);
     window_shows("window", 0);
     test_menu_paint(0xFF102030u);
     g_test_menu_on = 1;
