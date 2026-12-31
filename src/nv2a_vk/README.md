@@ -8,7 +8,7 @@ It needs a 64-bit Windows host with a Vulkan 1.3 driver. Experimental: Direct3D
 
 Everything here except `host/` is the renderer of
 [recomplicated/xboxrecomp](https://github.com/recomplicated/xboxrecomp) (MIT) at
-`3edebb760357`, with the changes below. Left out: its settings menu, performance panel and audio page (Dear ImGui). Its design is in
+`452520951394`, with the changes below. Left out: its settings menu, performance panel and audio page (Dear ImGui). Its design is in
 that project's documentation (nv2a-vulkan).
 
 `host/` is ours: `nv2a_vk_host.c` turns the executor's
@@ -19,14 +19,13 @@ interface.
 
 Changed from that version, all in `nv2a_vk.c` and the files beside it:
 
-- Vertex programs are unrolled into shaders of their own (`nv2a_vk_unroll.c`).
-- Vertices stay in card memory; a page of guest memory is sent again only when
-  `src/kernel`'s dirty-page tracking says it was written
-  (`RECOMP_NV2A_VK_CARD_VERTICES=0`: copied for every draw).
-- Textures, surfaces and depth memory are compared with guest memory only after
-  such a write, and a texture found once is remembered for the frame.
-- The title's own strips and lists are drawn as they are, not as triangle lists.
-- A clear writes guest memory only for a surface the title draws into itself.
+- A w-buffered draw's polygon offset is added per pixel, in the buffer's own
+  measure: car shadows vanished without it.
+- Pipelines are saved to disk every 15 s while they are being made, not only at
+  the end.
+- What guest memory was written comes from `src/kernel`'s dirty-page tracking
+  (`host/guest_writes.c`).
+- FSR 3.1 and DLSS (below).
 
 ## Building
 
@@ -44,7 +43,7 @@ The runtime's own variables are used where the renderer's are not set:
 
 | Runtime | Renderer | |
 |---|---|---|
-| `RECOMP_RESOLUTION` | `RECOMP_NV2A_VK_SCALE` | nearest whole multiple of 480 lines, 1 to 4 |
+| `RECOMP_RESOLUTION` | `RECOMP_NV2A_VK_SCALE` | nearest whole multiple of 480 lines, 1 to 5 |
 | `RECOMP_NV2A_D3D11_SSAA=2` | `RECOMP_NV2A_VK_AA` | `ssaa4` |
 | `RECOMP_NV2A_D3D11_ANISO` | `RECOMP_NV2A_VK_ANISO` | |
 | `RECOMP_NV2A_D3D11_VSYNC=0` | `RECOMP_PRESENT_VSYNC` | `immediate`, else `fifo` |
@@ -52,6 +51,35 @@ The runtime's own variables are used where the renderer's are not set:
 | | `RECOMP_PRESENT_SMOOTHING` | `off`, `fxaa` or `smaa`: the settings window's "Edge smoothing" |
 
 `RECOMP_NV2A_VK_STATS=1` logs what it drew and dropped.
+
+## FSR 3.1 and DLSS
+
+Off by default, and only in a build that was given the SDKs. The title draws at
+`RECOMP_RESOLUTION`; `RECOMP_NV2A_VK_UPSCALE=fsr` or `dlss` (the settings
+window's "Upscaling") makes the scene as large as the window shows it.
+
+    -DXBOXRECOMP_FSR_SDK=<FidelityFX SDK 2.4.0>/Kits/FidelityFX
+    -DXBOXRECOMP_DLSS_SDK=<DLSS SDK 310.9.16>
+
+FSR needs `amd_fidelityfx_loader_vk.dll` and `amd_fidelityfx_upscaler_vk.dll`
+beside the program (or in `RECOMP_NV2A_VK_FSR_DIR`), DLSS `nvngx_dlss.dll`
+(`RECOMP_NV2A_VK_DLSS_DIR`). Nothing of either SDK is in this repository. Where
+the card has no DLSS, FSR is used.
+
+- A title gives no motion. Each draw of the scene is looked for in the frame
+  before (`nv2a_vk_motion.c`) and made once more with both frames' vertex
+  constants, for motion, depth and a mask of what is new (`nv2a_vk_scene.c`).
+- What the title draws over the finished scene, its instruments, is drawn again
+  at the larger size and laid over the result (`nv2a_vk_upscale.c`).
+- The scene's textures use the finer levels that belong to the larger size.
+- A frame it cannot do this for (a cut, no scene, the picture read back) is
+  stretched as without it. The log says why for the first eight, and counts them.
+- Supersampling has to be off.
+
+`RECOMP_NV2A_VK_UPSCALE=plain` goes the same way without an upscaler and
+`RECOMP_NV2A_VK_SCENE_DUMP=<file name's start>` writes every picture on the way:
+both are for looking for faults. DLSS has been built, but its picture has not been
+seen: no card for it was at hand.
 
 ## The first run
 

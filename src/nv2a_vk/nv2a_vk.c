@@ -7496,6 +7496,7 @@ static void up_off(const char *why)
     xbox_HostLog("[NV2A-VK] the scene is not made larger: %s\n", why);
     s_up.mode = 0;
     s_up.open = 0;
+    s_scene.on = 0;                 /* anti-aliasing comes back */
 }
 
 /* Images and FSR for these sizes; the screen's surface has pictures of `format`. */
@@ -8354,7 +8355,7 @@ static uint32_t samples_wanted(void)
 
     while (n > 1 && !samples_can(n))
         n /= 2;
-    if (n != (uint32_t)s_samples)
+    if (n != (uint32_t)s_samples && !s_scene.on)
         say_once(15, "the card has fewer samples", n);
     return n;
 }
