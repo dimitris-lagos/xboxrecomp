@@ -7457,9 +7457,30 @@ static int up_final(const Nv2aPresent *p)
     g.own_buffers = 0;
     s_up.last = g.frame;
     s_up.at = now;
-    if (++s_up.shown % 1800 == 0)
-        xbox_HostLog("[NV2A-VK] made larger: %u frames, not: %u\n", s_up.shown, s_up.plain);
+    s_up.shown++;
     return 1;
+}
+
+/* Every flip while an upscaler is on, in lots: `missed`, made but no picture was free for it. */
+static void up_count(int missed)
+{
+    enum { LOT = 600 };
+    static uint32_t flips, misses, shown, plain, made;
+    uint32_t s, p, m;
+
+    misses += missed != 0;
+    if (++flips < LOT)
+        return;
+    s = s_up.shown - shown;
+    p = s_up.plain - plain;
+    m = nv2a_vk_upscale_made() - made;          /* the thread behind may owe a frame or two */
+    xbox_HostLog("[NV2A-VK] of %u frames to frame %u: %u made larger (the upscaler took %u, %u not "
+                 "shown), %u refused, %u without a scene\n", flips, (unsigned)g.frame, s, m, misses,
+                 p, flips - s - p);
+    shown += s;
+    plain += p;
+    made += m;
+    flips = misses = 0;
 }
 
 /* UP_FINAL into a picture for the window, or -1. */
@@ -8245,6 +8266,8 @@ static void present_picture(const Nv2aPresent *p)
     int large = s_scene.on && up_final(p);
     int picture = large ? up_picture() : picture_copy(p->va, p->pitch, p->aa_sy, &scale);
 
+    if (s_scene.on)
+        up_count(large && picture < 0);
     if (g.mode == NV2A_VK_COPYBACK_ALWAYS) {
         store_range(0, 0x100000000ull, NULL, NV2A_VK_BACK_SHOW);
         flush();

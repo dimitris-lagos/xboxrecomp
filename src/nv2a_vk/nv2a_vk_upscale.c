@@ -16,7 +16,7 @@ enum { REDUCE, COMPOSE, PASSES };
 static struct {
     Nv2aVkUpscaleOf of;
     int open, dlss;             /* 1: DLSS makes it, not FSR */
-    volatile LONG failed;
+    volatile LONG failed, made;
     VkSampler sampler;
     VkDescriptorSetLayout set_layout;
     VkPipelineLayout layout;
@@ -42,6 +42,11 @@ const char *nv2a_vk_upscale_says(void)
 #else
     return "built without FSR";
 #endif
+}
+
+uint32_t nv2a_vk_upscale_made(void)
+{
+    return (uint32_t)InterlockedCompareExchange(&u.made, 0, 0);
 }
 
 int nv2a_vk_upscale_failed(void) { return InterlockedCompareExchange(&u.failed, 0, 0) != 0; }
@@ -330,12 +335,16 @@ static void large(VkCommandBuffer cmd, const void *data)
         d.motion = u.of.view[UP_MOTION];
         d.reactive = u.of.view[UP_NEW];
         d.out = u.of.view[UP_LARGE];
-        if (nv2a_vk_dlss_record(&d))
+        if (nv2a_vk_dlss_record(&d)) {
+            InterlockedIncrement(&u.made);
             return;
+        }
     }
 #ifdef NV2A_VK_FSR
-    else if (nv2a_vk_fsr_record(&f))
+    else if (nv2a_vk_fsr_record(&f)) {
+        InterlockedIncrement(&u.made);
         return;
+    }
 #endif
     InterlockedExchange(&u.failed, 1);
     memset(&b, 0, sizeof b);

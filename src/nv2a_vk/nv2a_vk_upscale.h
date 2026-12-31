@@ -39,6 +39,8 @@ void nv2a_vk_upscale_close(void);
 const char *nv2a_vk_upscale_says(void);
 /* 1 once a frame was refused: it was shown as it is. */
 int  nv2a_vk_upscale_failed(void);
+/* Frames FSR or DLSS took, of those given to nv2a_vk_upscale_large(). */
+uint32_t nv2a_vk_upscale_made(void);
 
 void nv2a_vk_upscale_jitter(uint32_t n, float *x, float *y);
 
