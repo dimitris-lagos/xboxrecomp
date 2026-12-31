@@ -85,6 +85,16 @@ class BinaryImage:
         """Get section by name."""
         return self._section_by_name.get(name)
 
+    def get_sections(self, name: str) -> List[SectionInfo]:
+        """Every section with this name, in header order.
+
+        Section names are not unique in an XBE. Bink places its YUY2 blitters
+        in four sections that are all called BINKYUY2 (Forza Motorsport has
+        them at 0x47AEE0, 0x47BBA0, 0x47BC40 and 0x47BD00), and
+        _section_by_name keeps only one of them.
+        """
+        return [s for s in self.sections if s.name == name]
+
     def get_section_at_va(self, va: int) -> Optional[SectionInfo]:
         """Find the section containing a virtual address."""
         for sec in self.sections:
@@ -143,6 +153,12 @@ class BinaryImage:
         Code sections get just enough of the fill to finish an instruction
         that starts in the file bytes (an x86 instruction is at most 15
         bytes); more would hand the sweeps zeros to decode as code.
+
+        The result is cached. Building it copies the whole section, and the
+        detection passes ask for a section once per candidate they probe:
+        on Forza Motorsport that was 187,000 copies of a 3 MB .text and a
+        minute of the run. Only an immutable bytes image is cached, and the
+        cache starts over if raw_data is replaced.
         """
         key = (section.raw_addr, section.raw_size, section.virtual_size,
                section.executable)
