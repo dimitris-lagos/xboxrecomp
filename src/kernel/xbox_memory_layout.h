@@ -40,6 +40,17 @@ extern "C" {
  * game code reads from addresses like 0x20 and 0x28 (Xbox kernel structures). */
 #define XBOX_MAP_START          0x00000000
 
+#if defined(RECOMP_IDENTITY_LAYOUT)
+/* Identity layout (CMake XBOXRECOMP_IDENTITY_LAYOUT): guest address = host
+ * address. The executable's image owns host 0x10000..XBOX_IDENTITY_TOP
+ * (src/kernel/identity_window.c); guest RAM is its start, the guest pool
+ * (guest_vmem) runs from the end of RAM to XBOX_IDENTITY_POOL_TOP, and the
+ * main TIB sits above that (XBOX_TIB_MAIN). There are no RAM mirrors: image
+ * memory cannot be mapped twice. */
+#define XBOX_IDENTITY_TOP       0x10000000u
+#define XBOX_IDENTITY_POOL_TOP  0x0FFF0000u
+#endif
+
 /* Xbox physical memory. 64 MB is the retail default; debug/beta builds ship for
  * 128 MB devkits and allocate accordingly (Halo's cachebeta pre-allocates ~57 MB
  * plus its debug arrays, which only fits on a devkit). Runtime-overridable via
@@ -192,6 +203,35 @@ volatile uint32_t *xbox_Nv2aRegPtr(uint32_t offset);
 int xbox_Nv2aPgraphTrapOn(void);
 int xbox_Nv2aPgraphRaise(uint32_t trapped_addr, uint32_t data);
 int xbox_Nv2aPgraphWaitAck(uint32_t timeout_ms);
+/* Wake the executor thread from its idle wait (a vblank: a held flip may end). */
+void xbox_Nv2aExecWake(void);
+/* Faults taken by the PFB register trap so far; -1 when it is not armed. */
+long xbox_Nv2aPfbTrapFaults(void);
+/* The [FAULTS] line: hardware exceptions since the last call, by kind, by
+ * the region an access violation pointed at and by the raising code. */
+void xbox_FaultCensusReport(void);
+/* Device-aware accesses from lifted code (recomp_types.h MEMIO*): a register
+ * of a model the runtime can reach directly (APU, OHCI) is served by a call;
+ * anything else is the plain access, faulting on a trapped page as before. */
+uint64_t xbox_MmioRead(uint32_t va, int size);
+void     xbox_MmioWrite(uint32_t va, int size, uint64_t value);
+/* Guest VA to host pointer: relocated device apertures on 32-bit hosts, fold under RECOMP_ADDR_MASK, else base + va. */
+uintptr_t xbox_GuestHostAddress(uint32_t va);
+/* Host address to guest VA (the reverse, for fault handlers); 0 if the address
+ * is outside the guest window and the relocated apertures. */
+int xbox_HostGuestVa(uintptr_t host, uint32_t *va);
+/* The host address of a guest address: base + va, except on a 32-bit host with the
+ * address mask, where the top windows are elsewhere (xbox_GuestHostAddress). */
+extern ptrdiff_t g_xbox_mem_offset;
+#if defined(RECOMP_ADDR_MASK) && (UINTPTR_MAX == 0xFFFFFFFFu)
+#define XBOX_HOST_ADDR(va) xbox_GuestHostAddress((uint32_t)(va))
+#else
+#define XBOX_HOST_ADDR(va) ((uintptr_t)(uint32_t)(va) + (uintptr_t)g_xbox_mem_offset)
+#endif
+/* XDK D3D's kickoff flush (0x100410 bit 16 set, then waited clear) in one
+ * call: for a title that replaces the idiom, which costs three faults on the
+ * trapped PFB page. spin_va names the title's spin loop (guest preemption). */
+void xbox_Nv2aPfbFlush(uint32_t spin_va);
 /* Registered counters the title turned out to move itself (its vblank DPC),
  * which the toolkit has stopped bumping; for the [GPU] report. */
 uint32_t xbox_Nv2aFrameCountersOwned(void);
@@ -211,7 +251,8 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
                                 uint32_t phys_lo, uint32_t phys_hi);
 /* Record a block the caller placed itself, so it is not handed out again. */
 void xbox_ContiguousClaim(uint32_t va, uint32_t size);
-/* Release a block (RECOMP_HEAP_RECLAIM only); 0 if va is not in the window. */
+/* Release a block (kept instead under RECOMP_CONTIG_RECLAIM=0); 0 if va is
+ * not in the window. */
 int xbox_ContiguousFree(uint32_t va);
 /* Bytes from va to the end of its block, 0 if va is not allocated. */
 uint32_t xbox_ContiguousBlockSize(uint32_t va);
@@ -240,6 +281,9 @@ const volatile uint8_t *xbox_PhysRamNameMap(void);
 /* Whether physical byte `pa` lies in a live heap block the title named:
  * the page map refined to the block (see xbox_PhysRamNamedAt). */
 int xbox_PhysRamNamedAt(uint32_t pa);
+/* Whether any byte of the 4 KB page holding `pa` was named (the page map
+ * alone): 0 means xbox_PhysRamNamedAt is 0 for the whole page. */
+int xbox_PhysRamPageNamed(uint32_t pa);
 uint32_t xbox_ContiguousInUseBytes(void);
 
 int xbox_Nv2aMirrorFence(uint32_t device_ptr_va,
@@ -257,20 +301,36 @@ void xbox_MemoryLayoutShutdown(void);
 BOOL xbox_IsXboxAddress(uintptr_t address);
 
 /**
- * Get the base pointer for direct memory access.
- * Returns NULL if memory layout is not initialized.
+ * Get the base pointer for direct memory access: the host address of guest
+ * address 0. NULL before the layout is up -- and also after it in the
+ * identity layout, where guest 0 is host 0; ask xbox_MemoryLayoutReady
+ * whether guest memory exists.
  */
 void *xbox_GetMemoryBase(void);
 
 /**
  * Get the offset from Xbox VA to actual mapped address.
  * actual_address = xbox_va + offset
- * Returns 0 if memory is mapped at original Xbox addresses (ideal case).
+ * Returns 0 if memory is mapped at original Xbox addresses (ideal case), the
+ * identity layout included: 0 does not mean "not mapped yet".
  */
 ptrdiff_t xbox_GetMemoryOffset(void);
+
+/* 1 once xbox_MemoryLayoutInit has mapped guest memory. The test to use
+ * instead of a null base or a zero offset, both of which are the identity
+ * layout's real values. */
+int xbox_MemoryLayoutReady(void);
+
+/* The first four bytes of the XBE header as loaded ("XBEH" = 0x48454258),
+ * or 0 when none was. In the identity layout the guest's copy at
+ * XBOX_BASE_ADDRESS starts with the executable's "MZ" instead, which the
+ * host loader needs there. */
+uint32_t xbox_XbeHeaderMagic(void);
 /* Bytes of guest address space mapped, for bounds-checking a guest pointer
  * that came out of guest memory rather than from this side. */
 size_t xbox_GetMappedSize(void);
+/* Bytes of the tiled aperture mapped from XBOX_TILED_BASE (0 if it is not). */
+size_t xbox_GetTiledApertureSize(void);
 void xbox_ProtectMirrorsForDebug(void);
 
 /* Trapped hardware registers (APU, AC'97 bus master, USB OHCI). A title's
@@ -456,7 +516,16 @@ extern uint32_t g_xbox_stack_size;
  * XBOX_TIB_MAIN is where the first thread's TIB is built; every spawned
  * thread gets its own from xbox_AllocThreadTib() and points g_fs_base at
  * it. */
+#if defined(RECOMP_IDENTITY_LAYOUT)
+/* Identity layout: guest 0x4000 is host 0x4000, inside the low 64 KB that
+ * Windows never maps. The main TIB takes the top 64 KB of the identity
+ * window instead: memory of our own image, above RAM and the guest pool
+ * (XBOX_IDENTITY_POOL_TOP), below anything the host places. Page zero and
+ * the rest of the low 64 KB then fault on any host. */
+#define XBOX_TIB_MAIN       0x0FFF0000u
+#else
 #define XBOX_TIB_MAIN       0x00004000
+#endif
 extern RECOMP_TLS uint32_t g_fs_base;
 #define XBOX_FS_BASE        g_fs_base
 
@@ -547,6 +616,8 @@ uint32_t xbox_HeapAlloc(uint32_t size, uint32_t alignment);
  * Free a block from the Xbox heap. Currently a no-op (bump allocator).
  */
 void xbox_HeapFree(uint32_t xbox_va);
+/* The highest guest address the heap has handed out (its bump pointer). */
+uint32_t xbox_HeapHighWater(void);
 
 /**
  * Bytes remaining in the heap block containing this guest address, or 0 if the

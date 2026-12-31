@@ -15,12 +15,12 @@ One test per mode, one process each, because the switches are read once and cach
 
 | Test | What it checks |
 |---|---|
-| `memory_regressions_default` | No switch set. Pins what every title gets today: reuse splits a freed block with 64 KB or more to spare and hands a smaller one over whole, contiguous memory is never reused, an explicit high base is not honoured. A change to the default fails here. |
+| `memory_regressions_default` | No switch set. Pins what every title gets today: reuse splits a freed block with 64 KB or more to spare and hands a smaller one over whole, an explicit high base is not honoured; a status bit the idle GPU holds set is back within milliseconds of the title clearing it (every mode); a freed contiguous block is reused (`MmFreeContiguousMemory` returns the pages, as the console's does; `RECOMP_CONTIG_RECLAIM=0` keeps them instead). A change to the default fails here. |
 | `memory_regressions_heap_split_off` | `RECOMP_HEAP_SPLIT=0`: reuse hands a freed block over whole, as before the split. |
 | `memory_regressions_heap_reclaim` | `RECOMP_HEAP_RECLAIM=1`. The first table below. |
 | `memory_regressions_contig_avoid_image` | `RECOMP_CONTIG_AVOID_IMAGE=1`: a contiguous block lands outside the loaded image. The default and heap-reclaim modes check that a block still fills from the bottom. |
 | `memory_regressions_ext_vma` | `RECOMP_EXT_VMA=1`. The second table. |
-| `memory_regressions_ext_vma_128` | `RECOMP_EXT_VMA=1` on a 128 MB map. The tracker stays off. |
+| `memory_regressions_ext_vma_128` | `RECOMP_EXT_VMA=1` on a 128 MB map. The mirrors stop where they stop at 64 MB, and the tracker runs above them. |
 
 ## `RECOMP_HEAP_RECLAIM`
 
@@ -33,7 +33,7 @@ Each check fails without the change and passes with it.
 | Freeing three neighbours in the order first, second, third merges all three | The third never joins: the merge of the first two left an empty slot that the neighbour search stopped at. |
 | `NtFreeVirtualMemory(MEM_RELEASE)` on memory the heap supplied returns it | `STATUS_UNSUCCESSFUL`. The 32-bit guest slot went to the host `VirtualFree` as a pointer, so nothing came back. |
 | A page `MEM_DECOMMIT` then `MEM_COMMIT` again reads as zero; its neighbours keep their data | The old contents: both calls were no-ops on heap memory, while the console hands recommitted pages back zeroed. |
-| `MmFreeContiguousMemory` gives a contiguous block back and the next request of that size reuses it | Nothing came back: the address went to the general heap, which does not own it, so a title that frees and reloads a scene runs the 64 MB window out. The default mode pins the old bump allocator. |
+| `MmFreeContiguousMemory` gives a contiguous block back and the next request of that size reuses it | Nothing came back: the address went to the general heap, which does not own it, so a title that frees and reloads a scene runs the 64 MB window out. Since frees became the default, every mode checks this one. |
 
 ## `RECOMP_EXT_VMA`
 
@@ -52,9 +52,11 @@ fails, and touching the address it asked for faults.
 | `base = 0` still comes from the heap | (unchanged) |
 | Release, then query, then reserve again works, and the memory is zero | (n/a) |
 
-The 128 MB mode guards the case where the mirrors already reach past user space
-(`128 MB * 29` is 3.7 GB): there is nothing above them to track, and a tracker
-that subtracted anyway would ask for a range of negative size. It cannot fail on
+The 128 MB mode guards the case where the mirrors would reach past user space
+(`128 MB * 29` is 3.7 GB): with the tracker on, the layout maps fewer mirrors
+(they end where they end at 64 MB), so the tracker has its range above them and
+small reservations keep their granules. A tracker that subtracted past the top
+would ask for a range of negative size. It cannot fail on
 v0.12.0, which has no tracker; it exists for this tracker.
 
 The tracker reserves host memory at guest address plus the layout's offset, and

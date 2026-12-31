@@ -42,19 +42,41 @@
  *      and freed come back writable and zeroed, reused by the allocator or
  *      asked for by physical range. Zeroing them faulted.
  *  10. (default too) NtAllocateVirtualMemory with no base returns a 64 KB-
- *      aligned address, as on the console. It returned page-aligned ones.
+ *      aligned address for a reservation of 64 KB or more. It returned
+ *      page-aligned ones.
+ *  11. (every mode) A file read into the tiled aperture (0xF0000000) gets
+ *      past the bridge's buffer check, and one just past its end does not.
+ *      Titles read textures straight into it -- Forza Motorsport loads its
+ *      first splash image to 0xF0518000 -- and the check knew only RAM and
+ *      the contiguous window, so the read failed as an access violation and
+ *      the title reported a dirty disc.
+ *  12. (every mode, Windows) The PFB flush every XDK D3D kickoff sets (bit 16
+ *      of 0x100410) reads back clear at once, and the page's other registers
+ *      keep what is written. A host thread used to clear the bit, spinning a
+ *      core for as long as the title ran; the page is now trapped and the
+ *      write completes the flush.
+ *  10. (default too) Contiguous pages a title made read-only (MmSetAddressProtect)
+ *      and freed come back writable and zeroed, reused by the allocator or
+ *      asked for by physical range. Zeroing them faulted.
+ *
+ *  13. (every mode) A status bit the idle GPU holds set comes back within
+ *      milliseconds of the title clearing it. The GPU thread's wait between
+ *      passes was meant to last 1 ms, but on Windows its timeout ended on the
+ *      15.6 ms system tick.
  *
  *   ext-vma       RECOMP_EXT_VMA=1. A title that reserves a specific address
  *                 above the RAM mirrors gets it, can commit inside it and use
  *                 the memory, is told the truth when it asks, and is refused
  *                 cleanly for an address that would alias live memory.
- *   ext-vma-128   The same switch on a 128 MB map, where the mirrors already
- *                 reach past user space. The tracker must stay out of the way
- *                 rather than reserve a range of negative size.
+ *   ext-vma-128   The same switch on a 128 MB map. At 64 MB's mirror count
+ *                 the mirrors would reach past user space; with the switch on
+ *                 they stop where they stop at 64 MB, and the tracker runs
+ *                 above them.
  */
 #include "kernel.h"
 #include "xbox_memory_layout.h"
 #include "guest_vmem.h"
+#include "../platform/host_time.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -71,7 +93,7 @@ extern recomp_func_t recomp_lookup_kernel(uint32_t xbox_va);
 extern RECOMP_TLS uint32_t g_eax, g_esp;
 extern uint32_t g_xbox_image_lo, g_xbox_image_hi;
 
-enum { S_ALLOC, S_FREE, S_QUERY, S_CALLOC, S_CFREE, S_PROTECT, N_SLOTS };
+enum { S_ALLOC, S_FREE, S_QUERY, S_CALLOC, S_CFREE, S_PROTECT, S_READ, N_SLOTS };
 static const uint32_t ORD[N_SLOTS] = {
     184,   /* NtAllocateVirtualMemory */
     199,   /* NtFreeVirtualMemory */
@@ -79,6 +101,7 @@ static const uint32_t ORD[N_SLOTS] = {
     166,   /* MmAllocateContiguousMemoryEx */
     171,   /* MmFreeContiguousMemory */
     182,   /* MmSetAddressProtect */
+    219,   /* NtReadFile */
 };
 
 static uint32_t scratch;                 /* guest VA of a 64 KB block */
@@ -210,6 +233,12 @@ static void set_env(const char *name, const char *value)
 #else
     setenv(name, value, 1);
 #endif
+}
+
+static int by_value(const void *a, const void *b)
+{
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
 }
 
 int main(int argc, char **argv)
@@ -420,12 +449,12 @@ int main(int argc, char **argv)
 
         snprintf(d, sizeof d, "free said %d", xbox_ContiguousFree(c1));
         c2 = xbox_ContiguousAlloc(0x20000, 4096);
-        if (reclaim) {
+        {
+            /* In every mode: the console's free returns the pages
+             * (RECOMP_CONTIG_RECLAIM=0 alone keeps them). */
             char d2[160];
             snprintf(d2, sizeof d2, "%s, got 0x%08X, expected 0x%08X", d, c2, c1);
             check(c1 && c2 == c1, "a freed contiguous block is reused", d2);
-        } else {
-            check(c1 && c2 != c1, "default: contiguous memory is never reused", d);
         }
     }
 
@@ -496,8 +525,12 @@ int main(int argc, char **argv)
         }
     }
 
-    /* 8. Kernel-chosen virtual memory is 64 KB-aligned. A page-sized block
-     * first, so the next request would land on a page boundary. */
+    /* 8. A kernel-chosen reservation of 64 KB or more starts on a 64 KB
+     * granule, so no smaller block ever shares one of its granules. Smaller
+     * ones stay packed at page alignment: giving every block a granule of
+     * its own ran a title that takes a page per allocation (Forza
+     * Motorsport's small-block pool) out of heap. A page-sized block first,
+     * so the large request would otherwise land on a page boundary. */
     if (!ext) {
         uint32_t b1 = 0, b2 = 0, b3 = 0;
 
@@ -505,8 +538,8 @@ int main(int argc, char **argv)
         nt_alloc(0x3000, &b2);
         nt_alloc(0x11000, &b3);
         snprintf(d, sizeof d, "got 0x%08X, 0x%08X, 0x%08X", b1, b2, b3);
-        check(b1 && b2 && b3 && !(b1 & 0xFFFF) && !(b2 & 0xFFFF) && !(b3 & 0xFFFF),
-              "NtAllocateVirtualMemory addresses are 64 KB-aligned", d);
+        check(b1 && b2 && b3 && !(b1 & 0xFFF) && !(b2 & 0xFFF) && !(b3 & 0xFFFF),
+              "a reservation of 64 KB or more is granule-aligned, smaller ones page-aligned", d);
     }
 
     /* 4. Above the RAM mirrors: [0x74000000, 0x7FFE0000) at 64 MB. */
@@ -515,8 +548,11 @@ int main(int argc, char **argv)
         uint32_t base, size, st, mbi[7];
 
         if (ext128) {
-            check(!guest_vmem_active(),
-                  "128 MB: the mirrors reach past user space, tracker stays off", NULL);
+            /* With the tracker on, the mirrors stop where they stop at 64 MB
+             * (layout_num_mirrors), so a 128 MB layout keeps room above them
+             * and small reservations keep their granules. */
+            check(guest_vmem_active(),
+                  "128 MB: the mirrors stop below user space's top, tracker on", NULL);
         } else if (!ext && !reclaim) {
             base = hi; size = 0x100000;
             st = nt_alloc_at(&base, &size, 0x2000);
@@ -600,6 +636,80 @@ int main(int argc, char **argv)
             check(st == 0 && base == hi && *G(hi) == 0,
                   "reserving it again works, and the memory is zero", NULL);
         }
+    }
+
+    /* 8. A read into the tiled aperture passes the buffer check. The handle
+     * is not a file, so the read itself fails -- with anything but the
+     * access violation the buffer check answers. */
+    {
+        uint32_t tiled = (uint32_t)xbox_GetTiledApertureSize();
+        uint32_t args[8] = { 0x4800FFF0u, 0, 0, 0, OUT_VA + 0x200, 0, 16,
+                             OUT_VA + 0x210 };
+        uint32_t st;
+
+        if (!tiled) {
+            puts("  (the tiled aperture is not mapped on this host; check 8 skipped)");
+        } else {
+            *G(OUT_VA + 0x210) = 0;
+            *G(OUT_VA + 0x214) = 0;
+            args[5] = XBOX_TILED_BASE + 0x518000u;
+            st = call(S_READ, 8, args);
+            snprintf(d, sizeof d, "status 0x%08X", st);
+            check(st != 0xC0000005u,
+                  "a read into the tiled aperture passes the buffer check", d);
+            args[5] = XBOX_TILED_BASE + tiled - 8;
+            st = call(S_READ, 8, args);
+            snprintf(d, sizeof d, "status 0x%08X", st);
+            check(st == 0xC0000005u,
+                  "one that runs past the aperture is still refused", d);
+        }
+    }
+
+    /* 9. The PFB flush completes on the write. */
+    {
+        long faults0 = xbox_Nv2aPfbTrapFaults();
+
+        if (faults0 < 0) {
+            puts("  (the PFB page is not trapped on this host; check 9 skipped)");
+        } else {
+            volatile uint32_t *flush = G(0xFD100410u);
+            volatile uint32_t *cfg = G(0xFD100200u);
+            uint32_t was = *flush, now, back;
+
+            *flush = was | 0x10000u;
+            now = *flush;
+            snprintf(d, sizeof d, "0x%08X", now);
+            check(!(now & 0x10000u), "a kickoff's PFB flush reads back done at once", d);
+            *cfg = 0x12345678u;
+            back = *cfg;
+            snprintf(d, sizeof d, "0x%08X", back);
+            check(back == 0x12345678u, "another PFB register keeps what is written", d);
+            snprintf(d, sizeof d, "%ld faults", xbox_Nv2aPfbTrapFaults() - faults0);
+            check(xbox_Nv2aPfbTrapFaults() - faults0 == 5,
+                  "each of those accesses went through the trap", d);
+        }
+    }
+
+    /* 13. An idle GPU still answers within milliseconds. The loop yields: on
+     * one processor the GPU thread cannot run while this one spins. A quarter
+     * of the answers decides, because a busy machine only makes one later;
+     * with no processor free most of the time this check still fails. */
+    {
+        enum { SAMPLES = 31, EMPTY = 0x10 };
+        volatile uint32_t *status = G(0xFD003214u);
+        double ms[SAMPLES], quarter;
+
+        for (i = 0; i < SAMPLES; i++) {
+            uint64_t t0 = xbox_HostNowNs();
+            *status = 0;
+            while (!(*status & EMPTY) && xbox_HostNowNs() - t0 < 1000000000ull)
+                SwitchToThread();
+            ms[i] = (double)(xbox_HostNowNs() - t0) / 1e6;
+        }
+        qsort(ms, SAMPLES, sizeof ms[0], by_value);
+        quarter = ms[SAMPLES / 4];
+        snprintf(d, sizeof d, "a quarter within %.2f ms, longest %.2f ms", quarter, ms[SAMPLES - 1]);
+        check(quarter < 5.0, "the idle GPU sets a status bit again within 5 ms", d);
     }
 
     xbox_MemoryLayoutShutdown();
