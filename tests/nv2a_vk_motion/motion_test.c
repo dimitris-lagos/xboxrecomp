@@ -10,7 +10,7 @@ static float s_c[NV2A_VK_MOTION_FLOATS];
 static uint32_t s_revision;
 
 /* Its place is constant 4's x; the camera's is in constant 0. */
-static const float *draw(uint64_t key, float place, float camera)
+static uint32_t told(uint64_t key, float place, float camera)
 {
     s_c[0] = camera;
     s_c[1] = 1000.0f;
@@ -18,11 +18,26 @@ static const float *draw(uint64_t key, float place, float camera)
     return nv2a_vk_motion_draw(key, s_c, ++s_revision);
 }
 
+static const float *draw(uint64_t key, float place, float camera)
+{
+    return nv2a_vk_motion_was(told(key, place, camera));
+}
+
+/* What all draws have in common of a camera: 32 numbers. */
+static void turned(float by)
+{
+    int i;
+
+    for (i = 0; i < 32; i++)
+        s_c[400 + i] = by * (float)(1 + i % 3);
+}
+
 int main(void)
 {
+    static uint32_t many[6000];
     Nv2aVkMotionStats st;
     const float *was;
-    uint32_t i, n;
+    uint32_t i, n, at[40];
 
     CHECK(draw(7, 1, 0) == NULL);                   /* nothing before the first */
     draw(8, 2, 0);
@@ -36,27 +51,58 @@ int main(void)
     CHECK(draw(9, 1, 0.1f) == NULL);                /* a new one */
     CHECK(draw(7, 1.5f, 0.1f) == NULL);             /* there was but one */
     nv2a_vk_motion_end(&st);
-    CHECK(st.draws == 4 && st.found == 2 && st.among == 0);
+    CHECK(st.draws == 4 && st.found == 2 && st.among == 1);
 
     /* The same constants, by revision, for two draws. */
-    was = nv2a_vk_motion_draw(20, s_c, ++s_revision);
+    nv2a_vk_motion_draw(20, s_c, ++s_revision);
     nv2a_vk_motion_draw(21, s_c, s_revision);
     nv2a_vk_motion_end(NULL);
     was = draw(21, 9, 0);
     CHECK(was && was[16] == 1.5f);
     nv2a_vk_motion_end(NULL);
 
-    /* A row of trees; the first two are out of the picture in the next frame. */
+    /* A row of trees; the first two are out of the picture in the next frame. Then a new one
+     * comes in before the row, which it must not push along. */
     for (i = 0; i < 40; i++)
-        draw(50, 10.0f * (float)(i + 1), 5.0f);
+        told(50, 10.0f * (float)(i + 1), 5.0f);
     nv2a_vk_motion_end(NULL);
+    for (i = 2; i < 40; i++)
+        at[i] = told(50, 10.0f * (float)(i + 1) + 0.5f, 5.2f);
     for (i = 2, n = 0; i < 40; i++) {
-        was = draw(50, 10.0f * (float)(i + 1) + 0.5f, 5.2f);
+        was = nv2a_vk_motion_was(at[i]);
         n += was && was[16] == 10.0f * (float)(i + 1);
     }
     CHECK(n == 38);
     nv2a_vk_motion_end(&st);
     CHECK(st.found == 38 && st.among == 38);
+    for (i = 1; i < 40; i++)
+        at[i] = told(50, 10.0f * (float)(i + 1) + 1.0f, 5.4f);
+    CHECK(nv2a_vk_motion_was(at[1]) == NULL);
+    for (i = 2, n = 0; i < 40; i++) {
+        was = nv2a_vk_motion_was(at[i]);
+        n += was && was[16] == 10.0f * (float)(i + 1) + 0.5f;
+    }
+    CHECK(n == 38);
+    nv2a_vk_motion_end(NULL);
+
+    /* Four wheels, near to each other, while the camera turns: far more changes for all of them
+     * than lies between two. Told in another order in the next frame. */
+    for (i = 0; i < 4; i++) {
+        turned(1.0f);
+        told(60, 100.0f + (float)i, 5.0f);
+    }
+    nv2a_vk_motion_end(NULL);
+    for (i = 0; i < 4; i++) {
+        turned(1.5f);
+        at[i] = told(60, 100.1f + (float)(3 - i), 7.0f);
+    }
+    for (i = 0; i < 4; i++) {
+        was = nv2a_vk_motion_was(at[i]);
+        CHECK(was && was[16] == 100.0f + (float)(3 - i));
+    }
+    nv2a_vk_motion_end(&st);
+    CHECK(st.found == 4 && st.unsure == 0);
+    turned(0.0f);
 
     draw(1, 1, 1);
     nv2a_vk_motion_forget();
@@ -68,7 +114,9 @@ int main(void)
         uint32_t found = 0;
 
         for (i = 0; i < 6000; i++)
-            found += draw(1000 + i, 1, (float)n) != NULL;
+            many[i] = told(1000 + i, 1, (float)n);
+        for (i = 0; i < 6000; i++)
+            found += nv2a_vk_motion_was(many[i]) != NULL;
         nv2a_vk_motion_end(NULL);
         CHECK(found == (n ? 4096u : 0u));
     }

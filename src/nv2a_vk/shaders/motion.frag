@@ -26,6 +26,6 @@ void main()
 
     known = known && all(lessThan(abs(by), vec2(2.0)));
     o_motion = known ? by : vec2(0.0);
-    o_new = known ? 0.0 : 0.8;
+    o_new = known ? 0.0 : 1.0;        // less lets through what lay there before
     o_depth = near;
 }

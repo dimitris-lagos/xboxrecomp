@@ -26,7 +26,8 @@ typedef struct {
     int32_t  base;
     uint32_t index, vertex, constants;      /* push constants, as it was drawn with */
     float    offset;
-    uint32_t before;            /* its constants a frame ago, or NV2A_VK_SCENE_NONE */
+    uint32_t before;            /* its constants a frame ago, or NV2A_VK_SCENE_NONE; until the
+                                 * scene is whole, its number for nv2a_vk_motion_was() */
     VkCullModeFlags cull;
     VkFrontFace front;
     VkPrimitiveTopology topology;
@@ -40,6 +41,7 @@ typedef struct {
 int  nv2a_vk_scene_start(VkDevice dev, VkPhysicalDevice phys, VkPipelineLayout layout);
 void nv2a_vk_scene_keep(const Nv2aVkSceneDraw *d);
 uint32_t nv2a_vk_scene_kept(void);
+Nv2aVkSceneDraw *nv2a_vk_scene_draws(void);     /* those */
 void nv2a_vk_scene_drop(void);
 
 typedef struct {

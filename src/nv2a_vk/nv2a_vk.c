@@ -4767,8 +4767,6 @@ static struct {
     int refused, passed;        /* this frame */
     int got;                    /* and its motion is there */
     int joins;                  /* the draw at hand puts it on the screen */
-    const float *before;        /* what `before_at` has, in fours of words */
-    uint32_t before_at, before_round;
     Image img[NV2A_VK_SCENE_IMAGES];
     VkImageLayout layout[NV2A_VK_SCENE_IMAGES];
     uint32_t w, h, dumped;
@@ -7074,6 +7072,32 @@ static int scene_images(uint32_t w, uint32_t h)
     return 1;
 }
 
+/* The constants the kept draws had a frame ago, to where the card reads them. 0: no room. */
+static int scene_before(void)
+{
+    Nv2aVkSceneDraw *d = nv2a_vk_scene_draws(), *end = d + nv2a_vk_scene_kept();
+    const float *last = NULL;
+    uint32_t last_at = 0;
+
+    for (; d < end; d++) {
+        const float *was = nv2a_vk_motion_was(d->before);
+
+        if (was && was != last) {
+            VkDeviceSize at;
+            uint8_t *map = stream(CONSTANT_BYTES, 16, &at);
+
+            if (!map || s_scene.round != g.stream_round)
+                return 0;
+            memcpy(map, was, CONSTANT_BYTES);
+            card_words(at, CONSTANT_BYTES);
+            last = was;
+            last_at = (uint32_t)(at / 16);
+        }
+        d->before = was ? last_at : NV2A_VK_SCENE_NONE;
+    }
+    return 1;
+}
+
 /* The scene is whole and its depths are still there. */
 static void scene_pass(void)
 {
@@ -7083,7 +7107,7 @@ static void scene_pass(void)
     s_scene.passed = 1;
     if (s_scene.refused || s_scene.round != g.stream_round || !s_scene.zeta->used
         || s_scene.zeta->samples > 1 || s_scene.zeta->w < s_scene.of.w
-        || s_scene.zeta->h < s_scene.of.h || !scene_images(w, h)) {
+        || s_scene.zeta->h < s_scene.of.h || !scene_images(w, h) || !scene_before()) {
         nv2a_vk_scene_drop();
         return;
     }
@@ -7155,7 +7179,6 @@ static void scene_drawn(const Nv2aRawBatch *b, const Nv2aVkOwnProgram *own,
 {
     const Nv2aRenderState *r = b->state;
     Nv2aVkSceneDraw k;
-    const float *before;
     uint32_t i;
 
     /* What is blended without depths, as light on a road, leaves its pixels the motion of what
@@ -7183,24 +7206,7 @@ static void scene_drawn(const Nv2aRawBatch *b, const Nv2aVkOwnProgram *own,
         || ((key & KEY_DEPTH_REPLACE) && !(d->flags & FLAG_W_OFFSET)))
         return;
     memset(&k, 0, sizeof k);
-    before = nv2a_vk_motion_draw(scene_key(b, own, v), b->constants[0], b->constants_revision);
-    k.before = NV2A_VK_SCENE_NONE;
-    if (before && before == s_scene.before && s_scene.before_round == g.stream_round) {
-        k.before = s_scene.before_at;
-    } else if (before) {
-        VkDeviceSize at;
-        uint8_t *map = stream(CONSTANT_BYTES, 16, &at);
-
-        if (!map || s_scene.round != g.stream_round) {
-            s_scene.refused = 1;
-            return;
-        }
-        memcpy(map, before, CONSTANT_BYTES);
-        card_words(at, CONSTANT_BYTES);
-        s_scene.before = before;
-        s_scene.before_round = g.stream_round;
-        s_scene.before_at = k.before = (uint32_t)(at / 16);
-    }
+    k.before = nv2a_vk_motion_draw(scene_key(b, own, v), b->constants[0], b->constants_revision);
     k.program = own;
     k.key = key;
     own_places(v, vertex, k.from, k.at);
@@ -7671,7 +7677,6 @@ static void scene_frame_end(void)
         s_scene.of.va = 0;
     s_scene.to = 0;
     s_scene.refused = s_scene.passed = s_scene.got = s_scene.joins = 0;
-    s_scene.before = NULL;
     memset(s_scene.seen, 0, sizeof s_scene.seen);
     g.frame++;                          /* up_next() is of the one that begins */
     up_next(to);

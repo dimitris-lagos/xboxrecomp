@@ -60,6 +60,7 @@ void nv2a_vk_scene_keep(const Nv2aVkSceneDraw *d)
 }
 
 uint32_t nv2a_vk_scene_kept(void) { return s.count; }
+Nv2aVkSceneDraw *nv2a_vk_scene_draws(void) { return s.draws; }
 void nv2a_vk_scene_drop(void) { s.count = 0; }
 
 static VkPipeline pipeline_made(const Nv2aVkOwnProgram *program, uint64_t k)
@@ -175,7 +176,7 @@ uint32_t nv2a_vk_scene_record(const Nv2aVkScenePass *p)
         ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
         ca[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     }
-    ca[NV2A_VK_SCENE_NEW].clearValue.color.float32[0] = 0.9f;
+    ca[NV2A_VK_SCENE_NEW].clearValue.color.float32[0] = 1.0f;
     za.imageView = p->depth;
     za.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     za.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;

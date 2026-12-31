@@ -34,6 +34,7 @@ int main(void)
     Nv2aVkMotionStats st;
     const float *was, *first;
     float step = 0.0f, camera = 0.0f;
+    uint32_t post[SEEN], car;
     int f, i;
 
     for (f = 0; f < FRAMES; f++) {
@@ -48,7 +49,15 @@ int main(void)
             int n = from + (f & 1 ? SEEN - 1 - i : i);
             float z = 10.0f * (float)n + 5.0f;
 
-            was = nv2a_vk_motion_draw(POST, at(4.0f, z, camera), s_revision);
+            post[i] = nv2a_vk_motion_draw(POST, at(4.0f, z, camera), s_revision);
+        }
+        /* The car stays where it is before the camera. */
+        car = nv2a_vk_motion_draw(CAR, at(0.0f, camera + 6.0f, camera), s_revision);
+        for (i = 0; i < SEEN; i++) {
+            int n = from + (f & 1 ? SEEN - 1 - i : i);
+            float z = 10.0f * (float)n + 5.0f;
+
+            was = nv2a_vk_motion_was(post[i]);
             if (!f)
                 CHECK(!was);
             else if (n >= had + SEEN)
@@ -58,22 +67,21 @@ int main(void)
             else
                 CHECK(z - camera < 1.0f);   /* it may not know of one that passes the camera */
         }
-        /* The car stays where it is before the camera. */
-        was = nv2a_vk_motion_draw(CAR, at(0.0f, camera + 6.0f, camera), s_revision);
+        was = nv2a_vk_motion_was(car);
         CHECK(!was == !f);
         CHECK(!was || (was[11] > 5.99f && was[11] < 6.01f));
         nv2a_vk_motion_end(&st);
         CHECK(st.draws == SEEN + 1);
     }
     /* Never seen, then seen, then everything forgotten. */
-    CHECK(!nv2a_vk_motion_draw(SIGN, at(1.0f, 1.0f, 0.0f), s_revision));
+    CHECK(!nv2a_vk_motion_was(nv2a_vk_motion_draw(SIGN, at(1.0f, 1.0f, 0.0f), s_revision)));
     nv2a_vk_motion_end(NULL);
-    first = nv2a_vk_motion_draw(SIGN, at(2.0f, 1.0f, 0.0f), s_revision);
+    first = nv2a_vk_motion_was(nv2a_vk_motion_draw(SIGN, at(2.0f, 1.0f, 0.0f), s_revision));
     CHECK(first && first[3] == 1.3f);
-    CHECK(!nv2a_vk_motion_draw(SIGN, at(2.0f, 1.0f, 0.0f), s_revision));    /* one was there */
+    CHECK(!nv2a_vk_motion_was(nv2a_vk_motion_draw(SIGN, at(2.0f, 1.0f, 0.0f), s_revision)));    /* one was there */
     nv2a_vk_motion_end(NULL);
     nv2a_vk_motion_forget();
-    CHECK(!nv2a_vk_motion_draw(SIGN, at(2.0f, 1.0f, 0.0f), s_revision));
+    CHECK(!nv2a_vk_motion_was(nv2a_vk_motion_draw(SIGN, at(2.0f, 1.0f, 0.0f), s_revision)));
     nv2a_vk_motion_free();
     printf(s_bad ? "%d wrong\n" : "every draw found its own\n", s_bad);
     return s_bad != 0;
