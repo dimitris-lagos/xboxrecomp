@@ -788,12 +788,21 @@ void recCmdClearDepthStencilImage(VkCommandBuffer cmd, VkImage image, VkImageLay
     MAKE(CLEAR_DEPTH);
 }
 
+/* The list whose pass is open. A pass begun inside another is not allowed, and a
+ * driver may keep the outer one's bounds without a word: say so. */
+static VkCommandBuffer s_open;
+
 void recCmdBeginRendering(VkCommandBuffer cmd, const VkRenderingInfo *info)
 {
     const size_t one = sizeof(VkRenderingAttachmentInfo);
     ENTRY(Rendering, BEGIN_RENDERING, (info->colorAttachmentCount + 2) * ROUND(one));
     uint8_t *to = AFTER(a);
+    static int said;
 
+    if (s_open == cmd && said++ < 8)
+        xbox_HostLog("[NV2A-VK] FAULT: a pass of %u x %u is begun inside another\n",
+                     info->renderArea.extent.width, info->renderArea.extent.height);
+    s_open = cmd;
     a->cmd = cmd;
     a->info = *info;
     a->info.pColorAttachments = (const VkRenderingAttachmentInfo *)
@@ -807,6 +816,7 @@ void recCmdBeginRendering(VkCommandBuffer cmd, const VkRenderingInfo *info)
 
 void recCmdEndRendering(VkCommandBuffer cmd)
 {
+    s_open = VK_NULL_HANDLE;
     words(END_RENDERING, cmd, 0, 0, 0, 0, 0);
     hand_over();
 }

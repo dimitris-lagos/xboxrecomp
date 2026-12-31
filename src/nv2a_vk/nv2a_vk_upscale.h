@@ -41,6 +41,10 @@ const char *nv2a_vk_upscale_says(void);
 int  nv2a_vk_upscale_failed(void);
 /* Frames FSR or DLSS took, of those given to nv2a_vk_upscale_large(). */
 uint32_t nv2a_vk_upscale_made(void);
+/* The number of the last nv2a_vk_upscale_large(); and, of one of the last 16 that was recorded,
+ * whether the upscaler took it (1) or the picture was stretched (0). -1: not known. */
+uint32_t nv2a_vk_upscale_asked(void);
+int nv2a_vk_upscale_took(uint32_t number);
 
 void nv2a_vk_upscale_jitter(uint32_t n, float *x, float *y);
 

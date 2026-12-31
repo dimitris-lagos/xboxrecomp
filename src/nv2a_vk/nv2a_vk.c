@@ -4758,6 +4758,11 @@ typedef struct { uint32_t va, pitch, cls, w, h; } SceneOf;
 static struct {
     int on;                     /* RECOMP_NV2A_VK_UPSCALE */
     const char *dump;           /* RECOMP_NV2A_VK_SCENE_DUMP: a file name's start */
+    uint32_t dump_every;        /* ..._DUMP_EVERY: HELD frames in so many, 0 all */
+    uint32_t kept, made;        /* draws of its motion, and those that had a pipeline */
+    uint32_t skipped, reopened; /* in all: draws without one; the overlay's passes gone on with */
+    float ms;                   /* what the upscaler was told of the time */
+    int reset;                  /* and whether to forget */
     SceneOf of;                 /* va 0: not known */
     struct { SceneOf of; uint32_t draws; } seen[8];     /* drawn in depth in this frame */
     uint32_t to;                /* the framebuffer it went to in this frame, or 0 */
@@ -4808,6 +4813,7 @@ static struct {
     Image img[UP_IMAGES], depth;
     VkImageLayout layout[UP_IMAGES], depth_layout;
     uint32_t n, shown, plain;   /* frames jittered; shown larger, or not */
+    uint32_t laid;              /* draws of the overlay, of the last frame */
     uint64_t last;              /* the frame last shown larger */
     double at;                  /* and when */
 } s_up;
@@ -7072,6 +7078,59 @@ static int scene_images(uint32_t w, uint32_t h)
     return 1;
 }
 
+/* RECOMP_NV2A_VK_SCENE_DUMP_EVERY: every picture on the way through the upscaler, of HELD frames
+ * after one another. They are copied into memory as the frames go by, which waits for nothing,
+ * and written once the last one is there. A line of the log says what each frame was. */
+#define HELD 4u
+#define HELD_IMAGES (NV2A_VK_SCENE_IMAGES + UP_IMAGES)
+static struct {
+    VkBuffer buffer;
+    VkDeviceMemory mem;
+    uint8_t *map;
+    VkDeviceSize one;                       /* a frame's part */
+    uint32_t w[HELD_IMAGES], h[HELD_IMAGES], bytes[HELD_IMAGES], n, groups, off, begun, looked;
+    char says[HELD][240];
+    uint32_t asked[HELD];                   /* nv2a_vk_upscale_asked() */
+    Nv2aVkSceneDraw *draws[HELD];           /* of the motion */
+    uint32_t drawn[HELD];
+    struct { uint32_t why, count, vertices; uint64_t key; VkRect2D clip; } left[HELD][512];
+    uint32_t lefts[HELD];
+} s_held;
+
+static void held_write(void);
+
+/* This frame's place in a group, or -1. */
+static int held_now(void)
+{
+    uint32_t k = s_scene.dump && s_scene.dump_every ? (uint32_t)(g.frame % s_scene.dump_every) : HELD;
+
+    if (k >= HELD || s_held.off)
+        return -1;
+    if (!s_held.begun && !k && s_held.looked != g.frame + 1u) {     /* once a frame: whole, or not at all */
+        const char *file = getenv("RECOMP_NV2A_VK_SCENE_DUMP_WHEN");
+
+        s_held.looked = g.frame + 1u;
+        s_held.begun = !file || !*file || GetFileAttributesA(file) != INVALID_FILE_ATTRIBUTES;
+    }
+    return s_held.begun ? (int)k : -1;
+}
+
+/* A draw into the scene that gets no motion of its own. */
+static void held_left(uint32_t why, uint32_t vertices, uint64_t key)
+{
+    int k = held_now();
+    uint32_t n;
+
+    if (k < 0 || !scene_here() || (n = s_held.lefts[k]) >= 512)
+        return;
+    s_held.left[k][n].why = why;
+    s_held.left[k][n].count = s_scene.made + nv2a_vk_scene_kept();     /* after so many */
+    s_held.left[k][n].vertices = vertices;
+    s_held.left[k][n].key = key;
+    s_held.left[k][n].clip = g.dyn.scissor;
+    s_held.lefts[k]++;
+}
+
 /* The constants the kept draws had a frame ago, to where the card reads them. 0: no room. */
 static int scene_before(void)
 {
@@ -7132,7 +7191,18 @@ static void scene_pass(void)
         p.jitter_x = s_up.jitter_x * (float)w / (float)s_up.w;
         p.jitter_y = s_up.jitter_y * (float)h / (float)s_up.h;
     }
-    nv2a_vk_scene_record(&p);
+    s_scene.kept = nv2a_vk_scene_kept();
+    s_scene.made = nv2a_vk_scene_record(&p);
+    s_scene.skipped += s_scene.kept - s_scene.made;
+    if ((i = (uint32_t)held_now()) != (uint32_t)-1) {
+        free(s_held.draws[i]);
+        s_held.draws[i] = (Nv2aVkSceneDraw *)malloc((s_scene.kept + 1) * sizeof **s_held.draws);
+        if (s_held.draws[i])
+            memcpy(s_held.draws[i], nv2a_vk_scene_draws(), s_scene.kept * sizeof **s_held.draws);
+        s_held.drawn[i] = s_held.draws[i] ? s_scene.kept : 0;
+    }
+    if (s_scene.made != s_scene.kept)
+        say_once(29, "a draw of the scene without a pipeline for its motion", s_scene.kept - s_scene.made);
     nv2a_vk_scene_drop();
     g.dyn.known = 0;
     g.bound_pipe = VK_NULL_HANDLE;
@@ -7184,8 +7254,11 @@ static void scene_drawn(const Nv2aRawBatch *b, const Nv2aVkOwnProgram *own,
     /* What is blended without depths, as light on a road, leaves its pixels the motion of what
      * is under it. */
     if (!(d->flags & FLAG_RECIPROCAL) || !zeta_used() || !r->depth_test_enable
-        || (!r->depth_write && r->blend_enable) || !(r->color_mask & 0x00FFFFFFu))
+        || (!r->depth_write && r->blend_enable) || !(r->color_mask & 0x00FFFFFFu)) {
+        held_left(!(d->flags & FLAG_RECIPROCAL) ? 1 : !zeta_used() || !r->depth_test_enable ? 2
+                  : !(r->color_mask & 0x00FFFFFFu) ? 3 : 4, b->index_count, key);
         return;
+    }
     for (i = 0; i < 8 && s_scene.seen[i].draws; i++)
         if (s_scene.seen[i].of.va == g.surf->va)
             break;
@@ -7193,8 +7266,10 @@ static void scene_drawn(const Nv2aRawBatch *b, const Nv2aVkOwnProgram *own,
         s_scene.seen[i].of = scene_of(g.surf);
         s_scene.seen[i].draws++;
     }
-    if (!scene_here() || s_scene.passed || !(key & KEY_RECIPROCAL))
+    if (!scene_here() || s_scene.passed || !(key & KEY_RECIPROCAL)) {
+        held_left(s_scene.passed ? 5 : 6, b->index_count, key);
         return;
+    }
     if (!nv2a_vk_scene_kept()) {
         s_scene.surf = g.surf;
         s_scene.zeta = g.zeta;
@@ -7203,8 +7278,10 @@ static void scene_drawn(const Nv2aRawBatch *b, const Nv2aVkOwnProgram *own,
     if (g.many || s_scene.zeta != g.zeta || s_scene.round != g.stream_round)
         s_scene.refused = 1;
     if (s_scene.refused || !own || (key >> KEY_TOPO & 3) != TOPO_TRIANGLES
-        || ((key & KEY_DEPTH_REPLACE) && !(d->flags & FLAG_W_OFFSET)))
+        || ((key & KEY_DEPTH_REPLACE) && !(d->flags & FLAG_W_OFFSET))) {
+        held_left(s_scene.refused ? 7 : !own ? 8 : 9, b->index_count, key);
         return;
+    }
     memset(&k, 0, sizeof k);
     k.before = nv2a_vk_motion_draw(scene_key(b, own, v), b->constants[0], b->constants_revision);
     k.program = own;
@@ -7284,10 +7361,10 @@ static void up_again(void)
     if (s_up.depth_layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
         to_layout(&s_up.depth, ZS_BITS, &s_up.depth_layout,
                   VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-    pass_barrier();
     for (i = UP_BLACK; i <= UP_GREY; i++) {
         int open = 0, depth = 0;
 
+        pass_barrier();                     /* the two take turns with the depths */
         for (k = 0; k < s_up.count || !k; k++) {
             const Again *a = k < s_up.count ? &s_up.again[k] : NULL;
             VkRect2D clip;
@@ -7299,8 +7376,11 @@ static void up_again(void)
                 VkViewport vp;
                 int c;
 
-                if (open)
+                if (open) {
                     recCmdEndRendering(g.cmd);
+                    pass_barrier();         /* it goes on over what is there */
+                    s_scene.reopened++;
+                }
                 depth = a && a->depth;
                 ca.imageView = s_up.img[i].view;
                 ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -7360,6 +7440,7 @@ static void up_again(void)
         recCmdEndRendering(g.cmd);
     }
     s_up.begun = 1;
+    s_up.laid += s_up.count;
     s_up.count = 0;
     g.dyn.known = 0;
     g.bound_pipe = VK_NULL_HANDLE;
@@ -7440,6 +7521,7 @@ static int up_final(const Nv2aPresent *p)
     }
     up_again();
     begin_recording();
+    end_rendering();                    /* the title's last pass: up_again() had nothing to draw */
     for (i = 0; i < NV2A_VK_SCENE_IMAGES; i++)
         to_layout(&s_scene.img[i], COLOR_BIT, &s_scene.layout[i],
                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -7449,6 +7531,8 @@ static int up_final(const Nv2aPresent *p)
     for (i = UP_COLOR; i <= UP_DEPTH; i++)
         up_layout(i, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     up_layout(UP_LARGE, VK_IMAGE_LAYOUT_GENERAL);
+    s_scene.ms = (float)(ms < 1.0 ? 1.0 : ms > 100.0 ? 100.0 : ms);
+    s_scene.reset = s_up.last + 1 != g.frame;
     nv2a_vk_upscale_large(g.cmd, s_up.jitter_x, s_up.jitter_y,
                           (float)(ms < 1.0 ? 1.0 : ms > 100.0 ? 100.0 : ms),
                           s_up.last + 1 != g.frame);
@@ -7481,8 +7565,9 @@ static void up_count(int missed)
     p = s_up.plain - plain;
     m = nv2a_vk_upscale_made() - made;          /* the thread behind may owe a frame or two */
     xbox_HostLog("[NV2A-VK] of %u frames to frame %u: %u made larger (the upscaler took %u, %u not "
-                 "shown), %u refused, %u without a scene\n", flips, (unsigned)g.frame, s, m, misses,
-                 p, flips - s - p);
+                 "shown), %u refused, %u without a scene; in all %u draws without a pipeline for their "
+                 "motion, %u overlay passes gone on with\n", flips, (unsigned)g.frame, s, m, misses,
+                 p, flips - s - p, s_scene.skipped, s_scene.reopened);
     shown += s;
     plain += p;
     made += m;
@@ -7521,6 +7606,8 @@ static int up_picture(void)
 static void up_off(const char *why)
 {
     xbox_HostLog("[NV2A-VK] the scene is not made larger: %s\n", why);
+    if (s_held.n)
+        held_write();
     s_up.mode = 0;
     s_up.open = 0;
     s_scene.on = 0;                 /* anti-aliasing comes back */
@@ -7548,6 +7635,7 @@ static int up_open(uint32_t w, uint32_t h, uint32_t out_w, uint32_t out_h, VkFor
         if (!image_create(&s_up.img[i], nv2a_vk_upscale_format((int)i, format),
                           i == UP_LARGE ? VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
                                           | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                                          | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
                           : i == UP_COLOR ? drawn | VK_IMAGE_USAGE_TRANSFER_DST_BIT : drawn,
                           COLOR_BIT, large ? out_w : w, large ? out_h : h, 1, 1, 1, 0, "rgba"))
             return 0;
@@ -7593,7 +7681,7 @@ static void up_next(uint32_t to)
     const Surface *s = NULL;
 
     s_up.jittered = s_up.keep = s_up.begun = 0;
-    s_up.count = 0;
+    s_up.count = s_up.laid = 0;
     s_up.f = NULL;
     s_up.why = NULL;
     if (!s_up.mode)
@@ -7644,6 +7732,187 @@ static void up_next(uint32_t to)
     s_up.jittered = 1;
 }
 
+/* What the pictures are now. */
+static void held_sizes(uint32_t w[HELD_IMAGES], uint32_t h[HELD_IMAGES], uint32_t bytes[HELD_IMAGES])
+{
+    uint32_t i;
+
+    for (i = 0; i < HELD_IMAGES; i++) {
+        uint32_t up = i - NV2A_VK_SCENE_IMAGES;
+        int scene = i < NV2A_VK_SCENE_IMAGES, large = !scene && up >= UP_LARGE;
+
+        w[i] = scene ? s_scene.w : large ? s_up.out_w : s_up.w;
+        h[i] = scene ? s_scene.h : large ? s_up.out_h : s_up.h;
+        bytes[i] = i == NV2A_VK_SCENE_NEW || (!scene && up == UP_NEW) ? 1
+                 : !scene && up == UP_LARGE ? 8
+                 : scene || up == UP_MOTION || up == UP_DEPTH ? 4 : s_classes[s_up.f->cls].bytes;
+    }
+}
+
+/* Room for HELD frames of these sizes. Nothing of the last room may be in use. */
+static int held_open(void)
+{
+    VkBufferCreateInfo ci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+    VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+    VkMemoryRequirements req;
+    void *map;
+    uint32_t i;
+
+    if (s_held.buffer)
+        vkDestroyBuffer(g.dev, s_held.buffer, NULL);
+    if (s_held.mem)
+        vkFreeMemory(g.dev, s_held.mem, NULL);
+    s_held.buffer = VK_NULL_HANDLE;
+    s_held.mem = VK_NULL_HANDLE;
+    s_held.map = NULL;
+    held_sizes(s_held.w, s_held.h, s_held.bytes);
+    s_held.one = 0;
+    for (i = 0; i < HELD_IMAGES; i++)
+        s_held.one += ((VkDeviceSize)s_held.w[i] * s_held.h[i] * s_held.bytes[i] + 63) & ~(VkDeviceSize)63;
+    ci.size = s_held.one * HELD;
+    ci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (vkCreateBuffer(g.dev, &ci, NULL, &s_held.buffer) != VK_SUCCESS)
+        return 0;
+    vkGetBufferMemoryRequirements(g.dev, s_held.buffer, &req);
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                                                       | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (vkAllocateMemory(g.dev, &ai, NULL, &s_held.mem) != VK_SUCCESS)
+        return 0;
+    if (vkBindBufferMemory(g.dev, s_held.buffer, s_held.mem, 0) != VK_SUCCESS
+        || vkMapMemory(g.dev, s_held.mem, 0, VK_WHOLE_SIZE, 0, &map) != VK_SUCCESS)
+        return 0;
+    s_held.map = (uint8_t *)map;
+    return 1;
+}
+
+static void held_write(void)
+{
+    static const char *const name[HELD_IMAGES] = { "motion", "new", "depth", "color", "m", "n", "d",
+                                                   "large", "black", "grey", "final" };
+    VkMemoryBarrier2 mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+    VkDependencyInfo di = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+    uint32_t k, i;
+
+    begin_recording();
+    end_rendering();
+    mb.srcStageMask = TRANSFER;
+    mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    mb.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+    mb.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+    di.memoryBarrierCount = 1;
+    di.pMemoryBarriers = &mb;
+    recCmdPipelineBarrier2(g.cmd, &di);
+    flush();
+    for (k = 0; k < s_held.n; k++) {
+        const uint8_t *from = s_held.map + k * s_held.one;
+        int whole = 1;
+
+        for (i = 0; i < HELD_IMAGES; i++) {
+            size_t bytes = (size_t)s_held.w[i] * s_held.h[i] * s_held.bytes[i];
+            char path[1024];
+            FILE *f;
+
+            snprintf(path, sizeof path, "%s-%03u-%u-%s-%ux%u.raw", s_scene.dump, s_held.groups, k,
+                     name[i], s_held.w[i], s_held.h[i]);
+            f = fopen(path, "wb");
+            whole &= f && fwrite(from, 1, bytes, f) == bytes;
+            if (f && fclose(f))
+                whole = 0;
+            from += (bytes + 63) & ~(size_t)63;
+        }
+        {
+            char path[1024];
+            FILE *f;
+
+            snprintf(path, sizeof path, "%s-%03u-%u-draws.csv", s_scene.dump, s_held.groups, k);
+            f = fopen(path, "w");
+            if (f) {
+                fprintf(f, "what,n,program,key,vertices,first,x,y,w,h,cull,unwritten,known,made\n");
+                for (i = 0; i < s_held.drawn[k]; i++) {
+                    const Nv2aVkSceneDraw *d = &s_held.draws[k][i];
+
+                    fprintf(f, "kept,%u,%u,%llx,%u,%u,%d,%d,%u,%u,%u,%d,%d,%d\n", i, d->program->id,
+                            (unsigned long long)d->key, d->indices, d->first, d->clip.offset.x,
+                            d->clip.offset.y, d->clip.extent.width, d->clip.extent.height,
+                            (unsigned)d->cull, d->unwritten, d->before != NV2A_VK_SCENE_NONE, d->made);
+                }
+                for (i = 0; i < s_held.lefts[k]; i++)
+                    fprintf(f, "left%u,%u,,%llx,%u,,%d,%d,%u,%u,,,,\n", s_held.left[k][i].why,
+                            s_held.left[k][i].count, (unsigned long long)s_held.left[k][i].key,
+                            s_held.left[k][i].vertices, s_held.left[k][i].clip.offset.x,
+                            s_held.left[k][i].clip.offset.y, s_held.left[k][i].clip.extent.width,
+                            s_held.left[k][i].clip.extent.height);
+                whole &= !fclose(f);
+            } else
+                whole = 0;
+        }
+        xbox_HostLog("[NV2A-VK] held %03u-%u: %s, took %d, files %s\n", s_held.groups, k,
+                     s_held.says[k], nv2a_vk_upscale_took(s_held.asked[k]), whole ? "whole" : "BROKEN");
+    }
+    s_held.groups++;
+    s_held.n = 0;
+    memset(s_held.lefts, 0, sizeof s_held.lefts);
+}
+
+/* At a frame's end. A group that a frame is missing from is written as far as it goes. */
+static void held_frame(void)
+{
+    VkDeviceSize at;
+    uint32_t i, k = (uint32_t)held_now(), w[HELD_IMAGES], h[HELD_IMAGES], bytes[HELD_IMAGES];
+
+    if (k == (uint32_t)-1)
+        return;
+    if (k != s_held.n || !s_scene.got || s_up.last != g.frame) {
+        if (s_held.n)
+            held_write();
+        s_held.lefts[k] = 0;
+        return;
+    }
+    held_sizes(w, h, bytes);
+    if (!s_held.map || memcmp(w, s_held.w, sizeof w) || memcmp(h, s_held.h, sizeof h)
+        || memcmp(bytes, s_held.bytes, sizeof bytes)) {
+        if (s_held.n) {
+            held_write();
+            return;
+        }
+        if (!held_open()) {
+            xbox_HostLog("[NV2A-VK] no memory to hold the scene's pictures\n");
+            s_held.off = 1;
+            return;
+        }
+        xbox_HostLog("[NV2A-VK] held: scene %ux%u, picture %ux%u, made %ux%u, %u frames in flight\n",
+                     s_scene.w, s_scene.h, s_up.w, s_up.h, s_up.out_w, s_up.out_h, g.frame_count);
+    }
+    begin_recording();
+    end_rendering();
+    at = k * s_held.one;
+    for (i = 0; i < HELD_IMAGES; i++) {
+        int scene = i < NV2A_VK_SCENE_IMAGES, up = (int)i - NV2A_VK_SCENE_IMAGES;
+        VkBufferImageCopy c = {0};
+
+        if (scene)
+            to_layout(&s_scene.img[i], COLOR_BIT, &s_scene.layout[i], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        else
+            up_layout(up, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        c.bufferOffset = at;
+        c.imageSubresource.aspectMask = COLOR_BIT;
+        c.imageSubresource.layerCount = 1;
+        c.imageExtent.width = s_held.w[i];
+        c.imageExtent.height = s_held.h[i];
+        c.imageExtent.depth = 1;
+        recCmdCopyImageToBuffer(g.cmd, scene ? s_scene.img[i].image : s_up.img[up].image,
+                                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s_held.buffer, 1, &c);
+        at += ((VkDeviceSize)s_held.w[i] * s_held.h[i] * s_held.bytes[i] + 63) & ~(VkDeviceSize)63;
+    }
+    snprintf(s_held.says[k], sizeof s_held.says[k], "frame %u, jitter %.6f %.6f, ms %.3f, reset %d, "
+             "draws %u of %u, left %u, overlay %u", (unsigned)g.frame, s_up.jitter_x, s_up.jitter_y, s_scene.ms,
+             s_scene.reset, s_scene.made, s_scene.kept, s_held.lefts[k], s_up.laid);
+    s_held.asked[k] = nv2a_vk_upscale_asked();
+    if (++s_held.n == HELD)
+        held_write();
+}
+
 static void scene_frame_end(void)
 {
     Nv2aVkMotionStats st;
@@ -7652,7 +7921,9 @@ static void scene_frame_end(void)
 
     if (!s_scene.on)
         return;
-    if (s_scene.dump && s_scene.got) {
+    if (s_scene.dump && s_scene.dump_every)
+        held_frame();
+    else if (s_scene.dump && s_scene.got) {
         static const char *const small[] = { "motion", "new", "depth" };
         static const char *const large[] = { "color", "m", "n", "d", "large", "black", "grey", "final" };
         uint32_t i;
@@ -7677,6 +7948,7 @@ static void scene_frame_end(void)
         s_scene.of.va = 0;
     s_scene.to = 0;
     s_scene.refused = s_scene.passed = s_scene.got = s_scene.joins = 0;
+    s_scene.made = s_scene.kept = 0;
     memset(s_scene.seen, 0, sizeof s_scene.seen);
     g.frame++;                          /* up_next() is of the one that begins */
     up_next(to);
@@ -7697,6 +7969,10 @@ static void scene_start(void)
         s_scene.on = s_up.mode = 0;
     }
     s_scene.dump = getenv("RECOMP_NV2A_VK_SCENE_DUMP");
+    e = getenv("RECOMP_NV2A_VK_SCENE_DUMP_EVERY");
+    s_scene.dump_every = e && atoi(e) > 0 ? (uint32_t)atoi(e) : 0;
+    if (s_scene.dump_every && s_scene.dump_every <= HELD)
+        s_scene.dump_every = HELD + 1;
 }
 
 static int draw(const Nv2aRawBatch *b)

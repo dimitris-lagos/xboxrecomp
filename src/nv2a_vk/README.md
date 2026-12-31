@@ -78,7 +78,11 @@ the card has no DLSS, FSR is used.
 
 `RECOMP_NV2A_VK_UPSCALE=plain` goes the same way without an upscaler and
 `RECOMP_NV2A_VK_SCENE_DUMP=<file name's start>` writes every picture on the way:
-both are for looking for faults. DLSS has been built, but its picture has not been
+both are for looking for faults. `RECOMP_NV2A_VK_SCENE_DUMP_EVERY=<n>` keeps four
+frames after one another in every n in memory and then writes them, with what FSR
+gave and the title's overlay; the log says what each frame was. Writing stops the
+title for a second or two: with `RECOMP_NV2A_VK_SCENE_DUMP_WHEN=<file>` the first
+group waits until that file is there, so that presses in a menu are not lost. DLSS has been built, but its picture has not been
 seen: no card for it was at hand.
 
 ## The first run

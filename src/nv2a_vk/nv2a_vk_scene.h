@@ -35,6 +35,7 @@ typedef struct {
     float    far_end;
     int      unwritten;         /* its depths were compared only, as a sky's: what is there keeps
                                  * its own */
+    int      made;              /* nv2a_vk_scene_record() had a pipeline for it */
 } Nv2aVkSceneDraw;
 
 /* 0: the card cannot. */

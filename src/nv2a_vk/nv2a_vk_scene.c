@@ -166,6 +166,7 @@ uint32_t nv2a_vk_scene_record(const Nv2aVkScenePass *p)
         = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
     VkRenderingInfo ri = { VK_STRUCTURE_TYPE_RENDERING_INFO };
     VkPipeline bound = VK_NULL_HANDLE;
+    const Nv2aVkSceneDraw *last = NULL;         /* that was made: a skipped one set nothing */
     uint32_t i, made = 0;
 
     memset(ca, 0, sizeof ca);
@@ -192,7 +193,7 @@ uint32_t nv2a_vk_scene_record(const Nv2aVkScenePass *p)
                              NULL);
     recCmdBindIndexBuffer(p->cmd, p->stream, 0, VK_INDEX_TYPE_UINT32);
     for (i = 0; i < s.count; i++) {
-        const Nv2aVkSceneDraw *d = &s.draws[i], *last = i ? d - 1 : NULL;
+        Nv2aVkSceneDraw *d = &s.draws[i];
         struct { uint32_t index, vertex, constants; float offset; uint32_t before; } push;
         VkPipeline pipe = pipeline_for(d->program, d->key, d->unwritten);
 
@@ -230,6 +231,8 @@ uint32_t nv2a_vk_scene_record(const Nv2aVkScenePass *p)
                             VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                             sizeof push, &push);
         recCmdDrawIndexed(p->cmd, d->indices, 1, d->first, d->base, 0);
+        last = d;
+        d->made = 1;
         made++;
     }
     recCmdEndRendering(p->cmd);

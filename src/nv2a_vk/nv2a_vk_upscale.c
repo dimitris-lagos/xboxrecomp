@@ -49,6 +49,15 @@ uint32_t nv2a_vk_upscale_made(void)
     return (uint32_t)InterlockedCompareExchange(&u.made, 0, 0);
 }
 
+static struct { uint32_t number; int took; } s_took[16];      /* by the thread that records */
+static uint32_t s_asked, s_recorded;
+
+uint32_t nv2a_vk_upscale_asked(void) { return s_asked; }
+int nv2a_vk_upscale_took(uint32_t number)
+{
+    return number && s_took[number % 16].number == number ? s_took[number % 16].took : -1;
+}
+
 int nv2a_vk_upscale_failed(void) { return InterlockedCompareExchange(&u.failed, 0, 0) != 0; }
 
 static VkShaderModule module(const uint32_t *words, size_t bytes)
@@ -326,6 +335,8 @@ static void large(VkCommandBuffer cmd, const void *data)
     VkImageBlit b;
 
     f.cmd = cmd;
+    s_took[++s_recorded % 16].took = 1;
+    s_took[s_recorded % 16].number = s_recorded;
     if (u.dlss) {
         Nv2aVkDlssFrame d;
 
@@ -346,6 +357,7 @@ static void large(VkCommandBuffer cmd, const void *data)
         return;
     }
 #endif
+    s_took[s_recorded % 16].took = 0;
     InterlockedExchange(&u.failed, 1);
     memset(&b, 0, sizeof b);
     b.srcSubresource.aspectMask = b.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -410,6 +422,7 @@ void nv2a_vk_upscale_large(VkCommandBuffer cmd, float jitter_x, float jitter_y, 
     f.ms = ms;
     f.fov = 0.8f;       /* about: the depths' thresholds alone take it */
     f.reset = reset;
+    s_asked++;
     recCall(cmd, large, &f, sizeof f);
 #else
     (void)cmd; (void)jitter_x; (void)jitter_y; (void)ms; (void)reset;
