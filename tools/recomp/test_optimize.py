@@ -109,6 +109,7 @@ def test_pc_is_the_passes_one_by_one(title):
     assert title.optimize("pc", "--without", "c_forms,dispatch_hash") == 0
     want = title.dir / "want"
     _cached(title, want)
+    _module("tools.recomp.host_sse", "--gen", want)
     _module("tools.recomp.x87_locals", "--gen", want)
     _module("tools.recomp.reg_liveness", "--gen", want, "--image", title.xbe, "--manual", title.manual)
     assert _code(title.gen) == _code(want)
@@ -188,7 +189,7 @@ def test_mmio_reaches_a_function_and_the_entries_into_it(title):
     """An entry into the middle is a copy of the function: the pass sees the address of the whole one."""
     mmio = title.dir / "mmio.json"
     mmio.write_text(json.dumps(["0x%08X" % VA]))
-    title.optimize("pc", "--without", "c_forms,dispatch_hash,x87_locals,reg_liveness",
+    title.optimize("pc", "--without", "c_forms,dispatch_hash,host_sse,x87_locals,reg_liveness",
                    "--mmio-functions", str(mmio), "--entry-stubs")
     want = title.dir / "want"
     _cached(title, want, "--entry-stubs")
