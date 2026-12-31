@@ -1,0 +1,226 @@
+"""
+Self-check for tools.recomp.optimize: the command gives the same tree as the
+translator and the passes called one by one, and never leaves a tree that looks
+finished when it is not.
+
+Run: py -3 tools/recomp/test_optimize.py
+"""
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
+
+from tools.conformance import mkxbe  # noqa: E402
+from tools.recomp import optimize  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[2]
+VA = mkxbe.TEXT_VA
+
+# One function in 32 bytes. Between them they give every pass something to do.
+FUNCS = [
+    # add3(a, b, c)
+    bytes.fromhex("558bec" "8b4508" "03450c" "034510" "5d" "c3"),
+    # push 1 / push 2 / push 3 / call add3 / add esp, 12 / ret
+    bytes.fromhex("6a01" "6a02" "6a03") + b"\xe8" + struct.pack("<i", -0x2B) + bytes.fromhex("83c40c" "c3"),
+    # *(float *)a += *(float *)b, in SSE
+    bytes.fromhex("8b442404" "8b4c2408" "f30f1000" "f30f5801" "f30f1100" "c3"),
+    # a * b, in x87
+    bytes.fromhex("d9442404" "d84c2408" "c3"),
+    # a / b
+    bytes.fromhex("8b442404" "33d2" "f7742408" "c3"),
+]
+
+
+class Title:
+    def __init__(self, tmp, funcs=len(FUNCS)):
+        self.dir = Path(tmp)
+        self.xbe = self.dir / "default.xbe"
+        saved, mkxbe.FUNCS = mkxbe.FUNCS, [f + b"\xcc" * (32 - len(f)) for f in FUNCS]
+        try:
+            self.xbe.write_bytes(mkxbe.build())
+        finally:
+            mkxbe.FUNCS = saved
+        for d in ("disasm", "func_id", "abi"):
+            (self.dir / d).mkdir(exist_ok=True)
+        self.functions(funcs)
+        self.manual = self.dir / "manual.c"
+        self.manual.write_text("void sub_%08X(void);\n" % VA)
+        self.gen = self.dir / "gen"
+
+    def functions(self, count):
+        (self.dir / "disasm" / "functions.json").write_text(json.dumps(
+            [{"start": "0x%08X" % (VA + 32 * i), "end": "0x%08X" % (VA + 32 * i + len(f)), "size": len(f),
+              "name": "sub_%08X" % (VA + 32 * i)} for i, f in enumerate(FUNCS[:count])]))
+
+    def options(self, gen, *more):
+        d = self.dir
+        return [str(self.xbe), "--all", "--split", "2", "--disasm-dir", str(d / "disasm"), "--func-id-dir",
+                str(d / "func_id"), "--abi-dir", str(d / "abi"), "--gen-dir", str(gen), "-o", str(d / "out"), *more]
+
+    def optimize(self, profile, *more):
+        extra = ["--manual", str(self.manual)] if profile == "xp" else []
+        return optimize.run(self.options(self.gen, "--profile", profile, *extra, *more))
+
+
+def _tree(path):
+    return {p.name: p.read_bytes() for p in Path(path).iterdir()
+            if p.name not in (optimize.MANIFEST, optimize.REPORT)}
+
+
+def _module(name, *args):
+    r = subprocess.run([sys.executable, "-m", name, *map(str, args)], cwd=ROOT, capture_output=True, text=True,
+                       env=dict(os.environ, PYTHONHASHSEED="0", PYTHONIOENCODING="utf-8"))
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+@pytest.fixture
+def title(tmp_path):
+    return Title(tmp_path)
+
+
+def test_pc_is_the_translator_with_the_register_cache(title):
+    assert title.optimize("pc") == 0
+    want = title.dir / "want"
+    _module("tools.recomp", *title.options(want, "--reg-cache"))
+    assert _tree(title.gen) == _tree(want)
+    assert b"RECOMP_REG_CACHE" in _tree(want)["recomp_0000.c"]
+
+
+def test_xp_is_the_passes_one_by_one(title):
+    leaf = title.dir / "leaf.h"
+    leaf.write_text("/* no replacement */\n")
+    assert title.optimize("xp", "--leaf", str(leaf), "--no-sse-through-pointers") == 0
+    want = title.dir / "want"
+    _module("tools.recomp", *title.options(want, "--reg-cache"))
+    see = ["--no-sse-through-pointers", "--image", title.xbe, "--manual", title.manual]
+    _module("tools.recomp.host_sse", "--gen", want)
+    _module("tools.recomp.x87_locals", "--gen", want, "--leaf", leaf)
+    _module("tools.recomp.sse_forms", "--gen", want, *see)
+    shutil.copyfile(ROOT / "templates" / "runtime" / "recomp_types.h", want / "recomp_types.h")
+    _module("tools.recomp.reg_liveness", "--gen", want, *see)
+    got = _tree(title.gen)
+    assert got == _tree(want)
+    code = b"".join(v for k, v in got.items() if k.endswith(".c"))
+    for mark in (b"RECOMP_HOST_SSE", b"RECOMP_REG_CACHE"):
+        assert mark in code
+
+
+def test_a_second_run_touches_nothing(title):
+    title.optimize("pc")
+    for p in title.gen.iterdir():
+        os.utime(p, (1, 1))
+    title.optimize("pc")
+    assert {p.name for p in title.gen.iterdir() if p.stat().st_mtime != 1} == {optimize.MANIFEST}
+
+
+def test_files_that_are_no_longer_made_go_and_others_stay(title):
+    title.optimize("pc")
+    (title.gen / "mine.c").write_text("/* the title's */\n")
+    assert (title.gen / "recomp_0002.c").exists()
+    title.functions(2)
+    title.optimize("pc")
+    assert not (title.gen / "recomp_0002.c").exists()
+    assert (title.gen / "mine.c").exists()
+
+
+def test_an_interrupted_run_is_not_taken_for_a_finished_one(title, monkeypatch):
+    title.optimize("pc")
+    title.functions(2)
+    copy, calls = shutil.copyfile, []
+
+    def dies(src, dst):
+        if Path(dst).parent == title.gen:
+            calls.append(dst)
+            if len(calls) == 2:
+                raise OSError("disk full")
+        return copy(src, dst)
+
+    monkeypatch.setattr(shutil, "copyfile", dies)
+    with pytest.raises(OSError):
+        title.optimize("pc")
+    monkeypatch.undo()
+    assert not (title.gen / optimize.MANIFEST).exists()
+    assert title.optimize("pc", "--check") == 1
+    # The next run knows which files are its own, without --replace.
+    assert title.optimize("pc") == 0
+    assert not (title.gen / "recomp_0002.c").exists()
+    assert title.optimize("pc", "--check") == 0
+    assert not list(title.dir.glob("gen.staging-*"))
+
+
+def test_check_sees_what_changed(title):
+    title.optimize("pc")
+    assert title.optimize("pc", "--check") == 0
+    assert title.optimize("pc", "--check", "--back-edge-yield") == 1
+    assert title.optimize("xp", "--check") == 1
+    chunk = title.gen / "recomp_0000.c"
+    before = chunk.read_bytes()
+    chunk.write_bytes(before + b"\n")
+    assert title.optimize("pc", "--check") == 1
+    chunk.write_bytes(before)
+    assert title.optimize("pc", "--check") == 0
+    title.functions(2)
+    assert title.optimize("pc", "--check") == 1
+
+
+def test_the_manifest_holds_no_path(title):
+    title.optimize("xp", "--exclude-manual", str(title.manual))
+    for name in (optimize.MANIFEST, optimize.REPORT):
+        text = (title.gen / name).read_text()
+        assert str(title.dir) not in text and json.dumps(str(title.dir))[1:-1] not in text
+
+
+def test_a_tree_made_by_the_translator_alone_needs_replace(title):
+    _module("tools.recomp", *title.options(title.gen, "--reg-cache"))
+    (title.gen / "recomp_0099.c").write_text("stale\n")
+    with pytest.raises(optimize.Refused, match="--replace"):
+        title.optimize("pc")
+    assert (title.gen / "recomp_0099.c").exists()
+    assert title.optimize("pc", "--replace") == 0
+    assert not (title.gen / "recomp_0099.c").exists()
+
+
+@pytest.mark.parametrize("profile, more, why", [
+    ("pc", ["--reg-cache"], "profile decides"),
+    ("pc", ["-f", "0x11000"], "writes no tree"),
+    ("pc", ["--split-functions", "100"], "--split-functions"),
+    ("pc", ["--split", "0"], "at least 1"),
+    ("pc", ["--without", "nonsense"], "unknown pass"),
+    ("pc", ["--leaf", "x.h"], "x87_locals"),
+    ("xp", ["--without", "reg_cache"], "leave both out"),
+    ("xp", ["--without", "host_sse"], "leave both out"),
+])
+def test_what_does_not_go_together_is_refused(title, profile, more, why):
+    with pytest.raises(optimize.Refused, match=why):
+        title.optimize(profile, *more)
+    assert not title.gen.exists()
+
+
+def test_xp_wants_to_know_the_titles_own_c(title):
+    with pytest.raises(optimize.Refused, match="--manual"):
+        optimize.run(title.options(title.gen, "--profile", "xp"))
+    assert optimize.run(title.options(title.gen, "--profile", "xp", "--manual")) == 0
+
+
+def test_places_that_overlap_are_refused(title):
+    with pytest.raises(optimize.Refused, match="summary"):
+        optimize.run(title.options(title.gen, "--profile", "pc", "-o", str(title.gen / "out")))
+    with pytest.raises(optimize.Refused, match="input"):
+        optimize.run(title.options(title.dir, "--profile", "pc"))
+
+
+def test_the_summary_names_the_files_where_they_are(title):
+    title.optimize("pc")
+    files = json.loads((title.dir / "out" / "summary.json").read_text())["files"]
+    assert files and all(Path(f).parent == title.gen and Path(f).exists() for f in files)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-q"]))
