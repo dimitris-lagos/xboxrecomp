@@ -90,7 +90,7 @@ static float apart(const float *a, const float *b, float most)
 
 const float *nv2a_vk_motion_draw(uint64_t key, const float *constants, uint32_t revision)
 {
-    uint32_t *slot, i, best = NONE, left = 0;
+    uint32_t *slot, i, best = NONE;
     Draw *d;
 
     if (!s_now) {
@@ -128,12 +128,11 @@ const float *nv2a_vk_motion_draw(uint64_t key, const float *constants, uint32_t 
     /* One mesh drawn at many places: some may have come or gone since, so the order alone
      * would give a tree the place of its neighbour. The nearest constants, then. */
     for (i = *slot - 1; i != NONE; i = s_was->draws[i].next)
-        if (!s_was->draws[i].taken) {
-            best = left++ ? best : i;
-        }
+        if (!s_was->draws[i].taken && best == NONE)
+            best = i;
     if (best == NONE)
         return NULL;
-    if (left > 1) {
+    if (s_was->draws[*slot - 1].next != NONE) {
         float least = 3.0e38f;
 
         for (i = best; i != NONE; i = s_was->draws[i].next)
@@ -143,6 +142,19 @@ const float *nv2a_vk_motion_draw(uint64_t key, const float *constants, uint32_t 
                 if (far_off < least) {
                     least = far_off;
                     best = i;
+                }
+            }
+        /* Nearer to one of the others than twice the way it would have come: it is not known
+         * which it was. Without this, one that is new takes its neighbour's place, that one the
+         * next one's, and so all along the row. */
+        for (i = *slot - 1; i != NONE && least > 0.0f; i = s_was->draws[i].next)
+            if (i != best && s_was->draws[i].set != s_was->draws[best].set) {
+                float between = apart(s_was->sets[s_was->draws[best].set],
+                                      s_was->sets[s_was->draws[i].set], 2.0f * least);
+
+                if (between > 0.0f && between < 2.0f * least) {
+                    s_stats.unsure++;
+                    return NULL;
                 }
             }
         s_stats.among++;

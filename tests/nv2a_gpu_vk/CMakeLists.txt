@@ -43,7 +43,7 @@ foreach(run "async 1 async" "sync 1 sync" "untracked 0 sync")
         "RECOMP_NV2A_BACKEND=vk;RECOMP_RESOLUTION=640x480;RECOMP_GUEST_DIRTY=${dirty};RECOMP_NV2A_VK_SHADER_COMPILE=${how};RECOMP_NV2A_VK_PIPELINE_CACHE=${CMAKE_CURRENT_BINARY_DIR}/pipelines-${name}.cache")
 endforeach()
 # The renderer's parts that need no Vulkan device.
-foreach(part projection shrink quirks tex)
+foreach(part projection shrink quirks tex motion)
     add_executable(nv2a-vk-${part}-test nv2a_vk_${part}_test.c ${S}/nv2a_vk/nv2a_vk_${part}.c)
     target_include_directories(nv2a-vk-${part}-test PRIVATE ${S}/nv2a_vk/host/inc ${S}/nv2a_vk
         ${S}/kernel ${S}/d3d ${XBOXRECOMP_VULKAN_INCLUDE})

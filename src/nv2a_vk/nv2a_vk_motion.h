@@ -11,6 +11,7 @@ enum { NV2A_VK_MOTION_FLOATS = 192 * 4 };
 
 typedef struct {
     uint32_t draws, found, among;       /* `among`: found where several had the key */
+    uint32_t unsure;                    /* not found: several had it, too near to each other */
 } Nv2aVkMotionStats;
 
 /* A draw into the scene: `key` is of its geometry and program, `constants` its

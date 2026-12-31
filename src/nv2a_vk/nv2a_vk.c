@@ -7665,8 +7665,8 @@ static void scene_frame_end(void)
     nv2a_vk_scene_drop();
     nv2a_vk_motion_end(&st);
     if (st.draws && (n++ & 255) == 1)
-        xbox_HostLog("[NV2A-VK] the scene's draws: %u, found again %u (%u among equals)%s\n",
-                     st.draws, st.found, st.among, s_scene.refused ? ", refused" : "");
+        xbox_HostLog("[NV2A-VK] the scene's draws: %u, found again %u (%u among equals), unsure %u%s\n",
+                     st.draws, st.found, st.among, st.unsure, s_scene.refused ? ", refused" : "");
     if (!s_scene.to)
         s_scene.of.va = 0;
     s_scene.to = 0;
