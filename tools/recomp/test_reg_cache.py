@@ -136,21 +136,23 @@ def test_every_function_declares_the_local_memory_base():
 
 
 def test_runtime_header_rebases_xbox_ptr_last():
-    text = open(HEADER, encoding="utf-8").read()
-    at = text.index("#define XBOX_PTR(addr) ((uintptr_t)(uint32_t)(addr) + _rmb)")
     # After every static inline helper, which keeps the global form.
-    assert text.rfind("static inline") < at
-    assert "#define RECOMP_MEMBASE_DECL" in text[at:]
+    text = open(HEADER, encoding="utf-8").read()
+    assert text.rfind("static inline") < text.index('#include "recomp_opt.h"')
+    names = open(HEADER.replace("recomp_types.h", "recomp_opt.h"), encoding="utf-8").read()
+    assert "static inline" not in names
+    at = names.index("#define XBOX_PTR(addr) ((uintptr_t)(uint32_t)(addr) + _rmb)")
+    assert "#define RECOMP_MEMBASE_DECL" in names[at:]
 
 
 def test_runtime_header_maps_names_to_locals_under_the_mode():
-    text = open(HEADER, encoding="utf-8").read()
-    block = text[text.index("#ifdef RECOMP_REG_CACHE"):]
-    block = block[:block.index("#endif")]
+    names = open(HEADER.replace("recomp_types.h", "recomp_opt.h"), encoding="utf-8").read()
+    block = names[names.index("defined(RECOMP_REG_CACHE)"):]
+    block = block[:block.index("#if")]
     for r in ("eax", "ecx", "edx", "ebx", "esi", "edi", "esp"):
         assert re.search(r"#define %s r_%s\b" % (r, r), block)
     # The indirect-call failure paths write the global, right in both modes.
-    assert not re.search(r"[;{] eax = 0;", text)
+    assert not re.search(r"[;{] eax = 0;", open(HEADER, encoding="utf-8").read())
 
 
 # -- behaviour ---------------------------------------------------------------

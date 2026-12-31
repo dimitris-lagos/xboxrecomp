@@ -15,7 +15,9 @@ def test_classification_status_compiled():
     if not cc: pytest.skip('C compiler unavailable')
     header=(Path(__file__).resolve().parents[2]/'templates/runtime/recomp_types.h').read_text()
     helper=re.search(r'static inline uint16_t recomp_fxam\(.*?\n}',header,re.S).group()
-    macros='\n'.join(line for line in header.splitlines() if line.startswith(('#define RECOMP_FCMP(', '#define RECOMP_FCMP_CC(')))
+    macros='\n'.join(line for line in header.splitlines() if line.startswith('#define RECOMP_FCMP_CC('))
+    ours=(Path(__file__).resolve().parents[2]/'templates/runtime/recomp_opt_math.h').read_text()
+    macros+='\n'+next(line for line in ours.splitlines() if line.startswith('#define RECOMP_FCMP('))
     source='#include <stdint.h>\n#include <math.h>\n#include <string.h>\n'+helper+'\n'+macros+'''
 static double values[8];
 static unsigned g_fp_top;

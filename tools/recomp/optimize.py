@@ -70,7 +70,7 @@ REPORT = "optimize-report.json"
 FORMAT = 1
 
 # What tools.recomp writes: the files of a tree made before there was a manifest.
-LIFTER_FILES = re.compile(r"recomp_(?:\d+|dispatch|stubs_unresolved)\.c|recomp_(?:funcs|types)\.h")
+LIFTER_FILES = re.compile(r"recomp_(?:\d+|dispatch|stubs_unresolved)\.c|recomp_(?:funcs|types|opt\w*)\.h")
 
 ROOT = Path(__file__).resolve().parents[2]
 RUNTIME = ROOT / "templates" / "runtime"
@@ -330,8 +330,9 @@ def generate(args, passes, rest, target):
         for line in report[name]:
             print("  " + line, file=sys.stderr)
         if name == "sse_forms":
-            # The header as the runtime has it, not as the translator rewrote it.
-            shutil.copyfile(RUNTIME / "recomp_types.h", target / "recomp_types.h")
+            # The headers as the runtime has them, not as the translator rewrote them.
+            for header in RUNTIME.glob("recomp_*.h"):
+                shutil.copyfile(header, target / header.name)
     _write_json(target / REPORT, {"profile": args.profile, "passes": list(passes), "done": report})
 
 

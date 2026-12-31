@@ -110,7 +110,8 @@ def test_xp_is_the_passes_one_by_one(title):
     _module("tools.recomp.host_sse", "--gen", want)
     _module("tools.recomp.x87_locals", "--gen", want, "--leaf", leaf)
     _module("tools.recomp.sse_forms", "--gen", want, *see)
-    shutil.copyfile(ROOT / "templates" / "runtime" / "recomp_types.h", want / "recomp_types.h")
+    for header in (ROOT / "templates" / "runtime").glob("recomp_*.h"):
+        shutil.copyfile(header, want / header.name)
     _module("tools.recomp.reg_liveness", "--gen", want, *see)
     got = _tree(title.gen)
     assert got == _tree(want)

@@ -4090,6 +4090,9 @@ class BatchTranslator:
                 print("  %s recomp_types.h (runtime register model)"
                       % ("refreshed" if have is not None else "wrote"),
                       file=sys.stderr)
+            for path in glob.glob(types_src.replace("recomp_types.h", "recomp_opt*.h")):    # it includes them
+                with open(path, "r", encoding="utf-8") as src:
+                    write_if_changed(os.path.join(output_dir, os.path.basename(path)), src.read())
         except OSError as e:
             print(f"  WARNING: could not write recomp_types.h ({e}); copy "
                   f"it from templates/runtime/ by hand or the build will "
