@@ -35,6 +35,8 @@ typedef struct {
     float    far_end;
     int      unwritten;         /* its depths were compared only, as a sky's: what is there keeps
                                  * its own */
+    int      covers;            /* blended by its alpha over what is there, without depths of its
+                                 * own, as a tree: counts where it covers more than half */
     int      made;              /* nv2a_vk_scene_record() had a pipeline for it */
 } Nv2aVkSceneDraw;
 

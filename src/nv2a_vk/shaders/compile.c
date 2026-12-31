@@ -156,6 +156,10 @@ int main(int argc, char **argv)
     one(out, argv[1], "motion.frag", "nv2a_vk_motion_frag_spv", GLSLANG_STAGE_FRAGMENT, "");
     one(out, argv[1], "motion.frag", "nv2a_vk_motion_depth_frag_spv", GLSLANG_STAGE_FRAGMENT,
         "#define DEPTH_REPLACE\n");
+    one(out, argv[1], "batch.frag", "nv2a_vk_motion_cover_frag_spv", GLSLANG_STAGE_FRAGMENT,
+        "#define MOTION\n");
+    one(out, argv[1], "batch.frag", "nv2a_vk_motion_cover_depth_frag_spv", GLSLANG_STAGE_FRAGMENT,
+        "#define MOTION\n#define DEPTH_REPLACE\n");
     one(out, argv[1], "reduce.frag", "nv2a_vk_reduce_frag_spv", GLSLANG_STAGE_FRAGMENT, "");
     one(out, argv[1], "compose.frag", "nv2a_vk_compose_frag_spv", GLSLANG_STAGE_FRAGMENT, "");
     one(out, argv[1], "rearrange.vert", "nv2a_vk_rearrange_vert_spv", GLSLANG_STAGE_VERTEX, "");

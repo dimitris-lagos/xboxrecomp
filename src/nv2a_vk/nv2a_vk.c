@@ -6427,6 +6427,7 @@ static int depth_scale(const Nv2aVkDepth *d, float *out)
 
 /* Of the draw being filled in, for nv2a_vk_edges(): its stages' sizes, and what came of them. */
 static float s_edge_size[4][2];
+static int s_sampled_drawn;             /* the batch reads what the GPU drew */
 static Nv2aVkEdges s_edges;
 
 static void find_edges(GpuDraw *d, const Nv2aRawBatch *b, const Nv2aVkVertices *plan)
@@ -6486,6 +6487,7 @@ static void fill_stage(GpuDraw *d, const Nv2aRawBatch *b, uint32_t st, uint32_t 
     }
     s->kind = t.kind;
     s->image = t.slot;
+    s_sampled_drawn |= !t.texture;
     s->scale[0] = t.linear ? 1.0f / (float)t.width : 1.0f;
     s->scale[1] = t.linear ? 1.0f / (float)t.height : 1.0f;
     if (t.border) {
@@ -7242,6 +7244,15 @@ static uint64_t scene_key(const Nv2aRawBatch *b, const Nv2aVkOwnProgram *own,
     return h;
 }
 
+/* Blended as so much over what is there as its alpha says. */
+static int blended_over(uint64_t key)
+{
+    return (key & KEYS_BLENDED) == (KEY_BLEND
+            | (uint64_t)VK_BLEND_FACTOR_SRC_ALPHA << KEY_BLEND_SRC
+            | (uint64_t)VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA << KEY_BLEND_DST
+            | (uint64_t)VK_BLEND_OP_ADD << KEY_BLEND_OP);
+}
+
 /* A batch that was just drawn, as submit() did it. */
 static void scene_drawn(const Nv2aRawBatch *b, const Nv2aVkOwnProgram *own,
                         const Nv2aVkVertices *v, const GpuDraw *d, uint64_t key, uint32_t vertex,
@@ -7251,10 +7262,13 @@ static void scene_drawn(const Nv2aRawBatch *b, const Nv2aVkOwnProgram *own,
     Nv2aVkSceneDraw k;
     uint32_t i;
 
-    /* What is blended without depths, as light on a road, leaves its pixels the motion of what
-     * is under it. */
+    const int bare = !r->depth_write && r->blend_enable;    /* blended without depths of its own */
+
+    /* That leaves its pixels the motion of what is under it, as light on a road; but not where
+     * it covers that, as a tree does the sky (motion of its own by its alpha: `covers`). Not
+     * from a picture the GPU drew, which may have changed by the time of the pass. */
     if (!(d->flags & FLAG_RECIPROCAL) || !zeta_used() || !r->depth_test_enable
-        || (!r->depth_write && r->blend_enable) || !(r->color_mask & 0x00FFFFFFu)) {
+        || (bare && (!blended_over(key) || s_sampled_drawn)) || !(r->color_mask & 0x00FFFFFFu)) {
         held_left(!(d->flags & FLAG_RECIPROCAL) ? 1 : !zeta_used() || !r->depth_test_enable ? 2
                   : !(r->color_mask & 0x00FFFFFFu) ? 3 : 4, b->index_count, key);
         return;
@@ -7300,6 +7314,7 @@ static void scene_drawn(const Nv2aRawBatch *b, const Nv2aVkOwnProgram *own,
     k.clip = g.dyn.scissor;
     k.far_end = g.far_end;
     k.unwritten = !r->depth_write;
+    k.covers = bare;
     nv2a_vk_scene_keep(&k);
 }
 
@@ -7828,17 +7843,18 @@ static void held_write(void)
             snprintf(path, sizeof path, "%s-%03u-%u-draws.csv", s_scene.dump, s_held.groups, k);
             f = fopen(path, "w");
             if (f) {
-                fprintf(f, "what,n,program,key,vertices,first,x,y,w,h,cull,unwritten,known,made\n");
+                fprintf(f, "what,n,program,key,vertices,first,x,y,w,h,cull,unwritten,known,made,covers\n");
                 for (i = 0; i < s_held.drawn[k]; i++) {
                     const Nv2aVkSceneDraw *d = &s_held.draws[k][i];
 
-                    fprintf(f, "kept,%u,%u,%llx,%u,%u,%d,%d,%u,%u,%u,%d,%d,%d\n", i, d->program->id,
+                    fprintf(f, "kept,%u,%u,%llx,%u,%u,%d,%d,%u,%u,%u,%d,%d,%d,%d\n", i, d->program->id,
                             (unsigned long long)d->key, d->indices, d->first, d->clip.offset.x,
                             d->clip.offset.y, d->clip.extent.width, d->clip.extent.height,
-                            (unsigned)d->cull, d->unwritten, d->before != NV2A_VK_SCENE_NONE, d->made);
+                            (unsigned)d->cull, d->unwritten, d->before != NV2A_VK_SCENE_NONE, d->made,
+                            d->covers);
                 }
                 for (i = 0; i < s_held.lefts[k]; i++)
-                    fprintf(f, "left%u,%u,,%llx,%u,,%d,%d,%u,%u,,,,\n", s_held.left[k][i].why,
+                    fprintf(f, "left%u,%u,,%llx,%u,,%d,%d,%u,%u,,,,,\n", s_held.left[k][i].why,
                             s_held.left[k][i].count, (unsigned long long)s_held.left[k][i].key,
                             s_held.left[k][i].vertices, s_held.left[k][i].clip.offset.x,
                             s_held.left[k][i].clip.offset.y, s_held.left[k][i].clip.extent.width,
@@ -8009,6 +8025,7 @@ static int draw(const Nv2aRawBatch *b)
         scene_watch(b, &scissor);
     zeta_for_batch(b);
     memset(s_edge_size, 0, sizeof s_edge_size);
+    s_sampled_drawn = 0;
     fill_draw(&d, b);
     find_edges(&d, b, &plan);
     if (gpu == 2)

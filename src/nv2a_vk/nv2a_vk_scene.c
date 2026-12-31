@@ -9,12 +9,14 @@ const VkFormat nv2a_vk_scene_formats[NV2A_VK_SCENE_IMAGES]
     = { VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R8_UNORM, VK_FORMAT_R32_SFLOAT };
 
 enum { DRAWS = 4096, PIPELINES = 1024 };
-#define UNWRITTEN 2ull          /* in a pipeline's key, beside KEY_DEPTH_* */
+/* In a pipeline's key, beside KEY_DEPTH_* and KEY_TWO_SIDED. */
+#define UNWRITTEN 2ull
+#define COVERS 4ull
 
 static struct {
     VkDevice dev;
     VkPipelineLayout layout;
-    VkShaderModule frag, depth_frag;
+    VkShaderModule frag, depth_frag, cover_frag, cover_depth_frag;
     Nv2aVkSceneDraw *draws;
     uint32_t count;
     struct { uint32_t program; uint64_t key; int made; VkPipeline pipeline; } pipes[PIPELINES];
@@ -49,8 +51,11 @@ int nv2a_vk_scene_start(VkDevice dev, VkPhysicalDevice phys, VkPipelineLayout la
     s.layout = layout;
     s.frag = module(nv2a_vk_motion_frag_spv, sizeof nv2a_vk_motion_frag_spv);
     s.depth_frag = module(nv2a_vk_motion_depth_frag_spv, sizeof nv2a_vk_motion_depth_frag_spv);
+    s.cover_frag = module(nv2a_vk_motion_cover_frag_spv, sizeof nv2a_vk_motion_cover_frag_spv);
+    s.cover_depth_frag = module(nv2a_vk_motion_cover_depth_frag_spv,
+                                sizeof nv2a_vk_motion_cover_depth_frag_spv);
     s.draws = (Nv2aVkSceneDraw *)malloc(DRAWS * sizeof *s.draws);
-    return s.frag && s.depth_frag && s.draws;
+    return s.frag && s.depth_frag && s.cover_frag && s.cover_depth_frag && s.draws;
 }
 
 void nv2a_vk_scene_keep(const Nv2aVkSceneDraw *d)
@@ -68,6 +73,10 @@ static VkPipeline pipeline_made(const Nv2aVkOwnProgram *program, uint64_t k)
     static const VkDynamicState dynamic[] = {
         VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_CULL_MODE,
         VK_DYNAMIC_STATE_FRONT_FACE, VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY };
+    static const VkSpecializationMapEntry sides_at = { 0, 0, sizeof(VkBool32) };
+    static const VkBool32 two_sided = VK_TRUE;
+    static const VkSpecializationInfo sides = { 1, &sides_at, sizeof two_sided, &two_sided };
+    const VkShaderModule cover = k & KEY_DEPTH_REPLACE ? s.cover_depth_frag : s.cover_frag;
     VkPipelineShaderStageCreateInfo st[2];
     VkVertexInputBindingDescription vb[16];
     VkVertexInputAttributeDescription va[16];
@@ -95,7 +104,9 @@ static VkPipeline pipeline_made(const Nv2aVkOwnProgram *program, uint64_t k)
     for (i = 0; i < 2; i++) {
         st[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         st[i].stage = i ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT;
-        st[i].module = !i ? program->motion_shader : k & KEY_DEPTH_REPLACE ? s.depth_frag : s.frag;
+        st[i].module = !i ? program->motion_shader : k & COVERS ? cover
+                     : k & KEY_DEPTH_REPLACE ? s.depth_frag : s.frag;
+        st[i].pSpecializationInfo = k & KEY_TWO_SIDED ? &sides : NULL;
         st[i].pName = "main";
     }
     for (i = 0; i < 16; i++) {
@@ -114,7 +125,7 @@ static VkPipeline pipeline_made(const Nv2aVkOwnProgram *program, uint64_t k)
     rs.lineWidth = 1.0f;
     ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
     ds.depthTestEnable = VK_TRUE;
-    ds.depthCompareOp = k & UNWRITTEN ? VK_COMPARE_OP_GREATER_OR_EQUAL : VK_COMPARE_OP_EQUAL;
+    ds.depthCompareOp = k & (UNWRITTEN | COVERS) ? VK_COMPARE_OP_GREATER_OR_EQUAL : VK_COMPARE_OP_EQUAL;
     memset(at, 0, sizeof at);
     for (i = 0; i < NV2A_VK_SCENE_IMAGES; i++)
         at[i].colorWriteMask = i == NV2A_VK_SCENE_DEPTH && k & UNWRITTEN ? 0 : 0xF;
@@ -140,10 +151,12 @@ static VkPipeline pipeline_made(const Nv2aVkOwnProgram *program, uint64_t k)
            == VK_SUCCESS ? out : VK_NULL_HANDLE;
 }
 
-static VkPipeline pipeline_for(const Nv2aVkOwnProgram *program, uint64_t key, int unwritten)
+static VkPipeline pipeline_for(const Nv2aVkOwnProgram *program, uint64_t key, int unwritten,
+                               int covers)
 {
-    uint64_t k = (key & (KEY_DEPTH_CLAMP | KEY_DEPTH_REPLACE)) | 1 | (unwritten ? UNWRITTEN : 0);
-    uint32_t i = (program->id * 8u + (unwritten ? 4u : 0u) + (k & KEY_DEPTH_CLAMP ? 1u : 0u)
+    uint64_t k = (key & (KEY_DEPTH_CLAMP | KEY_DEPTH_REPLACE)) | 1
+               | (covers ? COVERS | (key & KEY_TWO_SIDED) : unwritten ? UNWRITTEN : 0);
+    uint32_t i = (program->id * 8u + (covers ? 5u : unwritten ? 4u : 0u) + (k & KEY_DEPTH_CLAMP ? 1u : 0u)
                   + (k & KEY_DEPTH_REPLACE ? 2u : 0u)) % PIPELINES;
 
     while (s.pipes[i].made && (s.pipes[i].program != program->id || s.pipes[i].key != k))
@@ -195,7 +208,7 @@ uint32_t nv2a_vk_scene_record(const Nv2aVkScenePass *p)
     for (i = 0; i < s.count; i++) {
         Nv2aVkSceneDraw *d = &s.draws[i];
         struct { uint32_t index, vertex, constants; float offset; uint32_t before; } push;
-        VkPipeline pipe = pipeline_for(d->program, d->key, d->unwritten);
+        VkPipeline pipe = pipeline_for(d->program, d->key, d->unwritten, d->covers);
 
         if (!pipe)
             continue;

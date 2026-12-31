@@ -45,7 +45,12 @@ layout(location = 12) flat in vec4 flat_b1;
 layout(location = 17) flat in uint rectangle;
 layout(std430, set = 0, binding = 5) readonly buffer Limits { vec4 limits[]; };
 
+#ifdef MOTION       // of what is blended and writes no depths, as a tree: where it covers most
+#include "moved.glsl"
+vec4 color;
+#else
 layout(location = 0) out vec4 color;
+#endif
 
 #ifdef EACH
 // For each sample, at its place, and with as much detail as that many pixels
@@ -698,10 +703,20 @@ void main()
     if (state_alpha_func() != 0u && !alpha_passes(color.a))
         demote;
 #endif
+#ifdef MOTION
+    if (color.a < 0.5)
+        demote;
+#ifdef DEPTH_REPLACE
+    moved((state_flags() & 1u << 30) != 0u ? gl_FragDepth : gl_FragCoord.w);
+#else
+    moved(gl_FragCoord.w);
+#endif
+#else
     if ((state_flags() & 1u << 27) != 0u)
         color.rgb = faded(color.rgb);
     else if ((state_flags() & 16u) != 0u)
         color.rgb = dither(color.rgb);
     if ((state_flags() & 8u) != 0u)
         color = color.bgra;
+#endif
 }
