@@ -175,9 +175,12 @@ static void event_end(PbpEvent *e)
         h.on_event(h.user, e, s_ev_n - 1);
 }
 
+static volatile LONG s_raised, s_raised_by;     /* how often, and the last one's thread */
 int xbox_Nv2aSwMethodRaise(uint32_t subch, uint32_t method, uint32_t param, uint32_t timeout_ms)
 {
     (void)timeout_ms;
+    InterlockedExchange(&s_raised_by, (LONG)GetCurrentThreadId());
+    InterlockedIncrement(&s_raised);
     if (h.record) {
         PbpEvent *e = event_new(PBP_SWMETHOD);
         e->part[PBP_MISC] = mix(mix(mix(1, subch), method), param);

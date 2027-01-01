@@ -5,7 +5,10 @@
  * This thread is the title and the executor: it asks for names and sends the
  * words one by one, so nothing waits for the submit thread in between. The back
  * end can be stopped inside a draw. It notes the indices of every draw as it
- * reads them, and each must be what the title had there when it drew. */
+ * reads them, and each must be what the title had there when it drew.
+ *
+ * A software method too: one named to nv2a_pb_set_ordered_swmethods keeps its
+ * place among the draws and holds nobody up; any other waits for all of them. */
 #include "../nv2a_pb_packets/pb_path.c"
 #include "guest_dirty.h"
 
@@ -440,6 +443,46 @@ static void changes(void)
     CHECK(uses_done(&A) == A.sent);
 }
 
+/* Software methods behind a draw that hangs in the back end. */
+static void methods(void)
+{
+    const LONG me = (LONG)GetCurrentThreadId();
+    const uint32_t ordered = 8u | 3u << 5, other = 7u | 3u << 5;
+    LONG n = s_raised;
+    HANDLE t;
+
+    nv2a_pb_set_ordered_swmethods(1u << 8);
+    if (s_piped) {
+        shut();
+        CHECK(draw(&A));
+        wait_inside();
+        m(0x0100, ordered);             /* back at once: the draw is still inside */
+        CHECK(draw(&B) && s_inside && s_raised == n);
+        lift();
+        drained();
+        CHECK(s_raised == n + 1 && s_raised_by != me);
+        shut();
+    } else {
+        CHECK(draw(&A));
+        m(0x0100, ordered);             /* nothing to keep a place in */
+        CHECK(s_raised == n + 1 && s_raised_by == me);
+    }
+    CHECK(draw(&A));
+    s_watched = (volatile uint32_t *)&s_raised;
+    t = lift_in(100);
+    m(0x0100, other);
+    if (s_piped)
+        CHECK((uint32_t)s_got_n == s_want_n);
+    CHECK(s_raised == n + 2 && s_raised_by == me);
+    lifted(t);
+    CHECK(!s_piped || s_seen == n + 1);
+
+    nv2a_pb_set_ordered_swmethods(0);   /* as a title that names none */
+    m(0x0100, ordered);
+    CHECK(s_raised == n + 3 && s_raised_by == me);
+    drained();
+}
+
 /* The end: no back end, taken up, and nothing is under way any more. */
 static void the_end(void)
 {
@@ -505,6 +548,7 @@ int main(int argc, char **argv)
         mixture(20000);
         if (s_piped)
             full_ring();
+        methods();
         changes();
         the_end();
         printf("ok %s", how);

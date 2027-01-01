@@ -549,6 +549,10 @@ static uint32_t (*s_sem_resolve)(void);
 void nv2a_pb_set_semaphore_target(uint32_t guest_va) { s_sem_va = guest_va; }
 void nv2a_pb_set_semaphore_resolver(uint32_t (*resolve)(void)) { s_sem_resolve = resolve; }
 
+/* The software methods the decoder does not stop for; see nv2a_backend.h. */
+static uint32_t s_swm_ordered;
+void nv2a_pb_set_ordered_swmethods(uint32_t mask) { s_swm_ordered = mask; }
+
 static uint32_t sem_va(void)
 {
     if (!s_sem_va && s_sem_resolve)
@@ -1154,7 +1158,9 @@ static const Nv2aGpuBackend *s_gpu_backend;
  * D3D's software-method interrupt) is played by the submit thread in stream
  * order, after every record before it. The decoder therefore never makes the
  * title believe the GPU is further than it is, and adds no frame of delay.
- * Default off until verified; RECOMP_PB_PIPELINE=1 turns it on. */
+ * Off unless RECOMP_PB_PIPELINE=1: a title asks for it once it has said which
+ * of its software methods may travel in the queue
+ * (nv2a_pb_set_ordered_swmethods); any other one stops it until it is empty. */
 #if defined(_WIN32)
 #define PL_RING_BYTES (64u << 20)
 enum { PL_DRAW = 1, PL_CLEAR, PL_FLIP, PL_SEM, PL_LATCH, PL_SWM, PL_WRAP, PL_DRAWD, PL_READ,
@@ -1365,10 +1371,12 @@ static uint8_t *pl_alloc(uint32_t bytes)
  * by the decoder to written by the submit thread -- is the structural part of
  * D3D's BlockOnTime. A software method other than the swap drains the whole
  * pipeline and then waits for the title's interrupt handler: each one makes
- * decode and submit run one after the other. */
+ * decode and submit run one after the other. Those the title's project names
+ * (nv2a_pb_set_ordered_swmethods) go through the queue instead. */
 static volatile LONG64 s_ps_sem_n, s_ps_sem_us, s_ps_sem_max_us;   /* submit thread */
 static volatile LONG64 s_ps_sub_sleeps;                             /* submit thread */
 static uint64_t s_ps_swm_n, s_ps_drain_us, s_ps_raise_us;           /* decoder */
+static uint64_t s_ps_swm_queued;                                    /* decoder: those it did not stop for */
 static uint32_t s_ps_swm_by[32];                                    /* decoder: by method number */
 
 static void pipe_report(void)
@@ -1400,12 +1408,12 @@ static void pipe_report(void)
         }
     fprintf(stderr, "  [PIPE] 10 s: %llu records, %llu ring-full waits; semaphores %llu,"
             " queued to written avg %.2f ms (max %.2f ms); software methods %llu (by number:%s),"
-            " drain %.1f ms + handler %.1f ms in all; submit slept %lld times\n",
+            " drain %.1f ms + handler %.1f ms in all, %llu more queued; submit slept %lld times\n",
             (unsigned long long)(rec - rec0), (unsigned long long)(full - full0),
             (unsigned long long)sem_n, sem_n ? sem_us / 1000.0 / (double)sem_n : 0.0,
             (double)InterlockedExchange64(&s_ps_sem_max_us, 0) / 1000.0,
             (unsigned long long)swm, by[0] ? by : " none",
-            s_ps_drain_us / 1000.0, s_ps_raise_us / 1000.0,
+            s_ps_drain_us / 1000.0, s_ps_raise_us / 1000.0, (unsigned long long)s_ps_swm_queued,
             (long long)InterlockedExchange64(&s_ps_sub_sleeps, 0));
     {
         long long n = InterlockedExchange64(&s_fw_n, 0), to = InterlockedExchange64(&s_fw_timeouts, 0),
@@ -1426,7 +1434,7 @@ static void pipe_report(void)
     }
     rec0 = rec;
     full0 = full;
-    s_ps_swm_n = s_ps_drain_us = s_ps_raise_us = 0;
+    s_ps_swm_n = s_ps_drain_us = s_ps_raise_us = s_ps_swm_queued = 0;
     last = now;
 }
 
@@ -2220,6 +2228,8 @@ static const Nv2aGpuBackend *pl_wrap(const Nv2aGpuBackend *real) { return real; 
 static int pl_active(void) { return 0; }
 static void pl_drain(void) { }
 static uint32_t s_reg_gen;
+static uint64_t s_ps_swm_n, s_ps_drain_us, s_ps_raise_us, s_ps_swm_queued;
+static uint32_t s_ps_swm_by[32];
 enum { PL_SEM = 4, PL_LATCH, PL_SWM };
 static void pl_op(uint32_t type, uint32_t a, uint32_t b, uint32_t c, volatile uint32_t *reg)
 {
@@ -7826,7 +7836,13 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
              * with the decoder going on, was measured on a race replay
              * (2026-11-24): fps and audio level, 4.5 % more CPU (3.30 against
              * 3.16 cores). The drain is where the decoder sleeps. */
-            uint64_t t0 = xbox_HostNowNs(), t1;
+            uint64_t t0, t1;
+            if (pl_active() && (s_swm_ordered >> (param & 0x1Fu) & 1u)) {
+                pl_op(PL_SWM, subch, method, param, NULL);
+                s_ps_swm_queued++;
+                return;
+            }
+            t0 = xbox_HostNowNs();
             if (pl_active())
                 pl_drain();
             t1 = xbox_HostNowNs();

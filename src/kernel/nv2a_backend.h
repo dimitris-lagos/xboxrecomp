@@ -156,6 +156,18 @@ void nv2a_pb_set_semaphore_target(uint32_t guest_va);
  * wait waiting for good. */
 void nv2a_pb_set_semaphore_resolver(uint32_t (*resolve)(void));
 
+/* The software methods whose handler looks at nothing but the method's own
+ * value: bit n is method n (NO_OPERATION's low five bits). With the pipeline
+ * these are raised by the submit thread in their place among the draws, and the
+ * decoder goes on. Any other one stops the decoder until everything before it
+ * is played and the title's handler has run, as the GPU's FIFO stops: the
+ * handler may read registers the push buffer loaded just before, or rewrite
+ * what follows. That stop costs up to a whole picture, and the title feels it
+ * as one long step and one short one. Which methods are of this kind depends on
+ * the D3D library the title links, so the title's project says it; none is the
+ * default. */
+void nv2a_pb_set_ordered_swmethods(uint32_t mask);
+
 /* A fence wait without spinning: when the walker has already reached a
  * release of `target` or later (wrapping order, as fence times count), wait
  * until the semaphore word holds it, sleeping between writes. The GPU
