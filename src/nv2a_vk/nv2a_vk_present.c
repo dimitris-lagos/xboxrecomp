@@ -1,7 +1,7 @@
 /*
  * The window's swap chain (nv2a_vk_present.h). The thread owns it and does its
- * own submissions, on a queue of its own where the card has a second one, so
- * the executor never waits for the display.
+ * own submissions: with vsync on a queue of its own where the card has a second
+ * one, so the executor never waits for the display (on_own()).
  */
 #if defined(_WIN32)
 #include <windows.h>
@@ -262,7 +262,7 @@ static struct {
     VkPhysicalDevice phys;
     VkDevice dev;
     uint32_t family;
-    VkQueue queue;
+    VkQueue queue, draws_on;    /* the window's own and the rasteriser's; the same if shared */
     int shared;
     VkSemaphore timeline;
     VkPhysicalDeviceMemoryProperties mem;
@@ -317,7 +317,8 @@ static struct {
 static Picture s_pic[PICTURES];
 static uint64_t s_order;
 static SRWLOCK s_lock = SRWLOCK_INIT;           /* the pictures and the stats */
-static SRWLOCK s_queue_lock = SRWLOCK_INIT;
+static SRWLOCK s_queue_lock = SRWLOCK_INIT;     /* p.queue */
+static SRWLOCK s_draw_lock = SRWLOCK_INIT;      /* p.draws_on, if it is another. Taken second */
 static Nv2aVkPresentStats s_stats;
 static void (*volatile s_watch)(const uint32_t *, uint32_t, uint32_t);
 static volatile unsigned s_watch_every;
@@ -361,16 +362,43 @@ void nv2a_vk_present_lock(int always)
 {
     if (always || p.shared)
         AcquireSRWLockExclusive(&s_queue_lock);
+    if (!p.shared)
+        AcquireSRWLockExclusive(&s_draw_lock);
 }
 
 void nv2a_vk_present_unlock(int always)
 {
+    if (!p.shared)
+        ReleaseSRWLockExclusive(&s_draw_lock);
     if (always || p.shared)
         ReleaseSRWLockExclusive(&s_queue_lock);
 }
 
 /* Nothing else shows the pictures: the process ends, as when its window is
  * closed (host_window.c). */
+/* Whether the pictures go to the window on its own queue. Where a present waits for the display
+ * they do, else it would hold the title. Otherwise they go behind the frames they are of: the
+ * card takes turns between two queues, and up to a quarter of the pictures were overtaken by the
+ * next before they were in the window (a Radeon). The title draws a little less for it, and up to
+ * some 300 frames a second more of them are seen. */
+static int on_own(void)
+{
+    return p.shared || p.mode == VK_PRESENT_MODE_FIFO_KHR || p.mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+}
+
+/* Past the presents' waits too. */
+static VkResult queues_idle(void)
+{
+    VkResult r, other = VK_SUCCESS;
+
+    nv2a_vk_present_lock(1);
+    r = vkQueueWaitIdle(p.queue);
+    if (!p.shared)
+        other = vkQueueWaitIdle(p.draws_on);
+    nv2a_vk_present_unlock(1);
+    return r != VK_SUCCESS ? r : other;
+}
+
 static void stop(const char *why)
 {
     fprintf(stderr, "[NV2A-VK] cannot show the pictures: %s\n", why);
@@ -595,9 +623,7 @@ static int chain_make(void)
     old = p.chain;                      /* none with a new surface */
     if (old) {
         slots_wait();
-        nv2a_vk_present_lock(1);
-        vkQueueWaitIdle(p.queue);       /* past the presents' waits too */
-        nv2a_vk_present_unlock(1);
+        queues_idle();
     }
     views_destroy();
     ci.surface = p.surface;
@@ -760,9 +786,7 @@ static void panel_draw(VkCommandBuffer cmd)
 
 static void panel_stop(void)
 {
-    nv2a_vk_present_lock(1);
-    vkQueueWaitIdle(p.queue);
-    nv2a_vk_present_unlock(1);
+    queues_idle();
     nv2a_vk_panel_stop();
 }
 #else
@@ -1697,6 +1721,8 @@ static void record(Slot *s, const Picture *pic, uint32_t frame, uint32_t image, 
  * again. */
 static int show(Picture *pic, uint32_t frame, int panel, int overlay, int watched)
 {
+    VkQueue queue;
+    SRWLOCK *lock;
     Slot *s = &p.slot[p.next_slot];
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     VkTimelineSemaphoreSubmitInfo ti = { VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
@@ -1772,13 +1798,15 @@ static int show(Picture *pic, uint32_t frame, int panel, int overlay, int watche
     pi.pSwapchains = &p.chain;
     pi.pImageIndices = &i;
     step(STEP_RECORD);
-    nv2a_vk_present_lock(1);
+    queue = on_own() ? p.queue : p.draws_on;
+    lock = queue == p.queue ? &s_queue_lock : &s_draw_lock;
+    AcquireSRWLockExclusive(lock);
     step(STEP_LOCK);
-    r = vkQueueSubmit(p.queue, 1, &si, s->fence);
+    r = vkQueueSubmit(queue, 1, &si, s->fence);
     step(STEP_SUBMIT);
     if (r == VK_SUCCESS)
-        r = vkQueuePresentKHR(p.queue, &pi);
-    nv2a_vk_present_unlock(1);
+        r = vkQueuePresentKHR(queue, &pi);
+    ReleaseSRWLockExclusive(lock);
     step(STEP_PRESENT);
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR && r != VK_ERROR_OUT_OF_DATE_KHR
         && failed(r) < 0)
@@ -1819,10 +1847,13 @@ static Picture *oldest(void)
     return best;
 }
 
-/* The next to show; those a later one has overtaken are passed over. */
+/* The next to show; those a later one has overtaken are passed over. It has once the card is done
+ * with it: the title is a frame or two ahead of the card, and where the card is what takes long
+ * the newest handed over would mean that every second picture is never seen, and no sooner. */
 static Picture *next_picture(void)
 {
     Picture *pic, *later;
+    uint64_t done = 0;
 
     AcquireSRWLockExclusive(&s_lock);
     pic = oldest();
@@ -1831,10 +1862,12 @@ static Picture *next_picture(void)
     ReleaseSRWLockExclusive(&s_lock);
     if (!pic)
         return NULL;
+    if (!p.opened || vkGetSemaphoreCounterValue(p.dev, p.timeline, &done) != VK_SUCCESS)
+        done = UINT64_MAX;
     for (;;) {
         AcquireSRWLockExclusive(&s_lock);
         later = oldest();
-        if (!later)
+        if (!later || later->number > done)
             break;
         later->state = HELD;
         later->queued = pic->queued;    /* a late thread is seen, not only its last picture */
@@ -2000,7 +2033,7 @@ static DWORD WINAPI present_thread(LPVOID unused)
 static void window_opened(void *hwnd);
 
 void nv2a_vk_present_start(VkInstance instance, VkPhysicalDevice phys, VkDevice dev,
-                           uint32_t family, VkQueue queue, int shared, VkSemaphore timeline)
+                           uint32_t family, VkQueue queue, VkQueue draws_on, VkSemaphore timeline)
 {
     VkPhysicalDeviceProperties props;
 
@@ -2012,7 +2045,8 @@ void nv2a_vk_present_start(VkInstance instance, VkPhysicalDevice phys, VkDevice 
     p.dev = dev;
     p.family = family;
     p.queue = queue;
-    p.shared = shared;
+    p.draws_on = draws_on;
+    p.shared = queue == draws_on;
     p.timeline = timeline;
     vkGetPhysicalDeviceMemoryProperties(phys, &p.mem);
     nv2a_vk_smooth_start(phys, dev, family);
@@ -2140,9 +2174,7 @@ static int surface_again(void)
 
     if (p.chain) {
         slots_wait();
-        nv2a_vk_present_lock(1);
-        r = vkQueueWaitIdle(p.queue);
-        nv2a_vk_present_unlock(1);
+        r = queues_idle();
         if (r != VK_SUCCESS)
             return -1;
         views_destroy();
@@ -2346,7 +2378,7 @@ static const char *open_window(void)
 #endif
     nv2a_vk_settings_window();
     xbox_HostLog("[NV2A-VK] presenting with Vulkan: %ux%u, %s, %s queue\n", p.size.width,
-                 p.size.height, mode_name(p.mode), p.shared ? "the only" : "its own");
+                 p.size.height, mode_name(p.mode), p.shared ? "the only" : on_own() ? "its own" : "the title's");
     return NULL;
 }
 
@@ -2589,9 +2621,9 @@ int nv2a_vk_present_can(VkInstance instance, VkPhysicalDevice phys, uint32_t fam
 const char *const *nv2a_vk_present_instance_extensions(uint32_t *n) { *n = 0; return NULL; }
 const char *const *nv2a_vk_present_device_extensions(uint32_t *n) { *n = 0; return NULL; }
 void nv2a_vk_present_start(VkInstance instance, VkPhysicalDevice phys, VkDevice dev,
-                           uint32_t family, VkQueue queue, int shared, VkSemaphore timeline)
+                           uint32_t family, VkQueue queue, VkQueue draws_on, VkSemaphore timeline)
 {
-    (void)instance; (void)phys; (void)dev; (void)family; (void)queue; (void)shared;
+    (void)instance; (void)phys; (void)dev; (void)family; (void)queue; (void)draws_on;
     (void)timeline;
 }
 void nv2a_vk_present_lock(int always) { (void)always; }

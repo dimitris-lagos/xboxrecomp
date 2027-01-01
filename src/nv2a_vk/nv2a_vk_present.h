@@ -24,10 +24,11 @@ const char *const *nv2a_vk_present_device_extensions(uint32_t *n);
 /* Whether queues of this family can show in a window. */
 int nv2a_vk_present_can(VkInstance instance, VkPhysicalDevice phys, uint32_t family);
 
-/* `queue` is the thread's to use; `shared`, the rasteriser's too, which then
- * holds the lock below while it submits. `timeline` counts submissions done. */
+/* `queue` is the window's own; `draws_on` the rasteriser's, on which the pictures go to the window
+ * too unless they wait for the display: the same where the card has one only. Who submits holds
+ * the lock: of `draws_on`, or with `always` of both. `timeline` counts submissions done. */
 void nv2a_vk_present_start(VkInstance instance, VkPhysicalDevice phys, VkDevice dev,
-                           uint32_t family, VkQueue queue, int shared, VkSemaphore timeline);
+                           uint32_t family, VkQueue queue, VkQueue draws_on, VkSemaphore timeline);
 void nv2a_vk_present_lock(int always);
 void nv2a_vk_present_unlock(int always);
 

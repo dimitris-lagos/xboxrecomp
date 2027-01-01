@@ -36,13 +36,13 @@
     F(vkCreatePipelineLayout) F(vkCreateGraphicsPipelines) F(vkCreateComputePipelines) \
     F(vkDestroyPipeline) \
     F(vkCreatePipelineCache) F(vkGetPipelineCacheData) \
-    F(vkCreateCommandPool) F(vkResetCommandPool) F(vkAllocateCommandBuffers) \
+    F(vkCreateCommandPool) F(vkDestroyCommandPool) F(vkResetCommandPool) F(vkAllocateCommandBuffers) \
     F(vkBeginCommandBuffer) F(vkEndCommandBuffer) \
     F(vkCreateQueryPool) F(vkGetQueryPoolResults) F(vkCmdResetQueryPool) \
     F(vkCmdWriteTimestamp2) F(vkCmdBeginQuery) F(vkCmdEndQuery) \
     F(vkCreateSemaphore) F(vkWaitSemaphores) \
-    F(vkCreateFence) F(vkGetFenceStatus) F(vkWaitForFences) F(vkResetFences) F(vkQueueSubmit) \
-    F(vkCmdPipelineBarrier2) F(vkCmdCopyBuffer) F(vkCmdCopyBufferToImage) F(vkCmdCopyImageToBuffer) \
+    F(vkCreateFence) F(vkDestroyFence) F(vkGetFenceStatus) F(vkWaitForFences) F(vkResetFences) F(vkQueueSubmit) \
+    F(vkCmdPipelineBarrier2) F(vkCmdClearColorImage) F(vkCmdCopyBuffer) F(vkCmdCopyBufferToImage) F(vkCmdCopyImageToBuffer) \
     F(vkCmdCopyImage) F(vkCmdBlitImage) F(vkCmdResolveImage) F(vkCmdClearDepthStencilImage) \
     F(vkCmdBeginRendering) F(vkCmdEndRendering) F(vkCmdClearAttachments) \
     F(vkCmdBindPipeline) F(vkCmdBindDescriptorSets) F(vkCmdPushConstants) \

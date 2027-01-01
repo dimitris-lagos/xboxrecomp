@@ -307,8 +307,8 @@ uint32_t nv2a_vk_scene_record(const Nv2aVkScenePass *p)
             VkViewport vp;
 
             vp.x = vp.y = 0.0f;
-            vp.width = (float)p->w;
-            vp.height = (float)p->h;
+            vp.width = p->view_w;
+            vp.height = p->view_h;
             vp.minDepth = d->far_end;
             vp.maxDepth = 1.0f;
             recCmdSetViewport(p->cmd, 0, 1, &vp);

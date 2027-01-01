@@ -129,6 +129,10 @@ static void api_list(void)
     /* The Low PC preset asks for Direct3D 9 and keeps the choice without it. */
     s_set[S_API].sel = 0;
     select_low_pc();
+    /* The pipeline is on in every preset and in the default; the Direct3D 9
+     * and OpenGL back ends turn it off by themselves. */
+    CHECK(!strcmp(s_low_pc[S_PIPELINE], "1") && !strcmp(s_high[S_PIPELINE], "1") &&
+          !strcmp(s_default[S_PIPELINE], "1") && !strcmp(run_value(S_PIPELINE), "1"));
 #if defined(XBOXRECOMP_NV2A_D3D9)
     CHECK(!strcmp(s_set[S_API].values[s_set[S_API].sel], "d3d9"));
 #else
@@ -336,6 +340,30 @@ static void defaults(void)
     memset(s_tset, 0, sizeof s_tset);
 }
 
+/* To the right is more: "Off" stands before "On", and sizes and rates rise. What a list
+ * holds without a choice is then not its first entry. */
+static void test_lists_rise(void)
+{
+    static const struct { const char *key, *own; } of[] = {
+        { "upscaling_quality", "67" }, { "vsync", "on" }, { "shader_precache", "on" },
+        { "log_all", "on" }, { "run_log", "on" }, { "incidents", "on" }, { "pb_upload_run", "1" },
+    };
+    int i, k;
+
+    for (i = 0; i < S_COUNT; i++) {
+        const Setting *s = &s_set[i];
+        for (k = 1; k < s->count; k++) {
+            CHECK(strcmp(s->values[k], "off"));
+            CHECK(i == S_RES || !atoi(s->values[k]) || atoi(s->values[k]) > atoi(s->values[k - 1]) || i == S_ASPECT);
+        }
+        CHECK(!s->log_off || !strcmp(s->values[s->log_off - 1], "off"));
+    }
+    for (i = 0; i < (int)(sizeof of / sizeof of[0]); i++) {
+        const Setting *s = &s_set[find_setting(of[i].key, 0, S_COUNT)];
+        CHECK(!strcmp(s->values[s->own], of[i].own));
+    }
+}
+
 int main(void)
 {
     static const char *const names[] = { "First", "Second" };
@@ -343,6 +371,7 @@ int main(void)
     const char *audio = "# Audio";
 
     setvbuf(stdout, NULL, _IONBF, 0);
+    test_lists_rise();
     api_list();
     backend_rows();
     high_quality();

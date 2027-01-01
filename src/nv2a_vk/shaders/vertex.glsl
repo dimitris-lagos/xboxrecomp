@@ -89,16 +89,17 @@ void emit(vec4 pos, vec4 d0, vec4 d1, vec4 b0, vec4 b1, float size, float fog, v
     // viewport adds 0.53125, a pixel centre and half of such a step, and
     // without the cut a quad that ends on a pixel's edge draws that pixel
     // too. In front of the eye only: behind it the sign of the step would turn.
-    uint larger = draws[push.index].flags >> 16 & 0xFFu;
-    float step = larger != 0u && pos.w != 1.0 ? 16.0 * float(larger) : 16.0;
+    float larger = float(draws[push.index].flags >> 16 & 0xFFu) / 16.0;
+    float step = larger != 0.0 && pos.w != 1.0 ? 16.0 * larger : 16.0;
     vec2 p = pos.w > 0.0 ? floor(pos.xy * step) / step : pos.xy;
     // Larger than the title's: a picture's edge through the centre of a pixel
     // of its size (Direct3D's, without the half pixel) goes through the centre
-    // of one that is drawn, or the first row and column are left out. With
-    // several samples, through the edge of one: none is covered in part.
+    // of one that is drawn, or the first row and column are left out: of the
+    // first that is past that edge (nv2a_vk_scale.h). With several samples,
+    // through the edge of one: none is covered in part.
     bool many = (draws[push.index].flags >> 12 & 3u) != 0u;
-    if ((larger != 0u || many) && pos.w == 1.0)
-        p = mix(p, p - 0.5 + (many ? 0.0 : 0.5 / float(larger)), equal(fract(p), vec2(0.5)));
+    if ((larger != 0.0 || many) && pos.w == 1.0)
+        p = mix(p, many ? p - 0.5 : (ceil((p - 0.5) * larger - 0.5) + 0.5) / larger, equal(fract(p), vec2(0.5)));
 
 #ifdef RECIPROCAL
     // What the GPU interpolates is as linear across a triangle as 1 / w: that is
@@ -141,7 +142,7 @@ void emit(vec4 pos, vec4 d0, vec4 d1, vec4 b0, vec4 b1, float size, float fog, v
                        z, pos.w);
     // Larger than 0: a driver may drop a point of no size, or NaN.
     gl_PointSize = (draws[push.index].flags & 256u) != 0u && size > 0.0
-                 ? size * float(max(larger, 1u)) : s.w;
+                 ? size * max(larger, 1.0) : s.w;
     o_d0 = d0;
     o_d1 = d1;
     o_flat0 = d0;

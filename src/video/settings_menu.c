@@ -103,13 +103,16 @@ static int rows_of(int page, int *ids)
 
 static Row row_at(int page, const int *ids, int r)
 {
+    const char *why;
     Row row;
 
     memset(&row, 0, sizeof row);
     row.enabled = 1;
     if (model_page(page) >= 0) {
         row.label = launcher_model_label(ids[r]);
-        row.value = launcher_model_name(ids[r], launcher_model_sel(ids[r]));
+        row.value = launcher_model_instead(ids[r], &why);
+        if (!row.value)
+            row.value = launcher_model_name(ids[r], launcher_model_sel(ids[r]));
         row.enabled = launcher_model_enabled(ids[r]);
         row.waits = launcher_model_waits(ids[r]);
     } else if (page == PAGE_CONTROLS) {
@@ -140,7 +143,10 @@ static void explain(int page, const int *ids, int r, char *out, size_t size)
         snprintf(out, size, "%s", s_message);
     } else if (model_page(page) >= 0) {
         const int by = launcher_model_blocked_by(ids[r]);
-        if (by >= 0)
+        const char *why;
+        if (launcher_model_instead(ids[r], &why))
+            snprintf(out, size, "%s", why);
+        else if (by >= 0)
             snprintf(out, size, "Has no effect while \"%s\" is \"%s\".", launcher_model_label(by),
                      launcher_model_name(by, launcher_model_sel(by)));
         else if (launcher_model_count(ids[r]) < 2)
@@ -158,6 +164,13 @@ static void explain(int page, const int *ids, int r, char *out, size_t size)
     } else {
         snprintf(out, size, "It has saves of its own. Takes effect after the game is restarted.");
     }
+}
+
+/* A on this row waits for a control to be pressed, or opens a window to choose a path in. */
+static int ok_opens(int page, int r)
+{
+    return page == PAGE_CONTROLS ? launcher_pad_model_capture_row(r)
+                                 : model_page(page) < 0 && r < launcher_path_count();
 }
 
 /* The next row that can be selected from `r` on, by steps of `by`, round the
@@ -365,6 +378,9 @@ static void press(unsigned keys)
         return;
     }
     if (!(keys & (K_OK | K_LEFT | K_RIGHT)) || r >= n || !row_at(s_page, ids, r).enabled)
+        return;
+    /* Only left and right change a value; A opens what asks for one (ok_opens). */
+    if (!(keys & (K_LEFT | K_RIGHT)) && !ok_opens(s_page, r))
         return;
     by = keys & K_LEFT ? -1 : 1;
     if (model_page(s_page) >= 0) {
@@ -658,7 +674,11 @@ static void draw(void)
          DT_WORDBREAK | DT_END_ELLIPSIS, help);
     fill(0, s_h - foot_h, s_w, s_h, COL_BAND);
     text(s_font_small, COL_DIM, pad, s_h - foot_h, s_w - pad, s_h, ONE_LINE | DT_CENTER,
-         "A  change      X  defaults for this page      LT / RT  page      B  close");
+         !n || !ok_opens(s_page, s_row[s_page])
+             ? "Left / Right  change      X  defaults for this page      LT / RT  page      B  close"
+         : s_page == PAGE_CONTROLS
+             ? "Left / Right  change      A  press a control      X  defaults for this page      LT / RT  page      B  close"
+             : "A  choose      X  defaults for this page      LT / RT  page      B  close");
     if (s_ask)
         draw_ask();
     GdiFlush();

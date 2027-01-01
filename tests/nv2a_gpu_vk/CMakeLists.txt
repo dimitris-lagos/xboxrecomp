@@ -63,7 +63,10 @@ if(XBOXRECOMP_FSR_SDK)
     set(fsr_dir ";RECOMP_NV2A_VK_FSR_DIR=${XBOXRECOMP_FSR_SDK}/signedbin")
 endif()
 set_tests_properties(nv2a-vk-upscaler PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT
-    "RECOMP_NV2A_BACKEND=vk;RECOMP_RESOLUTION=640x480;RECOMP_NV2A_VK_SHADER_COMPILE=sync;RECOMP_NV2A_VK_UPSCALE_OUT=1280x960;RECOMP_NV2A_VK_PIPELINE_CACHE=${CMAKE_CURRENT_BINARY_DIR}/pipelines-upscaler.cache${fsr_dir}")
+    "RECOMP_NV2A_BACKEND=vk;RECOMP_RESOLUTION=640x480;RECOMP_NV2A_VK_SHADER_COMPILE=sync;RECOMP_PRESENT_VSYNC=immediate;RECOMP_NV2A_VK_UPSCALE_OUT=1280x960;RECOMP_NV2A_VK_PIPELINE_CACHE=${CMAKE_CURRENT_BINARY_DIR}/pipelines-upscaler.cache${fsr_dir}")
+add_executable(nv2a-vk-scale-test nv2a_vk_scale_test.c)
+target_include_directories(nv2a-vk-scale-test PRIVATE ${S}/nv2a_vk)
+add_test(NAME nv2a-vk-scale COMMAND nv2a-vk-scale-test)
 # The renderer's parts that need no Vulkan device.
 foreach(part projection shrink quirks tex motion)
     add_executable(nv2a-vk-${part}-test nv2a_vk_${part}_test.c ${S}/nv2a_vk/nv2a_vk_${part}.c)

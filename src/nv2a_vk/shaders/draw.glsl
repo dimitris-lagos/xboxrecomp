@@ -29,7 +29,7 @@ struct Draw {
                         // from bit 12: log2 of the samples of a pixel
                         // from bit 14: cut-outs, 1: as soft as their alpha, 2: an
                         // edge a pixel wide, 3: a test for each sample
-                        // from bit 16: the scale, or 0
+                        // from bit 16: the scale in 16ths, or 0
                         // 1 << 24: the depth buffer holds 1 over each depth
                         // 1 << 25: the depth is w, 1 << 26: no w outside `range`
                         // 1 << 27: added here to the faded surface (faded())

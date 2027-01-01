@@ -80,6 +80,21 @@ static int upscaler_is(void)
 }
 
 static void upscaler_set(int v)  { nv2a_vk_upscaler(kUpscalerMode[v]); }
+static const char *const kPercent[] = { "67", "59", "50", "33", NULL };
+static const char *const kPercentSays[] = {
+    "67% (quality)", "59% (balanced)", "50% (performance)", "33% (ultra performance)", NULL };
+
+static int percent_is(void)
+{
+    int is = nv2a_vk_upscale_percent_is(), v;
+
+    for (v = 0; kPercent[v]; v++)
+        if (atoi(kPercent[v]) == is)
+            return v;
+    return 0;
+}
+
+static void percent_set(int v)   { nv2a_vk_upscale_percent(atoi(kPercent[v])); }
 static int  overscan_is(void)    { return (int)nv2a_vk_present_overscan_is(); }
 static void overscan_set(int v)  { nv2a_vk_present_overscan((unsigned)v); }
 static int  interval_is(void)    { return (int)nv2a_pb_flip_interval(); }
@@ -307,6 +322,11 @@ static const struct {
       "smooth edges. Menus and text stay sharp.\n"
       "Antialiasing is off while this is on. Falls back to Off if your graphics card does not "
       "support it." },
+    { "upscale_percent", "RECOMP_NV2A_VK_UPSCALE_PERCENT", ENV_HERE, kPercent, kPercentSays,
+      percent_is, percent_set, 0, 0, 0,
+      "Upscaling quality",
+      "With upscaling, how much of the resolution 3D scenes are drawn at before they are made "
+      "as large as it. Never below the game's original resolution." },
     { "menu_opened", NULL, 0, kOpened, NULL, menu_opened_is, menu_opened_set, 0, 0, 0,
       NULL, NULL } };
 

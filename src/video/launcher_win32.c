@@ -58,6 +58,8 @@ typedef struct {
                                 sel, and neither read from the ini nor written */
     const char *high;        /* as low_pc, in High quality (NULL: left as it is) */
     const char *def;         /* a title's: its default (NULL: the first entry) */
+    int own;                 /* the entry the runtime uses by itself, when nothing is chosen.
+                                The lists rise to the right ("Off" first), whatever it is */
     const char *live;        /* the back ends with which a running title takes a new
                                 value ("*": all); NULL: it needs a restart */
     int menu;                /* a title's: 1 + its page in the menu (0: menu_page) */
@@ -98,7 +100,7 @@ static PathSetting s_paths[] = {
                         " language='*'\"")
 #endif
 
-enum { S_PRESET, S_API, S_RES, S_ASPECT, S_DISPLAY, S_AA, S_SMOOTH, S_UPSCALE, S_ANISO, S_ATEST, S_TEXCACHE, S_FPS, S_VSYNC, S_PRECACHE, S_AUDIO,
+enum { S_PRESET, S_API, S_RES, S_ASPECT, S_DISPLAY, S_AA, S_SMOOTH, S_UPSCALE, S_PERCENT, S_ANISO, S_ATEST, S_TEXCACHE, S_FPS, S_VSYNC, S_PRECACHE, S_AUDIO,
        S_AUDIO_MIX, S_AUDIO_OUTPUT,
        S_LOG_ALL, S_RUN_LOG, S_LOG_GFX, S_LOG_AUDIO, S_LOG_SYS, S_LOG_GAME, S_OVERLAY, S_SPIKES,
        S_INCIDENT, S_SAMPLE, S_AUDIO_HOST, S_DEBUG_WIN, S_PIPELINE, S_PACKET_RUN,
@@ -158,6 +160,13 @@ static Setting s_set[S_COUNT] = {
       { "Off" UPSCALE_FSR("AMD FSR 3.1", "AMD FSR 4.1 (RX 6000+, slow first use)") UPSCALE_DLSS("NVIDIA DLSS (GeForce RTX)") },
       { "off" UPSCALE_FSR("fsr", "fsr4") UPSCALE_DLSS("dlss") }, 1 + UPSCALE_FSR_N + UPSCALE_DLSS_N, 0, NULL,
       .on = 1 + S_API, .on_value = UPSCALE_FSR_N + UPSCALE_DLSS_N ? "vk" : "none" },
+    /* RECOMP_NV2A_VK_UPSCALE_PERCENT: how much of the resolution above is drawn, before it
+     * is made that large. */
+    { "Upscaling quality", "upscaling_quality",
+      { "33% of the resolution (ultra performance)", "50% of the resolution (performance)",
+        "59% of the resolution (balanced)", "67% of the resolution (quality)" },
+      { "33", "50", "59", "67" }, 4, 0, NULL, .on = 1 + S_UPSCALE,
+      .on_value = "fsr|fsr4|dlss", .own = 3 },
     { "Anisotropic filtering", "anisotropic", { "Off", "2x", "4x", "8x", "16x" },
       { "0", "2", "4", "8", "16" }, 5, 0, NULL, .on = 1 + S_API, .on_value = "d3d11|vk" },
     /* RECOMP_NV2A_D3D11_ATEST_LOD: the mip level of alpha-tested textures
@@ -183,14 +192,14 @@ static Setting s_set[S_COUNT] = {
       { "30", "60", "90", "120", "144", "160", "180", "unlocked" }, 8, 0, NULL },
     /* OpenGL waits for the vertical blank unless RECOMP_NV2A_GL_VSYNC=0
      * (nv2a_gl.c says what that costs an old PC); Direct3D 9 never waits. */
-    { "VSync", "vsync", { "On", "Off" }, { "on", "off" }, 2, 0, NULL, .on = 1 + S_API, .on_value = "d3d11|vk" },
+    { "VSync", "vsync", { "Off", "On" }, { "off", "on" }, 2, 0, NULL, .on = 1 + S_API, .on_value = "d3d11|vk", .own = 1 },
     /* RECOMP_SHADER_PRECACHE (nv2a_d3d11.c): at start every shader the disk
      * cache holds is created on the GPU in the background, so an effect seen
      * for the first time in a session (a collision's sparks) does not wait
      * for a file read and the driver's compile mid-race. */
     { "Shader precache", "shader_precache",
-      { "On (shaders loaded into GPU memory at start)", "Off (loaded when first used)" },
-      { "on", "off" }, 2, 0, NULL, .on = 1 + S_API, .on_value = "d3d11" },
+      { "Off (loaded when first used)", "On (shaders loaded into GPU memory at start)" },
+      { "off", "on" }, 2, 0, NULL, .on = 1 + S_API, .on_value = "d3d11", .own = 1 },
     { "Audio effects (DSP)", "audio_dsp", { "Off (plain mix)", "On - reverb (experimental)" },
       { "off", "on" }, 2, 0, NULL },
     /* RECOMP_APU_HWMIX (apu_openal.c, apu_fx_stage.c): with the effects on,
@@ -212,24 +221,24 @@ static Setting s_set[S_COUNT] = {
      * (RECOMP_INPUT_RECORD) and the audio dump (RECOMP_AUDIO_WAV). The
      * switches below keep their choices for when it is On again. */
     { "All logging and captures", "log_all",
-      { "On (as chosen below)", "Off (nothing is logged or captured)" }, { "on", "off" }, 2, 0, NULL,
-      PAGE_DIAG },
+      { "Off (nothing is logged or captured)", "On (as chosen below)" }, { "off", "on" }, 2, 0, NULL,
+      PAGE_DIAG, .own = 1 },
     /* RECOMP_RUN_LOG: the runtime's messages (stderr) to a file in the temp
      * folder, the previous runs' kept in RECOMP_RUN_LOG_KEEP (run_log_start).
      * Off, nothing is written to disk. A script that redirects stderr itself
      * keeps its own file either way; the line switches below and the master
      * switch decide what goes into it. */
-    { "Run log file", "run_log", { "On (troubleshooting)", "Off" }, { "on", "off" }, 2, 0, NULL,
-      PAGE_DIAG, 2 },
+    { "Run log file", "run_log", { "Off", "On (troubleshooting)" }, { "off", "on" }, 2, 0, NULL,
+      PAGE_DIAG, 1, .own = 1 },
     /* RECOMP_LOG_<kind> (recomp_log.h): the run log's lines by their tag. */
     { "Graphics log lines", "log_graphics",
-      { "On (renderer, video, frame times)", "Off" }, { "on", "off" }, 2, 0, NULL, PAGE_DIAG, 2 },
+      { "Off", "On (renderer, video, frame times)" }, { "off", "on" }, 2, 0, NULL, PAGE_DIAG, 1, .own = 1 },
     { "Audio log lines", "log_audio",
-      { "On (APU, DirectSound, sound card)", "Off" }, { "on", "off" }, 2, 0, NULL, PAGE_DIAG, 2 },
+      { "Off", "On (APU, DirectSound, sound card)" }, { "off", "on" }, 2, 0, NULL, PAGE_DIAG, 1, .own = 1 },
     { "System log lines", "log_system",
-      { "On (kernel, files, threads, input)", "Off" }, { "on", "off" }, 2, 0, NULL, PAGE_DIAG, 2 },
+      { "Off", "On (kernel, files, threads, input)" }, { "off", "on" }, 2, 0, NULL, PAGE_DIAG, 1, .own = 1 },
     { "Game log lines", "log_game",
-      { "On (the title's own code)", "Off" }, { "on", "off" }, 2, 0, NULL, PAGE_DIAG, 2 },
+      { "Off", "On (the title's own code)" }, { "off", "on" }, 2, 0, NULL, PAGE_DIAG, 1, .own = 1 },
     { "Performance overlay", "perf_overlay",
       { "Off", "On (frame time, VRAM, GPU, CPU, threads)" }, { "off", "on" }, 2, 0, NULL, PAGE_DIAG,
       .on = 1 + S_API, .on_value = "d3d11" },
@@ -243,7 +252,7 @@ static Setting s_set[S_COUNT] = {
      * device or F10 writes a folder of evidence (minidump, guest threads,
      * GPU targets, the last 30 s of audio) under RECOMP_INCIDENT_DIR. */
     { "Troubleshooting capture", "incidents",
-      { "On (crash, stall, GPU loss, F10)", "Off" }, { "on", "off" }, 2, 0, NULL, PAGE_DIAG, 2 },
+      { "Off", "On (crash, stall, GPU loss, F10)" }, { "off", "on" }, 2, 0, NULL, PAGE_DIAG, 1, .own = 1 },
     /* RECOMP_SAMPLE (host_sampler.h): samples every host thread every 2 ms
      * (RECOMP_SAMPLE_DELAY_S / _SECS / _STACK / _OUT choose when and what).
      * It suspends the threads it samples: 1-2 % of the frame while on. */
@@ -264,14 +273,14 @@ static Setting s_set[S_COUNT] = {
       { "Off", "On (decode and submit on two threads)", "Alternate every second (A/B)" },
       { "0", "1", "alt" }, 3, 0, NULL, PAGE_DIAG, .on = 1 + S_API, .on_value = "d3d11|vk" },
     { "Batch pushbuffer uploads", "pb_upload_run",
-      { "On (faster)", "Off" }, { "1", "0" }, 2, 0, NULL, PAGE_DIAG },
+      { "Off", "On (faster)" }, { "0", "1" }, 2, 0, NULL, PAGE_DIAG, .own = 1 },
 };
 
 /* The settings used for the old-PC graphics and audio path. */
 static const char *const s_low_pc[S_COUNT] = {
     [S_API] = "d3d9", [S_RES] = "640x480", [S_ASPECT] = "4:3",
     [S_DISPLAY] = "windowed", [S_AA] = "off", [S_SMOOTH] = "off", [S_UPSCALE] = "off",
-    [S_ANISO] = "0",
+    [S_PERCENT] = "67", [S_ANISO] = "0",
     [S_ATEST] = "console", [S_TEXCACHE] = "2048",
     [S_FPS] = "unlocked", [S_VSYNC] = "off", [S_PRECACHE] = "off",
     [S_AUDIO] = "off", [S_AUDIO_MIX] = "auto", [S_AUDIO_OUTPUT] = "waveout",
@@ -279,7 +288,8 @@ static const char *const s_low_pc[S_COUNT] = {
     [S_LOG_AUDIO] = "off", [S_LOG_SYS] = "off", [S_LOG_GAME] = "off",
     [S_OVERLAY] = "off", [S_SPIKES] = "off", [S_INCIDENT] = "on",
     [S_SAMPLE] = "off", [S_AUDIO_HOST] = "off", [S_DEBUG_WIN] = "off",
-    [S_PIPELINE] = "0", [S_PACKET_RUN] = "1",
+    /* Direct3D 9 turns it off by itself; on, for when another API is chosen after this. */
+    [S_PIPELINE] = "1", [S_PACKET_RUN] = "1",
 };
 
 /* The best picture, on a graphics card that has the memory for it. A title at
@@ -297,7 +307,7 @@ static const char *const s_high[S_COUNT] = {
  * (default_value). */
 static const char *const s_default[S_COUNT] = {
     [S_PRESET] = "high", [S_DISPLAY] = "borderless", [S_AA] = "ssaa2", [S_SMOOTH] = "smaa",
-    [S_UPSCALE] = "off",
+    [S_UPSCALE] = "off", [S_PERCENT] = "67",
     [S_ANISO] = "16", [S_ATEST] = "screen", [S_TEXCACHE] = "8192", [S_FPS] = "unlocked",
     [S_VSYNC] = "on", [S_PRECACHE] = "on", [S_AUDIO] = "on", [S_AUDIO_MIX] = "auto",
     [S_AUDIO_OUTPUT] = "auto", [S_LOG_ALL] = "off", [S_RUN_LOG] = "off", [S_LOG_GFX] = "off",
@@ -311,7 +321,7 @@ static const char *const s_default[S_COUNT] = {
 static const char *const s_live[S_COUNT] = {
     [S_PRESET] = "*",
     [S_RES] = "d3d11|vk", [S_AA] = "d3d11|vk", [S_ANISO] = "d3d11|vk", [S_VSYNC] = "d3d11|vk",
-    [S_SMOOTH] = "vk", [S_UPSCALE] = "vk",
+    [S_SMOOTH] = "vk", [S_UPSCALE] = "vk", [S_PERCENT] = "vk",
     [S_ATEST] = "d3d11", [S_TEXCACHE] = "d3d11", [S_PRECACHE] = "d3d11", [S_SPIKES] = "d3d11",
     [S_OVERLAY] = "d3d11",
     [S_DISPLAY] = "*", [S_FPS] = "*",
@@ -596,7 +606,7 @@ static const char *default_value(int i)
         return GetSystemMetrics(SM_CXSCREEN) * 3 > GetSystemMetrics(SM_CYSCREEN) * 4 ? "16:9" : "4:3";
     if (i < S_COUNT && s_default[i])
         return s_default[i];
-    return s->def ? s->def : s->values[0];
+    return s->def ? s->def : s->values[s->own];
 }
 
 static void select_low_pc(void)
@@ -608,7 +618,7 @@ static void select_low_pc(void)
         if (s->hidden)
             continue;
         if (!value)
-            value = s->values[s->log_off ? s->log_off - 1 : 0];
+            value = s->values[s->log_off ? s->log_off - 1 : s->own];
         select_value(s, value);
     }
 }
@@ -631,6 +641,26 @@ static void select_preset(int preset)
         select_low_pc();
     else if (preset == 2)
         select_high();
+}
+
+/* What was chosen before the first preset of a row of them: each one is laid over that, so to go
+ * through the list past a PC's that is too old loses nothing, and Custom is that again. */
+static int s_kept[S_COUNT + TITLE_SET_MAX], s_keeps;
+
+static void step_preset(int preset)
+{
+    int i;
+
+    for (i = 1; i < ALL_COUNT; i++) {
+        Setting *s = setting_at(i);
+
+        if (!s_keeps)
+            s_kept[i] = setting_sel(i);
+        else if (!s->hidden && s_kept[i] >= 0 && s_kept[i] < s->count)
+            select_value(s, s->values[s_kept[i]]);
+    }
+    s_keeps = 1;
+    select_preset(preset);
 }
 
 static int set_title_preset(const char *key, const char *value, int high)
@@ -833,6 +863,7 @@ static const char *env_value(int i)
     case S_RES:    return getenv("RECOMP_RESOLUTION");
     case S_SMOOTH: return getenv("RECOMP_PRESENT_SMOOTHING");
     case S_UPSCALE: return getenv("RECOMP_NV2A_VK_UPSCALE");
+    case S_PERCENT: return getenv("RECOMP_NV2A_VK_UPSCALE_PERCENT");
     case S_ANISO:  return getenv("RECOMP_NV2A_D3D11_ANISO");
     case S_FPS:    return getenv("FZ_TIME_STEP") ? "unlocked" : NULL;
     case S_AA:
@@ -882,7 +913,7 @@ static void load_settings(void)
             k = value_index(s, env_value(i));
         if (k < 0)
             k = value_index(s, default_value(i));
-        s->sel = k < 0 ? 0 : k;
+        s->sel = k < 0 ? s->own : k;
     }
 }
 
@@ -1069,12 +1100,17 @@ static void put(const char *name, const char *value)
         _putenv_s(name, value);
 }
 
+static int logging_off(void)
+{
+    return !strcmp(s_set[S_LOG_ALL].values[s_set[S_LOG_ALL].sel], "off");
+}
+
 /* The entry the run gets: with "All logging and captures" Off, every log and
  * capture its Off one. The choices stay for when it is On again. */
 static int run_sel(int i)
 {
     const Setting *s = setting_at(i);
-    return s->log_off && s_set[S_LOG_ALL].sel != 0 ? s->log_off - 1 : s->sel;
+    return s->log_off && logging_off() ? s->log_off - 1 : s->sel;
 }
 
 /* Set while the settings menu applies a change (launcher_model_apply). */
@@ -1104,7 +1140,7 @@ static void put_settings(void)
 {
     static char pacing[16];                /* before a frame rate took it away */
     static int pacing_known;
-    const int unlocked = put_sel(S_FPS) != 0, log_all = put_sel(S_LOG_ALL) == 0;
+    const int unlocked = put_sel(S_FPS) != 0, log_all = put_sel(S_LOG_ALL) == 1;
     int i;
 
     if (!log_all) {
@@ -1115,10 +1151,10 @@ static void put_settings(void)
         put("RECOMP_AUDIO_WAV", "");
     }
     put_flag("RECOMP_LOG", log_all);
-    put_flag("RECOMP_LOG_GRAPHICS", put_sel(S_LOG_GFX) == 0);
-    put_flag("RECOMP_LOG_AUDIO", put_sel(S_LOG_AUDIO) == 0);
-    put_flag("RECOMP_LOG_SYSTEM", put_sel(S_LOG_SYS) == 0);
-    put_flag("RECOMP_LOG_GAME", put_sel(S_LOG_GAME) == 0);
+    put_flag("RECOMP_LOG_GRAPHICS", put_sel(S_LOG_GFX) == 1);
+    put_flag("RECOMP_LOG_AUDIO", put_sel(S_LOG_AUDIO) == 1);
+    put_flag("RECOMP_LOG_SYSTEM", put_sel(S_LOG_SYS) == 1);
+    put_flag("RECOMP_LOG_GAME", put_sel(S_LOG_GAME) == 1);
 
     put("RECOMP_SETTINGS", s_ini);         /* the input layer reads [controller] */
     put("RECOMP_NV2A_BACKEND", run_value(S_API));
@@ -1128,24 +1164,25 @@ static void put_settings(void)
     put("RECOMP_NV2A_D3D11_SSAA", put_sel(S_AA) == 1 ? "2" : "1");
     put("RECOMP_PRESENT_SMOOTHING", run_value(S_SMOOTH));
     put("RECOMP_NV2A_VK_UPSCALE", run_value(S_UPSCALE));
+    put("RECOMP_NV2A_VK_UPSCALE_PERCENT", run_value(S_PERCENT));
     put("RECOMP_NV2A_D3D11_ANISO", run_value(S_ANISO));
     put("RECOMP_NV2A_D3D11_ATEST_LOD", run_value(S_ATEST));
     put("RECOMP_NV2A_D3D11_TEX_CACHE", run_value(S_TEXCACHE));
-    put_flag("RECOMP_NV2A_D3D11_VSYNC", put_sel(S_VSYNC) == 0);
-    put_flag("RECOMP_SHADER_PRECACHE", put_sel(S_PRECACHE) == 0);
+    put_flag("RECOMP_NV2A_D3D11_VSYNC", put_sel(S_VSYNC) == 1);
+    put_flag("RECOMP_SHADER_PRECACHE", put_sel(S_PRECACHE) == 1);
     put_flag("RECOMP_APU_GP", put_sel(S_AUDIO) == 1);
     /* Its own row is not listed with the effects off, and fx would play them. */
     put("RECOMP_APU_HWMIX", (s_applying ? s_set[S_AUDIO].boot : put_sel(S_AUDIO)) == 1 ? run_value(S_AUDIO_MIX) : "auto");
     put("RECOMP_AUDIO_BACKEND", run_value(S_AUDIO_OUTPUT));
     put_flag("RECOMP_PERF_OVERLAY", put_sel(S_OVERLAY) == 1);
     put_flag("RECOMP_NV2A_D3D11_SPIKES", put_sel(S_SPIKES) == 1);
-    put_flag("RECOMP_INCIDENT", put_sel(S_INCIDENT) == 0);
+    put_flag("RECOMP_INCIDENT", put_sel(S_INCIDENT) == 1);
     put_flag("RECOMP_SAMPLE", put_sel(S_SAMPLE) == 1);
     put_flag("RECOMP_AUDIO_HOST", put_sel(S_AUDIO_HOST) == 1);
     put_flag("RECOMP_DEBUG_WINDOW", put_sel(S_DEBUG_WIN) == 1);
     put("RECOMP_PB_PIPELINE", run_value(S_PIPELINE));
     put("RECOMP_PB_UPLOAD_RUN", run_value(S_PACKET_RUN));
-    put_flag("RECOMP_RUN_LOG", put_sel(S_RUN_LOG) == 0);
+    put_flag("RECOMP_RUN_LOG", put_sel(S_RUN_LOG) == 1);
 
     if (!pacing_known) {
         const char *e = getenv("RECOMP_FLIP_PACING");
@@ -1185,7 +1222,7 @@ static void apply(void)
 /* The logs and captures are greyed while "All logging and captures" is Off. */
 static void log_switches_enable(void)
 {
-    int i, on = (int)SendMessageA(s_set[S_LOG_ALL].combo, CB_GETCURSEL, 0, 0) == 0;
+    int i, on = (int)SendMessageA(s_set[S_LOG_ALL].combo, CB_GETCURSEL, 0, 0) == 1;
     for (i = 0; i < ALL_COUNT; i++) {
         Setting *s = setting_at(i);
         if (s->log_off && s->combo && s->count > 1)
@@ -1540,8 +1577,9 @@ static LRESULT CALLBACK launcher_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if ((HWND)lp != setting_at(i)->combo)
                     continue;
                 if (i == S_PRESET) {
-                    select_preset((int)SendMessageA(s_set[S_PRESET].combo, CB_GETCURSEL, 0, 0));
+                    step_preset((int)SendMessageA(s_set[S_PRESET].combo, CB_GETCURSEL, 0, 0));
                 } else {
+                    s_keeps = 0;
                     SendMessageA(s_set[S_PRESET].combo, CB_SETCURSEL, 0, 0);
                 }
                 log_switches_enable();
@@ -2060,8 +2098,8 @@ int launcher_model_ready(void)
     launcher_model_look();
     if (!s_loaded) {
         /* No window: a script set the variables, and the saved settings are
-         * not what runs. What it left out is what the runtime does by itself,
-         * the lists' first entries. */
+         * not what runs. What it left out is what the runtime does by itself
+         * (Setting.own). */
         int i;
         ini_path();
         fill_lists();
@@ -2072,7 +2110,7 @@ int launcher_model_ready(void)
             if (i == S_FPS && s_unlocked && value_index(s, getenv("RECOMP_FPS_CAP")) > 0)
                 k = value_index(s, getenv("RECOMP_FPS_CAP"));
             if (!s->hidden)
-                s->sel = k < 0 ? 0 : k;
+                s->sel = k < 0 ? s->own : k;
         }
         load_paths(0);
         s_put_note = 1;
@@ -2125,6 +2163,16 @@ const char *launcher_model_name(int id, int value)
     return value >= 0 && value < s->count ? s->names[value] : "";
 }
 
+const char *launcher_model_instead(int id, const char **why)
+{
+    const Setting *api = &s_set[S_API];
+
+    if (id != S_TEXCACHE || strcmp(api->values[api->sel], "vk"))
+        return NULL;
+    *why = "Vulkan keeps every texture the game uses: there is no limit to choose.";
+    return "No limit";
+}
+
 /* The graphics device has to be made for DLSS (nv2a_vk.c wants_dlss); from FSR to none and
  * back it is the same one. */
 static int dlss_waits(void)
@@ -2166,7 +2214,7 @@ int launcher_model_blocked_by(int id)
         && (dlss_waits() ? s_set[S_UPSCALE].boot : s_set[S_UPSCALE].sel) > 0)
         return S_UPSCALE;
 
-    if (s->log_off && s_set[S_LOG_ALL].sel != 0)
+    if (s->log_off && logging_off())
         return S_LOG_ALL;
     if (setting_listed(id))
         return -1;
@@ -2212,7 +2260,7 @@ static int preset_now(void)
             const Setting *s = setting_at(i);
             const char *v = p == 2 ? i < S_COUNT ? s_high[i] : s->high : i < S_COUNT ? s_low_pc[i] : s->low_pc;
             if (p == 1 && !v)
-                v = s->values[s->log_off ? s->log_off - 1 : 0];
+                v = s->values[s->log_off ? s->log_off - 1 : s->own];
             if (v && !s->hidden && value_index(s, v) >= 0 && value_index(s, v) != s->sel)
                 break;
         }
@@ -2230,10 +2278,11 @@ void launcher_model_choose(int id, int value)
         return;
     setting_at(id)->sel = value;
     if (id == S_PRESET) {
-        select_preset(value);
-        for (i = 0; value && i < ALL_COUNT; i++)
+        step_preset(value);
+        for (i = 0; i < ALL_COUNT; i++)
             save_setting(i);
     } else {
+        s_keeps = 0;
         s_set[S_PRESET].sel = preset_now();
         save_setting(id);
     }
@@ -2247,9 +2296,10 @@ void launcher_model_default(int page)
     for (k = 0; k < n; k++) {
         Setting *s = setting_at(ids[k]);
         const int v = value_index(s, default_value(ids[k]));
-        s->sel = v < 0 ? 0 : v;
+        s->sel = v < 0 ? s->own : v;
         save_setting(ids[k]);
     }
+    s_keeps = 0;
     s_set[S_PRESET].sel = preset_now();    /* what it is with the other pages' */
     save_setting(S_PRESET);
 }

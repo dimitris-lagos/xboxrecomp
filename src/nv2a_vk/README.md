@@ -56,9 +56,11 @@ The runtime's own variables are used where the renderer's are not set:
 
 ## FSR and DLSS
 
-Off by default, and only in a build that was given the SDKs. The title draws at
-`RECOMP_RESOLUTION`; `RECOMP_NV2A_VK_UPSCALE=fsr` (3.1), `fsr4` or `dlss` (the
-settings window's "Upscaling") makes the scene as large as the window shows it.
+Off by default, and only in a build that was given the SDKs. `RECOMP_NV2A_VK_UPSCALE=fsr`
+(3.1), `fsr4` or `dlss` (the settings window's "Upscaling") draws the scene at a part of
+`RECOMP_RESOLUTION` and makes it that large: `RECOMP_NV2A_VK_UPSCALE_PERCENT=67`, `59`, `50`
+or `33` ("Upscaling quality"), to the nearest 30 lines and never below the title's own 480.
+Without `RECOMP_RESOLUTION` it is made as large as the window shows it.
 
     -DXBOXRECOMP_FSR_SDK=<FidelityFX SDK 2.4.0>/Kits/FidelityFX
     -DXBOXRECOMP_DLSS_SDK=<DLSS SDK 310.9.16>

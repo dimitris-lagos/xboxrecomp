@@ -41,6 +41,8 @@
 #include "nv2a_vk_settings.h"
 #include "nv2a_vk_tex.h"
 #include "nv2a_vk_edges.h"
+#include "nv2a_vk_scale.h"
+#include "../video/host_window.h"
 #include "nv2a_vk_scene.h"
 #include "nv2a_vk_upscale.h"
 #include "nv2a_vk_dlss.h"
@@ -294,10 +296,13 @@ static struct {
         VkRect2D scissor;
     } dyn;
     float far_end;              /* the viewport's minDepth, 0 as rendering begins: dyn_far() */
-} g = { .scale = 1, .samples = 1, .copyback = NV2A_VK_COPYBACK_NEVER };
+} g = { .scale = NV2A_VK_SCALE_ONE, .samples = 1, .copyback = NV2A_VK_COPYBACK_NEVER };
 static volatile LONG s_scale = 1;       /* as asked for */
 static uint32_t s_image_most;           /* nv2a_vk_image_most */
-static uint32_t s_scale_most = NV2A_VK_SCALES;  /* what the images so far have room for */
+static uint32_t s_scale_most = NV2A_VK_SCALES * NV2A_VK_SCALE_ONE;     /* what the images so far
+                                                                        * have room for */
+static volatile LONG s_percent = 67;    /* nv2a_vk_upscale_percent(); 0: s_scale */
+static volatile LONG s_lines;           /* nv2a_vk_upscale_lines(); 0: the window's */
 static volatile LONG s_aniso = 1;       /* likewise */
 static volatile LONG s_samples = 1, s_shade_samples;
 static volatile LONG s_upscaler;        /* nv2a_vk_upscaler(); s_up.mode follows at a flip */
@@ -539,6 +544,10 @@ static VkComponentMapping components(const char *swizzle)
     return m;
 }
 
+/* The title's edge, in what is drawn; and the scale as it is. */
+static uint32_t px(uint32_t n) { return nv2a_vk_scaled(n, g.scale); }
+static float factor(void) { return (float)g.scale / (float)NV2A_VK_SCALE_ONE; }
+
 /* 0: larger than the card can have; drawn smaller from the next flip on. */
 static int image_fits(uint32_t w, uint32_t h)
 {
@@ -547,9 +556,9 @@ static int image_fits(uint32_t w, uint32_t h)
 
     if (side <= most)
         return 1;
-    scale = (uint32_t)((uint64_t)most * g.scale / side);
-    if (scale && scale < s_scale_most) {
-        s_scale_most = scale;
+    scale = most / ((side * NV2A_VK_SCALE_ONE + g.scale / 2) / g.scale);    /* a whole one */
+    if (scale && scale * NV2A_VK_SCALE_ONE < s_scale_most) {
+        s_scale_most = scale * NV2A_VK_SCALE_ONE;
         say_once(17, "an image larger than the card can have: internal resolution now", scale);
     }
     return 0;
@@ -639,14 +648,13 @@ typedef struct {
     uint32_t upto;              /* queries begun before it */
     uint8_t *to;
     uint32_t va, pixels;
-    uint32_t each;              /* samples counted for one of the title's pixels */
     uint64_t time;
 } Answer;
 
 static Answer s_answers[ANSWERS];
 static volatile LONG s_answer_head, s_answer_tail;      /* executor's, thread's */
 static volatile LONG s_counts_read;                     /* of g.counted */
-static uint32_t s_count_samples[COUNTS];                /* of a pixel, in each */
+static double s_count_part[COUNTS];     /* of one of the title's pixels, a sample of each */
 static SRWLOCK s_answer_lock = SRWLOCK_INIT;
 static HANDLE s_answer_ready, s_answer_done;
 
@@ -654,7 +662,8 @@ static void flush(void);
 
 static DWORD WINAPI answer_thread(LPVOID unused)
 {
-    uint64_t total = 0, base = 0, past = 0;     /* past: the GPU is past it */
+    double total = 0.0;                         /* of the title's pixels, since the clear */
+    uint64_t past = 0;                          /* the GPU is past it */
     uint32_t read = 0;
 
     (void)unused;
@@ -686,16 +695,16 @@ static DWORD WINAPI answer_thread(LPVOID unused)
             vkGetQueryPoolResults(g.dev, g.counts, first, n, n * sizeof v[0], v, sizeof v[0],
                                   VK_QUERY_RESULT_64_BIT);
             for (i = 0; i < n; i++)
-                total += v[i] * (NV2A_VK_SAMPLES / s_count_samples[first + i]);
+                total += (double)v[i] * s_count_part[first + i];
             read += n;
         }
         InterlockedExchange(&s_counts_read, (LONG)read);
         AcquireSRWLockExclusive(&s_answer_lock);
         if (a->kind == ANSWER_CLEAR)
-            base = total;
+            total = 0.0;
         else if (a->kind == ANSWER_REPORT)
             nv2a_batch_report(a->to, a->time,
-                              (uint32_t)((total - base + a->each - 1) / a->each) + a->pixels);
+                              (uint32_t)ceil(total - 1e-5) + a->pixels);
         InterlockedIncrement(&s_answer_tail);
         ReleaseSRWLockExclusive(&s_answer_lock);
         SetEvent(s_answer_done);
@@ -769,7 +778,6 @@ static int answer_push(int kind, const Nv2aReport *r)
         a->va = r->va;
         a->time = r->time;
         a->pixels = r->pixels;
-        a->each = g.scale * g.scale * NV2A_VK_SAMPLES;
         g.answer_at = a->at;
         s_stats.reports++;
     }
@@ -823,7 +831,7 @@ static void count_begin(void)
     recCmdResetQueryPool(g.up, g.counts, q, 1);
     recCmdBeginQuery(g.cmd, g.counts, q,
                     g.has_exact_counts ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
-    s_count_samples[q] = g.bound_many ? g.samples : 1;
+    s_count_part[q] = 256.0 / ((double)g.scale * g.scale * (g.bound_many ? g.samples : 1));
     g.counted++;
     g.counting = 1;
 }
@@ -1599,8 +1607,8 @@ static void surface_resolve(Surface *s)
     to_layout(&s->img, COLOR_BIT, &s->layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     r.srcSubresource.aspectMask = r.dstSubresource.aspectMask = COLOR_BIT;
     r.srcSubresource.layerCount = r.dstSubresource.layerCount = 1;
-    r.extent.width = s->w * g.scale;
-    r.extent.height = s->h * g.scale;
+    r.extent.width = px(s->w);
+    r.extent.height = px(s->h);
     r.extent.depth = 1;
     recCmdResolveImage(g.cmd, s->many.image, s->many_layout, s->img.image, s->layout, 1, &r);
     s->newest = IN_BOTH;
@@ -1640,25 +1648,40 @@ static int surface_flat(Surface *s)
                         | VK_IMAGE_USAGE_SAMPLED_BIT, COLOR_BIT, s->w, s->h, 1, 1, 1, 0, "rgba");
 }
 
-/* Part of a picture between two images, `up` or down by the scale. */
-static VkImageBlit scaled_blit(int up, int32_t x, int32_t y, uint32_t w, uint32_t h)
+/* Part of a picture between two images, `up` or down by the scale. In as many parts as it
+ * takes for each of the title's pixels to have its own. */
+static void scaled_blit(int up, const Image *from, VkImageLayout from_layout, const Image *to,
+                        VkImageLayout to_layout, int32_t left, int32_t top, uint32_t w, uint32_t h)
 {
-    int32_t k = (int32_t)g.scale, from = up ? 1 : k, to = up ? k : 1;
-    VkImageBlit b;
+    const uint32_t x1 = (uint32_t)left + w, y1 = (uint32_t)top + h;
+    uint32_t x, y, nx, ny;
 
-    memset(&b, 0, sizeof b);
-    b.srcSubresource.aspectMask = b.dstSubresource.aspectMask = COLOR_BIT;
-    b.srcSubresource.layerCount = b.dstSubresource.layerCount = 1;
-    b.srcOffsets[0].x = x * from;
-    b.srcOffsets[0].y = y * from;
-    b.srcOffsets[1].x = (x + (int32_t)w) * from;
-    b.srcOffsets[1].y = (y + (int32_t)h) * from;
-    b.dstOffsets[0].x = x * to;
-    b.dstOffsets[0].y = y * to;
-    b.dstOffsets[1].x = (x + (int32_t)w) * to;
-    b.dstOffsets[1].y = (y + (int32_t)h) * to;
-    b.srcOffsets[1].z = b.dstOffsets[1].z = 1;
-    return b;
+    for (y = (uint32_t)top; y < y1; y += ny) {
+        ny = nv2a_vk_scaled_run(y, y1, g.scale);
+        for (x = (uint32_t)left; x < x1; x += nx) {
+            VkImageBlit b;
+            VkOffset3D *small, *large;
+
+            nx = nv2a_vk_scaled_run(x, x1, g.scale);
+            memset(&b, 0, sizeof b);
+            b.srcSubresource.aspectMask = b.dstSubresource.aspectMask = COLOR_BIT;
+            b.srcSubresource.layerCount = b.dstSubresource.layerCount = 1;
+            small = up ? b.srcOffsets : b.dstOffsets;
+            large = up ? b.dstOffsets : b.srcOffsets;
+            small[0].x = (int32_t)x;
+            small[0].y = (int32_t)y;
+            small[1].x = (int32_t)(x + nx);
+            small[1].y = (int32_t)(y + ny);
+            large[0].x = (int32_t)px(x);
+            large[0].y = (int32_t)px(y);
+            large[1].x = (int32_t)px(x + nx);
+            large[1].y = (int32_t)px(y + ny);
+            small[1].z = large[1].z = 1;
+            /* Down, a pixel is the middle of its own. At a whole scale that is between them. */
+            recCmdBlitImage(g.cmd, from->image, from_layout, to->image, to_layout, 1, &b,
+                            up || g.scale % NV2A_VK_SCALE_ONE ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+        }
+    }
 }
 
 /* Parts of the stream buffer over the surface's pixels. */
@@ -1667,7 +1690,7 @@ static void surface_put(Surface *s, uint32_t n, const VkBufferImageCopy *c)
     uint32_t i;
 
     surface_one(s);
-    if (g.scale == 1) {
+    if (g.scale == NV2A_VK_SCALE_ONE) {
         to_layout(&s->img, COLOR_BIT, &s->layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         recCmdCopyBufferToImage(g.cmd, g.stream, s->img.image, s->layout, n, c);
         return;
@@ -1678,13 +1701,9 @@ static void surface_put(Surface *s, uint32_t n, const VkBufferImageCopy *c)
     recCmdCopyBufferToImage(g.cmd, g.stream, s->flat.image, s->flat_layout, n, c);
     to_layout(&s->flat, COLOR_BIT, &s->flat_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     to_layout(&s->img, COLOR_BIT, &s->layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    for (i = 0; i < n; i++) {
-        VkImageBlit b = scaled_blit(1, c[i].imageOffset.x, c[i].imageOffset.y,
-                                    c[i].imageExtent.width, c[i].imageExtent.height);
-
-        recCmdBlitImage(g.cmd, s->flat.image, s->flat_layout, s->img.image, s->layout, 1, &b,
-                       VK_FILTER_NEAREST);
-    }
+    for (i = 0; i < n; i++)
+        scaled_blit(1, &s->flat, s->flat_layout, &s->img, s->layout, c[i].imageOffset.x,
+                    c[i].imageOffset.y, c[i].imageExtent.width, c[i].imageExtent.height);
 }
 
 /* All of its pixels into a buffer. */
@@ -1696,16 +1715,13 @@ static void surface_get(Surface *s, VkBuffer to, VkDeviceSize at)
 
     surface_resolve(s);
     to_layout(&s->img, COLOR_BIT, &s->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    if (g.scale > 1) {
-        VkImageBlit b = scaled_blit(0, 0, 0, s->w, s->h);
-
+    if (g.scale > NV2A_VK_SCALE_ONE) {
         if (!surface_flat(s))
             return;
         from = &s->flat;
         layout = &s->flat_layout;
         to_layout(from, COLOR_BIT, layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        recCmdBlitImage(g.cmd, s->img.image, s->layout, from->image, *layout, 1, &b,
-                       VK_FILTER_LINEAR);
+        scaled_blit(0, &s->img, s->layout, from, *layout, 0, 0, s->w, s->h);
         to_layout(from, COLOR_BIT, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     }
     c.bufferOffset = at;
@@ -2151,7 +2167,7 @@ static uint32_t overlay(uint32_t va, uint32_t bytes, uint8_t *out)
  * guest memory, at the title's own size. */
 static int s_check;
 
-static int checking(void) { return s_check && g.scale == 1; }
+static int checking(void) { return s_check && g.scale == NV2A_VK_SCALE_ONE; }
 
 /* A pass made `got` (w by h pixels of bpp, in rows) of what should be `want`,
  * in guest memory's layout for `layout`. Counted, and the first said. */
@@ -2286,7 +2302,7 @@ static Surface *surface_new(uint32_t va, uint32_t pitch, uint32_t color, uint32_
         || !image_create(&s->img, s_classes[cls].format,
                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
                          | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                         COLOR_BIT, w * g.scale, h * g.scale, 1, 1, 1,
+                         COLOR_BIT, px(w), px(h), 1, 1, 1,
                          s->bpp == 2 ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0, "rgba")) {
         free(s->shadow);
         memset(s, 0, sizeof *s);
@@ -2460,7 +2476,7 @@ static void picture_draw(VkImageView view, uint32_t w, uint32_t h, VkPipeline pi
 static void picture_into(VkImageView view, uint32_t w, uint32_t h, VkPipeline pipe,
                          const uint32_t push[5])
 {
-    picture_draw(view, w * g.scale, h * g.scale, pipe, push, 5, 0);
+    picture_draw(view, px(w), px(h), pipe, push, 5, 0);
 }
 
 /* ---- one rule for overlapping surfaces ----------------------------------
@@ -2587,8 +2603,8 @@ static Place surface_target(Surface *s)
     t.w = s->w;
     t.h = s->h;
     t.row = s->w;
-    t.pw = s->w * g.scale;
-    t.ph = s->h * g.scale;
+    t.pw = px(s->w);
+    t.ph = px(s->h);
     t.read_as = s_classes[s->cls].view;
     t.swizzle = "rgba";
     return t;
@@ -2604,7 +2620,7 @@ static int surface_many(Surface *s)
     return image_make(&s->many, s_classes[s->cls].format,
                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
                       | VK_IMAGE_USAGE_SAMPLED_BIT,     /* zeta_from_colours */
-                      COLOR_BIT, s->w * g.scale, s->h * g.scale, 1, 1, 1, g.samples, 0, "rgba");
+                      COLOR_BIT, px(s->w), px(s->h), 1, 1, 1, g.samples, 0, "rgba");
 }
 
 /* Its image's pixels for all samples of each. 0: not done. */
@@ -3030,7 +3046,7 @@ static int zeta_image(Zeta *z, uint32_t samples, uint32_t w, uint32_t h)
                       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
                       | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
                       | (samples == 1 ? VK_IMAGE_USAGE_SAMPLED_BIT : 0u),
-                      ZS_BITS, w * g.scale, h * g.scale, 1, 1, 1, samples, 0, "rgba");
+                      ZS_BITS, px(w), px(h), 1, 1, 1, samples, 0, "rgba");
 }
 
 /* No room for them: one, from the next flip on. */
@@ -3172,8 +3188,8 @@ static Zeta *zeta_for(const Nv2aTarget *t, const Surface *s)
         to_layout(&z->img, ZS_BITS, &z->layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         c.srcSubresource.aspectMask = c.dstSubresource.aspectMask = ZS_BITS;
         c.srcSubresource.layerCount = c.dstSubresource.layerCount = 1;
-        c.extent.width = old_w * g.scale;
-        c.extent.height = old_h * g.scale;
+        c.extent.width = px(old_w);
+        c.extent.height = px(old_h);
         c.extent.depth = 1;
         recCmdCopyImage(g.cmd, old.image, old_layout, z->img.image, z->layout, 1, &c);
         retire(&old, 0, 0);
@@ -3195,8 +3211,8 @@ static int zeta_one(Zeta *z)
         if (!image_create(&z->one, VK_FORMAT_D32_SFLOAT_S8_UINT,
                           VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
                           | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                          ZS_BITS, z->w * g.scale,
-                          z->h * g.scale, 1, 1, 1, 0, "rgba"))
+                          ZS_BITS, px(z->w),
+                          px(z->h), 1, 1, 1, 0, "rgba"))
             return 0;
     }
     end_rendering();
@@ -3216,8 +3232,8 @@ static int zeta_one(Zeta *z)
     za.resolveImageLayout = z->one_layout;
     za.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
     za.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    ri.renderArea.extent.width = z->w * g.scale;
-    ri.renderArea.extent.height = z->h * g.scale;
+    ri.renderArea.extent.width = px(z->w);
+    ri.renderArea.extent.height = px(z->h);
     ri.layerCount = 1;
     ri.pDepthAttachment = ri.pStencilAttachment = &za;
     recCmdBeginRendering(g.cmd, &ri);
@@ -3820,13 +3836,21 @@ static Level level_of(const Texture *t, const Nv2aVkTexNative *n, uint32_t color
     l.level = level;
     l.w = i->width >> level ? i->width >> level : 1;
     l.h = i->height >> level ? i->height >> level : 1;
-    l.to_w = (i->width * g.scale) >> level;     /* where a level one texel wide */
-    l.to_h = (i->height * g.scale) >> level;    /* may be fewer than the scale */
+    l.to_w = px(i->width) >> level;             /* where a level one texel wide */
+    l.to_h = px(i->height) >> level;            /* may be fewer than the scale */
     l.to_w = l.to_w ? l.to_w : 1;
     l.to_h = l.to_h ? l.to_h : 1;
     l.va = t->offset + nv2a_vk_tex_guest_offset(i, color, face, level);
     l.bytes = n->swizzled ? l.w * l.h * n->bytes : t->pitch * (l.h - 1) + l.w * n->bytes;
     return l;
+}
+
+/* Of a level's w texels across, the one under a drawn pixel of its to_w; as place.frag. */
+static uint32_t texel_under(uint32_t p, uint32_t w, uint32_t to_w)
+{
+    uint32_t n = g.scale % NV2A_VK_SCALE_ONE ? nv2a_vk_scaled_from(p, g.scale) : p * w / to_w;
+
+    return n < w ? n : w - 1;
 }
 
 /* The part a copy of surface s at (x, y), on the card. */
@@ -3842,8 +3866,8 @@ static void part_from_surface(Texture *t, const Level *l, Surface *s, uint32_t x
     c.srcSubresource.layerCount = c.dstSubresource.layerCount = 1;
     c.dstSubresource.mipLevel = l->level;
     c.dstSubresource.baseArrayLayer = l->face;
-    c.srcOffset.x = (int32_t)(x * g.scale);
-    c.srcOffset.y = (int32_t)(y * g.scale);
+    c.srcOffset.x = (int32_t)px(x);
+    c.srcOffset.y = (int32_t)px(y);
     c.extent.width = l->to_w;
     c.extent.height = l->to_h;
     c.extent.depth = 1;
@@ -3919,21 +3943,21 @@ static int part_from_memory(Texture *t, const Nv2aVkTexNative *n, const Level *l
 
     end_rendering();
     begin_recording();
-    if (g.scale > 1)
+    if (g.scale > NV2A_VK_SCALE_ONE)
         room += (VkDeviceSize)l->to_w * l->to_h * n->bytes + 15;
     map = stream(room, 16, &at);
     if (!map)
         return 0;
     nv2a_vk_tex_raw(mem, n->bytes, n->swizzled, l->w, l->h, t->pitch, map);
     part_copy(&c, &t->info, l->face, l->level, at);
-    if (g.scale > 1) {                  /* larger, texel by texel */
+    if (g.scale > NV2A_VK_SCALE_ONE) {  /* larger, texel by texel */
         uint32_t x, y, from = l->w * l->h * n->bytes, to = (from + 15) & ~15u;
 
         for (y = 0; y < l->to_h; y++)
             for (x = 0; x < l->to_w; x++)
                 memcpy(map + to + (y * l->to_w + x) * n->bytes,
-                       map + (y * l->h / l->to_h * l->w + x * l->w / l->to_w) * n->bytes,
-                       n->bytes);
+                       map + (texel_under(y, l->h, l->to_h) * l->w + texel_under(x, l->w, l->to_w))
+                             * n->bytes, n->bytes);
         c.bufferOffset = at + to;
         c.imageExtent.width = l->to_w;
         c.imageExtent.height = l->to_h;
@@ -4049,7 +4073,7 @@ static int texture_convert(Texture *t, const char *swizzle, const uint32_t push[
     if (!t->img.image) {
         if (!image_create(&t->img, format,
                           VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-                          COLOR_BIT, i->width * g.scale, i->height * g.scale, 1, 1, 1, 0,
+                          COLOR_BIT, px(i->width), px(i->height), 1, 1, 1, 0,
                           swizzle))
             return 0;
         t->layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -4120,6 +4144,17 @@ static Place part_target(const Texture *t, const Nv2aVkTexNative *n, uint32_t ki
  * `lists[p]`. */
 static Surface *s_part_lists[MAX_PARTS][MAX_SURFACES];
 
+/* A copy of the surface at (x, y) gives each texel of the level the pixels it has there. */
+static int part_whole(const Nv2aVkTexInfo *i, uint32_t level, const Source *src)
+{
+    uint32_t w = i->width >> level ? i->width >> level : 1;
+    uint32_t h = i->height >> level ? i->height >> level : 1;
+
+    return g.scale % NV2A_VK_SCALE_ONE == 0
+           || (!(src->x * g.scale % NV2A_VK_SCALE_ONE) && !(src->y * g.scale % NV2A_VK_SCALE_ONE)
+               && px(w) == px(i->width) >> level && px(h) == px(i->height) >> level);
+}
+
 /* What texture_place() is asked to make, for the parts it hands on. */
 typedef struct {
     const Texture *key;
@@ -4180,7 +4215,7 @@ static Texture *texture_image(const PlaceAsk *a, int drawable)
                       VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
                       | VK_IMAGE_USAGE_TRANSFER_SRC_BIT          /* for the check */
                       | (drawable ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0),
-                      COLOR_BIT, i->width * g.scale, i->height * g.scale, 1, i->faces,
+                      COLOR_BIT, px(i->width), px(i->height), 1, i->faces,
                       i->levels, i->faces == 6 ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0,
                       a->kind == PLACE_AS_IS ? a->n->swizzle : "rgba"))
         return NULL;
@@ -4361,6 +4396,10 @@ static int texture_drawn(const Texture *key, uint32_t color, Sampled *out)
                                     i->height >> level ? i->height >> level : 1,
                                     key->pitch, &src[p]);
 
+            if (src[p].s && !part_whole(i, level, &src[p])) {
+                src[p].s = NULL;        /* its texels lie otherwise there: one by one */
+                src[p].placed = 1;
+            }
             any |= (uint32_t)(found != 0);
             placed |= src[p].placed;
         }
@@ -4483,7 +4522,7 @@ static int texture_depth(const Texture *key, uint32_t color, Sampled *out)
     if (depth && !t->img.image) {
         if (!image_create(&t->img, VK_FORMAT_D32_SFLOAT_S8_UINT,
                           VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                          VK_IMAGE_ASPECT_DEPTH_BIT, i->width * g.scale, i->height * g.scale,
+                          VK_IMAGE_ASPECT_DEPTH_BIT, px(i->width), px(i->height),
                           1, 1, 1, 0, "rgba"))
             return 0;
         t->layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -4519,8 +4558,8 @@ static int texture_depth(const Texture *key, uint32_t color, Sampled *out)
         to_layout(&t->img, ZS_BITS, &t->layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         c.srcSubresource.aspectMask = c.dstSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
         c.srcSubresource.layerCount = c.dstSubresource.layerCount = 1;
-        c.extent.width = i->width * g.scale;
-        c.extent.height = i->height * g.scale;
+        c.extent.width = px(i->width);
+        c.extent.height = px(i->height);
         c.extent.depth = 1;
         recCmdCopyImage(g.cmd, from->image, *layout, t->img.image, t->layout, 1, &c);
         to_layout(&t->img, ZS_BITS, &t->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -4838,8 +4877,8 @@ static void clear_now(void)
     ca.loadOp = c.colors ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
     ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     ca.clearValue = c.color;
-    ri.renderArea.extent.width = c.surf->w * g.scale;
-    ri.renderArea.extent.height = c.surf->h * g.scale;
+    ri.renderArea.extent.width = px(c.surf->w);
+    ri.renderArea.extent.height = px(c.surf->h);
     ri.layerCount = 1;
     ri.colorAttachmentCount = 1;
     ri.pColorAttachments = &ca;
@@ -4876,6 +4915,7 @@ static int rendering_here(void)
 typedef struct { uint32_t va, pitch, cls, w, h; } SceneOf;
 static struct {
     int on;                     /* s_up.mode is not 0 */
+    uint32_t images;            /* how often they were made */
     const char *dump;           /* RECOMP_NV2A_VK_SCENE_DUMP: a file name's start */
     uint32_t dump_every;        /* ..._DUMP_EVERY: HELD frames in so many, 0 all */
     uint32_t kept, made;        /* draws of its motion, and those that had a pipeline */
@@ -4920,6 +4960,8 @@ static struct {
     int open, jittered;         /* this frame's scene is drawn moved by: */
     float jitter_x, jitter_y;   /* in pixels of w x h */
     uint32_t w, h, out_w, out_h;        /* the screen's surface, and what comes out */
+    uint32_t title_w, title_h;          /* of it, the title's */
+    uint32_t images;                    /* s_scene's, which its passes read */
     uint32_t next_w, next_h, stays;     /* another size, and for how many frames */
     int32_t finer;              /* how far its textures go to finer levels, in 256ths of one */
     Surface *f;                 /* the screen's surface once the clean picture is taken; or NULL */
@@ -4997,8 +5039,8 @@ static void begin_rendering(void)
     ca.loadOp = c.colors ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
     ca.clearValue = c.color;
     ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    ri.renderArea.extent.width = g.surf->w * g.scale;
-    ri.renderArea.extent.height = g.surf->h * g.scale;
+    ri.renderArea.extent.width = px(g.surf->w);
+    ri.renderArea.extent.height = px(g.surf->h);
     ri.layerCount = 1;
     ri.colorAttachmentCount = g.surf != &s_nothing;
     ri.pColorAttachments = &ca;
@@ -5023,8 +5065,8 @@ static void begin_rendering(void)
     g.bound_bare = g.bare;
     g.bound_pipe = VK_NULL_HANDLE;
     memset(&vp, 0, sizeof vp);
-    vp.width = (float)(g.surf->w * g.scale);
-    vp.height = (float)(g.surf->h * g.scale);
+    vp.width = (float)g.surf->w * factor();
+    vp.height = (float)g.surf->h * factor();
     vp.maxDepth = 1.0f;
     recCmdSetViewport(g.cmd, 0, 1, &vp);
     g.far_end = 0.0f;
@@ -5262,8 +5304,8 @@ static void zeta_from_colours(Zeta *z, const Nv2aVkDepth *d, const Nv2aTarget *t
     za.imageLayout = z->layout;
     za.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
     za.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    ri.renderArea.extent.width = (s->w < z->w ? s->w : z->w) * g.scale;
-    ri.renderArea.extent.height = (s->h < z->h ? s->h : z->h) * g.scale;
+    ri.renderArea.extent.width = px(s->w < z->w ? s->w : z->w);
+    ri.renderArea.extent.height = px(s->h < z->h ? s->h : z->h);
     ri.layerCount = 1;
     ri.pDepthAttachment = ri.pStencilAttachment = &za;
     pass_mark("to depth", ri.renderArea.extent.width, ri.renderArea.extent.height, s->va, z->va);
@@ -5318,8 +5360,8 @@ static void zeta_for_batch(const Nv2aRawBatch *b)
         memset(&cr, 0, sizeof cr);
         at.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
         at.clearValue.depthStencil.depth = zeta_holds(z, &depth, z->fresh < 0.0f ? 1.0f : z->fresh);
-        cr.rect.extent.width = g.surf->w * g.scale;
-        cr.rect.extent.height = g.surf->h * g.scale;
+        cr.rect.extent.width = px(g.surf->w);
+        cr.rect.extent.height = px(g.surf->h);
         cr.layerCount = 1;
         if (!clear_locks_up(&all, 1)
             || !clear_drawn(b->target, &all, 0, NULL, at.aspectMask, &at.clearValue.depthStencil)) {
@@ -6100,10 +6142,10 @@ static VkRect2D scaled_rect(const VkRect2D *r)
 {
     VkRect2D out = *r;
 
-    out.offset.x *= (int32_t)g.scale;
-    out.offset.y *= (int32_t)g.scale;
-    out.extent.width *= g.scale;
-    out.extent.height *= g.scale;
+    out.offset.x = (int32_t)px((uint32_t)r->offset.x);
+    out.offset.y = (int32_t)px((uint32_t)r->offset.y);
+    out.extent.width = px((uint32_t)r->offset.x + r->extent.width) - (uint32_t)out.offset.x;
+    out.extent.height = px((uint32_t)r->offset.y + r->extent.height) - (uint32_t)out.offset.y;
     return out;
 }
 
@@ -6292,8 +6334,8 @@ static void dyn_far(void)
         return;
     g.far_end = s_far_end;
     memset(&vp, 0, sizeof vp);
-    vp.width = (float)(g.surf->w * g.scale);
-    vp.height = (float)(g.surf->h * g.scale);
+    vp.width = (float)g.surf->w * factor();
+    vp.height = (float)g.surf->h * factor();
     vp.minDepth = s_far_end;
     vp.maxDepth = 1.0f;
     recCmdSetViewport(g.cmd, 0, 1, &vp);
@@ -6301,8 +6343,8 @@ static void dyn_far(void)
 
 static uint32_t s_first_index;  /* the last submit()'s, in the stream */
 
-static void up_keep(VkPipeline pipe, uint64_t key, const void *push, uint32_t pushed, int own,
-                    uint32_t vertex, uint32_t indices, int32_t base)
+static void up_keep(VkPipeline pipe, uint64_t key, const void *push, uint32_t pushed,
+                    const VkRect2D *scissor, int own, uint32_t vertex, uint32_t indices, int32_t base)
 {
     Again *a;
 
@@ -6328,8 +6370,26 @@ static void up_keep(VkPipeline pipe, uint64_t key, const void *push, uint32_t pu
     a->cull = g.dyn.cull;
     a->front = g.dyn.front;
     a->topology = g.dyn.topology;
-    a->clip = g.dyn.scissor;
+    a->clip = *scissor;
     a->depth = zeta_used() != NULL;
+}
+
+/* The draw's record for the window's size: its flat edges and its points go by that one's
+ * pixels. After what submit() has put into the stream. */
+static uint32_t up_record(const GpuDraw *d)
+{
+    uint32_t k = (s_up.out_h * NV2A_VK_SCALE_ONE + s_up.title_h / 2) / s_up.title_h;
+    VkDeviceSize at = (g.stream_at + sizeof *d - 1) / sizeof *d * sizeof *d;
+    GpuDraw large = *d;
+
+    k = k > 255 ? 255 : k;
+    large.flags &= ~(0xFFu << 16);
+    if (k > NV2A_VK_SCALE_ONE)
+        large.flags |= k << 16;
+    large.surface[3] *= (float)k / (float)g.scale;
+    memcpy(g.stream_map + at, &large, sizeof large);
+    g.stream_at = at + sizeof large;
+    return (uint32_t)(at / sizeof large);
 }
 
 /* `scissor` in the title's pixels. */
@@ -6344,14 +6404,14 @@ static int submit(const GpuDraw *d, uint32_t verts, uint32_t vertex, uint32_t in
                                            verts ? NULL : s_own, &instead);
     struct { uint32_t index, vertex, constants; float offset;
              Nv2aVkProjection projections[NV2A_VK_PROJECTIONS]; float lost; } push;
-    uint32_t pushed = 16;
+    uint32_t pushed = 16, large;
     uint8_t *map;
     int count;
 
     if (!pipe)
         return 0;
     begin_recording();
-    map = stream(vbytes + ibytes + 3 * sizeof *d, sizeof(Nv2aVshOutput), &at);
+    map = stream(vbytes + ibytes + 4 * sizeof *d, sizeof(Nv2aVshOutput), &at);
     if (!map)
         return 0;
     vat = at;
@@ -6368,6 +6428,9 @@ static int submit(const GpuDraw *d, uint32_t verts, uint32_t vertex, uint32_t in
     } else {
         g.stream_at = iat + ibytes;
     }
+    large = g.last_index;
+    if (s_up.keep)
+        large = up_record(d);
     begin_rendering();
     if (g.bound_pipe != pipe) {
         recCmdBindPipeline(g.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
@@ -6419,8 +6482,9 @@ static int submit(const GpuDraw *d, uint32_t verts, uint32_t vertex, uint32_t in
                      verts ? (int32_t)(vat / sizeof(Nv2aVshOutput)) : s_indices.base, 0);
     if (count)
         recCmdEndQuery(g.cmd, g.f->shaded, g.f->shaded_count++);
+    push.index = large;
     if (s_up.keep)
-        up_keep(pipe, key, &push, pushed, !verts && s_own, vertex, indices,
+        up_keep(pipe, key, &push, pushed, scissor, !verts && s_own, vertex, indices,
                 verts ? (int32_t)(vat / sizeof(Nv2aVshOutput)) : s_indices.base);
     return 1;
 }
@@ -6476,7 +6540,7 @@ static float line_width(const Nv2aRawBatch *b)
 
     if (b->target->aa_sx == 2 && b->target->aa_sy == 2)
         w *= 2.0f;
-    w *= (float)g.scale;
+    w *= factor();
     if (!g.has_wide_lines || w < 1.0f)
         return 1.0f;
     return w < g.props.limits.lineWidthRange[1] ? w : g.props.limits.lineWidthRange[1];
@@ -6518,7 +6582,7 @@ static void batch_state(const Nv2aRawBatch *b, int units)
     if (zeta_used() && zeta_used()->reciprocal) {
         dyn_u32(DS_ZOP, &g.dyn.zop, turned(zop));
         /* The units are the vertex shader's: no constant of the host's. */
-        dyn_bias(0.0f, 0.0f, -as_float(b->regs[0x0384 / 4]) * (float)g.scale);
+        dyn_bias(0.0f, 0.0f, -as_float(b->regs[0x0384 / 4]) * factor());
     } else {
         dyn_u32(DS_ZOP, &g.dyn.zop, zop);
         /* SET_POLYGON_OFFSET_*. A unit is one step of the title's depth buffer,
@@ -6527,7 +6591,7 @@ static void batch_state(const Nv2aRawBatch *b, int units)
                  * (((b->target->format >> 4) & 0xF) == 1
                     ? (depth_is_float(b->regs) ? 2048.0f : 256.0f)
                     : depth_is_float(b->regs) ? 128.0f : 1.0f),
-                 0.0f, as_float(b->regs[0x0384 / 4]) * (float)g.scale);
+                 0.0f, as_float(b->regs[0x0384 / 4]) * factor());
     }
     dyn_u32(DS_STEST, &g.dyn.stest, zeta_used() && r->stencil_enable);
     dyn_stencil_op(stencil_op(r->stencil_fail), stencil_op(r->stencil_zpass),
@@ -6548,7 +6612,7 @@ static void surface_state(GpuDraw *d, const Nv2aTarget *t)
 
     if (blue_first(g.surf->cls))
         d->flags |= 8;
-    if (g.scale > 1)
+    if (g.scale > NV2A_VK_SCALE_ONE)
         d->flags |= g.scale << 16;
     flag_samples(d, g.many ? g.samples : 1);
     d->surface[0] = 2.0f / (float)g.surf->w;
@@ -6578,7 +6642,7 @@ static void find_edges(GpuDraw *d, const Nv2aRawBatch *b, const Nv2aVkVertices *
     uint32_t st;
 
     s_edges.count = 0;
-    if (!s_fix_edge_bleeding || g.scale < 2)
+    if (!s_fix_edge_bleeding || g.scale <= NV2A_VK_SCALE_ONE)
         return;
     nv2a_vk_edges(b, plan, b->inline_data ? (const uint8_t *)b->inline_data
                                           : vertices_memory(plan), s_edge_size, &s_edges);
@@ -6688,7 +6752,7 @@ static void fill_points(GpuDraw *d, const Nv2aRawBatch *b)
         d->surface[3] = (float)size / 8.0f;
     if (b->target->aa_sx == 2 && b->target->aa_sy == 2)
         d->surface[3] *= 2.0f;
-    d->surface[3] *= (float)g.scale;
+    d->surface[3] *= factor();
     if (b->regs[0x0318 / 4] & 1) {
         if (b->transform == NV2A_TRANSFORM_PROGRAM)
             d->flags |= 256;
@@ -6884,7 +6948,7 @@ static DrawDepth depth_state(const Nv2aRawBatch *b, const uint32_t fill[2], cons
              && (d->offset != 0.0f || as_float(b->regs[0x0384 / 4]) != 0.0f)) {
         /* Per pixel: the fragment's shader sets the depth, and dyn_bias()'s has no part. */
         d->flags |= FLAG_W_OFFSET;
-        d->slope = as_float(b->regs[0x0384 / 4]) * (float)g.scale;
+        d->slope = as_float(b->regs[0x0384 / 4]) * factor();
         z.replace = 1;
     }
     return z;
@@ -6992,7 +7056,7 @@ static uint64_t s_before_uses;
  * UINT32_MAX. */
 static uint32_t surface_before(const VkRect2D *part)
 {
-    uint32_t w = g.surf->w * g.scale, h = g.surf->h * g.scale, i, at = 0;
+    uint32_t w = px(g.surf->w), h = px(g.surf->h), i, at = 0;
     VkRect2D r = scaled_rect(part);
     VkImageCopy c = {0};
 
@@ -7208,6 +7272,7 @@ static int scene_images(uint32_t w, uint32_t h)
 
     if (s_scene.w == w && s_scene.h == h)
         return 1;
+    s_scene.images++;
     s_scene.w = s_scene.h = 0;
     for (i = 0; i < NV2A_VK_SCENE_IMAGES; i++) {
         if (s_scene.img[i].image)
@@ -7306,7 +7371,7 @@ static int scene_before(void)
 static void scene_pass(void)
 {
     Nv2aVkScenePass p;
-    uint32_t i, w = s_scene.of.w * g.scale, h = s_scene.of.h * g.scale;
+    uint32_t i, w = px(s_scene.of.w), h = px(s_scene.of.h);
 
     s_scene.passed = 1;
     if (s_scene.refused || s_scene.round != g.stream_round || !s_scene.zeta->used
@@ -7332,6 +7397,8 @@ static void scene_pass(void)
         p.out[i] = s_scene.img[i].view;
     p.w = w;
     p.h = h;
+    p.view_w = (float)s_scene.of.w * factor();
+    p.view_h = (float)s_scene.of.h * factor();
     s_scene.kept = nv2a_vk_scene_kept();
     s_scene.made = nv2a_vk_scene_record(&p);
     s_scene.skipped += s_scene.kept - s_scene.made;
@@ -7504,7 +7571,8 @@ static void up_layout(int i, VkImageLayout want)
 /* What was kept, over black and over grey, and nothing is kept any more. */
 static void up_again(void)
 {
-    float sx = (float)s_up.out_w / (float)s_up.w, sy = (float)s_up.out_h / (float)s_up.h;
+    const float sx = (float)s_up.out_w / (float)s_up.title_w;
+    const float sy = (float)s_up.out_h / (float)s_up.title_h;
     uint32_t i, k;
 
     if (!s_up.count && s_up.begun)
@@ -7578,11 +7646,12 @@ static void up_again(void)
             dyn_u32(DS_FRONT, &g.dyn.front, a->front);
             dyn_u32(DS_TOPOLOGY, &g.dyn.topology, a->topology);
             recCmdSetLineWidth(g.cmd, g.has_wide_lines
-                               ? fminf(a->width * sy, g.props.limits.lineWidthRange[1]) : 1.0f);
-            clip.offset.x = (int32_t)((float)a->clip.offset.x * sx + 0.5f);
-            clip.offset.y = (int32_t)((float)a->clip.offset.y * sy + 0.5f);
-            x1 = (float)(a->clip.offset.x + (int32_t)a->clip.extent.width) * sx + 0.5f;
-            y1 = (float)(a->clip.offset.y + (int32_t)a->clip.extent.height) * sy + 0.5f;
+                               ? fminf(a->width * (float)s_up.out_h / (float)s_up.h, g.props.limits.lineWidthRange[1]) : 1.0f);
+            /* The first pixel with its centre past the edge, as for what is drawn. */
+            clip.offset.x = (int32_t)ceilf((float)a->clip.offset.x * sx - 0.5f);
+            clip.offset.y = (int32_t)ceilf((float)a->clip.offset.y * sy - 0.5f);
+            x1 = ceilf((float)(a->clip.offset.x + (int32_t)a->clip.extent.width) * sx - 0.5f);
+            y1 = ceilf((float)(a->clip.offset.y + (int32_t)a->clip.extent.height) * sy - 0.5f);
             clip.extent.width = x1 > (float)clip.offset.x ? (uint32_t)x1 - (uint32_t)clip.offset.x : 0;
             clip.extent.height = y1 > (float)clip.offset.y ? (uint32_t)y1 - (uint32_t)clip.offset.y : 0;
             recCmdSetScissor(g.cmd, 0, 1, &clip);
@@ -7634,7 +7703,7 @@ static void up_joined(void)
     s_scene.joins = 0;
     if (!s_up.jittered || !s_scene.got || s_up.f || s_scene.round != g.stream_round)
         return;
-    if (g.surf->w * g.scale != s_up.w || g.surf->h * g.scale < s_up.h || g.many)
+    if (px(g.surf->w) != s_up.w || px(g.surf->h) < s_up.h || g.many)
         return;
     end_rendering();
     surface_layout(g.surf, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -7729,6 +7798,12 @@ static void up_count(int missed)
     flips = misses = 0;
 }
 
+/* s_picture: 7 bits, 13 and 12. */
+static LONG picture_says(uint32_t scale, uint32_t w, uint32_t h)
+{
+    return (LONG)(scale << 25 | (w & 0x1FFF) << 12 | (h & 0xFFF));
+}
+
 /* UP_FINAL into a picture for the window, or -1. */
 static int up_picture(void)
 {
@@ -7741,7 +7816,7 @@ static int up_picture(void)
     picture = nv2a_vk_present_take(s_classes[s_up.f->cls].format, s_up.out_w, s_up.out_h, &image);
     if (picture < 0)
         return -1;
-    InterlockedExchange(&s_picture, (LONG)(g.scale << 28 | s_up.w / g.scale << 14 | s_up.h / g.scale));
+    InterlockedExchange(&s_picture, picture_says(g.scale, s_up.title_w, s_up.title_h));
     image_barrier(g.cmd, image, COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, TRANSFER, 0,
                   TRANSFER, VK_ACCESS_2_TRANSFER_WRITE_BIT);
@@ -7859,7 +7934,7 @@ static int up_open(uint32_t w, uint32_t h, uint32_t out_w, uint32_t out_h, VkFor
     if (!image_create(&s_up.depth, VK_FORMAT_D32_SFLOAT_S8_UINT,
                       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, ZS_BITS, out_w, out_h, 1, 1, 1, 0,
                       "rgba")
-        || !scene_images(s_scene.of.w * g.scale, s_scene.of.h * g.scale))
+        || !scene_images(px(s_scene.of.w), px(s_scene.of.h)))
         return 0;
     for (i = 0; i < NV2A_VK_SCENE_IMAGES; i++)
         of.scene[i] = s_scene.img[i].view;
@@ -7874,21 +7949,102 @@ static int up_open(uint32_t w, uint32_t h, uint32_t out_w, uint32_t out_h, VkFor
     of.dlss = s_up.mode == 3;
     of.fsr4 = s_up.mode == 4;
     of.instance = g.instance;
+    of.queue = g.show_queue;
+    of.family = g.family;
     if (!nv2a_vk_upscale_open(&of))
         return 0;
     s_up.open = 1;
     s_up.last = 0;
+    s_up.images = s_scene.images;
     xbox_HostLog("[NV2A-VK] the scene of %ux%u is made %ux%u: %s\n", w, h, out_w, out_h,
                  nv2a_vk_upscale_says());
     up_which();
     return 1;
 }
 
+/* How large a picture of these sides is made: as many lines as asked for, and as wide as its
+ * shape on the screen has it; or what it has in the window. */
+static int up_room(uint32_t w, uint32_t h, uint32_t *out_w, uint32_t *out_h)
+{
+    const char *e = getenv("RECOMP_NV2A_VK_UPSCALE_OUT");       /* for tests: WxH */
+
+    if (e && sscanf(e, "%ux%u", out_w, out_h) == 2) {
+        ;
+    } else if (!s_lines) {
+        if (!nv2a_vk_present_shown(w, h, out_w, out_h))
+            return 0;
+    } else {
+        *out_h = (uint32_t)s_lines;
+        *out_w = nv2a_vk_present_aspect(nv2a_vk_aspect_is(), xbox_DisplayIsWide()) == NV2A_VK_ASPECT_16_9
+            ? (*out_h * 16 + 4) / 9 : (*out_h * 4 + 1) / 3;
+    }
+    *out_w = *out_w < w ? w : *out_w;
+    *out_h = *out_h < h ? h : *out_h;
+    return 1;
+}
+
+static int s_up_waits;                  /* nv2a_vk_upscale_waits() */
+
+void nv2a_vk_upscale_waits(int on) { s_up_waits = on; }
+
+/* Whether up_open() of these holds the title up. 0: it would, and what takes long is being made
+ * on a thread of its own, or is not to be had; until then the scene is shown as drawn. */
+static int up_ready(uint32_t w, uint32_t h, uint32_t out_w, uint32_t out_h)
+{
+    Nv2aVkUpscaleOf of;
+    int is;
+
+    if (s_up_waits)
+        return 1;
+    if (s_up.open && (w != s_up.w || h != s_up.h || out_w != s_up.out_w || out_h != s_up.out_h)) {
+        begin_recording();
+        flush();                        /* nothing may still run with the one before */
+        nv2a_vk_record_drain();
+        s_up.open = 0;
+    }
+    memset(&of, 0, sizeof of);
+    of.instance = g.instance;
+    of.queue = g.show_queue;
+    of.family = g.family;
+    of.dev = g.dev;
+    of.phys = g.phys;
+    of.w = w;
+    of.h = h;
+    of.out_w = out_w;
+    of.out_h = out_h;
+    of.plain = s_up.mode == 2;
+    of.dlss = s_up.mode == 3;
+    of.fsr4 = s_up.mode == 4;
+    is = nv2a_vk_upscale_ahead(&of);
+    if (is < 0)
+        up_off(nv2a_vk_upscale_says());
+    return is > 0;
+}
+
+/* While the title shows no scene, in its menus and while it loads: the upscaler is made for the
+ * size the next one will have, so that a race does not begin with a still or black picture. */
+static void up_ahead(void)
+{
+    static uint32_t was[4], flips;
+    uint32_t of[4];
+
+    of[0] = px(s_up.title_w ? s_up.title_w : 640);
+    of[1] = px(s_up.title_h ? s_up.title_h : 480);
+    if (s_up.mode == 2 || !up_room(of[0], of[1], &of[2], &of[3]))
+        return;
+    flips = memcmp(was, of, sizeof of) ? 0 : flips + 1;
+    memcpy(was, of, sizeof of);
+    /* Longer than scale_wanted() takes to settle: not for a size that is about to change. */
+    if (flips >= 2 * SETTLED
+        && (!s_up.open || of[0] != s_up.w || of[1] != s_up.h || of[2] != s_up.out_w
+            || of[3] != s_up.out_h))
+        up_ready(of[0], of[1], of[2], of[3]);
+}
+
 /* For the frame that begins: whether its scene is to be made larger. `to`: the surface the
  * last one's went to. */
 static void up_next(uint32_t to)
 {
-    const char *e = getenv("RECOMP_NV2A_VK_UPSCALE_OUT");       /* for tests: WxH */
     uint32_t w, h, out_w = 0, out_h = 0, i;
     static uint32_t cls, scene_w;
     const Surface *s = NULL;
@@ -7903,34 +8059,49 @@ static void up_next(uint32_t to)
     for (i = 0; i < s_surface_top && to && !s; i++)
         if (s_surfaces[i].used && s_surfaces[i].va == to && s_surfaces[i].w >= 600)
             s = &s_surfaces[i];
-    if (!s || !s_scene.of.va || g.samples > 1)
+    if (!s || !s_scene.of.va || g.samples > 1) {
+        up_ahead();
         return;
-    w = s->w * g.scale;
-    h = (s->h < 480 ? s->h : 480) * g.scale;
+    }
+    s_up.title_w = s->w;
+    s_up.title_h = s->h < 480 ? s->h : 480;
+    w = px(s_up.title_w);
+    h = px(s_up.title_h);
+    /* reduce.frag takes as many of the scene's pixels for each of the picture's. */
+    if (g.scale % NV2A_VK_SCALE_ONE
+        && (px(s_scene.of.w) % w || px(s_scene.of.h) / h != s_scene.of.h / s_up.title_h)) {
+        say_once(31, "a scene that does not fit its picture at this size: shown as drawn",
+                 s_scene.of.w);
+        return;
+    }
     if (s_up.mode == 2) {
         out_w = w;
         out_h = h;
-    } else if ((!e || sscanf(e, "%ux%u", &out_w, &out_h) != 2)
-               && !nv2a_vk_present_shown(w, h, &out_w, &out_h)) {
+    } else if (!up_room(w, h, &out_w, &out_h)) {
         return;
     }
-    out_w = out_w < w ? w : out_w;
-    out_h = out_h < h ? h : out_h;
-    if (!s_up.open || w != s_up.w || h != s_up.h || cls != s->cls || scene_w != s_scene.of.w) {
+    if (!s_up.open || w != s_up.w || h != s_up.h || cls != s->cls || scene_w != s_scene.of.w
+        || s_up.images != s_scene.images) {
         cls = s->cls;
         scene_w = s_scene.of.w;
+        if (!up_ready(w, h, out_w, out_h))
+            return;
         if (!up_open(w, h, out_w, out_h, s_classes[cls].format)) {
             up_off(nv2a_vk_upscale_says());
             return;
         }
     } else if (out_w != s_up.out_w || out_h != s_up.out_h) {
-        /* The window is another size: once it stays so. */
+        /* Another size is asked for, or the window is one: once it stays so. */
         s_up.stays = out_w == s_up.next_w && out_h == s_up.next_h ? s_up.stays + 1 : 0;
         s_up.next_w = out_w;
         s_up.next_h = out_h;
-        if (s_up.stays >= SETTLED && !up_open(w, h, out_w, out_h, s_classes[cls].format)) {
-            up_off(nv2a_vk_upscale_says());
-            return;
+        if (s_up.stays >= SETTLED) {
+            if (!up_ready(w, h, out_w, out_h))
+                return;
+            if (!up_open(w, h, out_w, out_h, s_classes[cls].format)) {
+                up_off(nv2a_vk_upscale_says());
+                return;
+            }
         }
     }
     nv2a_vk_upscale_jitter(s_up.n++, &s_up.jitter_x, &s_up.jitter_y);
@@ -8189,6 +8360,8 @@ static void up_switch(void)
 
     if (mode == s_up.mode || g.lost)
         return;
+    if (nv2a_vk_upscale_busy())
+        return;                         /* once that is done: closing would wait for it */
     if (s_up.mode)
         up_close();
     if (mode && !up_can()) {
@@ -8719,7 +8892,7 @@ static void report(void)
  * memory. -1: not this time, or there is no window. */
 static int picture_copy(uint32_t va, uint32_t pitch, uint32_t aa_sy, uint32_t *scale)
 {
-    uint32_t rows = 480 * aa_sy, i, w, h, cls = C_8888;
+    uint32_t rows = 480 * aa_sy, i, w, h, title_w, title_h, cls = C_8888;
     VkDeviceSize at = 0;
     VkBufferImageCopy up = {0};
     VkImageCopy c = {0};
@@ -8742,8 +8915,10 @@ static int picture_copy(uint32_t va, uint32_t pitch, uint32_t aa_sy, uint32_t *s
         surface_refresh(s);             /* with what the title wrote over it */
         if (!nv2a_vk_present_on())
             return -1;
-        w = (s->drawn_w ? s->drawn_w : s->w) * g.scale;     /* not the pitch's padding */
-        h = (s->h < rows ? s->h : rows) * g.scale;
+        title_w = s->drawn_w ? s->drawn_w : s->w;           /* not the pitch's padding */
+        title_h = s->h < rows ? s->h : rows;
+        w = px(title_w);
+        h = px(title_h);
         cls = s->cls;
         *scale = g.scale;
     } else {
@@ -8756,8 +8931,8 @@ static int picture_copy(uint32_t va, uint32_t pitch, uint32_t aa_sy, uint32_t *s
             return -1;
         if (pitch == 640 * 2)
             cls = C_565;
-        w = pitch / s_classes[cls].bytes;
-        h = rows;
+        w = title_w = pitch / s_classes[cls].bytes;
+        h = title_h = rows;
         store_range(va, (uint64_t)pitch * rows, NULL, NV2A_VK_BACK_SHOW);
         if (!nv2a_vk_present_on())
             return -1;
@@ -8770,7 +8945,7 @@ static int picture_copy(uint32_t va, uint32_t pitch, uint32_t aa_sy, uint32_t *s
     picture = nv2a_vk_present_take(s_classes[cls].format, w, h, &image);
     if (picture < 0)
         return -1;
-    InterlockedExchange(&s_picture, (LONG)(*scale << 28 | w / *scale << 14 | h / *scale));
+    InterlockedExchange(&s_picture, picture_says(*scale, title_w, title_h));
     end_rendering();
     begin_recording();
     if (s)
@@ -8802,7 +8977,7 @@ static int picture_copy(uint32_t va, uint32_t pitch, uint32_t aa_sy, uint32_t *s
  * for the host's window. With copy-back always, guest memory has it too. */
 static void present_picture(const Nv2aPresent *p)
 {
-    uint32_t scale = 1;
+    uint32_t scale = NV2A_VK_SCALE_ONE;
     int large = s_scene.on && up_final(p);
     int picture = large ? up_picture() : picture_copy(p->va, p->pitch, p->aa_sy, &scale);
 
@@ -8817,7 +8992,8 @@ static void present_picture(const Nv2aPresent *p)
         frame_end();
     }
     if (picture >= 0)
-        nv2a_vk_record_show(picture, g.submits, large ? s_up.out_h : 480 * p->aa_sy * scale,
+        nv2a_vk_record_show(picture, g.submits, large ? s_up.out_h
+                                                     : nv2a_vk_scaled(480 * p->aa_sy, scale),
                             nv2a_perf_frame_open());
 }
 
@@ -8866,6 +9042,8 @@ static void rescale(uint32_t scale, uint32_t samples)
     g.last_valid = 0;
     g.scale = scale;
     g.samples = samples;
+    up_clear();                         /* drawn for the size before */
+    s_up.last = 0;
 }
 
 void nv2a_vk_scale(int scale)
@@ -8877,25 +9055,63 @@ void nv2a_vk_scale(int scale)
 void nv2a_vk_image_most(uint32_t most)
 {
     s_image_most = most;
-    s_scale_most = NV2A_VK_SCALES;
+    s_scale_most = NV2A_VK_SCALES * NV2A_VK_SCALE_ONE;
+}
+
+/* Of the height the scene is made, while it is made larger; 0: not so. */
+static uint32_t scale_by_percent(void)
+{
+    static uint32_t w, h, flips;
+    const uint32_t percent = (uint32_t)s_percent, rows = s_up.title_h ? s_up.title_h : 480;
+    uint32_t out_w, out_h;
+
+    if (!percent || !s_up.mode)
+        return 0;
+    if (!up_room(s_up.title_w ? s_up.title_w : 640, rows, &out_w, &out_h))
+        return g.scale;
+    flips = out_w == w && out_h == h ? flips + 1 : 0;
+    w = out_w;
+    h = out_h;
+    return flips >= SETTLED ? nv2a_vk_scale_percent(out_h, rows, percent, s_scale_most) : g.scale;
 }
 
 /* Once a flip. Another scale draws everything anew: not while a window is being
  * dragged to its size. */
 static uint32_t scale_wanted(void)
 {
-    static uint32_t seen, flips;
-    uint32_t scale = (uint32_t)s_scale;
+    static uint32_t seen, flips, settled = NV2A_VK_SCALE_ONE;
+    uint32_t scale = scale_by_percent();
 
-    if (scale != NV2A_VK_SCALE_FIT)
+    if (scale)
+        return scale;
+    scale = (uint32_t)s_scale * NV2A_VK_SCALE_ONE;
+    if (s_scale != NV2A_VK_SCALE_FIT)
         return scale < s_scale_most ? scale : s_scale_most;
-    scale = (uint32_t)nv2a_vk_present_scale();
+    scale = (uint32_t)nv2a_vk_present_scale() * NV2A_VK_SCALE_ONE;
     if (scale > s_scale_most)
         scale = s_scale_most;
     flips = scale == seen ? flips + 1 : 0;
     seen = scale;
-    return flips >= SETTLED ? scale : g.scale;
+    if (flips >= SETTLED)
+        return settled = scale;
+    if (g.scale % NV2A_VK_SCALE_ONE)    /* a percentage's, which is over */
+        return settled < s_scale_most ? settled : s_scale_most;
+    return g.scale;
 }
+
+void nv2a_vk_upscale_lines(int lines)
+{
+    if (lines >= 0 && lines <= 4320)
+        InterlockedExchange(&s_lines, lines && lines < 480 ? 480 : lines);
+}
+
+void nv2a_vk_upscale_percent(int percent)
+{
+    if (percent >= 0 && percent <= 100)
+        InterlockedExchange(&s_percent, percent);
+}
+
+int nv2a_vk_upscale_percent_is(void) { return (int)s_percent; }
 
 int nv2a_vk_scale_is(void) { return (int)s_scale; }
 
@@ -8972,9 +9188,9 @@ uint32_t nv2a_vk_picture(uint32_t *w, uint32_t *h)
 {
     uint32_t v = (uint32_t)s_picture;
 
-    *w = v >> 14 & 0x3FFF;
-    *h = v & 0x3FFF;
-    return v >> 28;
+    *w = v >> 12 & 0x1FFF;
+    *h = v & 0xFFF;
+    return v >> 25;
 }
 
 void nv2a_vk_aspect(Nv2aVkAspect aspect)
@@ -9271,7 +9487,8 @@ static int blit_on_card(const Nv2aBlit *b, uint64_t sbytes, uint64_t dbytes, uns
         return *why = NV2A_VK_BLIT_ROWS, 0;
     if (!s || s->swizzled || s->pitch != b->spitch || b->src < s->va
         || b->src + sbytes > (uint64_t)s->va + s->bytes || (b->src - s->va) % s->pitch
-        || s->w * s->bpp != s->pitch)
+        || s->w * s->bpp != s->pitch
+        || (b->src - s->va) / s->pitch * g.scale % NV2A_VK_SCALE_ONE)
         return *why = NV2A_VK_BLIT_SOURCE, 0;
     if (b->dst < b->src + sbytes && b->src < b->dst + dbytes)
         return *why = NV2A_VK_BLIT_TARGET, 0;
@@ -9303,9 +9520,9 @@ static int blit_on_card(const Nv2aBlit *b, uint64_t sbytes, uint64_t dbytes, uns
     surface_layout(d, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     c.srcSubresource.aspectMask = c.dstSubresource.aspectMask = COLOR_BIT;
     c.srcSubresource.layerCount = c.dstSubresource.layerCount = 1;
-    c.srcOffset.y = (int32_t)((b->src - s->va) / s->pitch * g.scale);
-    c.extent.width = s->w * g.scale;
-    c.extent.height = b->h * g.scale;
+    c.srcOffset.y = (int32_t)px((b->src - s->va) / s->pitch);
+    c.extent.width = px(s->w);
+    c.extent.height = px(b->h);
     c.extent.depth = 1;
     recCmdCopyImage(g.cmd, s->img.image, s->layout, d->img.image, d->layout, 1, &c);
     /* Guest memory is as it was: what the title writes there from now on is
@@ -9466,7 +9683,7 @@ uint8_t *nv2a_vk_read_scaled(uint32_t va, uint32_t *w, uint32_t *h, uint32_t *by
         if (s_surfaces[i].used && s_surfaces[i].valid && s_surfaces[i].va == va
             && (!s || s_surfaces[i].drawn > s->drawn))
             s = &s_surfaces[i];
-    size = s ? (VkDeviceSize)s->w * g.scale * s->h * g.scale * s->bpp : 0;
+    size = s ? (VkDeviceSize)px(s->w) * px(s->h) * s->bpp : 0;
     if (s && !g.lost && readback_room(size) && (out = (uint8_t *)malloc((size_t)size))) {
         end_rendering();
         begin_recording();
@@ -9474,14 +9691,14 @@ uint8_t *nv2a_vk_read_scaled(uint32_t va, uint32_t *w, uint32_t *h, uint32_t *by
         to_layout(&s->img, COLOR_BIT, &s->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         c.imageSubresource.aspectMask = COLOR_BIT;
         c.imageSubresource.layerCount = 1;
-        c.imageExtent.width = s->w * g.scale;
-        c.imageExtent.height = s->h * g.scale;
+        c.imageExtent.width = px(s->w);
+        c.imageExtent.height = px(s->h);
         c.imageExtent.depth = 1;
         recCmdCopyImageToBuffer(g.cmd, s->img.image, s->layout, g.back, 1, &c);
         back_wait();
         memcpy(out, g.back_map, (size_t)size);
-        *w = s->w * g.scale;
-        *h = s->h * g.scale;
+        *w = px(s->w);
+        *h = px(s->h);
         *bytes = s->bpp;
         *scale = g.scale;
     }
@@ -10173,8 +10390,7 @@ static const char *start(void)
     nv2a_backend_register(&s_table);
     g.frame = 1;
     s_upscaled = (LONG)nv2a_vk_upscaled_open();
-    nv2a_vk_present_start(g.instance, g.phys, g.dev, g.family, g.show_queue,
-                          g.show_queue == g.queue, g.timeline);
+    nv2a_vk_present_start(g.instance, g.phys, g.dev, g.family, g.show_queue, g.queue, g.timeline);
     e = getenv("RECOMP_NV2A_VK_STATS");
     s_draw_clock = e && strcmp(e, "0") != 0;
     pipelines_start();
@@ -10190,7 +10406,7 @@ static const char *start(void)
     s_check = e && strcmp(e, "0") != 0;
     nv2a_vk_settings_env();             /* RECOMP_NV2A_VK_SCALE, _AA and the rest */
     if (s_scale != NV2A_VK_SCALE_FIT)
-        g.scale = (uint32_t)s_scale;
+        g.scale = (uint32_t)s_scale * NV2A_VK_SCALE_ONE;
     e = getenv("RECOMP_NV2A_VK_FADE");
     if (e && *e)
         g.fades = strcmp(e, "0") != 0;

@@ -14,7 +14,7 @@ layout(push_constant) uniform Push {
     uint image;                 // the owner's
     uint to, to_width;          // a layout: bit 0 swizzled, log2 width from bit 8 and
     uint from, from_width;      // height from bit 16; width: texels to the next row.
-                                // In `to`, the scale from bit 1, the value from bit
+                                // In `to`, the scale in 16ths from bit 1, the value from bit
                                 // 24 (0 as it is, 1 signed channels, which bits
                                 // 28-31 say (A R G B), 2 depths, 3 floating-point)
     int delta;                  // the owner's first texel, numbered as the target's
@@ -57,12 +57,16 @@ void main()
 {
     uint k = (push.to >> 1) & 0x7Fu, kind = (push.to >> 24) & 0xFu;
     uvec2 p = uvec2(gl_FragCoord.xy);
-    int m = int(number_of(p / k, push.to, push.to_width)) - push.delta;
+    // The title's pixel under this one's centre, and how far into it that is, in 32nds of a
+    // drawn pixel (nv2a_vk_scale.h).
+    uvec2 centre = 16u * (2u * p + 1u), of = centre / (2u * k), into = centre % (2u * k);
+    int m = int(number_of(of, push.to, push.to_width)) - push.delta;
     vec4 t;
 
     if (m < 0 || uint(m) >= push.texels)
         discard;                        // not the owner's: left as it is
-    p = place_of(uint(m), push.from, push.from_width) * k + p % k;
+    of = place_of(uint(m), push.from, push.from_width);
+    p = clamp((of * 2u * k + into) / 32u, (of * k + 7u) / 16u, ((of + 1u) * k + 7u) / 16u - 1u);
     t = texelFetch(images2d[push.image], ivec2(p), 0);
     if (kind == 0u) {
         color = t;

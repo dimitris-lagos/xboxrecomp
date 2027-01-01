@@ -139,11 +139,34 @@ static int version_of(VkDeviceContext *device, int four, uint64_t *id)
     return 1;
 }
 
-extern "C" void nv2a_vk_fsr_close(void)
+/* nv2a_vk_fsr_ahead()'s. While it runs, `s` is its own. */
+static struct {
+    HANDLE thread;
+    Nv2aVkFsrOf of;
+    void (*first)(const Nv2aVkFsrOf *of);
+    int made;
+} s_job;
+
+static void job_wait(void)
+{
+    if (!s_job.thread)
+        return;
+    WaitForSingleObject(s_job.thread, INFINITE);
+    CloseHandle(s_job.thread);
+    s_job.thread = NULL;
+}
+
+static void context_drop(void)
 {
     if (s.context)
         s.destroy(&s.context, NULL);
     s.context = NULL;
+}
+
+extern "C" void nv2a_vk_fsr_close(void)
+{
+    job_wait();
+    context_drop();
 }
 
 static int open_version(const Nv2aVkFsrOf *of, int four)
@@ -187,11 +210,8 @@ static int open_version(const Nv2aVkFsrOf *of, int four)
     return 1;
 }
 
-extern "C" int nv2a_vk_fsr_open(const Nv2aVkFsrOf *of)
+static int open_now(const Nv2aVkFsrOf *of)
 {
-    if (s.context && !memcmp(&s.of, of, sizeof *of))
-        return 1;
-    nv2a_vk_fsr_close();
     if (!loaded())
         return 0;
     if (!of->four || !open_version(of, 1)) {
@@ -202,6 +222,58 @@ extern "C" int nv2a_vk_fsr_open(const Nv2aVkFsrOf *of)
     }
     s.of = *of;
     return 1;
+}
+
+static int open_is(const Nv2aVkFsrOf *of) { return s.context && !memcmp(&s.of, of, sizeof *of); }
+
+extern "C" int nv2a_vk_fsr_open(const Nv2aVkFsrOf *of)
+{
+    job_wait();
+    if (open_is(of))
+        return 1;
+    context_drop();
+    return open_now(of);
+}
+
+static DWORD WINAPI job_run(LPVOID unused)
+{
+    ULONGLONG from = GetTickCount64(), made;
+
+    (void)unused;
+    s_job.made = open_now(&s_job.of);
+    if (!s_job.made)
+        return 0;
+    made = GetTickCount64();
+    s_job.first(&s_job.of);
+    fprintf(stderr, "[NV2A-VK] %s for %ux%u to %ux%u made behind the title, %llu ms and %llu ms for"
+                    " a first frame\n", s_says, s_job.of.render_w, s_job.of.render_h, s_job.of.out_w,
+            s_job.of.out_h, (unsigned long long)(made - from),
+            (unsigned long long)(GetTickCount64() - made));
+    return 0;
+}
+
+extern "C" int nv2a_vk_fsr_busy(void)
+{
+    return s_job.thread && WaitForSingleObject(s_job.thread, 0) != WAIT_OBJECT_0;
+}
+
+extern "C" int nv2a_vk_fsr_ahead(const Nv2aVkFsrOf *of, void (*first)(const Nv2aVkFsrOf *of))
+{
+    if (nv2a_vk_fsr_busy())
+        return 0;
+    if (s_job.thread) {
+        job_wait();
+        if (!s_job.made && !memcmp(&s_job.of, of, sizeof *of))
+            return -1;
+    }
+    if (open_is(of))
+        return 1;
+    context_drop();
+    s_job.of = *of;
+    s_job.first = first;
+    s_job.made = 0;
+    s_job.thread = CreateThread(NULL, 0, job_run, NULL, 0, NULL);
+    return s_job.thread ? 0 : 1;        /* then open() makes it */
 }
 
 static FfxApiResource resource(const Nv2aVkFsrImage *i, uint32_t w, uint32_t h, int out)
@@ -269,6 +341,13 @@ extern "C" int nv2a_vk_fsr_open(const Nv2aVkFsrOf *of)
     snprintf(s_says, sizeof s_says, "built without FSR");
     return 0;
 }
+extern "C" int nv2a_vk_fsr_ahead(const Nv2aVkFsrOf *of, void (*first)(const Nv2aVkFsrOf *of))
+{
+    (void)of;
+    (void)first;
+    return 1;
+}
+extern "C" int nv2a_vk_fsr_busy(void) { return 0; }
 extern "C" void nv2a_vk_fsr_close(void) {}
 extern "C" int nv2a_vk_fsr_record(const Nv2aVkFsrFrame *f) { (void)f; return 0; }
 

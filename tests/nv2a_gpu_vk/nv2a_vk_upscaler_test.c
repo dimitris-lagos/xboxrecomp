@@ -11,6 +11,7 @@
 #include "nv2a_gpu_scenes.h"
 #include <psapi.h>
 #include "../../src/nv2a_vk/host/nv2a_vk_host.h"
+#include "../../src/nv2a_vk/nv2a_vk_present.h"
 #include "../../src/nv2a_vk/nv2a_vk_settings.h"
 #include "guest_dirty.h"
 #include "platform/recomp_settings.h"
@@ -23,6 +24,11 @@ void nv2a_vk_upscaler(int which);
 int nv2a_vk_upscaler_is(void);
 uint32_t nv2a_vk_upscale_made(void);
 int nv2a_vk_samples_is(void);
+void nv2a_vk_upscale_percent(int percent);
+void nv2a_vk_upscale_waits(int on);
+int nv2a_vk_upscale_busy(void);
+uint8_t *nv2a_vk_read_scaled(uint32_t va, uint32_t *w, uint32_t *h, uint32_t *bytes,
+                             uint32_t *scale);
 
 /* The title's scene, its depths, and the picture it shows. */
 #define SCENE_VA 0x100000u
@@ -404,6 +410,176 @@ static int is_now(const char *word)
     return e && !strcmp(e, word) && !strcmp(nv2a_vk_setting_value(NV2A_VK_SET_UPSCALER, is), word);
 }
 
+/* Each percentage of a resolution of 1440 lines, chosen while FSR is on: the scene is drawn at
+ * that, FSR takes every frame, and off it is as it was. */
+static void percentages(const uint32_t (*first)[SW * SH])
+{
+    static const struct { const char *word; uint32_t k; } of[] = {
+        { "50", 24 }, { "59", 28 }, { "67", 32 }, { "33", 16 },
+    };
+    char was[32];
+    int i;
+
+    snprintf(was, sizeof was, "%s", getenv("RECOMP_NV2A_VK_UPSCALE_OUT"));
+    _putenv_s("RECOMP_NV2A_VK_UPSCALE_OUT", "");
+    live_set("RECOMP_RESOLUTION", "1920x1440");
+    on("fsr");
+    for (i = 0; i < (int)(sizeof of / sizeof of[0]); i++) {
+        uint32_t w = 0, h = 0, bytes, scale = 0, made, got;
+        uint8_t *px;
+
+        live_set("RECOMP_NV2A_VK_UPSCALE_PERCENT", of[i].word);
+        frames_drawn(40);
+        nv2a_vk_wait();
+        made = nv2a_vk_upscale_made();
+        frames_drawn(8);
+        nv2a_vk_wait();
+        got = nv2a_vk_upscale_made() - made;
+        frame(0);
+        px = nv2a_vk_read_scaled(SHOWN_VA, &w, &h, &bytes, &scale);
+        flip();
+        printf("RESULT %s%%: %u sixteenths, %ux%u; FSR took %u of 8 frames\n", of[i].word, scale,
+               w, h, got);
+        CHECK(px && scale == of[i].k && w == SW * of[i].k / 16 && h == SH * of[i].k / 16);
+        CHECK(got >= 7 && nv2a_vk_upscaler_is() == 1);
+        free(px);
+    }
+    /* Of 1080 lines 50% are 540, and the scene is made those 1080, no multiple of 480. */
+    live_set("RECOMP_RESOLUTION", "1920x1080");
+    live_set("RECOMP_NV2A_VK_UPSCALE_PERCENT", "50");
+    frames_drawn(40);
+    {
+        uint32_t w, h, bytes, scale = 0;
+        uint8_t *px;
+
+        frame(0);
+        px = nv2a_vk_read_scaled(SHOWN_VA, &w, &h, &bytes, &scale);
+        flip();
+        printf("RESULT 50%% of 1080 lines: %u sixteenths\n", scale);
+        CHECK(px && scale == 18);
+        free(px);
+    }
+    live_set("RECOMP_RESOLUTION", "640x480");
+    off("fsr");
+    frames_drawn(2);
+    frames_read();
+    CHECK(moved(first) == 0);
+    nv2a_vk_upscale_percent(0);
+    _putenv_s("RECOMP_NV2A_VK_UPSCALE_OUT", was);
+}
+
+static double now_ms(void)
+{
+    LARGE_INTEGER f, c;
+
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart * 1000.0 / (double)f.QuadPart;
+}
+
+/* `n` frames, of the scene or of none; the longest, in ms. */
+static double longest(int n, int scene)
+{
+    double most = 0;
+
+    while (n-- > 0) {
+        double from = now_ms();
+
+        if (scene)
+            frame(n);
+        flip();
+        nv2a_vk_wait();
+        from = now_ms() - from;
+        most = from > most ? from : most;
+    }
+    return most;
+}
+
+/* What takes long is made ahead, while the title shows no scene: no frame waits for it, not the
+ * first with a scene either. And where one comes too early, or the choice changes meanwhile. */
+static void behind(const uint32_t (*first)[SW * SH], const char *which)
+{
+    double menu = 0, race, early, from;
+    uint32_t made = nv2a_vk_upscale_made(), before;
+    LONG idle;
+    int i, n = 0;
+
+    nv2a_vk_wait();
+    idle = s_live[Image];
+    nv2a_vk_upscale_waits(0);
+    on(which);
+    from = now_ms();
+    while (n < 70 || (nv2a_vk_upscale_busy() && now_ms() - from < 60000.0)) {
+        double ms = longest(1, 0);
+
+        menu = ms > menu ? ms : menu;
+        n++;
+        Sleep(2);
+    }
+    CHECK(nv2a_vk_upscale_made() == made);
+    race = longest(6, 1);
+    CHECK(nv2a_vk_upscale_made() - made >= 3);
+
+    _putenv_s("RECOMP_NV2A_VK_UPSCALE_OUT", "1600x1200");
+    before = nv2a_vk_upscale_made();
+    early = longest(40, 1);
+    for (from = now_ms(); nv2a_vk_upscale_busy() && now_ms() - from < 60000.0; )
+        longest(1, 1);
+    longest(4, 1);
+    printf("RESULT %s made behind: longest frame %.0f ms without a scene, %.0f ms with the first, %.0f ms"
+           " at another size\n", which, menu, race, early);
+    CHECK(nv2a_vk_upscale_made() > before && menu < 100.0 && race < 100.0 && early < 100.0);
+
+    for (i = 0; i < 6; i++) {
+        _putenv_s("RECOMP_NV2A_VK_UPSCALE_OUT", i & 1 ? "1280x960" : "1920x1440");
+        longest(33, 1);
+        off(which);
+        longest(1 + i, i & 1);
+        if (i < 5)
+            on(which);
+    }
+    for (from = now_ms(); nv2a_vk_upscale_busy() && now_ms() - from < 60000.0; )
+        longest(1, 0);
+    longest(3, 1);
+    frames_read();
+    printf("RESULT off again: %d pixels moved, upscaler %d, images %ld over\n", moved(first), nv2a_vk_upscaler_is(), (long)(s_live[Image] - idle));
+    CHECK(moved(first) == 0 && nv2a_vk_upscaler_is() == 0 && s_live[Image] == idle);
+    _putenv_s("RECOMP_NV2A_VK_UPSCALE_OUT", "1280x960");
+    nv2a_vk_upscale_waits(1);
+}
+
+/* A card busy for longer than the title needs for a frame: each of its pictures still comes to the
+ * window, for they come no faster than they can be shown. */
+static void all_shown(const char *which)
+{
+    HWND w = CreateWindowExA(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, "STATIC", "nv2a-vk-upscaler",
+                             WS_POPUP | WS_VISIBLE, 0, 0, SW, SH, NULL, NULL, GetModuleHandleA(NULL), NULL);
+    Nv2aVkPresentStats was, is;
+    double from;
+    int i;
+
+    _putenv_s("RECOMP_NV2A_VK_UPSCALE_OUT", "3840x2160");
+    nv2a_vk_set_window(w);
+    on(which);
+    for (i = 0; i < 120; i++) {
+        frame(i);
+        flip();
+        Sleep(10);
+    }
+    nv2a_vk_present_stats(&was);
+    from = now_ms();
+    for (i = 0; i < 400; i++) {
+        frame(i);
+        flip();
+    }
+    from = now_ms() - from;
+    nv2a_vk_present_stats(&is);
+    printf("RESULT %s in a window: %.1f ms a frame, %u of 400 pictures shown, %u passed over\n", which,
+           from / 400.0, is.shown - was.shown, is.passed_over - was.passed_over);
+    CHECK(is.shown - was.shown >= 380);
+    off(which);
+}
+
 /* No DLL where it is looked for, and none loaded yet: off again, and the variable the menu
  * looks at says so. Then it is there. */
 static void refused(const uint32_t (*first)[SW * SH])
@@ -448,7 +624,7 @@ static void row(void)
     CHECK(nv2a_vk_setting_forced(which) == NULL);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
     g_xbox_mem_offset = xbox_GetMemoryOffset();
@@ -457,6 +633,8 @@ int main(void)
         printf("skip: no Vulkan 1.3 device\n");
         return 77;
     }
+    nv2a_vk_upscale_waits(1);                   /* but in behind() */
+    nv2a_vk_upscale_percent(0);                 /* at the scale itself, but for percentages() */
     counted();
     nv2a_gpu_backend_register(nv2a_vk_backend());
     texture_make();
@@ -478,6 +656,18 @@ int main(void)
     frames_read();
     CHECK(moved(s_first[0]) == 0);
 
+#ifdef NV2A_VK_FSR
+    if (argc > 1) {                              /* an upscaler's own name: only that */
+        if (argc > 2)
+            all_shown(argv[1]);
+        else
+            behind(s_first[0], argv[1]);
+        return s_fail;
+    }
+#else
+    (void)argc;
+    (void)argv;
+#endif
     switched("the way there", NULL, s_first[0]);
 #ifdef NV2A_VK_FSR
     refused(s_first[0]);
@@ -487,9 +677,13 @@ int main(void)
     live_set("RECOMP_NV2A_D3D11_SSAA", "1");
     frames_drawn(3);
     switched("FSR", "fsr", s_first[0]);
+    percentages(s_first[0]);
+    behind(s_first[0], "fsr");
     live_set("RECOMP_NV2A_D3D11_SSAA", "2");
     frames_drawn(3);
     switched("FSR, else supersampled", "fsr", s_first[1]);
+    live_set("RECOMP_NV2A_D3D11_SSAA", "1");
+    all_shown("fsr");                           /* the last: it opens a window */
 #endif
     nv2a_vk_wait();
     if (!s_fail)

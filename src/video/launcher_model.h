@@ -26,6 +26,9 @@ const char *launcher_model_key(int id);
 int launcher_model_count(int id);
 int launcher_model_sel(int id);
 const char *launcher_model_name(int id, int value);
+/* What a row without effect shows in place of its choice where that would mislead, and why; NULL:
+ * the choice itself. */
+const char *launcher_model_instead(int id, const char **why);
 /* 0: another choice leaves it without an effect, or there is only one value. */
 int launcher_model_enabled(int id);
 /* The setting that does so, or -1. */

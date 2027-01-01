@@ -161,7 +161,8 @@ static int upscaling(int script, const char *dir)
     static const char name[] = "RECOMP_NV2A_VK_UPSCALE";
     char ini[MAX_PATH], temp[MAX_PATH], v[32];
     unsigned seen = 0;
-    int row, aa, dlss;
+    static const char part[] = "RECOMP_NV2A_VK_UPSCALE_PERCENT";
+    int row, aa, dlss, percent, res;
 
     setvbuf(stdout, NULL, _IONBF, 0);
     GetTempPathA(sizeof temp, temp);
@@ -191,6 +192,8 @@ static int upscaling(int script, const char *dir)
     NEXT;
     row = id_of("upscaling");
     aa = id_of("antialiasing");
+    percent = id_of("upscaling_quality");
+    res = id_of("resolution");
 
     dlss = launcher_model_count(row) - 1;
     CHECK(dlss >= 2 && strstr(launcher_model_name(row, dlss), "DLSS") != NULL);
@@ -205,6 +208,21 @@ static int upscaling(int script, const char *dir)
     upscaling_to(1, "fsr", ini);
     CHECK(env_is(name, "fsr") && recomp_settings_new(&seen) && !launcher_model_enabled(aa));
     CHECK(!launcher_model_waits(row));
+
+    /* The percentage is of the resolution, which stays the player's to choose. */
+    CHECK(launcher_model_sel(percent) == 3 && launcher_model_enabled(percent));
+    CHECK(env_is(part, "67") && launcher_model_enabled(res));
+    launcher_model_choose(percent, 1);
+    launcher_model_apply();
+    CHECK(env_is(part, "50") && recomp_settings_new(&seen) && !launcher_model_waits(percent));
+    CHECK(launcher_model_enabled(res));
+    launcher_model_choose(row, 0);
+    launcher_model_apply();
+    CHECK(launcher_model_enabled(res) && launcher_model_blocked_by(percent) == row);
+    launcher_model_choose(row, 1);
+    launcher_model_choose(percent, 3);
+    launcher_model_apply();
+    CHECK(env_is(name, "fsr") && env_is(part, "67") && launcher_model_enabled(res));
 
     /* The renderer could not: the row says what is on, and that it is so. */
     _putenv_s(name, "off");
@@ -373,7 +391,7 @@ int main(int argc, char **argv)
     CHECK(!settings_menu_is_open());
 
     /* The page's defaults, and only the page's. */
-    launcher_model_choose(id_of("log_all"), 0);
+    launcher_model_choose(id_of("log_all"), 1);
     CHECK(launcher_model_enabled(id_of("run_log")));
     CHECK(settings_menu_open(0));
     pad(0, -1);
@@ -390,8 +408,8 @@ int main(int argc, char **argv)
     CHECK(!strncmp(name_of("log_all"), "On", 2));
 
     /* "All logging and captures" Off makes the logs grey and turns them off. */
-    launcher_model_choose(id_of("run_log"), 0);
-    launcher_model_choose(id_of("log_all"), 1);
+    launcher_model_choose(id_of("run_log"), 1);
+    launcher_model_choose(id_of("log_all"), 0);
     CHECK(launcher_model_blocked_by(id_of("run_log")) == id_of("log_all"));
     launcher_model_apply();
     CHECK(!strcmp(getenv("RECOMP_RUN_LOG"), "0") && !strncmp(name_of("run_log"), "On", 2));
@@ -399,7 +417,7 @@ int main(int argc, char **argv)
     /* The run log starts, stops, and goes on in the same file. */
     CHECK(!s_log[0]);
     for (int n = 0; n < 4; n++) {
-        launcher_model_choose(id_of("log_all"), n & 1);
+        launcher_model_choose(id_of("log_all"), !(n & 1));
         launcher_model_apply();
         launcher_model_apply();
     }
@@ -415,6 +433,63 @@ int main(int argc, char **argv)
     CHECK(!strcmp(name_of("preset"), "Custom"));
     launcher_model_choose(k, 4);
     CHECK(!strcmp(name_of("preset"), "High quality"));
+
+    /* Past one preset to the next nothing of the player's own is lost, in the file neither, and
+     * Custom has it back. */
+    {
+        const int preset = id_of("preset"), res = id_of("resolution");
+        int had, count = launcher_model_count(res), i, same = 1, was[64], ids[64], n = 0, p;
+        char now[32];
+
+        for (i = 0; i < count && !strncmp(launcher_model_name(res, i), "640", 3); i++)
+            ;
+        launcher_model_choose(res, i);
+        launcher_model_choose(k, 1);
+        had = launcher_model_sel(res);
+        for (p = 0; p < 3; p++)
+            n += launcher_model_rows(p, ids + n, 64 - n);
+        for (i = 0; i < n; i++)
+            was[i] = launcher_model_sel(ids[i]);
+        launcher_model_choose(preset, 1);
+        CHECK(launcher_model_sel(res) != had);
+        launcher_model_choose(preset, 2);
+        CHECK(launcher_model_sel(res) == had && !strcmp(name_of("preset"), "High quality"));
+        launcher_model_choose(preset, 0);
+        for (i = 0; i < n; i++)
+            same &= ids[i] == preset || launcher_model_sel(ids[i]) == was[i];
+        CHECK(same && !strcmp(name_of("preset"), "Custom"));
+        GetPrivateProfileStringA("graphics", "resolution", "", now, sizeof now, ini);
+        CHECK(strcmp(now, "640x480") != 0);
+        launcher_model_choose(preset, 2);
+        launcher_model_choose(k, 4);
+    }
+    /* Vulkan has no limit of textures: no number that is not its own is shown, grey or not. */
+    {
+        const int api = id_of("api"), was = launcher_model_sel(api), tex = id_of("tex_cache");
+        const char *why = NULL;
+
+        CHECK(!launcher_model_instead(tex, &why));
+        for (int v = 0; v < launcher_model_count(api); v++) {
+            launcher_model_choose(api, v);
+            CHECK((strncmp(launcher_model_name(api, v), "Vulkan", 6) == 0) == (launcher_model_instead(tex, &why) != NULL));
+        }
+        CHECK(why != NULL);
+        launcher_model_choose(api, was);
+    }
+
+    /* A and Start change no value; left and right do. */
+    CHECK(s_page == MODEL_GRAPHICS);
+    {
+        const int id = id_of(selected()), was = launcher_model_sel(id), n = launcher_model_count(id);
+
+        A;
+        hit(XBOX_GAMEPAD_START, -1);
+        CHECK(launcher_model_sel(id) == was && !s_changed);
+        RIGHT;
+        CHECK(launcher_model_sel(id) == (was + 1) % n);
+        LEFT;
+        CHECK(launcher_model_sel(id) == was);
+    }
 
     /* A control is set by pressing it, and that press is nothing else. */
     while (s_page != PAGE_CONTROLS)

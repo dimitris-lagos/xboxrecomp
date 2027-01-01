@@ -7,6 +7,7 @@
 #include "nv2a_vk_scene.h"
 #include "nv2a_vk_spirv.h"
 #include "nv2a_vk_dlss.h"
+#include "nv2a_vk_present.h"
 #if defined(NV2A_VK_FSR) || defined(NV2A_VK_DLSS)
 #define ANY
 #endif
@@ -195,6 +196,178 @@ static void reads(int pass, const VkImageView view[3])
     vkUpdateDescriptorSets(u.of.dev, 3, w, 0, NULL);
 }
 
+static void fsr_of(Nv2aVkFsrOf *f, const Nv2aVkUpscaleOf *of)
+{
+    memset(f, 0, sizeof *f);
+    f->phys = of->phys;
+    f->dev = of->dev;
+    f->proc = vkGetDeviceProcAddr;
+    f->render_w = of->w;
+    f->render_h = of->h;
+    f->out_w = of->out_w;
+    f->out_h = of->out_h;
+    f->four = of->fsr4;
+    f->queue = of->queue;
+    f->family = of->family;
+}
+
+#ifdef NV2A_VK_FSR
+typedef struct { VkImage image; VkDeviceMemory mem; } Blank;
+
+static int blank(const Nv2aVkFsrOf *of, Blank *b, VkFormat format, uint32_t w, uint32_t h,
+                 VkImageUsageFlags usage)
+{
+    VkImageCreateInfo ci = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+    VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+    VkPhysicalDeviceMemoryProperties mem;
+    VkMemoryRequirements req;
+
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = format;
+    ci.extent.width = w;
+    ci.extent.height = h;
+    ci.extent.depth = ci.mipLevels = ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.usage = usage | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (vkCreateImage(of->dev, &ci, NULL, &b->image) != VK_SUCCESS)
+        return 0;
+    vkGetImageMemoryRequirements(of->dev, b->image, &req);
+    vkGetPhysicalDeviceMemoryProperties(of->phys, &mem);
+    ai.allocationSize = req.size;
+    while (ai.memoryTypeIndex < mem.memoryTypeCount
+           && (!(req.memoryTypeBits >> ai.memoryTypeIndex & 1u)
+               || !(mem.memoryTypes[ai.memoryTypeIndex].propertyFlags
+                    & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)))
+        ai.memoryTypeIndex++;
+    return ai.memoryTypeIndex < mem.memoryTypeCount
+        && vkAllocateMemory(of->dev, &ai, NULL, &b->mem) == VK_SUCCESS
+        && vkBindImageMemory(of->dev, b->image, b->mem, 0) == VK_SUCCESS;
+}
+
+static void turned(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to)
+{
+    VkImageMemoryBarrier2 m = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
+    VkDependencyInfo d = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+
+    m.srcStageMask = m.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    m.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+    m.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    m.oldLayout = from;
+    m.newLayout = to;
+    m.srcQueueFamilyIndex = m.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    m.image = image;
+    m.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    m.subresourceRange.levelCount = m.subresourceRange.layerCount = 1;
+    d.imageMemoryBarrierCount = 1;
+    d.pImageMemoryBarriers = &m;
+    vkCmdPipelineBarrier2(cmd, &d);
+}
+
+/* On nv2a_vk_fsr_ahead()'s thread: FSR has one frame, of black pictures, and the card runs it.
+ * Where something of it is not to be had the title's first frame does the same. */
+static void first_frame(const Nv2aVkFsrOf *of)
+{
+    enum { ONES = 5, LARGE = ONES - 1 };
+    const VkFormat format[ONES] = { VK_FORMAT_B8G8R8A8_UNORM, nv2a_vk_upscale_format(UP_DEPTH, 0),
+                                   nv2a_vk_upscale_format(UP_MOTION, 0),
+                                   nv2a_vk_upscale_format(UP_NEW, 0),
+                                   nv2a_vk_upscale_format(UP_LARGE, 0) };
+    VkCommandPoolCreateInfo pc = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+    VkCommandBufferAllocateInfo ca = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    VkFenceCreateInfo fi = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    VkImageSubresourceRange range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    Blank b[ONES];
+    Nv2aVkFsrFrame f;
+    Nv2aVkFsrImage *to[ONES] = { &f.color, &f.depth, &f.motion, &f.reactive, &f.out };
+    int i, ok = 1;
+
+    memset(b, 0, sizeof b);
+    memset(&f, 0, sizeof f);
+    for (i = 0; ok && i < ONES; i++) {
+        ok = blank(of, &b[i], format[i], i == LARGE ? of->out_w : of->render_w,
+                   i == LARGE ? of->out_h : of->render_h, i == LARGE ? VK_IMAGE_USAGE_STORAGE_BIT : 0);
+        to[i]->image = b[i].image;
+        to[i]->format = format[i];
+    }
+    pc.queueFamilyIndex = of->family;
+    ok = ok && vkCreateCommandPool(of->dev, &pc, NULL, &pool) == VK_SUCCESS
+      && vkCreateFence(of->dev, &fi, NULL, &fence) == VK_SUCCESS;
+    ca.commandPool = pool;
+    ca.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    ca.commandBufferCount = 1;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (ok && vkAllocateCommandBuffers(of->dev, &ca, &f.cmd) == VK_SUCCESS
+        && vkBeginCommandBuffer(f.cmd, &bi) == VK_SUCCESS) {
+        for (i = 0; i < ONES; i++) {
+            VkClearColorValue none;
+
+            memset(&none, 0, sizeof none);
+            turned(f.cmd, b[i].image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+            vkCmdClearColorImage(f.cmd, b[i].image, VK_IMAGE_LAYOUT_GENERAL, &none, 1, &range);
+            turned(f.cmd, b[i].image, VK_IMAGE_LAYOUT_GENERAL,
+                   i == LARGE ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        }
+        f.ms = 16.0f;
+        f.fov = 0.8f;
+        f.reset = 1;
+        ok = nv2a_vk_fsr_record(&f);
+        if (vkEndCommandBuffer(f.cmd) == VK_SUCCESS && ok) {
+            VkResult r;
+
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &f.cmd;
+            nv2a_vk_present_lock(1);
+            r = vkQueueSubmit(of->queue, 1, &si, fence);
+            nv2a_vk_present_unlock(1);
+            if (r == VK_SUCCESS)
+                vkWaitForFences(of->dev, 1, &fence, VK_TRUE, UINT64_MAX);
+        }
+    }
+    if (fence)
+        vkDestroyFence(of->dev, fence, NULL);
+    if (pool)
+        vkDestroyCommandPool(of->dev, pool, NULL);
+    for (i = 0; i < ONES; i++) {
+        if (b[i].image)
+            vkDestroyImage(of->dev, b[i].image, NULL);
+        if (b[i].mem)
+            vkFreeMemory(of->dev, b[i].mem, NULL);
+    }
+}
+#endif
+
+int nv2a_vk_upscale_ahead(const Nv2aVkUpscaleOf *of)
+{
+#ifdef NV2A_VK_FSR
+    Nv2aVkFsrOf f;
+    int is;
+
+    if (of->plain || of->dlss)          /* DLSS is made by commands */
+        return 1;
+    fsr_of(&f, of);
+    is = nv2a_vk_fsr_ahead(&f, first_frame);
+    if (is < 0)
+        u.of.plain = u.dlss = 0;        /* what says() is about */
+    return is;
+#else
+    (void)of;
+    return 1;
+#endif
+}
+
+int nv2a_vk_upscale_busy(void)
+{
+#ifdef NV2A_VK_FSR
+    return nv2a_vk_fsr_busy();
+#else
+    return 0;
+#endif
+}
+
 int nv2a_vk_upscale_open(const Nv2aVkUpscaleOf *of)
 {
     VkFormat was = u.of.format;
@@ -231,15 +404,7 @@ int nv2a_vk_upscale_open(const Nv2aVkUpscaleOf *of)
     if (!of->plain) {
         Nv2aVkFsrOf f;
 
-        memset(&f, 0, sizeof f);
-        f.phys = of->phys;
-        f.dev = of->dev;
-        f.proc = vkGetDeviceProcAddr;
-        f.render_w = of->w;
-        f.render_h = of->h;
-        f.out_w = of->out_w;
-        f.out_h = of->out_h;
-        f.four = of->fsr4;
+        fsr_of(&f, of);
         if (of->dlss) {
             Nv2aVkDlssOf d;
 

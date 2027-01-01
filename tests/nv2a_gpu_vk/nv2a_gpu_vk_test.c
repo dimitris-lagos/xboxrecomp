@@ -28,6 +28,10 @@ void nv2a_vk_present_watch(void (*fn)(const uint32_t *px, uint32_t w, uint32_t h
 int nv2a_vk_present_vsync_is(void);
 int nv2a_vk_present_smooth_is(void);
 int nv2a_vk_scale_is(void);
+void nv2a_vk_upscaler(int which);
+void nv2a_vk_upscale_percent(int percent);
+uint8_t *nv2a_vk_read_scaled(uint32_t va, uint32_t *w, uint32_t *h, uint32_t *bytes,
+                             uint32_t *scale);
 int nv2a_vk_anisotropy_is(void);
 
 static const Nv2aGpuBackend *s_vk_backend;
@@ -229,6 +233,97 @@ static void live_scale(const char *setting, const char *value, int scale)
     run(name, scene_ffp, 4, 0.06);
     snprintf(name, sizeof name, "texture-swz at %s", value);
     run(name, scene_texture, 4, 0.06);
+}
+
+/* A texture that starts inside a surface, on no even texel: at a scale that is not whole its
+ * texels have other pixels than the surface's there. */
+static void scene_rtt_part(void)
+{
+    enum { AT_X = 3, AT_Y = 5, PART_W = 31, PART_H = 27 };
+    int i;
+
+    surface_setup();
+    memset(s_mem + RTT_VA, 0x55, (size_t)PITCH * H);
+    m(0x0210, RTT_VA);
+    clear(0xFF208040u, 0xF0);
+    for (i = 0; i < 12; i++) {                  /* steps of one pixel each way */
+        m(0x0200, (uint32_t)(5 + i) | (uint32_t)(W - 5 - i) << 16);
+        m(0x0204, (uint32_t)(7 + i) | 1u << 16);
+        clear(0xFF000000u | (uint32_t)(20 * i + 10) << (i % 3 * 8), 0xF0);
+    }
+    m(0x0200, (uint32_t)W << 16);
+    m(0x0204, (uint32_t)H << 16);
+    m(0x0210, SURF_VA);
+    clear(0xFF4020C0u, 0xF3);
+    ffp_setup();
+    m(0x1B00, RTT_VA + AT_Y * PITCH + AT_X * 4);
+    m(0x1B04, (0x1Eu << 8) | (1u << 16) | (2u << 4) | 8u);
+    m(0x1B08, 3u | (3u << 8) | (3u << 16));
+    m(0x1B0C, 0x40000000u);
+    m(0x1B10, (uint32_t)PITCH << 16);
+    m(0x1B14, (1u << 16) | (1u << 24));
+    m(0x1B1C, ((uint32_t)PART_W << 16) | PART_H);
+    vertex(0, -1.0f,  1.0f, 0.5f, 0xFFFFFFFFu, 0, 0);
+    vertex(1,  3.0f,  1.0f, 0.5f, 0xFFFFFFFFu, 2.0f * W, 0);
+    vertex(2, -1.0f, -3.0f, 0.5f, 0xFFFFFFFFu, 0, 2.0f * H);
+    arrays(0, 1);
+    draw(5, 0, 3);
+    m(0x1B0C, 0);
+    m(0x1B00, 0);
+}
+
+/* At a percentage of a window's 1440 lines: surfaces of `k` sixteenths, whose scenes, copies
+ * and readbacks are those of the CPU but for edges. `cubes`: those scenes, after which the
+ * others' state is not theirs any more. */
+static void at_percent(int percent, uint32_t k, int cubes)
+{
+    static const struct { const char *name; void (*scene)(void); double edge; int cube; } of[] = {
+        { "clear", scene_clear, 0.0 },
+        { "clear-channels", scene_clear_channels, 0.01 },
+        { "vertex-program", scene_program, 0.06 },
+        { "immediate", scene_immediate, 0.06 },
+        { "fixed-function", scene_ffp, 0.06 },
+        { "texture-swz", scene_texture, 0.08 },
+        { "rtt-x8", scene_rtt_x8, 0.06 },
+        { "rtt-a8", scene_rtt_a8, 0.06 },
+        { "rtt-part", scene_rtt_part, 0.02 },
+        { "self-read", scene_self_read, 0.08 },
+        { "cube-stage0", scene_cube_stage0, 0.06, 1 },
+        { "cube-target-x8", scene_cube_target_x8, 0.06, 1 },
+    };
+    char name[64];
+    uint32_t w = 0, h = 0, bytes = 0, scale = 0;
+    uint8_t *px;
+    int i;
+
+    _putenv_s("RECOMP_NV2A_VK_UPSCALE_OUT", "1920x1440");
+    nv2a_vk_upscaler(2);                        /* "plain": no SDK */
+    nv2a_vk_upscale_percent(percent);
+    nv2a_gpu_backend_register(s_vk_backend);
+    for (i = 0; i < 34; i++) {                  /* until the window has kept its size */
+        scene_clear();
+        m(0x0130, 0);
+    }
+    scene_clear();
+    px = nv2a_vk_read_scaled(SURF_VA, &w, &h, &bytes, &scale);
+    printf("RESULT %d%%: %u sixteenths, a surface of %ux%u\n", percent, scale, w, h);
+    CHECK(px && scale == k && w == W * k / 16 && h == H * k / 16);
+    free(px);
+    m(0x0130, 0);           /* run() writes the bound surface's memory: not in the same frame */
+    for (i = 0; i < COUNT(of); i++) {
+        if (of[i].cube != cubes)
+            continue;
+        snprintf(name, sizeof name, "%s at %d%%", of[i].name, percent);
+        run(name, of[i].scene, 4, of[i].edge);
+    }
+    nv2a_vk_upscaler(0);
+    nv2a_vk_upscale_percent(0);
+    _putenv_s("RECOMP_NV2A_VK_UPSCALE_OUT", "");
+    nv2a_gpu_backend_register(s_vk_backend);
+    m(0x0130, 0);
+    nv2a_gpu_backend_register(NULL);
+    if (!cubes)
+        run("fixed-function, as before", scene_ffp, 4, 0.01);
 }
 
 /* The window is 4:3 as the screen: the surface's 64 rows of 480 are its first 32. */
@@ -505,6 +600,7 @@ int main(void)
     CHECK((s_gpu[32 * W + 32] & 0x00FFFFFFu) == 0x00C08040u);
     run("rtt-a8", scene_rtt_a8, 4, 0.0);
     CHECK((s_gpu[32 * W + 32] & 0x00FFFFFFu) == 0x004020C0u);
+    run("rtt-part", scene_rtt_part, 4, 0.01);
     reused_memory();
     run("self-read", scene_self_read, 4, 0.02);
     printf("RESULT self-read: wrong pixels %u CPU, %u Vulkan\n", self_read_wrong(s_cpu),
@@ -531,6 +627,10 @@ int main(void)
     live_scale("RECOMP_NV2A_D3D11_SSAA", "2", 3);
     live_scale("RECOMP_NV2A_D3D11_SSAA", "1", 3);
     live_scale("RECOMP_RESOLUTION", "640x480", 1);
+    at_percent(33, 16, 0);
+    at_percent(50, 24, 0);
+    at_percent(59, 28, 0);
+    at_percent(67, 32, 0);
     window_and_menu();
     /* Through the combiners, the last scenes: once sent, they stay on. */
     run("self-read-combiners", scene_self_read_rc, 4, 0.02);
@@ -543,6 +643,8 @@ int main(void)
     CHECK(cube_wrong(s_cpu, 1) == 0 && cube_wrong(s_gpu, 1) == 0);
     run("cube-target-x8-stage1", scene_cube_target_x8_1, 4, 0.0);
     CHECK(cube_wrong(s_cpu, 1) == 0 && cube_wrong(s_gpu, 1) == 0);
+    at_percent(50, 24, 1);
+    at_percent(59, 28, 1);
     cube_left_out();
     nv2a_vk_wait();
     flip_shows_the_framebuffer();

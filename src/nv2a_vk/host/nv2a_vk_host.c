@@ -452,6 +452,15 @@ static const char *mapped(int which)
     }
 }
 
+/* With an upscaler the resolution is the size it makes, line for line; else, and where there
+ * is none, the window's. */
+static void upscale_lines(void)
+{
+    const char *e = getenv("RECOMP_RESOLUTION"), *x;
+
+    nv2a_vk_upscale_lines(!e || !*e ? 0 : (x = strchr(e, 'x')) != NULL ? atoi(x + 1) : atoi(e));
+}
+
 /* Where the renderer's own variable is not set. */
 static void settings_map(void)
 {
@@ -464,6 +473,7 @@ static void settings_map(void)
         if ((e = mapped(s_mapped[i].which)) != NULL)
             default_env(s_mapped[i].env, e);
     }
+    upscale_lines();
     /* Every vertex program as a shader of its own, on any card: interpreted, a race
      * of Forza Motorsport ran at half the rate. */
     default_env("RECOMP_NV2A_VK_OWN_PROGRAMS", "1");
@@ -497,8 +507,10 @@ static void settings_live(void)
     for (i = 0; i < MAPPED; i++)
         if (!s_own[i])
             setting_word(s_mapped[i].which, mapped(s_mapped[i].which));
+    upscale_lines();
     setting_word(NV2A_VK_SET_SMOOTH, getenv("RECOMP_PRESENT_SMOOTHING"));
     setting_word(NV2A_VK_SET_UPSCALER, getenv("RECOMP_NV2A_VK_UPSCALE"));
+    setting_word(NV2A_VK_SET_UPSCALE_PERCENT, getenv("RECOMP_NV2A_VK_UPSCALE_PERCENT"));
     s_upscaler = nv2a_vk_upscaler_is();
 }
 

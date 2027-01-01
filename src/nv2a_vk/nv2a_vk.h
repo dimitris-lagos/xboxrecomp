@@ -124,6 +124,16 @@ int nv2a_vk_samples_can(int n);                 /* the card has as many */
  * it is not 0 the scene has one sample, whatever nv2a_vk_samples() says. */
 void nv2a_vk_upscaler(int which);
 int nv2a_vk_upscaler_is(void);
+
+/* With an upscaler, the lines the scene is made (the resolution chosen; 0: those of the
+ * window), and how many of them, in percent, it is drawn at (RECOMP_NV2A_VK_UPSCALE_PERCENT;
+ * 67 at first; 0: nv2a_vk_scale() says, for tests). To the nearest 30 lines, and never fewer
+ * than the title draws. Any thread, any time. */
+void nv2a_vk_upscale_lines(int lines);
+/* For tests: an upscaler is made by the frame that needs it, not ahead on a thread. */
+void nv2a_vk_upscale_waits(int on);
+void nv2a_vk_upscale_percent(int percent);
+int nv2a_vk_upscale_percent_is(void);
 void nv2a_vk_shade_samples(int on);
 int nv2a_vk_shade_samples_is(void);
 
@@ -196,14 +206,14 @@ void nv2a_vk_pipeline_cache_flush(void);
 uint32_t nv2a_vk_peek(uint32_t va, uint32_t bytes, uint8_t *out);
 
 /* The newest surface at va as drawn, before any scaling down: w x h pixels
- * (its size times the drawing scale), `bytes` each, laid out as guest memory
+ * (its size times the drawing scale, in sixteenths), `bytes` each, laid out as guest memory
  * has them but in plain rows. malloc'd; NULL if there is none. For tools, on
  * the executor's thread; it waits for the GPU. */
 uint8_t *nv2a_vk_read_scaled(uint32_t va, uint32_t *w, uint32_t *h, uint32_t *bytes,
                              uint32_t *scale);
 
-/* The card, and the title's size of the last picture shown and how many times as
- * wide and high it was drawn; 0: none yet. For the menu; any thread. */
+/* The card, and the title's size of the last picture shown and how many sixteenths
+ * of its width and height it was drawn at; 0: none yet. For the menu; any thread. */
 const char *nv2a_vk_card(void);
 uint32_t nv2a_vk_picture(uint32_t *w, uint32_t *h);
 

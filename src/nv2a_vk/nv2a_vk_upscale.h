@@ -41,6 +41,9 @@ typedef struct {
     VkInstance instance;
     VkDevice dev;
     VkPhysicalDevice phys;
+    VkQueue queue;              /* of `family`, for nv2a_vk_upscale_ahead(): used with
+                                 * nv2a_vk_present_lock(1) */
+    uint32_t family;
     uint32_t w, h, out_w, out_h;
     VkFormat format;            /* of UP_COLOR, UP_BLACK, UP_GREY and UP_FINAL */
     int plain;                  /* for tests: no FSR, out is w x h */
@@ -53,6 +56,11 @@ typedef struct {
 VkFormat nv2a_vk_upscale_format(int image, VkFormat surface);
 /* 0: not to be had, said why. Nothing may still run with what was open. */
 int  nv2a_vk_upscale_open(const Nv2aVkUpscaleOf *of);
+/* Whether open() would hold the title up: 1: no; 0: what takes long is being made on another
+ * thread, ask again; -1: not to be had, said why. Of `of` all but the images counts. Nothing may
+ * still run with what was open for another size. */
+int  nv2a_vk_upscale_ahead(const Nv2aVkUpscaleOf *of);
+int  nv2a_vk_upscale_busy(void);        /* that thread runs */
 void nv2a_vk_upscale_close(void);
 const char *nv2a_vk_upscale_says(void);
 /* 1 once a frame was refused: it was shown as it is. */
