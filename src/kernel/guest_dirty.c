@@ -12,7 +12,9 @@
 static uint8_t *s_view, *s_alias_view;
 static size_t s_pages, s_alias_pages;
 static volatile LONG *s_gen;        /* per page: writes seen since init */
+static volatile LONG *s_wrote;      /* of these, surely the title's */
 static uint8_t *s_prot;             /* per page: read-only now */
+static uint8_t *s_alone;            /* per page: not opened ahead of a writer */
 static SRWLOCK s_lock = SRWLOCK_INIT;
 static PVOID s_veh;
 static volatile LONG64 s_faults;
@@ -94,6 +96,15 @@ static void mark_written(size_t a, size_t b)
     trace("written", a, b);
 }
 
+/* The title wrote to each of [a, b] itself. Before mark_written(), under s_lock. */
+static void mark_wrote(size_t a, size_t b)
+{
+    for (; a <= b; a++) {
+        InterlockedIncrement(&s_wrote[a]);
+        s_alone[a] = 0;
+    }
+}
+
 static LONG CALLBACK on_fault(EXCEPTION_POINTERS *x)
 {
     const EXCEPTION_RECORD *r = x->ExceptionRecord;
@@ -118,11 +129,11 @@ static LONG CALLBACK on_fault(EXCEPTION_POINTERS *x)
         static size_t last = (size_t)-1, run = 1;
         size_t end;
         run = (last != (size_t)-1 && a >= last && a <= last + 2) ? (run < 256 ? run * 2 : 256) : 1;
-        end = a + run - 1;
-        if (end >= s_pages)
-            end = s_pages - 1;
+        for (end = a; end < a + run - 1 && end + 1 < s_pages && !s_alone[end + 1]; end++)
+            ;
         if (s_tr_lo != (size_t)-1 && a >= s_tr_lo && a <= s_tr_hi)
             fprintf(stderr, "  [DIRTY] fault at host code %p\n", r->ExceptionAddress);
+        mark_wrote(a, a);
         mark_written(a, end);
         last = end;
         s_faults++;
@@ -142,6 +153,12 @@ static LONG CALLBACK on_fault(EXCEPTION_POINTERS *x)
     }
 }
 
+static void tables_free(void)
+{
+    free((void *)s_gen); free((void *)s_wrote); free(s_prot); free(s_alone);
+    s_gen = s_wrote = NULL; s_prot = s_alone = NULL;
+}
+
 int guest_dirty_init(void *host, size_t bytes, void *alias, size_t alias_bytes)
 {
     const char *e = getenv("RECOMP_GUEST_DIRTY");
@@ -150,10 +167,11 @@ int guest_dirty_init(void *host, size_t bytes, void *alias, size_t alias_bytes)
         return s_gen != NULL;
     s_pages = bytes / GD_PAGE;
     s_gen = (volatile LONG *)calloc(s_pages, sizeof *s_gen);
+    s_wrote = (volatile LONG *)calloc(s_pages, sizeof *s_wrote);
     s_prot = (uint8_t *)calloc(s_pages, 1);
-    if (!s_gen || !s_prot) {
-        free((void *)s_gen); free(s_prot);
-        s_gen = NULL; s_prot = NULL;
+    s_alone = (uint8_t *)calloc(s_pages, 1);
+    if (!s_gen || !s_wrote || !s_prot || !s_alone) {
+        tables_free();
         return 0;
     }
     s_view = (uint8_t *)host;
@@ -171,8 +189,7 @@ int guest_dirty_init(void *host, size_t bytes, void *alias, size_t alias_bytes)
     }
     s_veh = AddVectoredExceptionHandler(1, on_fault);
     if (!s_veh) {
-        free((void *)s_gen); free(s_prot);
-        s_gen = NULL; s_prot = NULL;
+        tables_free();
         return 0;
     }
     fprintf(stderr, "  [DIRTY] write tracking on %zu KB of GPU-visible memory%s\n",
@@ -196,8 +213,7 @@ void guest_dirty_shutdown(void)
     if (s_veh)
         RemoveVectoredExceptionHandler(s_veh);
     s_veh = NULL;
-    free((void *)s_gen); free(s_prot);
-    s_gen = NULL; s_prot = NULL;
+    tables_free();
     s_view = s_alias_view = NULL;
     s_pages = s_alias_pages = 0;
 }
@@ -265,6 +281,20 @@ uint32_t guest_dirty_page_gen(size_t page)
     return page < s_pages ? (uint32_t)s_gen[page] : 0;
 }
 
+uint32_t guest_dirty_page_wrote(size_t page)
+{
+    return page < s_pages ? (uint32_t)s_wrote[page] : 0;
+}
+
+void guest_dirty_alone(size_t first, size_t last)
+{
+    if (!s_gen || first > last || last >= s_pages)
+        return;
+    AcquireSRWLockExclusive(&s_lock);
+    memset(s_alone + first, 1, last - first + 1);
+    ReleaseSRWLockExclusive(&s_lock);
+}
+
 void guest_dirty_watch_pages(size_t first, size_t last)
 {
     if (!s_gen || first > last || last >= s_pages)
@@ -293,17 +323,22 @@ int guest_dirty_changed(const void *p, size_t n, uint64_t sig)
     return signature(a, b) != sig;
 }
 
-void guest_dirty_touch(void *p, size_t n)
+static void touch(void *p, size_t n, int own)
 {
     size_t a, b;
 
     if (!page_range(p, n, &a, &b))
         return;
     AcquireSRWLockExclusive(&s_lock);
-    trace("touch", a, b);
+    trace(own ? "touch of our own" : "touch", a, b);
+    if (!own)
+        mark_wrote(a, b);
     mark_written(a, b);
     ReleaseSRWLockExclusive(&s_lock);
 }
+
+void guest_dirty_touch(void *p, size_t n) { touch(p, n, 0); }
+void guest_dirty_touch_own(void *p, size_t n) { touch(p, n, 1); }
 
 int guest_dirty_protect(void *p, size_t n, uint32_t prot, uint32_t *old)
 {
@@ -370,6 +405,7 @@ int guest_dirty_changed(const void *p, size_t n, uint64_t sig)
     return 1;
 }
 void guest_dirty_touch(void *p, size_t n) { (void)p; (void)n; }
+void guest_dirty_touch_own(void *p, size_t n) { (void)p; (void)n; }
 int guest_dirty_protect(void *p, size_t n, uint32_t prot, uint32_t *old)
 {
     DWORD was = 0;
@@ -386,6 +422,8 @@ int guest_dirty_page_range(const void *p, size_t n, size_t *first, size_t *last,
     return 0;
 }
 uint32_t guest_dirty_page_gen(size_t page) { (void)page; return 0; }
+uint32_t guest_dirty_page_wrote(size_t page) { (void)page; return 0; }
+void guest_dirty_alone(size_t first, size_t last) { (void)first; (void)last; }
 void guest_dirty_watch_pages(size_t first, size_t last) { (void)first; (void)last; }
 const uint8_t *guest_dirty_base(void) { return NULL; }
 size_t guest_dirty_size(void) { return 0; }

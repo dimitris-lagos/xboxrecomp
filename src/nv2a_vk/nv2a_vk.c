@@ -1273,6 +1273,60 @@ static int memory_same(Surface *s)
     return same;
 }
 
+/* The whole pages of it that [from, to) meets, [*lo, *hi). 0: none. A page at either end
+ * may have been written to for what lies beside it. */
+static int whole_pages(const Surface *s, uint64_t from, uint64_t to, uint32_t *lo, uint32_t *hi)
+{
+    uint32_t a = (s->va + 0xFFFu) & ~0xFFFu, b = (s->va + s->bytes) & ~0xFFFu;
+
+    *lo = from > a ? (uint32_t)from & ~0xFFFu : a;
+    *hi = to < b ? ((uint32_t)to + 0xFFFu) & ~0xFFFu : b;
+    return *lo < *hi;
+}
+
+/* With guest memory stale for long, whether the title wrote to a whole page of a drawn
+ * surface, one that [from, to) meets, since its shadow was taken. That shows also where it
+ * wrote what stale memory held: a picture loaded again to where it was before. */
+static int title_wrote(const Surface *s, uint64_t from, uint64_t to)
+{
+    uint32_t lo, hi;
+
+    if (g.mode != NV2A_VK_COPYBACK_NEVER || !s->dirty
+        || not_written(s->va, s->bytes, s->same) || !whole_pages(s, from, to, &lo, &hi))
+        return 0;
+    for (; lo < hi; lo += 0x1000u)
+        if (guest_writes_certain(lo, 0x1000u, s->same))
+            return 1;
+    return 0;
+}
+
+/* And to all of them: none of its pixels are the card's any more. */
+static int title_rewrote(const Surface *s)
+{
+    uint32_t lo, hi;
+
+    return g.mode == NV2A_VK_COPYBACK_NEVER && s->dirty
+        && !not_written(s->va, s->bytes, s->same)
+        && whole_pages(s, s->va, (uint64_t)s->va + s->bytes, &lo, &hi)
+        && guest_writes_certain(lo, hi - lo, s->same);
+}
+
+static void wrote_said(const Surface *s, const char *as)
+{
+    static unsigned said;
+
+    if (said++ < 32)
+        xbox_HostLog("[NV2A-VK] the title's again, though its bytes are as they were: %08X %ux%u"
+                     " %s, %s\n", s->va, s->w, s->h, s->swizzled ? "swizzled" : "rows", as);
+}
+
+/* Guest memory as it is now, to tell later what the title wrote. */
+static void shadow_take(Surface *s)
+{
+    s->same = guest_writes_mark(s->va, s->bytes);
+    memcpy(s->shadow, guest(s->va), s->bytes);
+}
+
 /* A hash of the guest memory under a depth buffer, 0 if it has none. Depths
  * never go to guest memory, so a change there is the title's own. */
 static uint64_t zeta_memory(Zeta *z)
@@ -1483,6 +1537,8 @@ static void surface_drawn(Surface *s)
     if (!s->dirty) {
         s->dirty = 1;
         surface_watch(s);
+        if (g.mode == NV2A_VK_COPYBACK_NEVER)
+            guest_writes_alone(s->va, s->bytes);
     }
 }
 
@@ -1687,7 +1743,7 @@ static void surface_upload(Surface *s)
                 }
             }
     }
-    memcpy(s->shadow, guest(s->va), s->bytes);
+    shadow_take(s);
     nv2a_vk_tex_raw(s->shadow, s->bpp, (int)s->swizzled, s->w, s->h, s->pitch, px);
     c.bufferOffset = at;
     c.imageSubresource.aspectMask = COLOR_BIT;
@@ -1730,6 +1786,7 @@ static void surface_patch(Surface *s)
     px = stream((VkDeviceSize)s->w * s->h * s->bpp, 16, &at);
     if (!px)
         return;
+    s->same = guest_writes_mark(s->va, s->bytes);
     for (y = 0; y < s->h; y++) {
         row_offsets(s, y, offs);
         for (x = 0; x < s->w; x++) {
@@ -1778,14 +1835,50 @@ static void surface_patch(Surface *s)
     s_stats.surface_uploads++;
 }
 
+/* With guest memory stale for long (`never`), the pages of a surface that are the title's,
+ * whole: it wrote to them since `mark`, the last copy, and a byte that is what stale memory
+ * held is its too. So is a page without any other, where it was written to and lies beside such a
+ * one. The pages of the surface last asked about; 0: none of them. */
+static uint8_t s_title_page[4096u * 4096u * 4u / 4096u + 2u];
+
+static uint32_t page_of(const Surface *s, uint32_t off) { return ((s->va & 0xFFFu) + off) >> 12; }
+
+static uint32_t title_pages(const Surface *s, uint32_t mark)
+{
+    const uint8_t *mem = guest(s->va);
+    uint32_t pages = page_of(s, s->bytes - 1) + 1, i, n = 0;
+
+    memset(s_title_page, 0, pages);
+    if (g.mode != NV2A_VK_COPYBACK_NEVER || pages > sizeof s_title_page)
+        return 0;
+    for (i = 0; i < pages; i++) {
+        uint32_t from = i ? i * 0x1000u - (s->va & 0xFFFu) : 0;
+        uint32_t to = i + 1 < pages ? (i + 1) * 0x1000u - (s->va & 0xFFFu) : s->bytes;
+
+        s_title_page[i] = memcmp(mem + from, s->shadow + from, to - from) != 0
+                       || (to - from == 0x1000u && guest_writes_certain(s->va + from, 0x1000u, mark));
+        if (!s_title_page[i] && mark && guest_writes_since(s->va + from, to - from, mark))
+            s_title_page[i] = 2;                /* written to, and nothing shows */
+        n += s_title_page[i] == 1;
+    }
+    for (i = 1; i < pages; i++)
+        if (s_title_page[i] == 2 && s_title_page[i - 1] == 1)
+            s_title_page[i] = 1;
+    for (i = pages; i-- > 0; ) {
+        if (s_title_page[i] == 2)
+            s_title_page[i] = i + 1 < pages && s_title_page[i + 1];
+    }
+    return n;
+}
+
 /* The GPU's pixels into guest memory. A pixel the title wrote itself since
  * the last copy is kept, and goes to the card when the surface is next used. */
 static void surface_store(Surface *s, const uint8_t *px)
 {
     uint8_t *mem = guest(s->va);
-    uint32_t offs[4096], x, y, kept = 0, n;
+    uint32_t offs[4096], x, y, kept = 0, n, mark = s->same;
     int untouched = (s->guard != GUEST_OPEN && s->seen)
-                 || memory_same(s);
+                 || (!title_wrote(s, s->va, (uint64_t)s->va + s->bytes) && memory_same(s));
     Zeta *ours[MAX_ZETAS];
     uint32_t mine = 0;
 
@@ -1797,6 +1890,9 @@ static void surface_store(Surface *s, const uint8_t *px)
             ours[mine++] = z;
     }
 
+    title_pages(s, untouched ? 0 : mark);
+    if (g.mode == NV2A_VK_COPYBACK_NEVER)
+        guest_writes_own(s->va, s->bytes);
     for (y = 0; y < s->h; y++) {
         row_offsets(s, y, offs);
         if (untouched && !s->swizzled) {
@@ -1806,7 +1902,8 @@ static void surface_store(Surface *s, const uint8_t *px)
             continue;
         }
         for (x = 0; x < s->w; x++, px += s->bpp) {
-            if (!untouched && memcmp(mem + offs[x], s->shadow + offs[x], s->bpp) != 0)
+            if (!untouched && (s_title_page[page_of(s, offs[x])]
+                               || memcmp(mem + offs[x], s->shadow + offs[x], s->bpp) != 0))
                 kept++;
             else
                 memcpy(mem + offs[x], px, s->bpp);
@@ -1821,11 +1918,12 @@ static void surface_store(Surface *s, const uint8_t *px)
     memory_changed(s->va, s->bytes, kept ? NULL : s);
 }
 
-/* s was just copied back under newer surfaces that stay on the card: their copies
- * of guest memory take what it wrote, which is not the title's. */
+/* s was just copied back (surface_store) under newer surfaces that stay on the card: their
+ * copies of guest memory take what it wrote, which is not the title's. What the title wrote
+ * goes on showing in them. */
 static void newer_over(const Surface *s)
 {
-    uint32_t i;
+    uint32_t i, off;
 
     for (i = 0; i < s_surface_top; i++) {
         Surface *q = &s_surfaces[i];
@@ -1836,7 +1934,13 @@ static void newer_over(const Surface *s)
         from = s->va > q->va ? s->va : q->va;
         to = (uint64_t)s->va + s->bytes < (uint64_t)q->va + q->bytes
            ? (uint64_t)s->va + s->bytes : (uint64_t)q->va + q->bytes;
-        memcpy(q->shadow + (from - q->va), guest((uint32_t)from), (size_t)(to - from));
+        for (; from < to; from += s->bpp) {
+            off = (uint32_t)(from - s->va);
+            if (!s_title_page[page_of(s, off)]
+                && memcmp(guest((uint32_t)from), s->shadow + off, s->bpp) == 0)
+                memcpy(q->shadow + (from - q->va), s->shadow + off, s->bpp);
+        }
+        guest_writes_mark(q->va, q->bytes);     /* surface_store() opened its pages */
     }
 }
 
@@ -2027,12 +2131,14 @@ static uint32_t overlay(uint32_t va, uint32_t bytes, uint8_t *out)
         const Surface *s = list[i];
         const uint8_t *px = g.back_map + at[i];
 
+        title_pages(s, s->same);
         for (y = 0; y < s->h; y++) {
             row_offsets(s, y, offs);
             for (x = 0; x < s->w; x++, px += s->bpp) {
                 uint64_t a = (uint64_t)s->va + offs[x];
 
                 if (a >= va && a + s->bpp <= (uint64_t)va + bytes
+                    && !s_title_page[page_of(s, offs[x])]
                     && memcmp(mem + (a - va), s->shadow + offs[x], s->bpp) == 0)
                     memcpy(out + (a - va), px, s->bpp);
             }
@@ -2527,7 +2633,7 @@ static int rearrange(Surface *to, Surface *from)
     if (!place_pass(&t, from))
         return 0;
     memcpy(to->shadow, from->shadow, to->bytes);
-    to->same = 0;
+    to->same = from->same;
     to->valid = 1;
     to->dirty = 0;
     to->seen = to->guard != GUEST_OPEN && from->seen;
@@ -2541,14 +2647,17 @@ static int rearrange(Surface *to, Surface *from)
 /* Guest memory's changes onto the card. */
 static void surface_refresh(Surface *s)
 {
-    int phase;
+    int phase, rewritten = title_rewrote(s), same = unchanged(s);
 
     s->checked = g.frame;
-    if (unchanged(s))
+    if (same && !rewritten)
         return;
+    rewritten &= same;                  /* all of it, as it was; else it shows how much */
+    if (rewritten)
+        wrote_said(s, "used as before");
     s->by_title = 1;
     phase = nv2a_perf_phase_of_work(NV2A_PERF_UPLOADS);
-    if (s->dirty && !(g.mode == NV2A_VK_COPYBACK_NEVER && mostly_rewritten(s)))
+    if (s->dirty && !rewritten && !(g.mode == NV2A_VK_COPYBACK_NEVER && mostly_rewritten(s)))
         surface_patch(s);
     else
         surface_upload(s);
@@ -2566,6 +2675,7 @@ static void title_owns(uint32_t va, uint64_t bytes, const Surface *except)
     for (i = 0; i < s_surface_top; i++) {
         Surface *s = &s_surfaces[i];
         uint64_t from, to;
+        int differ;
 
         if (s == except || s == g.surf || !s->dirty || !overlaps(s, va, bytes))
             continue;
@@ -2573,7 +2683,10 @@ static void title_owns(uint32_t va, uint64_t bytes, const Surface *except)
         to = va + bytes < (uint64_t)s->va + s->bytes ? va + bytes : (uint64_t)s->va + s->bytes;
         if (not_written((uint32_t)from, (uint32_t)(to - from), s->same))
             continue;
-        if (memcmp(guest((uint32_t)from), s->shadow + (from - s->va), (size_t)(to - from)) != 0) {
+        differ = memcmp(guest((uint32_t)from), s->shadow + (from - s->va), (size_t)(to - from)) != 0;
+        if (differ || title_wrote(s, from, to)) {
+            if (!differ)
+                wrote_said(s, "used as something else");
             s->dirty = s->valid = 0;
             s->by_title = 1;
         }
@@ -2660,7 +2773,7 @@ static int surface_place(Surface *s, Surface **list, uint32_t n, int draw)
         want = NULL;
     }
     if (covered && !was_dirty) {        /* guest memory is not needed */
-        memcpy(s->shadow, guest(s->va), s->bytes);
+        shadow_take(s);
         s->valid = 1;
         s->seen = 0;
         s->checked = g.frame;
@@ -2718,7 +2831,7 @@ static int surface_replaced(Surface *s, Surface **list, uint32_t n)
         return 0;
     s->newest = IN_ONE;
     s->copy_of = 0;
-    memcpy(s->shadow, guest(s->va), s->bytes);
+    shadow_take(s);
     s->valid = 1;
     s->seen = 0;
     s->checked = g.frame;
@@ -2749,6 +2862,8 @@ static void surface_current(Surface *s, int draw)
         surface_guard(s, GUEST_CLOSED);
     else
         surface_watch(s);
+    if (draw && s->dirty && g.mode == NV2A_VK_COPYBACK_NEVER)
+        guest_writes_alone(s->va, s->bytes);
     n = owners(s->va, s->bytes, s, list);
     if (n) {
         title_owns(s->va, s->bytes, s);
@@ -2861,7 +2976,9 @@ static void surface_fill_guest(Surface *s, const VkRect2D *r, uint32_t v)
     uint8_t *mem = guest(s->va);
     Surface *under[MAX_SURFACES];
 
-    guest_dirty_touch(mem, s->bytes);   /* at once, not page by page */
+    if (title_wrote(s, s->va, (uint64_t)s->va + s->bytes))
+        s->same = 0;                    /* what it wrote shows by differing, from here on */
+    guest_writes_own(s->va, s->bytes);  /* at once, not page by page */
     for (i = 0; i < s_surface_top; i++)  /* older pixels over its memory */
         if (&s_surfaces[i] != s && s_surfaces[i].dirty
             && overlaps(&s_surfaces[i], s->va, s->bytes))
@@ -2885,6 +3002,7 @@ static void surface_fill_guest(Surface *s, const VkRect2D *r, uint32_t v)
             }
         }
     }
+    guest_writes_mark(s->va, s->bytes); /* watched again, for them too */
     if (r->extent.width == s->w && r->extent.height == s->h && !n)
         s->dirty = 0;
     memory_changed(s->va, s->bytes, s);
@@ -9192,7 +9310,7 @@ static int blit_on_card(const Nv2aBlit *b, uint64_t sbytes, uint64_t dbytes, uns
     recCmdCopyImage(g.cmd, s->img.image, s->layout, d->img.image, d->layout, 1, &c);
     /* Guest memory is as it was: what the title writes there from now on is
      * told by the shadow, as for a surface drawn into. */
-    memcpy(d->shadow, guest(d->va), d->bytes);
+    shadow_take(d);
     d->valid = 1;
     d->seen = 0;
     d->checked = g.frame;

@@ -14,6 +14,7 @@ typedef struct {
     uint32_t seen;              /* the page's count + 1; 0: none */
     uint32_t since;             /* the mark from which that holds */
     uint32_t heat;
+    uint32_t wrote, wrote_at;   /* the title's own writes last seen, and a mark before them */
 } Page;
 
 static Page *s_page;
@@ -36,6 +37,8 @@ int guest_writes_start(void)
     for (i = 0; i < s_pages; i++) {
         s_page[i].seen = 0;
         s_page[i].since = OPEN;
+        s_page[i].wrote = guest_dirty_page_wrote(i);
+        s_page[i].wrote_at = 0;
     }
     return s_on = 1;
 }
@@ -59,6 +62,11 @@ uint32_t guest_writes_mark(uint32_t va, uint32_t bytes)
 
     if (!pages_of(va, bytes, &page, &last))
         return 0;
+    for (from = page; from <= last; from++)     /* before this mark, after the older ones */
+        if (s_page[from].wrote != guest_dirty_page_wrote(from)) {
+            s_page[from].wrote = guest_dirty_page_wrote(from);
+            s_page[from].wrote_at = mark = s_clock + 1;
+        }
     while (page <= last) {
         for (from = page; page <= last; page++) {
             Page *p = &s_page[page];
@@ -96,6 +104,39 @@ int guest_writes_since(uint32_t va, uint32_t bytes, uint32_t mark)
         if (s_page[page].since > mark || s_page[page].seen != guest_dirty_page_gen(page) + 1)
             return 1;
     return 0;
+}
+
+int guest_writes_certain(uint32_t va, uint32_t bytes, uint32_t mark)
+{
+    size_t page, last;
+
+    if (!mark || !pages_of(va, bytes, &page, &last))
+        return 0;
+    for (; page <= last; page++) {
+        Page *p = &s_page[page];
+        uint32_t now = guest_dirty_page_wrote(page);
+
+        if (p->wrote != now) {
+            p->wrote = now;
+            p->wrote_at = ++s_clock;
+        }
+        if (p->wrote_at <= mark)
+            return 0;
+    }
+    return 1;
+}
+
+void guest_writes_own(uint32_t va, uint32_t bytes)
+{
+    guest_dirty_touch_own((uint8_t *)xbox_GetMemoryOffset() + va, bytes);
+}
+
+void guest_writes_alone(uint32_t va, uint32_t bytes)
+{
+    size_t page, last;
+
+    if (pages_of(va, bytes, &page, &last))
+        guest_dirty_alone(page, last);
 }
 
 void guest_writes_frame(void)

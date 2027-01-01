@@ -125,6 +125,33 @@ static int missed_writes(uint8_t *mem, int pages)
     return missed;
 }
 
+/* The pages opened ahead of a writer count as written, not as the title's; one asked for
+ * alone is not opened ahead, until it is written. Our own writes are not the title's. */
+static void opened_ahead(uint8_t *mem)
+{
+    uint32_t gen[16], wrote[16], i;
+
+    for (i = 0; i < 16; i++) {
+        gen[i] = guest_dirty_page_gen(i + 32);
+        wrote[i] = guest_dirty_page_wrote(i + 32);
+    }
+    guest_dirty_watch_pages(32, 47);
+    guest_dirty_alone(36, 39);
+    for (i = 0; i < 7; i++)
+        mem[(32 + i) * 4096u] = 1;              /* to 38: 32, 33, 34 ... */
+    for (i = 0; i < 16; i++) {
+        int sure = i == 0 || i == 1 || i == 3 || (i >= 4 && i <= 6);
+
+        CHECK(guest_dirty_page_wrote(i + 32) - wrote[i] == (uint32_t)sure);
+        CHECK(guest_dirty_page_gen(i + 32) - gen[i] == (uint32_t)(i <= 6));
+    }
+    guest_dirty_watch_pages(32, 47);
+    guest_dirty_touch_own(mem + 32 * 4096u, 4096);
+    CHECK(guest_dirty_page_gen(32) - gen[0] == 2 && guest_dirty_page_wrote(32) - wrote[0] == 1);
+    guest_dirty_touch(mem + 32 * 4096u, 4096);
+    CHECK(guest_dirty_page_gen(32) - gen[0] == 3 && guest_dirty_page_wrote(32) - wrote[0] == 2);
+}
+
 /* The title protects a page while a watcher takes it: whichever is last, the
  * page must not be left writable and counted as watched, for then no write to
  * it is seen again. Returns the rounds that left it so. */
@@ -324,6 +351,7 @@ int main(void)
         CHECK(guest_dirty_changed(mem, 4096, sum) && guest_dirty_page_state(0) == 0);
         CHECK(guest_dirty_protect(mem, 4096, PAGE_READWRITE, &old) && old == PAGE_READONLY);
         CHECK(guest_dirty_page_state(0) == 2);
+        opened_ahead(mem);
         lost = lost_watches(mem);
         if (lost)
             printf("  a watched page left writable in %d of 20000 rounds\n", lost);

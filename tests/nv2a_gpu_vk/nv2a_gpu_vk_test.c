@@ -341,6 +341,135 @@ static void programs_of_their_own(void)
     }
 }
 
+/* Memory the GPU drew into, taken by the title for something else, with no word to the back
+ * end but the writes. REUSED: a part read back stores the old surface, and none of it may
+ * land on the title's bytes, also where they are what memory held before. UNDER_NEWER: the
+ * old surface under a newer one, which must not take the title's bytes for the old one's.
+ * SAME_AGAIN: the title puts back what was there before the drawing, byte for byte, and
+ * nothing is read back; SAME_SHAPE: and uses it in the drawn surface's own shape. */
+enum { REUSED, UNDER_NEWER, SAME_AGAIN, SAME_SHAPE };
+#define INNER_VA (RTT_VA + 0x1000u)             /* rows 16 to 47 of the one at RTT_VA */
+static int s_reuse_case;
+
+static uint32_t title_word(uint32_t i)
+{
+    return s_reuse_case == REUSED && i % 4 == 0 ? 0 : 0xFF000000u | i * 0x010307u;
+}
+
+static void target(uint32_t va, uint32_t h, uint32_t argb)
+{
+    /* Drawn, not cleared: a clear may go to memory as well (surface_fill_guest). */
+    m(0x0204, h << 16);
+    m(0x0210, va);
+    ffp_setup();
+    m(0x1B0C, 0);
+    vertex(0, -1.0f,  1.0f, 0.5f, argb, 0, 0);
+    vertex(1,  3.0f,  1.0f, 0.5f, argb, 0, 0);
+    vertex(2, -1.0f, -3.0f, 0.5f, argb, 0, 0);
+    arrays(0, 0);
+    draw(5, 0, 3);
+}
+
+static void scene_reused(void)
+{
+    uint32_t at = s_reuse_case == UNDER_NEWER ? INNER_VA : RTT_VA;
+    uint32_t h = s_reuse_case == UNDER_NEWER ? 32 : H, i;
+
+    surface_setup();
+    if (s_reuse_case >= SAME_AGAIN)
+        for (i = 0; i < W * H; i++)
+            put32(RTT_VA + 4 * i, title_word(i));
+    else
+        memset(s_mem + RTT_VA, 0, (size_t)PITCH * H);
+    if (s_reuse_case == SAME_AGAIN) {           /* in strips of another pitch */
+        m(0x020C, (2 * PITCH) | (2 * PITCH) << 16);
+        m(0x0200, (2 * W) << 16);
+        target(RTT_VA, H / 4, 0xFF208040u);
+        target(RTT_VA + PITCH * H / 2, H / 4, 0xFF802040u);
+        surface_setup();
+    } else {
+        target(RTT_VA, H, 0xFF208040u);
+    }
+    if (s_reuse_case == UNDER_NEWER)
+        target(INNER_VA, 32, 0xFFC02080u);
+    target(SURF_VA, H, 0xFF4020C0u);
+    m(0x0130, 0);                               /* a later frame */
+    for (i = 0; i < W * H; i++)
+        put32(RTT_VA + 4 * i, title_word(i));
+    if (nv2a_gpu_backend_current() && s_reuse_case < SAME_AGAIN)
+        s_vk_backend->store(RTT_VA, 0x1000);
+    ffp_setup();
+    m(0x1B00, at);
+    m(0x1B04, (0x1Eu << 8) | (1u << 16) | (2u << 4) | 8u);
+    m(0x1B08, 3u | (3u << 8) | (3u << 16));
+    m(0x1B0C, 0x40000000u);
+    m(0x1B10, (uint32_t)PITCH << 16);
+    m(0x1B14, (1u << 16) | (1u << 24));
+    m(0x1B1C, ((uint32_t)W << 16) | h);
+    vertex(0, -1.0f,  1.0f, 0.5f, 0xFFFFFFFFu, 0, 0);
+    vertex(1,  3.0f,  1.0f, 0.5f, 0xFFFFFFFFu, 2.0f * W, 0);
+    vertex(2, -1.0f, -3.0f, 0.5f, 0xFFFFFFFFu, 0, 2.0f * H);
+    arrays(0, 1);
+    draw(5, 0, 3);
+    m(0x1B0C, 0);
+    m(0x1B00, 0);
+}
+
+static void reused_memory(void)
+{
+    static const char *const names[] = { "reused-memory", "reused-memory-under-newer",
+                                         "reused-memory-same-bytes", "reused-memory-same-shape" };
+    uint32_t i, bad;
+
+    for (s_reuse_case = REUSED; s_reuse_case <= SAME_SHAPE; s_reuse_case++) {
+        nv2a_gpu_backend_register(s_vk_backend);
+        for (i = 0; i < 256; i++)               /* pages written this often are not watched */
+            m(0x0130, 0);                       /* (guest_writes.c): let them cool */
+        if (s_reuse_case >= SAME_AGAIN && !guest_dirty_size())
+            break;                              /* only the writes tell, and no one counts them */
+        run(names[s_reuse_case], scene_reused, 4, 0.0);
+        for (bad = i = 0; i < W * H; i++)
+            bad += memcmp(s_mem + RTT_VA + 4 * i, &(uint32_t){ title_word(i) }, 4) != 0;
+        printf("RESULT reused memory: %u of the title's words overwritten\n", bad);
+        CHECK(bad == 0);
+    }
+
+    /* What was the GPU's still gets there: all but the page the title wrote to, and over it
+     * the newer surface. */
+    nv2a_gpu_backend_register(s_vk_backend);
+    surface_setup();
+    memset(s_mem + RTT_VA, 0, (size_t)PITCH * H);
+    target(RTT_VA, H, 0xFF208040u);
+    target(INNER_VA, 32, 0xFFC02080u);
+    target(SURF_VA, H, 0xFF4020C0u);
+    memset(s_mem + RTT_VA + 0x3000, 0x55, 0x1000);
+    s_vk_backend->store(RTT_VA, 0x1000);
+    s_vk_backend->store(INNER_VA, 0x2000);
+    for (bad = i = 0; i < W * H; i++) {
+        uint32_t page = i / 1024, want = page == 0 ? 0xFF208040u : page == 3 ? 0x55555555u : 0xFFC02080u;
+
+        bad += memcmp(s_mem + RTT_VA + 4 * i, &want, 4) != 0;
+    }
+    printf("RESULT stored under a newer surface: %u wrong\n", bad);
+    CHECK(bad == 0);
+    m(0x0130, 0);
+
+    /* A writer that stops right before the drawn surface leaves it the card's. */
+    surface_setup();
+    memset(s_mem + RTT_VA - 0x8000, 0, 0x8000 + (size_t)PITCH * H);
+    target(RTT_VA, H, 0xFF208040u);
+    target(SURF_VA, H, 0xFF4020C0u);
+    for (i = 0; i < 0x8000; i += 4)
+        put32(RTT_VA - 0x8000 + i, 0x55555555u);
+    s_vk_backend->store(RTT_VA, PITCH * H);
+    for (bad = i = 0; i < W * H; i++)
+        bad += memcmp(s_mem + RTT_VA + 4 * i, &(uint32_t){ 0xFF208040u }, 4) != 0;
+    printf("RESULT stored after a writer next to it: %u wrong\n", bad);
+    CHECK(bad == 0);
+    m(0x0130, 0);
+    nv2a_gpu_backend_register(NULL);
+}
+
 int main(void)
 {
     uint32_t zb, wb;
@@ -376,6 +505,7 @@ int main(void)
     CHECK((s_gpu[32 * W + 32] & 0x00FFFFFFu) == 0x00C08040u);
     run("rtt-a8", scene_rtt_a8, 4, 0.0);
     CHECK((s_gpu[32 * W + 32] & 0x00FFFFFFu) == 0x004020C0u);
+    reused_memory();
     run("self-read", scene_self_read, 4, 0.02);
     printf("RESULT self-read: wrong pixels %u CPU, %u Vulkan\n", self_read_wrong(s_cpu),
            self_read_wrong(s_gpu));

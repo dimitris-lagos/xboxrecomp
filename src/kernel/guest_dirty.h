@@ -46,6 +46,9 @@ int guest_dirty_changed(const void *p, size_t n, uint64_t sig);
 /* The host is about to write [p, p + n) itself (I/O into guest memory): the
  * pages count as written and are made writable. Harmless for any range. */
 void guest_dirty_touch(void *p, size_t n);
+/* The same for what the back end itself puts there (drawn pixels copied back):
+ * not the title's, so guest_dirty_page_wrote() does not count it. */
+void guest_dirty_touch_own(void *p, size_t n);
 
 /* VirtualProtect for the title's own protection of [p, p + n): where that
  * replaces a watch, the pages count as written, in one step with the change.
@@ -62,6 +65,14 @@ int guest_dirty_page_range(const void *p, size_t n, size_t *first, size_t *last,
                            size_t *offset);
 /* Writes seen on `page` so far (it only grows). */
 uint32_t guest_dirty_page_gen(size_t page);
+/* Of these, the writes that were surely the title's: a fault on the page
+ * itself, or I/O. guest_dirty_page_gen() also counts pages the handler opened
+ * ahead of a writer, which may never have got there. */
+uint32_t guest_dirty_page_wrote(size_t page);
+/* From now on the handler opens none of pages [first, last] ahead of a writer,
+ * until each is written: for one who has to know that it was, though its bytes
+ * are the same as before. It costs a fault a page. */
+void guest_dirty_alone(size_t first, size_t last);
 /* Watch pages [first, last]: protected before the call returns, so after it
  * the caller may read them. The generations to remember are those read before
  * the call: a write that faults right after it moves the generation before the

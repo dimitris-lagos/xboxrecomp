@@ -18,6 +18,14 @@ uint32_t guest_writes_mark(uint32_t va, uint32_t bytes);
 /* Whether any of its pages may have been written to since `mark`. */
 int guest_writes_since(uint32_t va, uint32_t bytes, uint32_t mark);
 
+/* Whether each of the pages [va, va + bytes) covers was surely written by the title
+ * since `mark`, also with the bytes that were there. guest_writes_own(): what the
+ * renderer is about to write there itself is not the title's; take a mark after it,
+ * or later writes are not seen. guest_writes_alone(): it has to be told of each page. */
+int guest_writes_certain(uint32_t va, uint32_t bytes, uint32_t mark);
+void guest_writes_own(uint32_t va, uint32_t bytes);
+void guest_writes_alone(uint32_t va, uint32_t bytes);
+
 /* Once a frame. */
 void guest_writes_frame(void);
 /* Pages opened by a write since the start. */
