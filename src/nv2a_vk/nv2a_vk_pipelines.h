@@ -161,6 +161,7 @@ typedef struct {
     int quick;                  /* the general ones are compiled without optimising */
     int shrinks;                /* a state's own are made smaller first (nv2a_vk_shrink.h) */
     int has_parts;              /* pipelines can be made of them */
+    int has_smooth_lines;
     int has_blend_at_draw;      /* else each way to blend is a pipeline of its own */
     int counts_pixels;          /* _shaded() will be called */
     int log_slow;               /* those that take from 100 ms */
@@ -207,6 +208,9 @@ void nv2a_vk_pipelines_stats(unsigned *made, unsigned *due, unsigned *shrunk);
 /* The general pipelines `q` can draw with, before the title starts, with a window that
  * says so; closed, it ends the process. 0: off, each is compiled when first drawn with. */
 int nv2a_vk_pipelines_ahead(const Nv2aVkQuality *q);
+/* The same ones without waiting: the title starts, and one it draws with before its turn is
+ * compiled there and then. Before the first draw. 0: off, or no thread to do it. */
+int nv2a_vk_pipelines_behind(const Nv2aVkQuality *q);
 
 /* Once a flip, with what is asked for and what is drawn. Another quality is drawn (*drawn
  * changes) once its general pipelines are there, and all that the frames at hand would

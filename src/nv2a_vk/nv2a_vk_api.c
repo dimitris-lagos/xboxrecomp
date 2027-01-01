@@ -1,5 +1,7 @@
 /* The Vulkan loader, opened at run time (nv2a_vk_api.h). */
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include "nv2a_vk_api.h"
 
 #if defined(_WIN32)
@@ -57,13 +59,46 @@ int nv2a_vk_api_load_instance(VkInstance instance)
     return 1;
 }
 
+/* RECOMP_NV2A_VK_UNSEEN_SHADERS=<number>, to test a first run again: the driver keeps what it
+ * compiled by the shaders' words, so a number not used before, in the word that names the
+ * compiler's version, makes every shader new to it. With RECOMP_NV2A_VK_PIPELINE_CACHE=0. */
+static PFN_vkCreateShaderModule s_create_module;
+static uint32_t s_unseen;
+
+static VKAPI_ATTR VkResult VKAPI_CALL create_unseen(VkDevice device,
+                                                    const VkShaderModuleCreateInfo *ci,
+                                                    const VkAllocationCallbacks *alloc,
+                                                    VkShaderModule *out)
+{
+    VkShaderModuleCreateInfo as = *ci;
+    uint32_t *words = malloc(ci->codeSize);
+    VkResult r;
+
+    if (!words)
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    memcpy(words, ci->pCode, ci->codeSize);
+    words[2] ^= s_unseen & 0xFFFFu;
+    as.pCode = words;
+    r = s_create_module(device, &as, alloc, out);
+    free(words);
+    return r;
+}
+
 int nv2a_vk_api_load_device(VkDevice device)
 {
+    const char *e;
+
 #define DEVICE(name) \
     if (!(name = (PFN_##name)vkGetDeviceProcAddr(device, #name))) \
         return missing(#name);
     NV2A_VK_DEVICE(DEVICE)
 #define OPTIONAL(name) name = (PFN_##name)vkGetDeviceProcAddr(device, #name);
     NV2A_VK_DEVICE_BLEND(OPTIONAL)
+    e = getenv("RECOMP_NV2A_VK_UNSEEN_SHADERS");
+    s_unseen = e ? (uint32_t)strtoul(e, NULL, 10) : 0;
+    if (s_unseen) {
+        s_create_module = vkCreateShaderModule;
+        vkCreateShaderModule = create_unseen;
+    }
     return 1;
 }

@@ -511,6 +511,7 @@ int nv2a_vk_install_from_env(void)
     settings_map();
     if (!nv2a_vk_init() || !s_vk)
         return 0;
+    nv2a_vk_prepare_behind();
     nv2a_gpu_backend_register(&s_backend);
     fprintf(stderr, "  [NV2A] executor drawing through the Vulkan back end\n");
     return 1;

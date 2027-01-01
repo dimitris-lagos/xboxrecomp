@@ -10020,6 +10020,7 @@ static void pipelines_start(void)
 #undef CODE
     }
     card.has_parts = g.has_parts;
+    card.has_smooth_lines = g.has_smooth_lines;
     card.has_blend_at_draw = g.has_blend_at_draw;
     card.counts_pixels = g.f->shaded != VK_NULL_HANDLE;
     card.log_slow = s_draw_clock;
@@ -10115,6 +10116,13 @@ int nv2a_vk_init(void)
     if (why)
         xbox_HostLog("[NV2A-VK] not used: %s\n", why);
     return !why;
+}
+
+void nv2a_vk_prepare_behind(void)
+{
+    Nv2aVkQuality q = quality_wanted();
+
+    nv2a_vk_pipelines_behind(&q);
 }
 
 /* For who has no log open. Only with a window, so that a run by a script never waits. */

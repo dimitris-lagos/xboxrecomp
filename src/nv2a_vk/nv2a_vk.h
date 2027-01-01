@@ -15,7 +15,11 @@ extern "C" {
  * submits work. 0: this host cannot (said on stderr); nothing has changed. */
 int nv2a_vk_init(void);
 
-/* The same, when RECOMP_NV2A_VK asks for it; the process ends if the host
+/* After it, for a title's run: the shaders any title draws with are compiled while it
+ * starts, not at their first draw (RECOMP_NV2A_VK_PREPARE=0: at their first draw). */
+void nv2a_vk_prepare_behind(void);
+
+/* The same as nv2a_vk_init(), when RECOMP_NV2A_VK asks for it; the process ends if the host
  * cannot, or cannot show the pictures. */
 void nv2a_vk_init_from_env(void);
 

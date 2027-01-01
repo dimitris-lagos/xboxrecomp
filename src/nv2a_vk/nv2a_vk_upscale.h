@@ -16,7 +16,7 @@
 #ifdef NV2A_VK_FSR
 #define NV2A_VK_UPSCALERS_FSR(X) \
     X("fsr", "AMD FSR 3.1", 1, "FSR 3") \
-    X("fsr4", "AMD FSR 4.1 (Radeon RX 6000 or newer)", 4, "FSR 4")
+    X("fsr4", "AMD FSR 4.1 (RX 6000+, slow first use)", 4, "FSR 4")
 #else
 #define NV2A_VK_UPSCALERS_FSR(X)
 #endif

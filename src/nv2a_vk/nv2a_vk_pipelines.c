@@ -65,6 +65,9 @@ static struct {
     volatile LONG own_due, own_made, shrunk;
     uint32_t batch;             /* the general ones compiled ahead last: */
     volatile LONG batch_count, batch_done;
+    LONG batch_failed;
+    int behind;                 /* behind a title that runs, */
+    ULONGLONG behind_since;     /* since then */
     volatile LONG unsaved;      /* compiled since the cache's file was written */
     int by_pixels;
     uint32_t frame;             /* the last the card was done with */
@@ -645,7 +648,7 @@ static Nv2aVkPipeline *first_apart(Nv2aVkPipeline *p)
     uint32_t i, n = 0;
 
     for (i = 0; s.busy && i < PIPELINES && n < 65; i++)
-        if (s_pipes[i].hash && !s_pipes[i].own && s_pipes[i].state == MAKING)
+        if (s_pipes[i].state == MAKING && !s_pipes[i].own)
             making[n++] = program_of(s_pipes[i].key);
     for (; p; p = p->after) {
         for (i = 0; i < n && making[i] != program_of(p->key); i++)
@@ -662,6 +665,15 @@ static Nv2aVkPipeline *take(int *soon)
     int i;
 
     *soon = 0;
+    /* A state's own only draws faster; for a general one the title stands still. */
+    if (s.behind && s.first[GENERAL]) {
+        Nv2aVkPipeline *p = first_apart(s.first[GENERAL]);
+
+        if (p) {
+            unqueue(p);
+            return p;
+        }
+    }
     for (i = 0; i < PRIORITIES; i++) {
         Nv2aVkPipeline *p = s.first[i];
 
@@ -699,7 +711,18 @@ static void make(Nv2aVkPipeline *p)
         InterlockedDecrement(&s.own_due);
         InterlockedIncrement(&s.own_made);
     } else if (p->batch == s.batch) {
-        InterlockedIncrement(&s.batch_done);
+        if (!made) {
+            s.batch_failed++;
+            if (s.behind)
+                xbox_HostLog("[NV2A-VK] general pipeline %012llX failed behind the title\n",
+                             (unsigned long long)p->key);
+        }
+        if (InterlockedIncrement(&s.batch_done) == s.batch_count && s.behind) {
+            xbox_HostLog("[NV2A-VK] %ld general pipelines ready, %ld failed, %llu ms behind the title\n",
+                         (long)(s.batch_count - s.batch_failed), (long)s.batch_failed,
+                         (unsigned long long)(GetTickCount64() - s.behind_since));
+            s.behind = 0;
+        }
     }
     WakeAllConditionVariable(&s.made);
 }
@@ -1078,7 +1101,8 @@ static void ahead_scene(uint64_t k)
     const uint64_t lines = (uint64_t)TOPO_LINES << KEY_TOPO;
 
     ahead(k | lines);
-    ahead(k | lines | KEY_SMOOTH);
+    if (s_card.has_smooth_lines)
+        ahead(k | lines | KEY_SMOOTH);
     ahead(k | (uint64_t)TOPO_POINTS << KEY_TOPO);
     ahead(k | KEY_NOTHING);
 }
@@ -1157,6 +1181,8 @@ static void batch_drop(void)
         }
     s.batch++;
     s.batch_count = s.batch_done = 0;
+    s.batch_failed = 0;
+    s.behind = 0;
     LeaveCriticalSection(&s.lock);
 }
 
@@ -1188,6 +1214,25 @@ int nv2a_vk_pipelines_ahead(const Nv2aVkQuality *q)
     }
     if (took >= WORTH_SAVING_MS)
         nv2a_vk_pipeline_cache_flush();
+    return 1;
+}
+
+int nv2a_vk_pipelines_behind(const Nv2aVkQuality *q)
+{
+    const char *e = getenv("RECOMP_NV2A_VK_PREPARE");
+
+    if ((e && strcmp(e, "0") == 0) || s_how == NV2A_VK_COMPILE_SYNC || !threads_start())
+        return 0;
+    s_ahead = 1;
+    batch_drop();
+    /* The lock is taken again by each queue(): none is done before all are listed. */
+    EnterCriticalSection(&s.lock);
+    quality_list(q);
+    s.behind = preparing();
+    s.behind_since = GetTickCount64();
+    xbox_HostLog("[NV2A-VK] %ld general pipelines to compile behind the title\n",
+                 (long)s.batch_count);
+    LeaveCriticalSection(&s.lock);
     return 1;
 }
 

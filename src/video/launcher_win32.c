@@ -155,7 +155,7 @@ static Setting s_set[S_COUNT] = {
      * A card that cannot is said in the run log, and shows it as before (FSR 4
      * and DLSS: with FSR 3.1). */
     { "Upscaling", "upscaling",
-      { "Off" UPSCALE_FSR("AMD FSR 3.1", "AMD FSR 4.1 (Radeon RX 6000 or newer)") UPSCALE_DLSS("NVIDIA DLSS (GeForce RTX)") },
+      { "Off" UPSCALE_FSR("AMD FSR 3.1", "AMD FSR 4.1 (RX 6000+, slow first use)") UPSCALE_DLSS("NVIDIA DLSS (GeForce RTX)") },
       { "off" UPSCALE_FSR("fsr", "fsr4") UPSCALE_DLSS("dlss") }, 1 + UPSCALE_FSR_N + UPSCALE_DLSS_N, 0, NULL,
       .on = 1 + S_API, .on_value = UPSCALE_FSR_N + UPSCALE_DLSS_N ? "vk" : "none" },
     { "Anisotropic filtering", "anisotropic", { "Off", "2x", "4x", "8x", "16x" },

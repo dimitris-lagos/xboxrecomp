@@ -23,6 +23,8 @@ Changed from that version, all in `nv2a_vk.c` and the files beside it:
   measure: car shadows vanished without it.
 - Pipelines are saved to disk every 15 s while they are being made, not only at
   the end.
+- The general pipelines are compiled behind the starting title, not before it
+  (`nv2a_vk_pipelines_behind`).
 - What guest memory was written comes from `src/kernel`'s dirty-page tracking
   (`host/guest_writes.c`).
 - FSR 3.1, FSR 4 and DLSS (below).
@@ -66,6 +68,8 @@ beside the program (or in `RECOMP_NV2A_VK_FSR_DIR`), DLSS `nvngx_dlss.dll`
 (`RECOMP_NV2A_VK_DLSS_DIR`). Nothing of either SDK is in this repository. Where
 the card has no DLSS or no FSR 4, FSR 3.1 is used, and the log says why. AMD names
 the Radeon RX 6000, 7000 and 9000 for FSR 4, on Vulkan with driver 26.10.1 or newer.
+The first time FSR 4 is used its DLL compiles its shaders, about 10 s on an RX 6650 XT;
+the picture stands still meanwhile.
 
 - A title gives no motion. Each draw of the scene is looked for in the frame
   before (`nv2a_vk_motion.c`) and made once more with both frames' vertex
