@@ -256,6 +256,64 @@ static void written_after(void)
     m(0x0130, 0);
 }
 
+/* The title loads the very bytes again that lay under the surface when the GPU
+ * drew: the memory is a picture of its own by now, though no byte tells. Page
+ * after page, as a copy does, and the last page is left alone. */
+static void same_bytes(void)
+{
+    static const Surf t = { "the same bytes again", 0x84000, 0x8, 4, 0, 6, 6, 0 };
+    const uint32_t n = bytes_of(&t), left = t.va + 0x3000;
+    uint32_t i, lost;
+
+    if (!guest_dirty_size())                    /* nothing tells there */
+        return;
+    memset(s_mem + t.va, FILL, n);
+    nv2a_cpu_read_pass();
+    picture(&t, ONE, TWO);
+    fence();
+    for (i = t.va; i < left; i++)
+        ((volatile uint8_t *)s_mem)[i] = FILL;
+    CHECK(nv2a_cpu_read(t.va, n) == 1);
+    lost = changed(t.va, left, FILL);
+    printf("RESULT the same bytes written again: %u of %u drawn over\n", lost, left - t.va);
+    CHECK(lost == 0);
+    CHECK(wrong(&t, ONE, TWO, t.va, left) == 0);
+    m(0x0130, 0);
+}
+
+/* A surface is read whose last two pages lie under a newer one that the title
+ * does not ask for. Then it loads into the second of them what was there before
+ * anything was drawn, and reads the newer surface: its picture, but for that
+ * page. */
+static void one_over_another(uint32_t up)
+{
+    /* up: the newer one begins in the middle of a page the older one has whole. */
+    const Surf old = { "the one below", 0xB0000, 0x8, 4, 0, 6, 6, 0 },
+               top = { "the one above", 0xB2000 + up, 0x8, 4, 0, 6, 6, 0 };
+    const uint32_t page = up ? 0xB2000 : 0xB3000;
+    uint32_t i, lost;
+
+    if (!guest_dirty_size())
+        return;
+    memset(s_mem + old.va, FILL, 0x7000);
+    nv2a_cpu_read_pass();
+    picture(&old, ONE, TWO);
+    picture(&top, TWO, ONE);
+    fence();
+    if (!up) {                  /* the older one is asked for before the title loads */
+        CHECK(nv2a_cpu_read(old.va, 0x1000) == 1);
+        CHECK(wrong(&old, ONE, TWO, top.va, old.va + bytes_of(&old)) == 0);
+    }
+    for (i = page; i < page + 0x1000; i++)
+        ((volatile uint8_t *)s_mem)[i] = FILL;
+    nv2a_cpu_read(up ? old.va : top.va, bytes_of(&top));
+    lost = changed(page, page + 0x1000, FILL);
+    printf("RESULT one surface over another, %u bytes up: %u bytes of the title's drawn over\n", up, lost);
+    CHECK(lost == 0);
+    CHECK(wrong(&top, TWO, ONE, page, page + 0x1000) == 0);
+    m(0x0130, 0);
+}
+
 /* Data next to a surface, in the same pages, that the title keeps writing. */
 static void neighbours(void)
 {
@@ -383,6 +441,12 @@ int main(void)
     }
     layouts();
     written_after();
+    same_bytes();
+    one_over_another(0);
+#if !defined(READ_VK)     /* known: the renderer, which stores by itself, gives the title
+                            * the page after the one it wrote as well */
+    one_over_another(0x800);
+#endif
     neighbours();
     little_things();
     from_the_titles_thread();

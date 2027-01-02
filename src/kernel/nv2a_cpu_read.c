@@ -20,10 +20,12 @@
 #define ADDR_BITS 0x0FFFFFFFu      /* the views of memory differ above these */
 
 /* A page of a surface when the GPU last began to draw into it: the write
- * generation (plus one; 0: not watched) and a hash of the surface's bytes. */
+ * generation (plus one; 0: not watched), how many of the writes were surely the
+ * title's, and a hash of the surface's bytes. */
 typedef struct {
-    uint32_t gen, hash;
-    uint32_t keep;                 /* while storing: the title's bytes stay */
+    uint32_t gen, wrote, hash;
+    uint32_t keep;                 /* while storing: the title's bytes stay (ALIKE: no
+                                    * byte differs, but it surely wrote there) */
 } Page;
 
 typedef struct {
@@ -39,6 +41,8 @@ typedef struct {
     uint32_t epoch, looked;        /* guest_dirty_epoch at the last look */
     uint64_t sig;                  /* the watched pages' generations, summed */
 } Drawn;
+
+enum { ALIKE = 2 };
 
 static Drawn s_drawn[SURFACES];
 static volatile uint32_t s_top;    /* entries in use */
@@ -101,6 +105,17 @@ static int pages_own(const Drawn *d, uint32_t *k0, uint32_t *k1, size_t *first)
     return 1;
 }
 
+/* The writes to the surface's page k that were surely the title's; the page may
+ * be shared with something else. */
+static uint32_t page_wrote(const Drawn *d, uint32_t k)
+{
+    size_t first, last, off;
+    uint32_t from, to;
+
+    page_span(d, k, &from, &to);
+    return guest_dirty_page_range(host(d) + from, 1, &first, &last, &off) ? guest_dirty_page_wrote(first) : 0;
+}
+
 /* The GPU draws over what memory holds now: remember it, so that bytes that
  * differ later are known to be the title's. Of the watched pages only those
  * written since the last look are read. */
@@ -130,6 +145,7 @@ static void pages_look(Drawn *d)
             continue;
         }
         d->page[i].gen = 0;
+        d->page[i].wrote = page_wrote(d, i);
         d->page[i].hash = page_hash(d, i);
     }
     if (!own)
@@ -153,11 +169,13 @@ static void pages_look(Drawn *d)
             if (d->page[j].gen == gen + 1u)
                 break;
             d->page[j].gen = gen + 1u;
+            d->page[j].wrote = guest_dirty_page_wrote(first + (j - k0));
         }
         if (j == i) {
             j++;
             continue;
         }
+        guest_dirty_alone(first + (i - k0), first + (j - 1 - k0));
         guest_dirty_watch_pages(first + (i - k0), first + (j - 1 - k0));
         for (; i < j; i++)
             d->page[i].hash = page_hash(d, i);
@@ -167,9 +185,11 @@ static void pages_look(Drawn *d)
         d->sig += (uint32_t)(d->page[i].gen - 1u);
 }
 
-/* Which pages hold bytes the title wrote after the GPU drew. A page written
- * without a change to the surface's bytes (a window the tracker opened early,
- * a neighbour's data) is not one of them. */
+/* Which pages hold bytes the title wrote after the GPU drew. Bytes that differ
+ * tell; so does a write that was surely the title's to a page of the surface's
+ * own, for a title that loads the same picture again to where it was writes the
+ * bytes that lie there. A page that only counts as written (a window the tracker
+ * opened early, a neighbour's data) is not one of them. */
 static void pages_judge(Drawn *d)
 {
     uint32_t k, k0, k1;
@@ -180,7 +200,23 @@ static void pages_judge(Drawn *d)
         const int same = own && k >= k0 && k < k1
                       && d->page[k].gen == guest_dirty_page_gen(first + (k - k0)) + 1u;
         d->page[k].keep = !same && d->page[k].hash != page_hash(d, k);
+        if (!same && !d->page[k].keep && own && k >= k0 && k < k1
+            && d->page[k].wrote != guest_dirty_page_wrote(first + (k - k0)))
+            d->page[k].keep = ALIKE;
     }
+}
+
+/* What pages_judge() found out for a page of `a` holds for one of `b` too that
+ * shares it with `a` alone in part: b itself has only the bytes to go by there. */
+static void pages_share(const Drawn *a, Drawn *b)
+{
+    const uint32_t pa = a->lo / PAGE, pb = b->lo / PAGE;
+    uint32_t k;
+
+    for (k = 0; k < b->pages; k++)
+        if (!b->page[k].keep && pb + k >= pa && pb + k - pa < a->pages
+            && a->page[pb + k - pa].keep == ALIKE && b->page[k].wrote != page_wrote(b, k))
+            b->page[k].keep = ALIKE;
 }
 
 static uint32_t least(uint32_t a, uint32_t b) { return a < b ? a : b; }
@@ -271,80 +307,127 @@ static uint32_t pack(uint32_t format, uint32_t c)
     }
 }
 
-static int surface_store(const Nv2aGpuBackend *be, Drawn *d)
+/* What was drawn, off the card; NULL: the back end no longer has it. */
+static uint32_t *surface_fetch(const Nv2aGpuBackend *be, const Drawn *d)
 {
+    const uint32_t w = d->x1 - d->x0, h = d->y1 - d->y0;
+    uint32_t *px = (uint32_t *)malloc((size_t)w * h * 4);
+
+    if (px && !be->read(d->s.color_va, d->x0, d->y0, w, h, px)) {
+        free(px);
+        px = NULL;
+    }
+    return px;
+}
+
+static void surface_store(Drawn *d, const uint32_t *px)
+{
+    static uint32_t said;
     const uint32_t bpp = d->s.bytes_per_pixel, format = d->s.format & 0xF;
     const uint32_t w = d->x1 - d->x0, h = d->y1 - d->y0, page0 = d->lo / PAGE;
     uint8_t *mem = host(d);
-    uint32_t mx = 0, my = 0, x, y, v;
-    uint32_t *px = (uint32_t *)malloc((size_t)w * h * 4);
+    uint32_t mx = 0, my = 0, x, y, v, k, spared = 0, pages = 0, first = 0, last = 0, colour = 0;
 
-    if (!px)
-        return 0;
-    if (!be->read(d->s.color_va, d->x0, d->y0, w, h, px)) {
-        free(px);
-        return 0;
-    }
     if (d->s.swizzled)
         xbox_swizzle_masks(d->s.swz_width, d->s.swz_height, &mx, &my);
-    guest_dirty_touch(mem, d->hi - d->lo);      /* at once, not page by page */
+    guest_dirty_touch_own(mem, d->hi - d->lo);  /* at once, not page by page */
     for (y = 0; y < h; y++) {
         const uint32_t *row = px + (size_t)y * w;
         const uint32_t my_bits = d->s.swizzled ? swizzle_deposit(d->y0 + y, my) : 0;
         for (x = 0; x < w; x++) {
             uint32_t at = d->s.swizzled ? (my_bits | swizzle_deposit(d->x0 + x, mx)) * bpp
                                         : (d->y0 + y) * d->s.pitch + (d->x0 + x) * bpp;
-            uint32_t k = (d->lo + at) / PAGE - page0;
-            if (k < d->pages && d->page[k].keep)
-                continue;
+            k = (d->lo + at) / PAGE - page0;
             v = pack(format, row[x]);
+            if (k < d->pages && d->page[k].keep) {
+                if (d->page[k].keep >= ALIKE && memcmp(mem + at, &v, bpp) != 0) {
+                    if (!spared++) {
+                        first = last = at;
+                        colour = v;
+                    }
+                    first = least(first, at);
+                    last = most(last, at);
+                    pages += d->page[k].keep == ALIKE;
+                    d->page[k].keep = ALIKE + 1;    /* counted */
+                }
+                continue;
+            }
             memcpy(mem + at, &v, bpp);          /* little-endian, as the guest */
         }
     }
-    free(px);
-    return 1;
+    if (spared && said++ < 32)
+        fprintf(stderr, "  [CPU-READ] surface 0x%08X: %u pages are the title's again, though their bytes are as"
+                        " they were; %u pixels of the old picture left out, 0x%08X..0x%08X, one is %08X\n",
+                d->s.color_va, pages, spared, d->s.color_va + first, d->s.color_va + last, colour);
 }
 
 /* Every surface with newer pixels in the range, oldest first: where two lie
- * over the same memory, the one drawn last is on top. */
+ * over the same memory, the one drawn last is on top. And every other one that
+ * lies over one of these: writing this one opens the pages of that one, and
+ * neither could the title's next write there be told any more, nor its bytes
+ * from ours. */
 static int range_store(uint32_t va, uint32_t bytes)
 {
     const Nv2aGpuBackend *be = nv2a_gpu_backend_current();
     const uint32_t lo = va & ADDR_BITS, hi = lo + (bytes ? bytes : 1);
     Drawn *list[SURFACES], *d;
-    uint32_t i, j, n = 0;
+    uint32_t *px[SURFACES] = { 0 };
+    uint8_t in[SURFACES] = { 0 };
+    uint32_t i, j, n = 0, more = 1;
     uint64_t t0 = xbox_HostNowNs();
     int done = 0;
 
-    for (i = 0; i < s_top; i++) {
-        d = &s_drawn[i];
-        if (!d->dirty || d->lo >= hi || d->hi <= lo)
-            continue;
-        for (j = n++; j && list[j - 1]->order > d->order; j--)
-            list[j] = list[j - 1];
-        list[j] = d;
+    while (more) {
+        more = 0;
+        for (i = 0; i < s_top; i++) {
+            d = &s_drawn[i];
+            if (in[i] || !d->dirty)
+                continue;
+            if (d->lo >= hi || d->hi <= lo) {
+                for (j = 0; j < n && (d->lo >= list[j]->hi || d->hi <= list[j]->lo); j++)
+                    ;
+                if (j == n || !be || be->store)
+                    continue;
+            }
+            in[i] = 1;
+            more = 1;
+            for (j = n++; j && list[j - 1]->order > d->order; j--)
+                list[j] = list[j - 1];
+            list[j] = d;
+        }
     }
     if (!n || !be || (!be->read && !be->store))
         return 0;
-    if (!be->store)
-        for (i = 0; i < n; i++)     /* all of them before the first is written */
+    if (!be->store) {
+        /* The card takes its time, and another thread of the title's may load
+         * something meanwhile: the pixels first, then which pages stay, all of
+         * them before the first is written. */
+        for (i = 0; i < n; i++)
+            px[i] = surface_fetch(be, list[i]);
+        for (i = 0; i < n; i++)
             pages_judge(list[i]);
+        for (i = 0; i < n; i++)
+            for (j = 0; j < n; j++)
+                if (i != j)
+                    pages_share(list[i], list[j]);
+    }
     for (i = 0; i < n; i++) {
         int ok = 1;
 
         d = list[i];
         if (be->store)
             be->store(d->s.color_va, d->hi - d->lo);
-        else
-            ok = surface_store(be, d);
+        else if ((ok = px[i] != NULL) != 0)
+            surface_store(d, px[i]);
+        free(px[i]);
         d->dirty = 0;               /* gone from the card: no use asking again */
         d->looked = 0;
-        done += ok;
+        done += ok && d->lo < hi && d->hi > lo;     /* not for one taken along */
         s_handed++;
         if (s_handed <= 32 || !(s_handed & 0xFF))
-            fprintf(stderr, "  [CPU-READ] #%u surface 0x%08X %ux%u format %X%s: %s, %.1f ms\n",
+            fprintf(stderr, "  [CPU-READ] #%u surface 0x%08X %ux%u format %X%s for 0x%08X+0x%X: %s, %.1f ms\n",
                     s_handed, d->s.color_va, d->x1 - d->x0, d->y1 - d->y0, d->s.format & 0xF,
-                    d->s.swizzled ? " swizzled" : "",
+                    d->s.swizzled ? " swizzled" : "", va, bytes,
                     ok ? "drawn by the GPU, read by the title" : "the back end no longer has it",
                     (double)(xbox_HostNowNs() - t0) / 1e6);
     }
