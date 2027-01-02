@@ -116,6 +116,18 @@ int main(void)
     CHECK(seen_with(&l, XBOX_GAMEPAD_DPAD_DOWN) && seen_with(&l, XBOX_GAMEPAD_DPAD_DOWN | XBOX_GAMEPAD_DPAD_RIGHT)
           == (XBOX_GAMEPAD_DPAD_DOWN | XBOX_GAMEPAD_DPAD_RIGHT), "unless the title takes diagonals");
 
+    {   /* steering: the thumb holds left and slips onto up for a moment */
+        const int left = XBOX_GAMEPAD_DPAD_LEFT, up_left = left | XBOX_GAMEPAD_DPAD_UP;
+        int i, seen = 0;
+        memset(&l, 0, sizeof l);
+        l.one_axis = 1;                         /* held since a menu */
+        seen_with(&l, left);
+        l.one_axis = 0;
+        for (i = 0; i < 30; i++)
+            seen += !!(seen_with(&l, i / 10 == 1 ? up_left : left) & left);
+        CHECK(seen == 30, "a direction held stays while another comes and goes");
+    }
+
     {   /* any pattern of at most one press a look: as many presses seen as made */
         int i, made = 0, seen = 0, level = 0, last = 0;
         memset(&l, 0, sizeof l);

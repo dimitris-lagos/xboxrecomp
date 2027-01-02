@@ -197,6 +197,13 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
 static SRWLOCK s_latch_lock = SRWLOCK_INIT;
 static InputLatch s_latch = { .one_axis = 1 };
 static volatile LONG s_latch_on;        /* 0 not asked yet, 1 counting, -1 not possible */
+static volatile LONG s_diagonals_to;    /* GetTickCount up to which the title takes diagonals, 0 not */
+
+void xbox_InputLatchDiagonals(uint32_t ms)
+{
+    LONG to = (LONG)(GetTickCount() + ms);
+    InterlockedExchange(&s_diagonals_to, to ? to : 1);
+}
 
 void xbox_InputLatchEvent(void)
 {
@@ -241,6 +248,10 @@ int xbox_InputLatchRead(XBOX_GAMEPAD *g)
     if (ok) {
         static int trace = -1;
         const uint16_t was = s_latch.shown;
+        const LONG to = s_diagonals_to;
+        if (to && (LONG)(GetTickCount() - (DWORD)to) >= 0)
+            InterlockedCompareExchange(&s_diagonals_to, 0, to);
+        s_latch.one_axis = !s_diagonals_to;
         xbox_InputLatch_Show(&s_latch, &st.Gamepad, GetTickCount());
         *g = st.Gamepad;
         if (trace < 0) {
@@ -533,6 +544,7 @@ void xbox_InputReloadSettings(void) {}
 
 /* The press counter is fed by the Windows pad thread and window only. */
 void xbox_InputLatchEvent(void) {}
+void xbox_InputLatchDiagonals(uint32_t ms) { (void)ms; }
 
 int xbox_InputLatchRead(XBOX_GAMEPAD *g)
 {

@@ -47,6 +47,10 @@ void xbox_InputLatch_Show(InputLatch *l, XBOX_GAMEPAD *g, uint32_t ms);
 void xbox_InputLatchEvent(void);
 /* 0: nothing to say (no pad and no keyboard, or a script drives the pad). */
 int  xbox_InputLatchRead(XBOX_GAMEPAD *g);
+/* For the next `ms` the D-pad is no cursor: two directions at once are both
+ * shown. A title that steers a car with it says so at each step it drives;
+ * else a thumb that slips from left to up and left ends the left for good. */
+void xbox_InputLatchDiagonals(uint32_t ms);
 
 #ifdef __cplusplus
 }
